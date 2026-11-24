@@ -668,6 +668,8 @@ LAUNCH_LOCK="$DEFAULT_SERVER_HOME/ssh-launch/.launch.lock"
 LAUNCH_BREAK_LOCK="$LAUNCH_LOCK.break"
 @@T3_ENSURE_T3_HOME_SCRIPT@@
 mkdir -p "$STATE_DIR"
+# The state directory and log are for their owner only. A umask set here would reach the server.
+chmod 700 "$STATE_DIR"
 cleanup_launch() {
   rm -f "$RUNNER_NEXT"
   for OWNED_LOCK in "$LAUNCH_LOCK" "$LAUNCH_BREAK_LOCK"; do
@@ -747,6 +749,16 @@ while ! (set -C; printf '%s\\n' "$$" >"$LAUNCH_LOCK") 2>/dev/null; do
   sleep 1
   LAUNCH_LOCK_WAITED=$((LAUNCH_LOCK_WAITED + 1))
 done
+# Desktops with the same connection details share this record. A server
+# another desktop launched is only borrowed: it is neither replaced nor
+# claimed here, and that desktop's ID stays on record.
+RECORDED_LAUNCHER="$(cat "$STATE_DIR/launcher" 2>/dev/null || true)"
+FOREIGN_LAUNCHER=0
+if [ -n "$LAUNCHER_ID" ] && [ -n "$RECORDED_LAUNCHER" ] && [ "$RECORDED_LAUNCHER" != "$LAUNCHER_ID" ]; then
+  FOREIGN_LAUNCHER=1
+elif [ -n "$LAUNCHER_ID" ]; then
+  printf '%s\\n' "$LAUNCHER_ID" >"$STATE_DIR/launcher"
+fi
 pick_port() {
   if [ "$T3_ARCHIVE_MODE" = "1" ]; then
     "$RUNNER" __ssh-helper pick-port "$PORT_FILE" "@@T3_DEFAULT_REMOTE_PORT@@" "@@T3_REMOTE_PORT_SCAN_WINDOW@@"
@@ -936,6 +948,7 @@ if adopt_default_server && [ -n "$ADOPTED_PID" ] && [ -n "$LAUNCHER_ID" ]; then
     printf 'external\\n' >"$SIBLING_DIR/managed"
     rm -f "$SIBLING_DIR/pid"
     printf '%s\\n' "$LAUNCHER_ID" >"$STATE_DIR/launcher"
+    FOREIGN_LAUNCHER=0
     break
   done
 fi
@@ -965,6 +978,8 @@ elif [ -n "$REMOTE_PORT" ] && managed_server_running "$REMOTE_PID"; then
   elif ! wait_ready "@@T3_READY_TIMEOUT_MS@@"; then
     printf 'Remote T3 server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
     exit 1
+  elif [ "$FOREIGN_LAUNCHER" -eq 1 ]; then
+    REMOTE_MANAGED="external"
   fi
 else
   REMOTE_PID=""
@@ -1053,6 +1068,7 @@ if [ -z "$REMOTE_PORT" ]; then
   # Start this launch's log empty. Unlink rather than truncate: a process from an
   # earlier launch can still hold the old log open and keep writing to it.
   rm -f "$LOG_FILE"
+  (umask 077 && : >"$LOG_FILE")
   nohup env T3CODE_NO_BROWSER=1 "$RUNNER_FILE" serve --host 127.0.0.1 --port "$REMOTE_PORT" --base-dir "$DEFAULT_SERVER_HOME" >>"$LOG_FILE" 2>&1 < /dev/null &
   REMOTE_PID="$!"
   printf '%s\\n' "$REMOTE_PID" >"$PID_FILE"
@@ -1151,6 +1167,13 @@ STATE_DIR="$HOME/.t3/ssh-launch/@@T3_STATE_KEY@@"
 PID_FILE="$STATE_DIR/pid"
 PORT_FILE="$STATE_DIR/port"
 MANAGED_FILE="$STATE_DIR/managed"
+LAUNCHER_ID="@@T3_LAUNCHER_ID@@"
+RECORDED_LAUNCHER="$(cat "$STATE_DIR/launcher" 2>/dev/null || true)"
+# Another desktop with the same connection details launched this server.
+if [ -n "$LAUNCHER_ID" ] && [ -n "$RECORDED_LAUNCHER" ] && [ "$RECORDED_LAUNCHER" != "$LAUNCHER_ID" ]; then
+  printf '{"stopped":false}\\n'
+  exit 0
+fi
 REMOTE_MANAGED="$(cat "$MANAGED_FILE" 2>/dev/null || true)"
 REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
 @@T3_MANAGED_SERVER_RUNNING_SCRIPT@@
@@ -1269,11 +1292,16 @@ function buildRemotePairingScript(stateKey: string, input?: RemoteT3RunnerOption
   });
 }
 
-function buildRemoteStopScript(stateKey: string): string {
+// Launcher IDs are interpolated into remote shell commands, so only hex passes.
+const validLauncherId = (launcherId: string | null | undefined) =>
+  typeof launcherId === "string" && /^[0-9a-f]{32}$/u.test(launcherId) ? launcherId : null;
+
+function buildRemoteStopScript(stateKey: string, launcherId: string | null): string {
   return applyScriptPlaceholders(REMOTE_STOP_SCRIPT, {
     T3_STATE_KEY: stateKey,
     T3_STOP_WAIT_TICKS: String(REMOTE_STOP_WAIT_SECONDS * 10),
     T3_STOP_WAIT_SECONDS: String(REMOTE_STOP_WAIT_SECONDS),
+    T3_LAUNCHER_ID: launcherId ?? "",
     T3_MANAGED_SERVER_RUNNING_SCRIPT: REMOTE_MANAGED_SERVER_RUNNING_SCRIPT,
   });
 }
@@ -1306,11 +1334,8 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     ChildProcessSpawner.ChildProcessSpawner | Digest.Digest | FileSystem.FileSystem | Path.Path
   > {
     const stateKey = yield* remoteStateKey(target);
-    // The launcher ID is interpolated into the remote shell command, so only hex passes.
-    const launchArgs =
-      typeof launcherId === "string" && /^[0-9a-f]{32}$/u.test(launcherId)
-        ? `${stateKey} ${launcherId}`
-        : stateKey;
+    const validId = validLauncherId(launcherId);
+    const launchArgs = validId === null ? stateKey : `${stateKey} ${validId}`;
     yield* Effect.logInfo("ssh.remoteServer.launch.start", {
       ...sshTargetLogFields(target),
       ...sshRunnerLogFields(runner),
@@ -1421,6 +1446,7 @@ export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingT
 const stopRemoteServer = Effect.fn("ssh/tunnel.stopRemoteServer")(function* (
   target: DesktopSshEnvironmentTarget,
   input?: SshConnectionOptions,
+  launcherId?: string | null,
 ): Effect.fn.Return<
   void,
   SshCommandError | SshInvalidTargetError,
@@ -1433,7 +1459,7 @@ const stopRemoteServer = Effect.fn("ssh/tunnel.stopRemoteServer")(function* (
   });
   yield* runSshCommand(target, {
     remoteCommandArgs: ["sh", "-s"],
-    stdin: buildRemoteStopScript(stateKey),
+    stdin: buildRemoteStopScript(stateKey, validLauncherId(launcherId)),
     timeoutMs: (REMOTE_STOP_WAIT_SECONDS + 30) * 1000,
     controlPath: input?.controlPath,
     ...(input?.authSecret === undefined ? {} : { authSecret: input.authSecret }),
@@ -2001,6 +2027,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     }
     return cancellation;
   };
+  const resolveLauncherId = options.resolveLauncherId ?? Effect.succeed(null);
 
   // Keep one lock per target so reconnect cannot reuse a server while stop is pending.
   const withTargetLock = Effect.fn("ssh/tunnel.withTargetLock")(function* <A, E, R>(
@@ -2626,11 +2653,12 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
           (yield* entry.process.isRunning.pipe(Effect.orElseSucceed(() => false)))
             ? entry.controlPath
             : undefined;
+        const launcherId = yield* resolveLauncherId;
         const stop = runWithSshAuth({
           key,
           target: resolvedTarget,
           operation: (authOptions) =>
-            stopRemoteServer(resolvedTarget, { ...authOptions, controlPath }),
+            stopRemoteServer(resolvedTarget, { ...authOptions, controlPath }, launcherId),
         });
         const closeEntry =
           entry === null

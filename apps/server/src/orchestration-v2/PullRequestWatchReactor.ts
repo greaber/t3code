@@ -390,6 +390,19 @@ export const make = Effect.gen(function* () {
       },
     }).pipe(Effect.tap(() => woke(target)));
 
+  const giveUpUnavailable = (target: WatchTarget, unusable: string) =>
+    record(target, null, {
+      text: `T3 Code stopped watching pull request #${target.link.number} (${target.link.url}) because the T3 Code server cannot use the host: ${unusable} Fix that on the server, then call watch_pull_request only if it is still open.`,
+      notification: {
+        source: { kind: "monitor" },
+        outcome: "failed",
+        summary: `#${target.link.number}: stopped watching, host not set up on the server`,
+      },
+    }).pipe(
+      Effect.tap(() => woke(target)),
+      Effect.tap(() => ended(target, "not-found")),
+    );
+
   const endNotFound = (target: WatchTarget) =>
     record(target, null, {
       text: `T3 Code stopped watching pull request #${target.link.number} (${target.link.url}) because the host has reported it as not found for 7 days. Check it yourself, and call watch_pull_request to watch it again.`,
@@ -741,6 +754,22 @@ export const make = Effect.gen(function* () {
         return yield* Effect.failCause(detailRead.cause);
       }
       const count = (readFailures.get(group.key)?.count ?? 0) + 1;
+      const causeError = Option.getOrUndefined(Cause.findErrorOption(detailRead.cause));
+      const unusable =
+        causeError?._tag === "PullRequestUnavailableError" &&
+        causeError.reason !== "provider-unsupported"
+          ? causeError.message
+          : null;
+      if (unusable !== null) {
+        readFailures.set(group.key, { count, retryAt: now });
+        if (
+          count >= READ_FAILURE_LIMIT &&
+          (yield* eachTarget(unended, (target) => giveUpUnavailable(target, unusable)))
+        ) {
+          readFailures.delete(group.key);
+        }
+        return yield* Effect.failCause(detailRead.cause);
+      }
       const backoffMs =
         count < READ_FAILURE_LIMIT
           ? 0

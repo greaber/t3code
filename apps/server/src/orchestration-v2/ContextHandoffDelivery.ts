@@ -12,6 +12,15 @@ import {
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
 
+// A first word with a second slash is a path, not a command.
+const SLASH_COMMAND = /^\s*\/[^\s/]+(?:\s|$)/u;
+
+/** Providers only run a native command that opens the prompt, so its turn defers inline context to the next one. */
+export const isSlashCommandMessage = (message: {
+  readonly role: string;
+  readonly text: string;
+}): boolean => message.role === "user" && SLASH_COMMAND.test(message.text);
+
 /** The provider prompt for a turn that carries inline context ahead of the user's text. */
 export const withInlineContext = (context: string, userText: string): string =>
   context === "" ? userText : `${context}\n\nUser message:\n${userText}`;
@@ -51,7 +60,13 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
         handoff.delivery.status === "pending",
     );
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
-      return { context: "", delivered: Effect.void, unsent: Effect.void, omittedItems: 0 };
+      return {
+        context: "",
+        delivered: Effect.void,
+        unsent: Effect.void,
+        omittedItems: 0,
+        inlineHandoffs: [],
+      };
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
     let coverage = pending
       .map(
@@ -91,7 +106,13 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     });
     if (historyCost(selected.messages, selected.context) > budget) {
       if (input.deferInline)
-        return { context: "", delivered: Effect.void, unsent: Effect.void, omittedItems: 0 };
+        return {
+          context: "",
+          delivered: Effect.void,
+          unsent: Effect.void,
+          omittedItems: 0,
+          inlineHandoffs: [],
+        };
       return yield* new ContextHandoffBudgetError();
     }
     const omittedItemIds = new Set(selected.omittedItemIds);
@@ -147,6 +168,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
           delivered: Effect.void,
           unsent: Effect.void,
           omittedItems: selected.omittedItems,
+          inlineHandoffs: [],
         };
       }
     } else {
@@ -155,13 +177,20 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (input.deferInline) {
       // Compaction cannot carry inline transcripts; retain for the next turn if native injection is unsupported.
       yield* Effect.forEach(pending, input.persist, { discard: true });
-      return { context: "", delivered: Effect.void, unsent: Effect.void, omittedItems: 0 };
+      return {
+        context: "",
+        delivered: Effect.void,
+        unsent: Effect.void,
+        omittedItems: 0,
+        inlineHandoffs: [],
+      };
     }
     return {
       context: renderHistory(selected.messages, selected.context),
       delivered: persist("inline"),
       unsent: Effect.forEach(pending, input.persist, { discard: true }),
       omittedItems: selected.omittedItems,
+      inlineHandoffs: pending,
     };
   },
 );
