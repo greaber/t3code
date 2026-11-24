@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import {
+  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   DEFAULT_TERMINAL_ID,
   TERMINAL_HISTORY_PAGE_BYTES,
   retainedTerminalHistory,
@@ -1225,7 +1226,7 @@ const NEXT_HISTORY_SEQUENCE_START = new RegExp(HISTORY_SEQUENCE_START.source, "g
 
 // Clients keep this much output and drop a sequence their trim cuts through, so none of them
 // could replay a longer string or CSI whole.
-const MAX_HELD_SEQUENCE_LENGTH = TERMINAL_HISTORY_PAGE_BYTES;
+const MAX_HELD_SEQUENCE_LENGTH = DEFAULT_MAX_TERMINAL_BUFFER_BYTES;
 // ESC and four intermediates: libghostty ignores every intermediate past the fourth.
 const MAX_HELD_ESCAPE_LENGTH = 5;
 // Leads the held text of a string or CSI that outgrew its limit and stays out of history. Only its

@@ -4799,7 +4799,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* autoSettle("pr-watch-held-wake-late");
       const after = yield* orchestrator.getThreadProjection(threadId);
       assert.isNotNull(after.thread.settledAt);
-      assert.equal(after.runs.find((run) => run.id === wakeRun.id)?.status, "cancelled");
+      // Settling only parks the thread, so the held wake stays queued.
+      assert.equal(after.runs.find((run) => run.id === wakeRun.id)?.status, "queued");
     }),
   );
 

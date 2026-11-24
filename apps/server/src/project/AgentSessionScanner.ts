@@ -918,8 +918,6 @@ export const make = Effect.gen(function* () {
     ),
   );
   const excludedProjectAncestors = [
-    configuredT3Dirs.baseDir,
-    realT3Dirs.baseDir,
     path.join(homeDir, "Downloads"),
     path.join(homeDir, "Documents", "Codex"),
   ];
