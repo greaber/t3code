@@ -421,7 +421,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? `${formatUpcomingTimestamp(resetAt, timestampFormat, undefined, timeZone, m)} (${timeZone})`
       : null;
     const label = warning
-      ? failureItem.failure.code === CLAUDE_CAPACITY_RETRY_CODE
+      ? item.failure.code === CLAUDE_CAPACITY_RETRY_CODE
         ? resetTime
           ? gt("Waiting for Claude capacity. Retry after {resetTime}.", { resetTime })
           : gt("Waiting for Claude capacity.")

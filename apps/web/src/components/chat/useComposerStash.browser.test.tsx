@@ -17,8 +17,8 @@ import { useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
 import { removeLocalStorageItem } from "../../hooks/useLocalStorage";
 import { isMacPlatform } from "../../lib/utils";
 import {
-  MAX_STASH_ENTRIES,
   PROMPT_STASH_STORAGE_KEY,
+  promptStashStorageForTest,
   usePromptStashStore,
   writePromptStashStorageForTest,
 } from "../../promptStashStore";
@@ -371,17 +371,6 @@ it("leaves an edited queued message queued when the stash is full", async () => 
       removeLocalStorageItem(PROMPT_STASH_STORAGE_KEY);
     },
   };
-  for (let index = 0; index < MAX_STASH_ENTRIES; index++) {
-    usePromptStashStore.getState().stashEntry({
-      id: `full-${index}`,
-      createdAt: "2026-01-01T00:00:00.000Z",
-      prompt: `Stashed ${index}`,
-      attachments: [],
-      droppedImageNames: [],
-      unreadableImageNames: [],
-      pendingImageCount: 0,
-    });
-  }
   const promptRef = { current: "Queued follow-up, edited" };
   const onMovedToStash = vi.fn(async () => true);
   await using _screen = await render(
@@ -389,6 +378,9 @@ it("leaves an edited queued message queued when the stash is full", async () => 
       input={queuedEditInput(target, promptRef, { canMoveToStash: true, onMovedToStash })}
     />,
   );
+  using _full = vi.spyOn(promptStashStorageForTest(), "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
 
   await act(pressStashShortcut);
 

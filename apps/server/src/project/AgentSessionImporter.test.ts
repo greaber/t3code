@@ -807,7 +807,7 @@ it.effect("a purge already under way leaves a re-imported deleted thread its his
       messages: restored.messages.map((message) => message.text),
       runs: restored.runs,
     }).toEqual({
-      results: [{ importedCount: 1, skippedCount: 0 }],
+      results: [{ importedCount: 1, skippedCount: 0, skipped: [] }],
       deletedAt: null,
       title: thread.title,
       messages: ["Fix it", "Fixed"],
@@ -847,14 +847,14 @@ it.effect("re-import waits for a deleted thread's queued teardown before bringin
       )
     `;
 
-    expect(yield* (yield* makeImporter([session])).run).toEqual({
+    expect(yield* (yield* makeImporter([session])).run).toMatchObject({
       importedCount: 0,
       skippedCount: 1,
     });
     expect((yield* projections.getThreadRecords(threadId, [])).thread.deletedAt).toEqual(now);
 
     yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'succeeded'`;
-    expect(yield* (yield* makeImporter([session])).run).toEqual({
+    expect(yield* (yield* makeImporter([session])).run).toMatchObject({
       importedCount: 1,
       skippedCount: 0,
     });

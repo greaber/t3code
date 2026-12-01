@@ -540,40 +540,34 @@ function OutboxMessageActions(props: {
           <T>Retry</T>
         </Button>
       ) : null}
-      <Tooltip>
-        <TooltipTrigger render={<span className="flex shrink-0" />}>
+      <SharedTooltipTrigger
+        render={<span className="flex shrink-0" />}
+        label={<T>Edit in the composer</T>}
+      >
+        <Button
+          size="icon-xs"
+          variant="ghost-muted"
+          aria-label={gt("Edit waiting message")}
+          disabled={busy}
+          onClick={() => props.onEdit(message)}
+        >
+          <PencilIcon />
+        </Button>
+      </SharedTooltipTrigger>
+      <SharedTooltipTrigger
+        render={
           <Button
             size="icon-xs"
             variant="ghost-muted"
-            aria-label={gt("Edit waiting message")}
+            aria-label={gt("Remove waiting message")}
             disabled={busy}
-            onClick={() => props.onEdit(message)}
-          >
-            <PencilIcon />
-          </Button>
-        </TooltipTrigger>
-        <TooltipPopup>
-          <T>Edit in the composer</T>
-        </TooltipPopup>
-      </Tooltip>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              size="icon-xs"
-              variant="ghost-muted"
-              aria-label={gt("Remove waiting message")}
-              disabled={busy}
-              onClick={() => threadOutboxStore.getState().remove(message.messageId)}
-            />
-          }
-        >
-          <XIcon />
-        </TooltipTrigger>
-        <TooltipPopup>
-          <T>Don't send</T>
-        </TooltipPopup>
-      </Tooltip>
+            onClick={() => threadOutboxStore.getState().remove(message.messageId)}
+          />
+        }
+        label={<T>Don't send</T>}
+      >
+        <XIcon />
+      </SharedTooltipTrigger>
     </>
   );
 }

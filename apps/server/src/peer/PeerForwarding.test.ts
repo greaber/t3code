@@ -365,13 +365,11 @@ const makeLaptop = (reconnect?: Schedule.Schedule<unknown>) =>
               Effect.as({ sequence: 0, storedEvents: [] } as never),
             ),
         }),
-        Layer.merge(
-          Layer.mock(ThreadImportService.ThreadImportService)({}),
-          HandoffTestkit.layerUnused,
-        ),
       ),
       Layer.provide(
         Layer.mergeAll(
+          Layer.mock(ThreadImportService.ThreadImportService)({}),
+          HandoffTestkit.layerUnused,
           Layer.mock(ProviderRegistry.ProviderRegistry)({}),
           Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
