@@ -123,7 +123,15 @@ export function createTerminalEnvironmentAtoms<R, E>(
     observe: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:observe",
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalObserve>) =>
-        Stream.suspend(() => withHistoryPages(input, subscribe(WS_METHODS.terminalObserve, input))),
+        Stream.suspend(() =>
+          withHistoryPages(
+            input,
+            subscribe(WS_METHODS.terminalObserve, {
+              ...input,
+              supportsSnapshotSequenceState: true,
+            }),
+          ),
+        ),
     }),
     attach: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:attach",
@@ -139,6 +147,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
               ...input,
               ...(replied ? { resume: true } : {}),
               maxHistoryBytes: DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+              supportsSnapshotSequenceState: true,
             })),
           ).pipe(
             Stream.onFirst(() =>

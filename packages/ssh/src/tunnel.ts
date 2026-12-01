@@ -4,6 +4,7 @@ import {
 } from "@t3tools/contracts";
 import type {
   DesktopSshEnvironmentBootstrap,
+  DesktopSshEnvironmentEnsureOptions,
   DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
@@ -17,6 +18,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Hex from "effect/encoding/Hex";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -163,6 +165,7 @@ interface SshTunnelEntry {
 type SshEnvironmentEffectContext =
   | ChildProcessSpawner.ChildProcessSpawner
   | Digest.Digest
+  | SecureRandom.SecureRandom
   | FileSystem.FileSystem
   | Path.Path
   | HttpClient.HttpClient
@@ -208,12 +211,13 @@ interface SshAuthAttemptInput<T> extends SshAuthOperationInput<T> {
 export interface SshEnvironmentManagerShape {
   readonly ensureEnvironment: (
     target: DesktopSshEnvironmentTarget,
-    options?: { readonly issuePairingToken?: boolean },
+    options?: DesktopSshEnvironmentEnsureOptions,
   ) => Effect.Effect<
     DesktopSshEnvironmentBootstrap,
     SshEnvironmentEffectError,
     SshEnvironmentEffectContext
   >;
+  readonly finishTunnelClaim: (claim: string, retain: boolean) => Effect.Effect<void>;
   readonly disconnectEnvironment: (
     target: DesktopSshEnvironmentTarget,
   ) => Effect.Effect<void, SshEnvironmentEffectError, SshEnvironmentEffectContext>;
@@ -1180,6 +1184,7 @@ REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
 if [ "$REMOTE_MANAGED" != "external" ] && managed_server_running "$REMOTE_PID"; then
   kill "$REMOTE_PID" 2>/dev/null || true
   WAIT_COUNT=0
+  # An exited server that nobody reaps still passes kill -0.
   while managed_server_running "$REMOTE_PID" && [ "$WAIT_COUNT" -lt @@T3_STOP_WAIT_TICKS@@ ]; do
     WAIT_COUNT=$((WAIT_COUNT + 1))
     sleep 0.1
@@ -2014,6 +2019,8 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
 ): Effect.fn.Return<SshEnvironmentManagerShape, never, Scope.Scope> {
   const managerScope = yield* Scope.Scope;
   const tunnels = new Map<string, SshTunnelEntry>();
+  const tunnelClaims = new Map<string, SshTunnelEntry>();
+  const pendingClaims = new Map<SshTunnelEntry, { claims: Set<string>; retained: boolean }>();
   const targetLocks = yield* KeyedLock.make<string>();
   const authSecrets = new Map<string, string>();
   // Disconnect cancels a connect queued or running for the same target, so a
@@ -2053,6 +2060,36 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       localPort: entry.localPort,
       remotePort: entry.remotePort,
     });
+  });
+
+  const settleTunnelClaim = Effect.fn("ssh/tunnel.settleTunnelClaim")(function* (
+    entry: SshTunnelEntry,
+    claim: string,
+    retain: boolean,
+  ) {
+    const pending = pendingClaims.get(entry);
+    if (!pending?.claims.delete(claim)) return;
+    tunnelClaims.delete(claim);
+    pending.retained ||= retain;
+    if (pending.claims.size > 0) return;
+    pendingClaims.delete(entry);
+    if (!pending.retained && tunnels.get(entry.key) === entry) {
+      // An alias can move during onboarding. Close this forward without dialing the alias again.
+      tunnels.delete(entry.key);
+      yield* closeTunnelEntry(entry);
+    }
+  });
+
+  const finishTunnelClaim = Effect.fn("ssh/tunnel.finishTunnelClaim")(function* (
+    claim: string,
+    retain: boolean,
+  ) {
+    const entry = tunnelClaims.get(claim);
+    if (entry === undefined) return;
+    yield* withTargetLock(
+      entry.key,
+      settleTunnelClaim(entry, claim, retain).pipe(Effect.uninterruptible),
+    );
   });
 
   const closeAllTunnels = Effect.sync(() => [...tunnels.values()]).pipe(
@@ -2360,6 +2397,11 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       yield* Scope.addFinalizer(
         entryScope,
         Effect.suspend(() => {
+          const pending = pendingClaims.get(tunnelEntry);
+          if (pending !== undefined) {
+            for (const claim of pending.claims) tunnelClaims.delete(claim);
+            pendingClaims.delete(tunnelEntry);
+          }
           if (tunnels.get(tunnelEntry.key) === tunnelEntry) {
             tunnels.delete(tunnelEntry.key);
           }
@@ -2539,7 +2581,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
 
   const ensureEnvironment = Effect.fn("ssh/tunnel.ensureEnvironment")(function* (
     target: DesktopSshEnvironmentTarget,
-    requestOptions?: { readonly issuePairingToken?: boolean },
+    requestOptions?: DesktopSshEnvironmentEnsureOptions,
   ): Effect.fn.Return<
     DesktopSshEnvironmentBootstrap,
     SshEnvironmentEffectError,
@@ -2571,7 +2613,23 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     const connect = withTargetLock(
       key,
       Effect.gen(function* () {
+        const claim =
+          requestOptions?.claimTunnel === true
+            ? yield* (yield* SecureRandom.SecureRandom).uuidV4()
+            : undefined;
+        const previous = tunnels.get(key);
         const entry = yield* ensureTunnelEntry(key, resolvedTarget, runner);
+        let pending = pendingClaims.get(entry);
+        if (claim !== undefined) {
+          if (pending === undefined) {
+            pending = { claims: new Set(), retained: previous === entry };
+            pendingClaims.set(entry, pending);
+          }
+          pending.claims.add(claim);
+          tunnelClaims.set(claim, entry);
+        } else if (pending !== undefined) {
+          pending.retained = true;
+        }
 
         const pairingResult = requestOptions?.issuePairingToken
           ? yield* runWithSshAuth({
@@ -2583,7 +2641,13 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
                   { ...authOptions, controlPath: entry.controlPath ?? undefined },
                   runner,
                 ),
-            })
+            }).pipe(
+              Effect.onExit((exit) =>
+                Exit.isFailure(exit) && claim !== undefined
+                  ? settleTunnelClaim(entry, claim, false)
+                  : Effect.void,
+              ),
+            )
           : null;
         const pairingToken = pairingResult?.credential ?? null;
 
@@ -2601,6 +2665,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
           httpBaseUrl: entry.httpBaseUrl,
           wsBaseUrl: entry.wsBaseUrl,
           pairingToken,
+          ...(claim === undefined ? {} : { tunnelClaim: claim }),
           remotePort: entry.remotePort,
           ...(entry.remoteServerKind ? { remoteServerKind: entry.remoteServerKind } : {}),
         };
@@ -2681,11 +2746,16 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     );
   });
 
-  return SshEnvironmentManager.of({ ensureEnvironment, disconnectEnvironment, closeAllTunnels });
+  return SshEnvironmentManager.of({
+    ensureEnvironment,
+    finishTunnelClaim,
+    disconnectEnvironment,
+    closeAllTunnels,
+  });
 });
 
 /**
- * @effect-expect-leaking ChildProcessSpawner | Digest | FileSystem | HttpClient | NetService | Path | SshPasswordPrompt
+ * @effect-expect-leaking ChildProcessSpawner | Digest | FileSystem | HttpClient | NetService | Path | SecureRandom | SshPasswordPrompt
  */
 export class SshEnvironmentManager extends Context.Service<
   SshEnvironmentManager,
