@@ -126,6 +126,9 @@ import {
   threadUnavailableReason,
   type ThreadUnavailableReason,
 } from "./thread-route-hydration";
+import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { copyThreadReference } from "../../lib/copyThreadReference";
 import { ThreadHeader } from "./ThreadHeader";
 import { resumeThread } from "./resume-thread";
 import {
@@ -1283,6 +1286,24 @@ function ThreadRouteContent(
               title={selectedThread.title}
               subtitle={threadStatusLabel ?? headerSubtitle}
               gitControls={threadGitControlProps}
+              threadActions={{
+                onCopyThread: () => {
+                  const target = threadChipCopyTarget(
+                    { environmentId: selectedThread.environmentId, threadId: selectedThread.id },
+                    selectedThread.title,
+                    undefined,
+                    m,
+                  );
+                  void copyThreadReference(target).then((didCopy) => {
+                    if (!didCopy) {
+                      Dialog.alert(target.failureTitle, gt("Try copying this thread again."));
+                    }
+                  });
+                },
+                onCopyThreadId: () => {
+                  copyTextWithHaptic(selectedThread.id, { target: "thread-id" });
+                },
+              }}
               hasThreadCwd={selectedThreadCwd !== null}
               inspectorMode={inspectorMode}
               onOpenFilesInspector={handleOpenFilesInspector}

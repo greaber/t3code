@@ -159,6 +159,8 @@ export interface Preferences {
   readonly fontId?: MobileFontId;
   readonly monoFontId?: MobileMonoFontId;
   readonly terminalFontSize?: number | null;
+  /** Unset means on: Terminal stays in the thread header unless hidden into the thread menu. */
+  readonly showThreadHeaderTerminal?: boolean;
   readonly markdownFontSize?: number;
   readonly codeFontSize?: number | null;
   readonly codeWordBreak?: boolean;
@@ -264,6 +266,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     fontId?: MobileFontId;
     monoFontId?: MobileMonoFontId;
     terminalFontSize?: number | null;
+    showThreadHeaderTerminal?: boolean;
     markdownFontSize?: number;
     codeFontSize?: number | null;
     codeWordBreak?: boolean;
@@ -368,6 +371,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.terminalFontSize === "number" || parsed.terminalFontSize === null) {
     preferences.terminalFontSize = parsed.terminalFontSize;
+  }
+  if (typeof parsed.showThreadHeaderTerminal === "boolean") {
+    preferences.showThreadHeaderTerminal = parsed.showThreadHeaderTerminal;
   }
   if (typeof parsed.markdownFontSize === "number") {
     preferences.markdownFontSize = parsed.markdownFontSize;
