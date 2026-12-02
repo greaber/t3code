@@ -10,9 +10,13 @@ export type MobileApplicationActiveWakeup = Extract<
 export function mobileApplicationActiveWakeup(
   backgroundedAtMs: number | null,
   activeAtMs: number,
+  options?: { readonly ignoreWithoutBackground?: boolean },
 ): MobileApplicationActiveWakeup | null {
   // iOS goes inactive without suspending for Control Center, alerts, and the app switcher.
-  if (backgroundedAtMs === null) return null;
+  // Android can transition to active after lock screen, Doze, or overlays without a background event.
+  if (backgroundedAtMs === null) {
+    return options?.ignoreWithoutBackground === false ? "application-active-probe" : null;
+  }
   return activeAtMs - backgroundedAtMs >= MOBILE_LONG_BACKGROUND_AFTER_MS
     ? "application-active-long"
     : "application-active-probe";

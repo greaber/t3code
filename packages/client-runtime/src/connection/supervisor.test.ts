@@ -3215,4 +3215,87 @@ describe("EnvironmentSupervisor background fibers", () => {
       );
     }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect("app wakeup probes past a stale offline report and connects", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        networkStatus: "offline",
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(RELAY_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "offline" && state.attempt === 1,
+      );
+      yield* Effect.yieldNow;
+      yield* harness.wake("application-active-long");
+      const next = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "connected" || state.phase === "backoff",
+      );
+      expect(next.phase).toBe("connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
+    }),
+  );
+
+  it.effect("network-changed interrupts a stalled in-flight attempt and starts fresh", () =>
+    Effect.gen(function* () {
+      const firstAttemptStarted = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        prepare: (attempt) =>
+          attempt === 1
+            ? Deferred.succeed(firstAttemptStarted, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed(PREPARED_CONNECTION),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+
+      yield* Deferred.await(firstAttemptStarted);
+      yield* harness.wake("network-changed");
+      const connected = yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+      expect(connected.phase).toBe("connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+    }),
+  );
+
+  it.effect("returning online during backoff resets the retry ladder", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        prepare: () => Effect.fail(transient("Still settling")),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(RELAY_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+
+      // Climb several rungs of backoff first.
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 1,
+      );
+      yield* TestClock.adjust("2 seconds");
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 2,
+      );
+      yield* TestClock.adjust("4 seconds");
+      const deepBackoff = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt >= 3,
+      );
+      expect(deepBackoff.attempt).toBeGreaterThanOrEqual(3);
+
+      // Network drops and returns online: should reset to attempt 1, not climb to attempt 6.
+      yield* harness.setNetworkStatus("offline");
+      yield* awaitState(supervisor.state, (state) => state.phase === "offline");
+      yield* harness.setNetworkStatus("online");
+      const afterOnline = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 1,
+      );
+      expect(afterOnline.attempt).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
 });

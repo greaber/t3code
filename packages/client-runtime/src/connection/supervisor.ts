@@ -756,8 +756,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         case "BetterRouteAvailable":
           break;
         case "Wakeup":
-          // An attempt that ran into a long suspension is likely stuck.
-          if (next.reason === "application-active-long") {
+          // An attempt that ran into a long suspension or a network switch is likely stuck on a dead path.
+          if (next.reason === "application-active-long" || next.reason === "network-changed") {
             return true;
           }
           if (next.reason === "credentials-changed" && usesRelay) {
@@ -1266,8 +1266,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             case "ConnectRequested":
             case "DisconnectRequested":
             case "RetryRequested":
-            case "NetworkChanged":
               return false;
+            case "NetworkChanged":
+              return next.network !== "offline";
             case "BetterRouteAvailable":
               break;
           }
@@ -1279,7 +1280,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const waitForSignal = Queue.take(signals).pipe(
     Effect.repeat({ while: (next) => next._tag === "BetterRouteAvailable" }),
     Effect.map(
-      (next) => next._tag === "Wakeup" && ConnectionWakeups.resetsRetryBackoff(next.reason),
+      (next) =>
+        (next._tag === "Wakeup" && ConnectionWakeups.resetsRetryBackoff(next.reason)) ||
+        (next._tag === "NetworkChanged" && next.network !== "offline"),
     ),
   );
 
@@ -1326,6 +1329,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         const applicationActivated = yield* waitForSignal;
         if (applicationActivated) {
           resetRetryLadder();
+          replacing = true;
         }
         continue;
       }

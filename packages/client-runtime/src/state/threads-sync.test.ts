@@ -138,6 +138,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   readonly historyPaging?: "enabled" | "no-http" | "no-controller";
   readonly socketSnapshots?: true;
   readonly initialConfig?: Effect.Effect<object>;
+  readonly useOpeningSession?: boolean;
   readonly historyHttpClient?: HttpClient.HttpClient;
   readonly getTurnItem?: (input: {
     readonly itemId: TurnItemId;
@@ -202,8 +203,12 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   const sessionConfig =
     options?.initialConfig ??
     Effect.succeed(options?.socketSnapshots ? { threadSnapshotPagination: true } : {});
+  const initialSession = testSession(client, sessionConfig);
   const supervisorSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
-    Option.some(testSession(client, sessionConfig)),
+    options?.useOpeningSession ? Option.none() : Option.some(initialSession),
+  );
+  const openingSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+    options?.useOpeningSession ? Option.some(initialSession) : Option.none(),
   );
   const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
     Option.some(PREPARED),
@@ -224,6 +229,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     target: TARGET,
     state: supervisorState,
     session: supervisorSession,
+    ...(options?.useOpeningSession ? { openingSession } : {}),
     prepared,
     connect: Effect.void,
     disconnect: Effect.void,
@@ -3134,5 +3140,30 @@ describe("EnvironmentThreads", () => {
       expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(2);
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE + 4);
     }),
+  );
+
+  it.effect(
+    "pipelines cached thread catch-up on openingSession without waiting for initialConfig",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          cached: BASE_PROJECTION,
+          useOpeningSession: true,
+          initialConfig: Effect.never,
+        });
+        yield* Queue.offer(
+          harness.inputs,
+          titleUpdated("Caught up early", CACHED_SNAPSHOT_SEQUENCE + 1),
+        );
+        const live = yield* awaitThreadState(
+          harness.observed,
+          (value) =>
+            value.status === "live" &&
+            Option.isSome(value.data) &&
+            value.data.value.thread.title === "Caught up early",
+        );
+        expect(Option.getOrThrow(live.data).thread.title).toBe("Caught up early");
+        expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE);
+      }),
   );
 });

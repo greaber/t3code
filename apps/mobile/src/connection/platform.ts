@@ -17,7 +17,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import Constants from "expo-constants";
 import * as Network from "expo-network";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
 import * as Runtime from "../lib/runtime";
@@ -85,18 +85,31 @@ const networkPathChanges = Stream.callback<"network-changed">((queue) =>
     Effect.sync(() => {
       let active = true;
       let previous: Network.NetworkStateType | undefined;
+      let previousReachable: boolean | undefined;
       const record = (state: Network.NetworkState) => {
         const type = state.isConnected === true ? state.type : undefined;
-        if (previous !== undefined && type !== undefined && type !== previous) {
+        const reachable =
+          typeof state.isInternetReachable === "boolean" ? state.isInternetReachable : undefined;
+        const typeChanged = previous !== undefined && type !== undefined && type !== previous;
+        const becameReachable = previousReachable === false && reachable === true;
+        if (typeChanged || becameReachable) {
           Queue.offerUnsafe(queue, "network-changed");
         }
         previous = type ?? previous;
+        if (reachable !== undefined) previousReachable = reachable;
       };
       // Seed the current type: the listener reports only changes and would miss the first move.
       void Network.getNetworkStateAsync()
         .then((state) => {
           if (active && previous === undefined && state.isConnected === true) {
             previous = state.type;
+          }
+          if (
+            active &&
+            previousReachable === undefined &&
+            typeof state.isInternetReachable === "boolean"
+          ) {
+            previousReachable = state.isInternetReachable;
           }
         })
         .catch(() => undefined);
@@ -126,7 +139,9 @@ const layerWakeups = Wakeups.layer({
                 return;
               }
               if (state === "active") {
-                const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, Date.now());
+                const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, Date.now(), {
+                  ignoreWithoutBackground: Platform.OS === "ios",
+                });
                 if (wakeup !== null) Queue.offerUnsafe(queue, wakeup);
                 backgroundedAtMs = null;
               }
@@ -172,9 +187,11 @@ const layerCapabilities = Layer.effectContext(
                 }),
             ),
           );
+          // Clerk can return null transiently while offline or waking from background/Doze;
+          // treat that as retryable instead of parking permanently in blocked state.
           if (token === null) {
-            return yield* new ConnectionBlockedError({
-              reason: "authentication",
+            return yield* new ConnectionTransientError({
+              reason: "session-pending",
               detail: m(msg("The {product} session is unavailable.", { product: "T3 Connect" })),
             });
           }

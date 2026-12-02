@@ -66,7 +66,9 @@ const SSH_READY_TIMEOUT_MS = 20_000;
 const SSH_READY_PROBE_TIMEOUT_MS = 1_000;
 // A forwarded HTTP probe crosses the client WAN; local server probes do not.
 const SSH_TUNNEL_READY_PROBE_TIMEOUT_MS = 8_000;
-const SSH_TUNNEL_REUSE_READY_TIMEOUT_MS = 10_000;
+// Start racing a make-before-break replacement after 4 s of silence; a slow-but-alive
+// tunnel still stays active and can win the race if it answers first.
+const SSH_TUNNEL_REUSE_READY_TIMEOUT_MS = 4_000;
 const TUNNEL_SHUTDOWN_TIMEOUT_MS = 2_000;
 const TUNNEL_STDERR_TAIL_CHARS = 16_384;
 const REMOTE_READY_TIMEOUT_MS = 60_000;
@@ -2518,7 +2520,10 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
         waitForHttpReady({
           baseUrl: entry.httpBaseUrl,
           timeoutMs: SSH_TUNNEL_REUSE_READY_TIMEOUT_MS,
-          probeTimeoutMs: SSH_TUNNEL_READY_PROBE_TIMEOUT_MS,
+          probeTimeoutMs: Math.min(
+            SSH_TUNNEL_READY_PROBE_TIMEOUT_MS,
+            SSH_TUNNEL_REUSE_READY_TIMEOUT_MS,
+          ),
           onProbeFailure: (timedOut) => {
             unanswered = timedOut;
           },
