@@ -66,7 +66,10 @@ jobs:
           fi
           # A manual run from a branch that moved past an existing tag must not
           # publish archives built from a different commit than the tag names.
-          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/v$version" --jq .sha 2>/dev/null || true)"
+          tag_sha=""
+          if raw_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/v$version" --jq .sha 2>/dev/null)"; then
+            tag_sha="$raw_sha"
+          fi
           if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
             echo "::error::Tag v$version points at $tag_sha, not $GITHUB_SHA." >&2
             exit 1
@@ -116,6 +119,15 @@ jobs:
 
       - name: Build JS bundle
         run: vp run build:desktop:bundle
+
+      # Upload only the expected hidden file, without opting all build outputs into hidden uploads.
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
 
       - name: Upload JS bundle
         uses: actions/upload-artifact@v7
@@ -181,6 +193,15 @@ jobs:
         with:
           name: js-bundle
           path: apps
+
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
