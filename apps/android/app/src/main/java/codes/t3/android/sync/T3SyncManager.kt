@@ -1,0 +1,377 @@
+package codes.t3.android.sync
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import codes.t3.android.data.EnvironmentEntity
+import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.T3Database
+import codes.t3.android.data.T3Preferences
+import codes.t3.android.protocol.T3AuthClient
+import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.T3RpcMethods
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+
+data class ProjectFileEntry(
+    val path: String,
+    val kind: String, // "file" | "directory"
+)
+
+class T3SyncManager(private val appContext: Context) {
+    val db: T3Database = T3Database.get(appContext)
+    val preferences: T3Preferences = T3Preferences(appContext)
+    val notifier: T3Notifier = T3Notifier(appContext)
+
+    val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS) // WebSockets stay open indefinitely
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    val authClient: T3AuthClient = T3AuthClient(httpClient)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessions = ConcurrentHashMap<String, EnvironmentSyncSession>()
+
+    @Volatile
+    private var focusedEnvId: String? = null
+
+    @Volatile
+    private var focusedThreadId: String? = null
+
+    private val _connectionSummary = MutableStateFlow(0 to 0)
+    val connectionSummary: StateFlow<Pair<Int, Int>> = _connectionSummary.asStateFlow()
+
+    @Volatile
+    private var started = false
+
+    fun start() {
+        if (started) return
+        started = true
+        registerNetworkCallback()
+        scope.launch {
+            db.environments().observeAll().collect { environments ->
+                reconcileSessions(environments)
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(
+                request,
+                object : ConnectivityManager.NetworkCallback() {
+                    private var activeNetworkId: Long? = null
+
+                    override fun onAvailable(network: Network) {
+                        val handle = network.networkHandle
+                        val changed = activeNetworkId != null && activeNetworkId != handle
+                        activeNetworkId = handle
+                        if (changed) {
+                            sessions.values.forEach { it.triggerReconnectNow() }
+                        } else {
+                            sessions.values.forEach { it.wakeNow() }
+                        }
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        caps: NetworkCapabilities,
+                    ) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            sessions.values.forEach { it.wakeNow() }
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun reconcileSessions(environments: List<EnvironmentEntity>) {
+        val enabledIds = environments.filter { it.enabled }.map { it.id }.toSet()
+
+        // Stop removed or disabled sessions
+        for ((id, session) in sessions.entries.toList()) {
+            if (id !in enabledIds) {
+                session.stop()
+                sessions.remove(id)
+            }
+        }
+
+        // Start newly added environments immediately
+        for (env in environments) {
+            if (!env.enabled) continue
+            sessions.computeIfAbsent(env.id) { id ->
+                EnvironmentSyncSession(
+                    envId = id,
+                    db = db,
+                    httpClient = httpClient,
+                    authClient = authClient,
+                    notifier = notifier,
+                    isNotificationsEnabled = { preferences.current().notificationsEnabled },
+                    focusedThreadProvider = { focusedEnvId to focusedThreadId },
+                    onConnectionCountChanged = { updateConnectionSummary() },
+                ).also { session ->
+                    if (focusedEnvId == id) {
+                        session.setFocusedThread(focusedThreadId)
+                    }
+                    session.start()
+                }
+            }
+        }
+        updateConnectionSummary()
+    }
+
+    private fun updateConnectionSummary() {
+        val total = sessions.size
+        val connected = sessions.values.count { it.isConnected() }
+        _connectionSummary.value = connected to total
+    }
+
+    fun wakeAll() {
+        sessions.values.forEach { it.wakeNow() }
+    }
+
+    fun setFocusedThread(envId: String?, threadId: String?) {
+        focusedEnvId = envId
+        focusedThreadId = threadId
+        for ((id, session) in sessions) {
+            session.setFocusedThread(if (id == envId) threadId else null)
+        }
+        if (envId != null && threadId != null) {
+            scope.launch {
+                runCatching { dispatchCommand(envId, T3Commands.visitThread(threadId)) }
+            }
+        }
+    }
+
+    suspend fun addServer(rawUrl: String, rawToken: String, customLabel: String = ""): EnvironmentEntity {
+        val paired = authClient.pair(rawUrl, rawToken, customLabel)
+        val env = EnvironmentEntity(
+            id = "env:${UUID.randomUUID()}",
+            label = paired.label,
+            baseUrl = paired.baseUrl,
+            accessToken = paired.accessToken,
+            enabled = true,
+            connectionState = "connecting",
+        )
+        db.environments().upsert(env)
+        return env
+    }
+
+    suspend fun removeServer(envId: String) {
+        sessions.remove(envId)?.stop()
+        db.environments().deleteById(envId)
+        db.projects().deleteByEnvironment(envId)
+        db.threads().deleteByEnvironment(envId)
+        db.threadItems().deleteByEnvironment(envId)
+        db.pendingRequests().deleteByEnvironment(envId)
+        db.outbox().deleteByEnvironment(envId)
+        updateConnectionSummary()
+    }
+
+    suspend fun forceResync(envId: String) {
+        db.environments().updateShellSequence(envId, null)
+        sessions[envId]?.triggerReconnectNow()
+    }
+
+    /**
+     * Local-first send: writes to the Room outbox immediately so sending works seamlessly even
+     * offline or mid-reconnect, and flushes over the live socket in milliseconds.
+     */
+    suspend fun sendMessage(
+        envId: String,
+        threadId: String,
+        text: String,
+        dispatchMode: String = "start_immediately",
+        targetRunId: String? = null,
+        modelSelectionJson: String? = null,
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val entry = OutboxEntity(
+            commandId = T3Commands.newCommandId(),
+            environmentId = envId,
+            threadId = threadId,
+            messageId = T3Commands.newMessageId(),
+            text = trimmed,
+            dispatchMode = dispatchMode,
+            targetRunId = targetRunId,
+            modelSelectionJson = modelSelectionJson,
+            status = "pending",
+        )
+        db.outbox().upsert(entry)
+        sessions[envId]?.notifyOutboxChanged()
+    }
+
+    suspend fun retryOutboxMessage(commandId: String, envId: String) {
+        db.outbox().updateStatus(commandId, "pending", null)
+        sessions[envId]?.notifyOutboxChanged()
+    }
+
+    suspend fun cancelOutboxMessage(commandId: String) {
+        db.outbox().delete(commandId)
+    }
+
+    suspend fun stopThread(envId: String, threadId: String, activeRunId: String?) {
+        val cmd = if (!activeRunId.isNullOrBlank()) {
+            T3Commands.runInterrupt(threadId, activeRunId)
+        } else {
+            T3Commands.threadStop(threadId)
+        }
+        dispatchCommand(envId, cmd)
+    }
+
+    suspend fun respondApproval(
+        envId: String,
+        threadId: String,
+        requestId: String,
+        decision: String,
+        feedback: String? = null,
+    ) {
+        dispatchCommand(envId, T3Commands.respondApproval(threadId, requestId, decision, feedback))
+    }
+
+    suspend fun respondUserInput(
+        envId: String,
+        threadId: String,
+        requestId: String,
+        answers: Map<String, String>,
+    ) {
+        dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
+    }
+
+    suspend fun renameThread(envId: String, threadId: String, newTitle: String) {
+        if (newTitle.isBlank()) return
+        dispatchCommand(envId, T3Commands.renameThread(threadId, newTitle))
+    }
+
+    suspend fun togglePin(envId: String, threadId: String, pin: Boolean) {
+        dispatchCommand(envId, T3Commands.pinThread(threadId, pin))
+    }
+
+    suspend fun toggleArchive(envId: String, threadId: String, archive: Boolean) {
+        dispatchCommand(envId, T3Commands.archiveThread(threadId, archive))
+    }
+
+    suspend fun toggleSettle(envId: String, threadId: String, settle: Boolean) {
+        dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
+    }
+
+    suspend fun setModelSelection(
+        envId: String,
+        threadId: String,
+        instanceId: String,
+        model: String,
+        effort: String? = null,
+    ) {
+        dispatchCommand(envId, T3Commands.setModelSelection(threadId, instanceId, model, effort))
+    }
+
+    suspend fun setRuntimeMode(envId: String, threadId: String, runtimeMode: String) {
+        dispatchCommand(envId, T3Commands.setRuntimeMode(threadId, runtimeMode))
+    }
+
+    suspend fun setInteractionMode(envId: String, threadId: String, interactionMode: String) {
+        dispatchCommand(envId, T3Commands.setInteractionMode(threadId, interactionMode))
+    }
+
+    suspend fun launchThread(
+        envId: String,
+        projectId: String,
+        title: String,
+        instanceId: String,
+        model: String,
+        effort: String? = null,
+        runtimeMode: String = "auto",
+        interactionMode: String = "default",
+        useWorktree: Boolean = false,
+        baseRef: String? = null,
+        initialPrompt: String? = null,
+    ): String {
+        val payload = T3Commands.launchThread(
+            projectId = projectId,
+            title = title,
+            instanceId = instanceId,
+            model = model,
+            effort = effort,
+            runtimeMode = runtimeMode,
+            interactionMode = interactionMode,
+            useWorktree = useWorktree,
+            baseRef = baseRef,
+            initialPrompt = initialPrompt,
+        )
+        val result = callRpc(envId, T3RpcMethods.LAUNCH_THREAD, payload)
+        return result.jsonObject["threadId"]?.jsonPrimitive?.contentOrNull
+            ?: throw IllegalStateException("Server did not return a threadId")
+    }
+
+    suspend fun fetchFullThreadDiff(envId: String, threadId: String): String {
+        val payload = buildJsonObject {
+            put("threadId", threadId)
+        }
+        val result = callRpc(envId, T3RpcMethods.GET_FULL_THREAD_DIFF, payload)
+        val obj = result as? JsonObject ?: return ""
+        return obj["diff"]?.jsonPrimitive?.contentOrNull
+            ?: obj["patch"]?.jsonPrimitive?.contentOrNull
+            ?: ""
+    }
+
+    suspend fun listProjectFiles(envId: String, cwd: String): List<ProjectFileEntry> {
+        val payload = buildJsonObject {
+            put("cwd", cwd)
+        }
+        val result = callRpc(envId, T3RpcMethods.PROJECTS_LIST_ENTRIES, payload)
+        val entries = (result as? JsonObject)?.get("entries") as? JsonArray ?: return emptyList()
+        return entries.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: "file"
+            ProjectFileEntry(path = path, kind = kind)
+        }
+    }
+
+    suspend fun readProjectFile(envId: String, cwd: String, relativePath: String): String {
+        val payload = buildJsonObject {
+            put("cwd", cwd)
+            put("relativePath", relativePath)
+        }
+        val result = callRpc(envId, T3RpcMethods.PROJECTS_READ_FILE, payload)
+        return (result as? JsonObject)?.get("contents")?.jsonPrimitive?.contentOrNull ?: ""
+    }
+
+    private suspend fun dispatchCommand(envId: String, command: JsonObject): JsonElement =
+        callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
+
+    private suspend fun callRpc(envId: String, tag: String, payload: JsonElement): JsonElement {
+        val session = sessions[envId] ?: throw IllegalStateException("Server is not connected")
+        return session.callRpc(tag, payload)
+    }
+}

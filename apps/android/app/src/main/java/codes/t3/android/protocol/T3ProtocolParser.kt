@@ -1,0 +1,757 @@
+package codes.t3.android.protocol
+
+import java.time.Instant
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+
+object T3RpcMethods {
+    const val SUBSCRIBE_SERVER_CONFIG = "subscribeServerConfig"
+    const val SERVER_GET_CONFIG = "server.getConfig"
+    const val SUBSCRIBE_SHELL = "orchestration.subscribeShell"
+    const val SUBSCRIBE_THREAD = "orchestration.subscribeThread"
+    const val SYNC_THREADS = "orchestration.syncThreads"
+    const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
+    const val LAUNCH_THREAD = "orchestration.launchThread"
+    const val GET_FULL_THREAD_DIFF = "orchestration.getFullThreadDiff"
+    const val GET_ARCHIVED_SHELL_SNAPSHOT = "orchestration.getArchivedShellSnapshot"
+    const val PROJECTS_LIST_ENTRIES = "projects.listEntries"
+    const val PROJECTS_READ_FILE = "projects.readFile"
+    const val PULL_REQUESTS_DETAIL = "pullRequests.detail"
+    const val PULL_REQUESTS_CHECKS = "pullRequests.checks"
+}
+
+@Serializable
+data class ProviderModelOption(
+    val slug: String,
+    val name: String,
+    val shortName: String? = null,
+    val isDefault: Boolean = false,
+    val effortValues: List<String> = emptyList(),
+)
+
+@Serializable
+data class ProviderOption(
+    val instanceId: String,
+    val driver: String,
+    val label: String,
+    val state: String,
+    val models: List<ProviderModelOption> = emptyList(),
+)
+
+@Serializable
+data class UserQuestionOption(
+    val label: String,
+    val description: String = "",
+    val value: String? = null,
+)
+
+@Serializable
+data class UserQuestion(
+    val id: String,
+    val header: String,
+    val question: String,
+    val options: List<UserQuestionOption> = emptyList(),
+    val multiSelect: Boolean = false,
+    val allowCustomAnswer: Boolean = true,
+)
+
+@Serializable
+data class ParsedApprovalOption(
+    val decision: String,
+    val label: String,
+)
+
+data class ParsedProject(
+    val projectId: String,
+    val title: String,
+    val workspaceRoot: String,
+    val defaultModelInstanceId: String?,
+    val defaultModel: String?,
+    val pinnedAt: Long?,
+    val archivedAt: Long?,
+    val updatedAt: Long,
+)
+
+data class ParsedThreadShell(
+    val threadId: String,
+    val projectId: String,
+    val title: String,
+    val status: String,
+    val branch: String?,
+    val worktreePath: String?,
+    val providerInstanceId: String,
+    val model: String,
+    val modelOptionsJson: String?,
+    val runtimeMode: String,
+    val interactionMode: String,
+    val activeRunId: String?,
+    val latestVisibleMessageText: String?,
+    val latestVisibleMessageRole: String?,
+    val hasPendingRequest: Boolean,
+    val pendingRequestKind: String?,
+    val pendingRequestId: String?,
+    val hasActionablePlan: Boolean,
+    val pinnedAt: Long?,
+    val archivedAt: Long?,
+    val settledOverride: String?,
+    val settledAt: Long?,
+    val linkedPrUrl: String?,
+    val linkedPrNumber: Int?,
+    val linkedPrState: String?,
+    val isSubagent: Boolean,
+    val updatedAt: Long,
+    val createdAt: Long,
+    val lastVisitedAt: Long?,
+    val deletedAt: Long?,
+)
+
+data class ParsedTurnItem(
+    val itemId: String,
+    val ordinal: Int,
+    val type: String,
+    val role: String,
+    val title: String?,
+    val text: String,
+    val detailJson: String?,
+    val streaming: Boolean,
+    val status: String?,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+data class ParsedRuntimeRequest(
+    val requestId: String,
+    val kind: String,
+    val title: String,
+    val prompt: String?,
+    val reason: String?,
+    val payloadJson: String,
+    val status: String,
+    val createdAt: Long,
+)
+
+data class ParsedThreadProjection(
+    val threadId: String,
+    val snapshotSequence: Long,
+    val title: String,
+    val status: String?,
+    val activeRunId: String?,
+    val items: List<ParsedTurnItem>,
+    val requests: List<ParsedRuntimeRequest>,
+)
+
+object T3ProtocolParser {
+    private val json: Json = T3AuthClient.DefaultJson
+
+    fun parseIsoToEpochMs(raw: String?): Long {
+        if (raw.isNullOrBlank()) return 0L
+        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrDefault(0L)
+    }
+
+    fun parseIsoToEpochMsOrNull(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+    }
+
+    fun parseProvidersFromConfig(configObj: JsonObject): List<ProviderOption> {
+        val providersArr = configObj["providers"] as? JsonArray ?: return emptyList()
+        return providersArr.mapNotNull { elem ->
+            val p = elem as? JsonObject ?: return@mapNotNull null
+            val instanceId = p["instanceId"]?.jsonPrimitive?.contentOrNull
+                ?: p["provider"]?.jsonPrimitive?.contentOrNull
+                ?: return@mapNotNull null
+            val driver = p["driver"]?.jsonPrimitive?.contentOrNull
+                ?: p["provider"]?.jsonPrimitive?.contentOrNull
+                ?: instanceId
+            val label = p["label"]?.jsonPrimitive?.contentOrNull
+                ?: p["displayName"]?.jsonPrimitive?.contentOrNull
+                ?: driver.replaceFirstChar { it.uppercase() }
+            val state = p["status"]?.jsonPrimitive?.contentOrNull
+                ?: p["state"]?.jsonPrimitive?.contentOrNull
+                ?: "ready"
+            val modelsArr = p["models"] as? JsonArray ?: JsonArray(emptyList())
+            val models = modelsArr.mapNotNull { mElem ->
+                val m = mElem as? JsonObject ?: return@mapNotNull null
+                val slug = m["slug"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val name = m["name"]?.jsonPrimitive?.contentOrNull ?: slug
+                val shortName = m["shortName"]?.jsonPrimitive?.contentOrNull
+                val isDefault = m["isDefault"]?.jsonPrimitive?.booleanOrNull == true
+                val efforts = extractEffortValues(m["capabilities"] as? JsonObject)
+                ProviderModelOption(
+                    slug = slug,
+                    name = name,
+                    shortName = shortName,
+                    isDefault = isDefault,
+                    effortValues = efforts,
+                )
+            }
+            ProviderOption(
+                instanceId = instanceId,
+                driver = driver,
+                label = label,
+                state = state,
+                models = models,
+            )
+        }
+    }
+
+    private fun extractEffortValues(capabilities: JsonObject?): List<String> {
+        if (capabilities == null) return emptyList()
+        val effortLevels = capabilities["reasoningEffortLevels"] as? JsonArray
+            ?: capabilities["effortLevels"] as? JsonArray
+            ?: return emptyList()
+        return effortLevels.mapNotNull { entry ->
+            when (entry) {
+                is JsonObject -> entry["value"]?.jsonPrimitive?.contentOrNull
+                else -> entry.jsonPrimitive.contentOrNull
+            }
+        }
+    }
+
+    fun parseProject(obj: JsonObject): ParsedProject? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: id
+        val workspaceRoot = obj["workspaceRoot"]?.jsonPrimitive?.contentOrNull ?: ""
+        val defaultSelection = obj["defaultModelSelection"] as? JsonObject
+        val defaultInstanceId = defaultSelection?.get("instanceId")?.jsonPrimitive?.contentOrNull
+            ?: defaultSelection?.get("provider")?.jsonPrimitive?.contentOrNull
+        val defaultModel = defaultSelection?.get("model")?.jsonPrimitive?.contentOrNull
+        return ParsedProject(
+            projectId = id,
+            title = title,
+            workspaceRoot = workspaceRoot,
+            defaultModelInstanceId = defaultInstanceId,
+            defaultModel = defaultModel,
+            pinnedAt = parseIsoToEpochMsOrNull(obj["pinnedAt"]?.jsonPrimitive?.contentOrNull),
+            archivedAt = parseIsoToEpochMsOrNull(obj["archivedAt"]?.jsonPrimitive?.contentOrNull),
+            updatedAt = parseIsoToEpochMs(obj["updatedAt"]?.jsonPrimitive?.contentOrNull),
+        )
+    }
+
+    fun parseThreadShell(obj: JsonObject, forcedArchived: Boolean = false): ParsedThreadShell? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val projectId = obj["projectId"]?.jsonPrimitive?.contentOrNull ?: ""
+        val title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { "Untitled thread" }
+            ?: "Untitled thread"
+        val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
+        val modelSelection = obj["modelSelection"] as? JsonObject
+        val providerInstanceId = obj["providerInstanceId"]?.jsonPrimitive?.contentOrNull
+            ?: modelSelection?.get("instanceId")?.jsonPrimitive?.contentOrNull
+            ?: modelSelection?.get("provider")?.jsonPrimitive?.contentOrNull
+            ?: ""
+        val model = modelSelection?.get("model")?.jsonPrimitive?.contentOrNull ?: ""
+        val modelOptionsJson = modelSelection?.get("options")?.toString()
+        val latestMsg = obj["latestVisibleMessage"] as? JsonObject
+        val pendingReq = obj["pendingRuntimeRequest"] as? JsonObject
+
+        val prObj = (obj["linkedPullRequest"] as? JsonObject)
+            ?: (obj["branchPullRequest"] as? JsonObject)
+            ?: (obj["pullRequests"] as? JsonArray)?.firstOrNull() as? JsonObject
+
+        val prUrl = prObj?.get("url")?.jsonPrimitive?.contentOrNull
+        val prNumber = prObj?.get("number")?.jsonPrimitive?.intOrNull
+        val prState = prObj?.get("state")?.jsonPrimitive?.contentOrNull
+            ?: (prObj?.get("snapshot") as? JsonObject)?.get("state")?.jsonPrimitive?.contentOrNull
+
+        val updatedAt = parseIsoToEpochMs(obj["updatedAt"]?.jsonPrimitive?.contentOrNull)
+        val archivedAtRaw = parseIsoToEpochMsOrNull(obj["archivedAt"]?.jsonPrimitive?.contentOrNull)
+        val lineageObj = obj["lineage"] as? JsonObject
+        val lineageKind = lineageObj?.get("kind")?.jsonPrimitive?.contentOrNull
+        val isSubagent = lineageKind == "subagent" || lineageKind == "delegated" ||
+            lineageObj?.get("parentThreadId")?.jsonPrimitive?.contentOrNull != null
+
+        return ParsedThreadShell(
+            threadId = id,
+            projectId = projectId,
+            title = title,
+            status = status,
+            branch = obj["branch"]?.jsonPrimitive?.contentOrNull,
+            worktreePath = obj["worktreePath"]?.jsonPrimitive?.contentOrNull,
+            providerInstanceId = providerInstanceId,
+            model = model,
+            modelOptionsJson = modelOptionsJson,
+            runtimeMode = obj["runtimeMode"]?.jsonPrimitive?.contentOrNull ?: "auto",
+            interactionMode = obj["interactionMode"]?.jsonPrimitive?.contentOrNull ?: "default",
+            activeRunId = obj["activeRunId"]?.jsonPrimitive?.contentOrNull,
+            latestVisibleMessageText = latestMsg?.get("text")?.jsonPrimitive?.contentOrNull,
+            latestVisibleMessageRole = latestMsg?.get("role")?.jsonPrimitive?.contentOrNull,
+            hasPendingRequest = pendingReq != null,
+            pendingRequestKind = pendingReq?.get("kind")?.jsonPrimitive?.contentOrNull,
+            pendingRequestId = pendingReq?.get("id")?.jsonPrimitive?.contentOrNull,
+            hasActionablePlan = obj["hasActionableProposedPlan"]?.jsonPrimitive?.booleanOrNull == true,
+            pinnedAt = parseIsoToEpochMsOrNull(obj["pinnedAt"]?.jsonPrimitive?.contentOrNull),
+            archivedAt = archivedAtRaw ?: if (forcedArchived) (updatedAt.takeIf { it > 0L } ?: 1L) else null,
+            settledOverride = obj["settledOverride"]?.jsonPrimitive?.contentOrNull,
+            settledAt = parseIsoToEpochMsOrNull(obj["settledAt"]?.jsonPrimitive?.contentOrNull),
+            linkedPrUrl = prUrl,
+            linkedPrNumber = prNumber,
+            linkedPrState = prState,
+            isSubagent = isSubagent,
+            updatedAt = updatedAt,
+            createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull),
+            lastVisitedAt = parseIsoToEpochMsOrNull(obj["lastVisitedAt"]?.jsonPrimitive?.contentOrNull),
+            deletedAt = parseIsoToEpochMsOrNull(obj["deletedAt"]?.jsonPrimitive?.contentOrNull),
+        )
+    }
+
+    fun parseThreadProjection(
+        projectionObj: JsonObject,
+        snapshotSequence: Long,
+    ): ParsedThreadProjection? {
+        val threadObj = projectionObj["thread"] as? JsonObject ?: return null
+        val threadId = threadObj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val title = threadObj["title"]?.jsonPrimitive?.contentOrNull ?: "Untitled thread"
+
+        // Build message lookup table in case turn items omit deduped text.
+        val messageTextById = buildMap<String, String> {
+            val msgs = projectionObj["messages"] as? JsonArray ?: return@buildMap
+            for (elem in msgs) {
+                val m = elem as? JsonObject ?: continue
+                val id = m["id"]?.jsonPrimitive?.contentOrNull ?: continue
+                val text = m["text"]?.jsonPrimitive?.contentOrNull ?: continue
+                put(id, text)
+            }
+        }
+
+        // Derive active run / status from runs list.
+        val runs = projectionObj["runs"] as? JsonArray
+        val activeRun = runs?.lastOrNull { elem ->
+            val st = (elem as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
+            st in setOf("queued", "preparing", "starting", "running", "waiting")
+        } as? JsonObject
+        val latestRun = runs?.lastOrNull() as? JsonObject
+        val activeRunId = activeRun?.get("id")?.jsonPrimitive?.contentOrNull
+        val status = activeRun?.get("status")?.jsonPrimitive?.contentOrNull
+            ?: latestRun?.get("status")?.jsonPrimitive?.contentOrNull
+            ?: "idle"
+
+        // Prefer visibleTurnItems (ordered projected timeline), fallback to turnItems, then messages.
+        val visibleItems = projectionObj["visibleTurnItems"] as? JsonArray
+        val rawTurnItems = projectionObj["turnItems"] as? JsonArray
+        val parsedItems: List<ParsedTurnItem> = when {
+            visibleItems != null && visibleItems.isNotEmpty() -> {
+                visibleItems.mapIndexedNotNull { idx, elem ->
+                    val wrapper = elem as? JsonObject ?: return@mapIndexedNotNull null
+                    val inner = wrapper["item"] as? JsonObject ?: wrapper
+                    parseTurnItem(inner, idx, messageTextById)
+                }
+            }
+            rawTurnItems != null && rawTurnItems.isNotEmpty() -> {
+                rawTurnItems.mapIndexedNotNull { idx, elem ->
+                    val item = elem as? JsonObject ?: return@mapIndexedNotNull null
+                    parseTurnItem(item, idx, messageTextById)
+                }
+            }
+            else -> {
+                val msgs = projectionObj["messages"] as? JsonArray ?: JsonArray(emptyList())
+                msgs.mapIndexedNotNull { idx, elem ->
+                    val m = elem as? JsonObject ?: return@mapIndexedNotNull null
+                    parseMessageAsTurnItem(m, idx)
+                }
+            }
+        }
+
+        val requestsArr = projectionObj["runtimeRequests"] as? JsonArray ?: JsonArray(emptyList())
+        val parsedRequests = requestsArr.mapNotNull { elem ->
+            val r = elem as? JsonObject ?: return@mapNotNull null
+            parseRuntimeRequest(r)
+        }
+
+        return ParsedThreadProjection(
+            threadId = threadId,
+            snapshotSequence = snapshotSequence,
+            title = title,
+            status = status,
+            activeRunId = activeRunId,
+            items = parsedItems,
+            requests = parsedRequests,
+        )
+    }
+
+    fun parseTurnItem(
+        obj: JsonObject,
+        fallbackOrdinal: Int,
+        messageTextById: Map<String, String> = emptyMap(),
+    ): ParsedTurnItem? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+        val ordinal = obj["ordinal"]?.jsonPrimitive?.intOrNull ?: fallbackOrdinal
+        val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)
+        val updatedAt = parseIsoToEpochMs(obj["updatedAt"]?.jsonPrimitive?.contentOrNull)
+            .takeIf { it > 0L } ?: createdAt
+        val status = obj["status"]?.jsonPrimitive?.contentOrNull
+        val streaming = obj["streaming"]?.jsonPrimitive?.booleanOrNull == true
+
+        return when (type) {
+            "user_message" -> {
+                val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    .ifEmpty { msgId?.let { messageTextById[it] }.orEmpty() }
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "user",
+                    title = null,
+                    text = text,
+                    detailJson = null,
+                    streaming = false,
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "assistant_message" -> {
+                val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    .ifEmpty { msgId?.let { messageTextById[it] }.orEmpty() }
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "assistant",
+                    title = obj["phase"]?.jsonPrimitive?.contentOrNull,
+                    text = text,
+                    detailJson = null,
+                    streaming = streaming,
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "reasoning" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "assistant",
+                title = "Thinking",
+                text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                detailJson = null,
+                streaming = streaming,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "proposed_plan" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "assistant",
+                title = "Proposed Plan",
+                text = obj["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                detailJson = null,
+                streaming = streaming,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "command_execution" -> {
+                val cmd = obj["input"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val out = obj["output"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val exitCode = obj["exitCode"]?.jsonPrimitive?.intOrNull
+                val title = if (exitCode != null) "$ $cmd (exit $exitCode)" else "$ $cmd"
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "tool",
+                    title = title,
+                    text = out,
+                    detailJson = obj.toString(),
+                    streaming = status == "running" || status == "in_progress",
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "file_change" -> {
+                val fileName = obj["fileName"]?.jsonPrimitive?.contentOrNull ?: "File change"
+                val add = obj["additions"]?.jsonPrimitive?.intOrNull ?: 0
+                val del = obj["deletions"]?.jsonPrimitive?.intOrNull ?: 0
+                val summary = if (add > 0 || del > 0) "+$add -$del" else ""
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "tool",
+                    title = fileName,
+                    text = obj["diffStr"]?.jsonPrimitive?.contentOrNull ?: summary,
+                    detailJson = obj.toString(),
+                    streaming = false,
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "file_search" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "tool",
+                title = "Search: ${obj["pattern"]?.jsonPrimitive?.contentOrNull.orEmpty()}",
+                text = "${(obj["results"] as? JsonArray)?.size ?: 0} matches",
+                detailJson = null,
+                streaming = false,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "web_search" -> {
+                val patterns = (obj["patterns"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.joinToString(", ")
+                    .orEmpty()
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "tool",
+                    title = "Web search: $patterns",
+                    text = "${(obj["results"] as? JsonArray)?.size ?: 0} results",
+                    detailJson = null,
+                    streaming = false,
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "dynamic_tool" -> {
+                val toolName = obj["toolName"]?.jsonPrimitive?.contentOrNull ?: "Tool"
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "tool",
+                    title = toolName,
+                    text = obj["output"]?.toString()?.take(1200)
+                        ?: obj["input"]?.toString()?.take(400)
+                        ?: "",
+                    detailJson = null,
+                    streaming = status == "running" || status == "in_progress",
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "subagent" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "tool",
+                title = "Subagent (${obj["driver"]?.jsonPrimitive?.contentOrNull ?: "agent"})",
+                text = obj["result"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["progress"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["prompt"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                detailJson = obj["childThreadId"]?.jsonPrimitive?.contentOrNull,
+                streaming = status == "running" || status == "in_progress",
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "approval_request" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "system",
+                title = "Approval requested (${obj["requestKind"]?.jsonPrimitive?.contentOrNull ?: "action"})",
+                text = obj["prompt"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                detailJson = obj.toString(),
+                streaming = false,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "user_input_request" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "system",
+                title = "Question",
+                text = (obj["questions"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.get("question")?.jsonPrimitive?.contentOrNull }
+                    ?.joinToString("\n")
+                    .orEmpty(),
+                detailJson = obj.toString(),
+                streaming = false,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "error" -> {
+                val failure = obj["failure"] as? JsonObject
+                val msg = failure?.get("message")?.jsonPrimitive?.contentOrNull
+                    ?: failure?.get("detail")?.jsonPrimitive?.contentOrNull
+                    ?: "Provider error"
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "system",
+                    title = "Error",
+                    text = msg,
+                    detailJson = null,
+                    streaming = false,
+                    status = "failed",
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "system_notice", "run_interrupt_request", "run_interrupt_result" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "system",
+                title = if (type == "system_notice") "Notice" else "Interrupted",
+                text = obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                detailJson = null,
+                streaming = false,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+            "checkpoint" -> {
+                val filesCount = (obj["files"] as? JsonArray)?.size ?: 0
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "system",
+                    title = "Checkpoint",
+                    text = "$filesCount file(s) changed",
+                    detailJson = null,
+                    streaming = false,
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            "todo_list" -> {
+                val steps = (obj["steps"] as? JsonArray)?.mapNotNull { step ->
+                    val s = step as? JsonObject ?: return@mapNotNull null
+                    val mark = when (s["status"]?.jsonPrimitive?.contentOrNull) {
+                        "completed" -> "[x]"
+                        "running" -> "[~]"
+                        else -> "[ ]"
+                    }
+                    "$mark ${s["text"]?.jsonPrimitive?.contentOrNull.orEmpty()}"
+                }?.joinToString("\n").orEmpty()
+                ParsedTurnItem(
+                    itemId = id,
+                    ordinal = ordinal,
+                    type = type,
+                    role = "assistant",
+                    title = "Tasks",
+                    text = steps,
+                    detailJson = null,
+                    streaming = false,
+                    status = status,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                )
+            }
+            else -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "system",
+                title = type.replace('_', ' ').replaceFirstChar { it.uppercase() },
+                text = obj["text"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["message"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["summary"]?.jsonPrimitive?.contentOrNull
+                    ?: "",
+                detailJson = null,
+                streaming = streaming,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
+        }
+    }
+
+    fun parseMessageAsTurnItem(obj: JsonObject, fallbackOrdinal: Int): ParsedTurnItem? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val role = obj["role"]?.jsonPrimitive?.contentOrNull ?: "assistant"
+        val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)
+        val updatedAt = parseIsoToEpochMs(obj["updatedAt"]?.jsonPrimitive?.contentOrNull)
+            .takeIf { it > 0L } ?: createdAt
+        return ParsedTurnItem(
+            itemId = "msg:$id",
+            ordinal = fallbackOrdinal,
+            type = if (role == "user") "user_message" else "assistant_message",
+            role = role,
+            title = null,
+            text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            detailJson = null,
+            streaming = obj["streaming"]?.jsonPrimitive?.booleanOrNull == true,
+            status = null,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
+        )
+    }
+
+    fun parseRuntimeRequest(obj: JsonObject): ParsedRuntimeRequest? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: "approval"
+        val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "pending"
+        val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)
+        val prompt = obj["prompt"]?.jsonPrimitive?.contentOrNull
+            ?: obj["detail"]?.jsonPrimitive?.contentOrNull
+        val reason = obj["reason"]?.jsonPrimitive?.contentOrNull
+        val requestKind = obj["requestKind"]?.jsonPrimitive?.contentOrNull
+        val title = when (kind) {
+            "approval" -> requestKind?.let { "Approve $it" } ?: "Approval Required"
+            "user_input" -> "Agent Question"
+            else -> kind.replace('_', ' ').replaceFirstChar { it.uppercase() }
+        }
+        return ParsedRuntimeRequest(
+            requestId = id,
+            kind = kind,
+            title = title,
+            prompt = prompt,
+            reason = reason,
+            payloadJson = obj.toString(),
+            status = status,
+            createdAt = createdAt,
+        )
+    }
+
+    fun parseQuestionsFromPayload(payloadJson: String): List<UserQuestion> {
+        val obj = runCatching { json.parseToJsonElement(payloadJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val questionsArr = obj["questions"] as? JsonArray ?: return emptyList()
+        return questionsArr.mapNotNull { qElem ->
+            val q = qElem as? JsonObject ?: return@mapNotNull null
+            val id = q["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val header = q["header"]?.jsonPrimitive?.contentOrNull ?: ""
+            val question = q["question"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val options = (q["options"] as? JsonArray)?.mapNotNull { oElem ->
+                val o = oElem as? JsonObject ?: return@mapNotNull null
+                val label = o["label"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                UserQuestionOption(
+                    label = label,
+                    description = o["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    value = o["value"]?.jsonPrimitive?.contentOrNull,
+                )
+            } ?: emptyList()
+            UserQuestion(
+                id = id,
+                header = header,
+                question = question,
+                options = options,
+                multiSelect = q["multiSelect"]?.jsonPrimitive?.booleanOrNull == true,
+                allowCustomAnswer = q["allowCustomAnswer"]?.jsonPrimitive?.booleanOrNull != false,
+            )
+        }
+    }
+}

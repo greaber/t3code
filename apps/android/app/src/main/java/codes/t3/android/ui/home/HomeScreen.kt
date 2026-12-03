@@ -1,0 +1,643 @@
+package codes.t3.android.ui.home
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import codes.t3.android.data.EnvironmentEntity
+import codes.t3.android.data.ProjectEntity
+import codes.t3.android.data.ThreadEntity
+import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.copyToClipboard
+import codes.t3.android.ui.components.formatRelativeTime
+import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.launch
+
+enum class ThreadFilter(val label: String) {
+    Active("Active"),
+    Attention("Attention"),
+    Pinned("Pinned"),
+    All("All"),
+    Archived("Archived"),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    syncManager: T3SyncManager,
+    onOpenThread: (envId: String, threadId: String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenCommandPalette: () -> Unit,
+    onOpenNewThread: () -> Unit,
+) {
+    val environmentsState by syncManager.db.environments().observeAll().collectAsState(initial = null)
+    val environments = environmentsState.orEmpty()
+    val projects by syncManager.db.projects().observeAll().collectAsState(initial = emptyList())
+    val threads by syncManager.db.threads().observeAll().collectAsState(initial = emptyList())
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    var selectedFilter by remember { mutableStateOf(ThreadFilter.Active) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val projectByKey = remember(projects) {
+        projects.associateBy { "${it.environmentId}:${it.projectId}" }
+    }
+    val envById = remember(environments) {
+        environments.associateBy { it.id }
+    }
+
+    val attentionCount = remember(threads) {
+        threads.count { !it.isSubagent && it.archivedAt == null && (it.hasPendingRequest || it.hasActionablePlan) }
+    }
+
+    val filteredThreads = remember(threads, selectedFilter, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        threads.filter { t ->
+            if (t.isSubagent && q.isEmpty()) return@filter false
+            val matchesFilter = when (selectedFilter) {
+                ThreadFilter.Active -> t.archivedAt == null && t.settledOverride != "settled"
+                ThreadFilter.Attention -> t.archivedAt == null && (t.hasPendingRequest || t.hasActionablePlan)
+                ThreadFilter.Pinned -> t.archivedAt == null && t.pinnedAt != null
+                ThreadFilter.All -> t.archivedAt == null
+                ThreadFilter.Archived -> t.archivedAt != null
+            }
+            if (!matchesFilter) return@filter false
+            if (q.isEmpty()) return@filter true
+            t.title.lowercase().contains(q) ||
+                (t.latestVisibleMessageText?.lowercase()?.contains(q) == true) ||
+                (t.branch?.lowercase()?.contains(q) == true) ||
+                t.threadId.lowercase().contains(q)
+        }
+    }
+
+    val connectedCount = environments.count { it.connectionState == "connected" }
+    val hasAuthError = environments.any { it.connectionState == "auth_error" }
+
+    Scaffold(
+        containerColor = T3Colors.Background,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = T3Colors.Background,
+                    titleContentColor = T3Colors.Foreground,
+                ),
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "T3",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (environments.isNotEmpty()) {
+                            ConnectionDot(
+                                connected = connectedCount,
+                                total = environments.size,
+                                hasAuthError = hasAuthError,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        searchOpen = !searchOpen
+                        if (!searchOpen) searchQuery = ""
+                    }) {
+                        Icon(
+                            imageVector = if (searchOpen) Icons.Outlined.Close else Icons.Outlined.Search,
+                            contentDescription = "Search threads",
+                            tint = T3Colors.Muted,
+                        )
+                    }
+                    IconButton(onClick = onOpenCommandPalette) {
+                        Icon(
+                            imageVector = Icons.Outlined.Terminal,
+                            contentDescription = "Quick switcher",
+                            tint = T3Colors.Muted,
+                        )
+                    }
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Servers & settings",
+                            tint = T3Colors.Muted,
+                        )
+                    }
+                },
+            )
+        },
+        floatingActionButton = {
+            if (environments.isNotEmpty()) {
+                FloatingActionButton(
+                    onClick = onOpenNewThread,
+                    containerColor = T3Colors.Accent,
+                    contentColor = Color(0xFF042016),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "New thread")
+                }
+            }
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            if (environmentsState == null) {
+                return@Column
+            }
+            if (environments.isEmpty()) {
+                EmptyNoServersView(onAddServer = onOpenSettings)
+                return@Column
+            }
+
+            if (searchOpen) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Filter threads, branches, or IDs…") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = T3Colors.Accent,
+                        unfocusedBorderColor = T3Colors.Border,
+                        focusedContainerColor = T3Colors.Surface,
+                        unfocusedContainerColor = T3Colors.Surface,
+                    ),
+                )
+            }
+
+            // Filter bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (filter in ThreadFilter.entries) {
+                    val label = if (filter == ThreadFilter.Attention && attentionCount > 0) {
+                        "${filter.label} ($attentionCount)"
+                    } else {
+                        filter.label
+                    }
+                    FilterChip(
+                        selected = selectedFilter == filter,
+                        onClick = { selectedFilter = filter },
+                        label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = if (filter == ThreadFilter.Attention && attentionCount > 0) {
+                                T3Colors.WarningSurface
+                            } else {
+                                T3Colors.AccentSurface
+                            },
+                            selectedLabelColor = if (filter == ThreadFilter.Attention && attentionCount > 0) {
+                                T3Colors.Warning
+                            } else {
+                                T3Colors.Accent
+                            },
+                            containerColor = T3Colors.Surface,
+                            labelColor = T3Colors.Muted,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selectedFilter == filter,
+                            borderColor = T3Colors.Border,
+                            selectedBorderColor = Color.Transparent,
+                        ),
+                    )
+                }
+            }
+
+            if (filteredThreads.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (searchQuery.isNotBlank()) "No matching threads" else "No threads in ${selectedFilter.label}",
+                        color = T3Colors.Muted,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = 4.dp,
+                        bottom = 88.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = filteredThreads,
+                        key = { "${it.environmentId}:${it.threadId}" },
+                    ) { thread ->
+                        val project = projectByKey["${thread.environmentId}:${thread.projectId}"]
+                        val env = envById[thread.environmentId]
+                        ThreadRowCard(
+                            thread = thread,
+                            project = project,
+                            env = env,
+                            showEnvBadge = environments.size > 1,
+                            onClick = { onOpenThread(thread.environmentId, thread.threadId) },
+                            onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
+                            onTogglePin = {
+                                scope.launch {
+                                    runCatching {
+                                        syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
+                                    }
+                                }
+                            },
+                            onToggleSettle = {
+                                scope.launch {
+                                    runCatching {
+                                        syncManager.toggleSettle(
+                                            thread.environmentId,
+                                            thread.threadId,
+                                            thread.settledOverride != "settled",
+                                        )
+                                    }
+                                }
+                            },
+                            onToggleArchive = {
+                                scope.launch {
+                                    runCatching {
+                                        syncManager.toggleArchive(
+                                            thread.environmentId,
+                                            thread.threadId,
+                                            thread.archivedAt == null,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean) {
+    val (dotColor, text) = when {
+        hasAuthError -> T3Colors.Destructive to "Auth"
+        connected == total && total > 0 -> T3Colors.Accent to if (total > 1) "$connected/$total" else ""
+        connected > 0 -> T3Colors.Warning to "$connected/$total"
+        else -> T3Colors.Warning to "Reconnecting"
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(T3Colors.SurfaceElevated)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        if (text.isNotEmpty()) {
+            Text(text = text, style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ThreadRowCard(
+    thread: ThreadEntity,
+    project: ProjectEntity?,
+    env: EnvironmentEntity?,
+    showEnvBadge: Boolean,
+    onClick: () -> Unit,
+    onCopyId: () -> Unit,
+    onTogglePin: () -> Unit,
+    onToggleSettle: () -> Unit,
+    onToggleArchive: () -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val isLive = thread.status in setOf("running", "starting", "preparing", "waiting", "queued")
+    val borderColor = when {
+        thread.hasPendingRequest -> T3Colors.Warning.copy(alpha = 0.65f)
+        isLive -> T3Colors.Accent.copy(alpha = 0.45f)
+        else -> T3Colors.Border
+    }
+
+    Box {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(T3Colors.Surface)
+                .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = { menuExpanded = true },
+                )
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            // Top metadata row: status dot + project + branch + time
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val statusColor = when {
+                        thread.hasPendingRequest -> T3Colors.Warning
+                        isLive -> T3Colors.Accent
+                        thread.status == "failed" -> T3Colors.Destructive
+                        else -> T3Colors.Subtle
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor),
+                    )
+                    if (showEnvBadge && env != null) {
+                        Text(
+                            text = env.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = T3Colors.Info,
+                            maxLines = 1,
+                        )
+                        Text("·", color = T3Colors.Subtle, style = MaterialTheme.typography.labelSmall)
+                    }
+                    Text(
+                        text = project?.title ?: thread.projectId,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = T3Colors.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!thread.branch.isNullOrBlank()) {
+                        Text(
+                            text = thread.branch,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = T3Colors.Subtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(T3Colors.SurfaceElevated)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (thread.pinnedAt != null) {
+                        Icon(
+                            imageVector = Icons.Outlined.PushPin,
+                            contentDescription = "Pinned",
+                            tint = T3Colors.Accent,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Text(
+                        text = formatRelativeTime(thread.updatedAt),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = T3Colors.Subtle,
+                    )
+                }
+            }
+
+            // Title
+            Text(
+                text = thread.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = T3Colors.Foreground,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            // Latest visible message preview
+            if (!thread.latestVisibleMessageText.isNullOrBlank()) {
+                Text(
+                    text = thread.latestVisibleMessageText.replace('\n', ' ').trim(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = T3Colors.Muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            // Actionable chips: Pending Approval / Question / PR / Synced badge
+            if (thread.hasPendingRequest || thread.linkedPrNumber != null || isLive) {
+                Row(
+                    modifier = Modifier.padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (thread.hasPendingRequest) {
+                        val badge = if (thread.pendingRequestKind == "user_input") "Needs answer" else "Approval needed"
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = T3Colors.Warning,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(T3Colors.WarningSurface)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (isLive) {
+                        Text(
+                            text = thread.status.replaceFirstChar { it.uppercase() },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = T3Colors.Accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(T3Colors.AccentSurface)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (thread.linkedPrNumber != null) {
+                        Text(
+                            text = "PR #${thread.linkedPrNumber}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = T3Colors.Info,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(T3Colors.InfoSurface)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            containerColor = T3Colors.SurfaceElevated,
+        ) {
+            DropdownMenuItem(
+                text = { Text("Copy thread ID") },
+                leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)) },
+                onClick = {
+                    menuExpanded = false
+                    onCopyId()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(if (thread.pinnedAt != null) "Unpin" else "Pin") },
+                leadingIcon = { Icon(Icons.Outlined.PushPin, null, Modifier.size(18.dp)) },
+                onClick = {
+                    menuExpanded = false
+                    onTogglePin()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(if (thread.settledOverride == "settled") "Move to Active" else "Settle") },
+                leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
+                onClick = {
+                    menuExpanded = false
+                    onToggleSettle()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(if (thread.archivedAt != null) "Unarchive" else "Archive") },
+                leadingIcon = {
+                    Icon(
+                        if (thread.archivedAt != null) Icons.Outlined.Unarchive else Icons.Outlined.Archive,
+                        null,
+                        Modifier.size(18.dp),
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onToggleArchive()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyNoServersView(onAddServer: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Dns,
+            contentDescription = null,
+            tint = T3Colors.Accent,
+            modifier = Modifier.size(48.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = "Connect a T3 Code server",
+            style = MaterialTheme.typography.titleLarge,
+            color = T3Colors.Foreground,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Pair directly over Tailscale, LAN, or HTTPS. Your conversations stay continuously mirrored in local SQLite.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = T3Colors.Muted,
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = onAddServer,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = T3Colors.Accent,
+                contentColor = Color(0xFF042016),
+            ),
+        ) {
+            Text("Add Server")
+        }
+    }
+}

@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.T3Android" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0C0F</item>
+        <item name="android:statusBarColor">#0B0C0F</item>
+        <item name="android:navigationBarColor">#0B0C0F</item>
+    </style>
+</resources>

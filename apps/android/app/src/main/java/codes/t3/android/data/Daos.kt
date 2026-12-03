@@ -1,0 +1,264 @@
+package codes.t3.android.data
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Transaction
+import kotlinx.coroutines.flow.Flow
+
+data class ThreadCursorRow(
+    val threadId: String,
+    val lastSyncedSequence: Long?,
+    val updatedAt: Long,
+)
+
+@Dao
+interface EnvironmentDao {
+    @Query("SELECT * FROM environments ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<EnvironmentEntity>>
+
+    @Query("SELECT * FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
+    suspend fun getEnabled(): List<EnvironmentEntity>
+
+    @Query("SELECT * FROM environments WHERE id = :id")
+    suspend fun getById(id: String): EnvironmentEntity?
+
+    @Query("SELECT * FROM environments WHERE id = :id")
+    fun observeById(id: String): Flow<EnvironmentEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: EnvironmentEntity)
+
+    @Query(
+        """
+        UPDATE environments
+        SET connectionState = :state,
+            lastError = :error,
+            lastConnectedAt = COALESCE(:connectedAt, lastConnectedAt)
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateConnectionState(
+        id: String,
+        state: String,
+        error: String?,
+        connectedAt: Long? = null,
+    )
+
+    @Query("UPDATE environments SET lastShellSequence = :sequence WHERE id = :id")
+    suspend fun updateShellSequence(id: String, sequence: Long?)
+
+    @Query("UPDATE environments SET providersJson = :providersJson WHERE id = :id")
+    suspend fun updateProvidersJson(id: String, providersJson: String)
+
+    @Query("UPDATE environments SET supportsBatchSync = :supported WHERE id = :id")
+    suspend fun updateSupportsBatchSync(id: String, supported: Boolean)
+
+    @Query("DELETE FROM environments WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface ProjectDao {
+    @Query("SELECT * FROM projects ORDER BY pinnedAt DESC, title ASC")
+    fun observeAll(): Flow<List<ProjectEntity>>
+
+    @Query("SELECT * FROM projects WHERE environmentId = :envId ORDER BY pinnedAt DESC, title ASC")
+    fun observeByEnvironment(envId: String): Flow<List<ProjectEntity>>
+
+    @Query("SELECT * FROM projects WHERE environmentId = :envId AND projectId = :projectId")
+    suspend fun getById(envId: String, projectId: String): ProjectEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(projects: List<ProjectEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(project: ProjectEntity)
+
+    @Query("DELETE FROM projects WHERE environmentId = :envId AND projectId = :projectId")
+    suspend fun delete(envId: String, projectId: String)
+
+    @Query("DELETE FROM projects WHERE environmentId = :envId")
+    suspend fun deleteByEnvironment(envId: String)
+}
+
+@Dao
+interface ThreadDao {
+    @Query("SELECT * FROM threads ORDER BY pinnedAt DESC, updatedAt DESC")
+    fun observeAll(): Flow<List<ThreadEntity>>
+
+    @Query("SELECT * FROM threads WHERE environmentId = :envId AND threadId = :threadId")
+    fun observeById(envId: String, threadId: String): Flow<ThreadEntity?>
+
+    @Query("SELECT * FROM threads WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun getById(envId: String, threadId: String): ThreadEntity?
+
+    @Query(
+        """
+        SELECT threadId, lastSyncedSequence, updatedAt
+        FROM threads
+        WHERE environmentId = :envId AND archivedAt IS NULL AND isSubagent = 0
+        ORDER BY hasPendingRequest DESC,
+                 CASE WHEN status IN ('running', 'starting', 'preparing', 'waiting', 'queued') THEN 1 ELSE 0 END DESC,
+                 updatedAt DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun getTopCursorsForSync(envId: String, limit: Int = 24): List<ThreadCursorRow>
+
+    @Query(
+        """
+        SELECT * FROM threads
+        WHERE title LIKE '%' || :query || '%'
+           OR COALESCE(latestVisibleMessageText, '') LIKE '%' || :query || '%'
+           OR COALESCE(branch, '') LIKE '%' || :query || '%'
+           OR threadId LIKE '%' || :query || '%'
+        ORDER BY updatedAt DESC
+        LIMIT 50
+        """,
+    )
+    suspend fun searchLocal(query: String): List<ThreadEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(threads: List<ThreadEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(thread: ThreadEntity)
+
+    @Query(
+        """
+        UPDATE threads
+        SET lastSyncedSequence = :sequence
+        WHERE environmentId = :envId AND threadId = :threadId
+        """,
+    )
+    suspend fun updateSyncedSequence(envId: String, threadId: String, sequence: Long)
+
+    @Query(
+        """
+        UPDATE threads
+        SET status = COALESCE(:status, status),
+            activeRunId = :activeRunId,
+            title = COALESCE(:title, title)
+        WHERE environmentId = :envId AND threadId = :threadId
+        """,
+    )
+    suspend fun updateRuntimeMeta(
+        envId: String,
+        threadId: String,
+        status: String?,
+        activeRunId: String?,
+        title: String?,
+    )
+
+    @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun delete(envId: String, threadId: String)
+
+    @Query("DELETE FROM threads WHERE environmentId = :envId AND archivedAt IS NULL AND threadId NOT IN (:keepIds)")
+    suspend fun pruneActiveThreadsNotIn(envId: String, keepIds: List<String>)
+
+    @Query("DELETE FROM threads WHERE environmentId = :envId")
+    suspend fun deleteByEnvironment(envId: String)
+}
+
+@Dao
+interface ThreadItemDao {
+    @Query(
+        """
+        SELECT * FROM thread_items
+        WHERE environmentId = :envId AND threadId = :threadId
+        ORDER BY ordinal ASC, createdAt ASC, itemId ASC
+        """,
+    )
+    fun observeByThread(envId: String, threadId: String): Flow<List<ThreadItemEntity>>
+
+    @Query("SELECT COALESCE(MAX(ordinal), -1) FROM thread_items WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun getMaxOrdinal(envId: String, threadId: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<ThreadItemEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: ThreadItemEntity)
+
+    @Query("DELETE FROM thread_items WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun deleteByThread(envId: String, threadId: String)
+
+    @Query("DELETE FROM thread_items WHERE environmentId = :envId")
+    suspend fun deleteByEnvironment(envId: String)
+
+    @Transaction
+    suspend fun replaceThreadItems(envId: String, threadId: String, items: List<ThreadItemEntity>) {
+        deleteByThread(envId, threadId)
+        if (items.isNotEmpty()) {
+            upsertAll(items)
+        }
+    }
+}
+
+@Dao
+interface PendingRequestDao {
+    @Query("SELECT * FROM pending_requests WHERE status = 'pending' ORDER BY createdAt ASC")
+    fun observeAllPending(): Flow<List<PendingRequestEntity>>
+
+    @Query(
+        """
+        SELECT * FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
+        ORDER BY createdAt ASC
+        """,
+    )
+    fun observePendingForThread(envId: String, threadId: String): Flow<List<PendingRequestEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(requests: List<PendingRequestEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(request: PendingRequestEntity)
+
+    @Query("DELETE FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun deleteByThread(envId: String, threadId: String)
+
+    @Query("DELETE FROM pending_requests WHERE environmentId = :envId")
+    suspend fun deleteByEnvironment(envId: String)
+
+    @Transaction
+    suspend fun replaceForThread(
+        envId: String,
+        threadId: String,
+        requests: List<PendingRequestEntity>,
+    ) {
+        deleteByThread(envId, threadId)
+        if (requests.isNotEmpty()) {
+            upsertAll(requests)
+        }
+    }
+}
+
+@Dao
+interface OutboxDao {
+    @Query(
+        """
+        SELECT * FROM outbox_messages
+        WHERE environmentId = :envId AND threadId = :threadId
+        ORDER BY createdAt ASC
+        """,
+    )
+    fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>>
+
+    @Query("SELECT * FROM outbox_messages WHERE environmentId = :envId AND status = 'pending' ORDER BY createdAt ASC")
+    suspend fun getPendingForEnvironment(envId: String): List<OutboxEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: OutboxEntity)
+
+    @Query("UPDATE outbox_messages SET status = :status, error = :error WHERE commandId = :commandId")
+    suspend fun updateStatus(commandId: String, status: String, error: String?)
+
+    @Query("DELETE FROM outbox_messages WHERE commandId = :commandId")
+    suspend fun delete(commandId: String)
+
+    @Query("DELETE FROM outbox_messages WHERE environmentId = :envId")
+    suspend fun deleteByEnvironment(envId: String)
+}

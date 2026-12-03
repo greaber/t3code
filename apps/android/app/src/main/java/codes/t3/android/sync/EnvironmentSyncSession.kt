@@ -1,0 +1,784 @@
+package codes.t3.android.sync
+
+import codes.t3.android.data.EnvironmentEntity
+import codes.t3.android.data.PendingRequestEntity
+import codes.t3.android.data.ProjectEntity
+import codes.t3.android.data.T3Database
+import codes.t3.android.data.ThreadEntity
+import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.protocol.EffectRpcSocket
+import codes.t3.android.protocol.ParsedRuntimeRequest
+import codes.t3.android.protocol.ParsedThreadProjection
+import codes.t3.android.protocol.ParsedThreadShell
+import codes.t3.android.protocol.ParsedTurnItem
+import codes.t3.android.protocol.ProviderOption
+import codes.t3.android.protocol.RpcFailureException
+import codes.t3.android.protocol.T3AuthClient
+import codes.t3.android.protocol.T3AuthException
+import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.protocol.T3RpcMethods
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+
+/**
+ * Maintains one multiplexed WebSocket session to a single T3 Code server:
+ *  - Server config stream (providers & models)
+ *  - Shell stream (projects & thread metadata, with incremental `afterSequence` resume)
+ *  - Rex-inspired prioritized batch thread catch-up (`orchestration.syncThreads` with
+ *    automatic fallback to sequential `subscribeThread` on older servers)
+ *  - Live tail stream for the currently focused thread
+ *  - Automatic outbox delivery
+ */
+class EnvironmentSyncSession(
+    private val envId: String,
+    private val db: T3Database,
+    private val httpClient: OkHttpClient,
+    private val authClient: T3AuthClient,
+    private val notifier: T3Notifier,
+    private val isNotificationsEnabled: suspend () -> Boolean,
+    private val focusedThreadProvider: () -> Pair<String?, String?>,
+    private val onConnectionCountChanged: () -> Unit,
+) {
+    private val json: Json = T3AuthClient.DefaultJson
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
+    private val batchSyncTrigger = Channel<Unit>(Channel.CONFLATED)
+    private val focusedThreadIdFlow = MutableStateFlow<String?>(null)
+
+    private val notifiedRequests = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var activeSocket: EffectRpcSocket? = null
+
+    @Volatile
+    private var mainLoopJob: Job? = null
+
+    fun start() {
+        if (mainLoopJob?.isActive == true) return
+        mainLoopJob = scope.launch { runLoop() }
+    }
+
+    fun stop() {
+        mainLoopJob?.cancel()
+        activeSocket?.close("Session stopped")
+        activeSocket = null
+        scope.cancel()
+    }
+
+    fun wakeNow() {
+        wakeChannel.trySend(Unit)
+        // If already connected, trigger an immediate batch catch-up and outbox flush.
+        if (activeSocket != null) {
+            batchSyncTrigger.trySend(Unit)
+            outboxTrigger.trySend(Unit)
+        }
+    }
+
+    fun triggerReconnectNow() {
+        activeSocket?.close("Network changed")
+        wakeChannel.trySend(Unit)
+    }
+
+    fun setFocusedThread(threadId: String?) {
+        focusedThreadIdFlow.value = threadId
+    }
+
+    fun notifyOutboxChanged() {
+        outboxTrigger.trySend(Unit)
+    }
+
+    suspend fun callRpc(tag: String, payload: JsonElement): JsonElement {
+        val sock = activeSocket ?: throw IllegalStateException("Server is currently offline")
+        return sock.call(tag, payload)
+    }
+
+    fun isConnected(): Boolean = activeSocket != null
+
+    private suspend fun runLoop() {
+        var backoffMs = 500L
+        while (true) {
+            val env = db.environments().getById(envId)
+            if (env == null || !env.enabled) {
+                db.environments().updateConnectionState(envId, "offline", null)
+                onConnectionCountChanged()
+                return
+            }
+
+            try {
+                db.environments().updateConnectionState(
+                    id = envId,
+                    state = if (backoffMs == 500L) "connecting" else "reconnecting",
+                    error = null,
+                )
+                onConnectionCountChanged()
+
+                val wsTicket = authClient.mintWebSocketTicket(env.baseUrl, env.accessToken)
+                val wsUrl = T3AuthClient.buildWebSocketUrl(env.baseUrl, wsTicket)
+                val socket = EffectRpcSocket(
+                    httpClient = httpClient,
+                    wsUrl = wsUrl,
+                    scope = scope,
+                    json = json,
+                )
+                socket.connect()
+                activeSocket = socket
+                backoffMs = 500L
+
+                db.environments().updateConnectionState(
+                    id = envId,
+                    state = "connected",
+                    error = null,
+                    connectedAt = System.currentTimeMillis(),
+                )
+                onConnectionCountChanged()
+
+                // Run all multiplexed streams in parallel until socket closes.
+                coroutineScope {
+                    val configJob = launch { runConfigStream(socket) }
+                    val shellJob = launch { runShellStream(socket) }
+                    val focusedJob = launch { runFocusedThreadLoop(socket) }
+                    val batchJob = launch { runBackgroundBatchSyncLoop(socket) }
+                    val outboxJob = launch { runOutboxLoop(socket) }
+
+                    // Flush outbox immediately on open.
+                    outboxTrigger.trySend(Unit)
+
+                    val closeError = socket.awaitClosed()
+                    configJob.cancel()
+                    shellJob.cancel()
+                    focusedJob.cancel()
+                    batchJob.cancel()
+                    outboxJob.cancel()
+
+                    if (closeError != null) {
+                        throw closeError
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: T3AuthException) {
+                activeSocket?.close("Auth error")
+                activeSocket = null
+                val state = if (e.isAuthInvalid) "auth_error" else "reconnecting"
+                db.environments().updateConnectionState(envId, state, e.message)
+                onConnectionCountChanged()
+                if (e.isAuthInvalid) {
+                    // Wait until user re-pairs or triggers wake.
+                    wakeChannel.receive()
+                } else {
+                    waitBackoffOrWake(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
+                }
+            } catch (e: Throwable) {
+                activeSocket?.close("Error")
+                activeSocket = null
+                db.environments().updateConnectionState(
+                    envId,
+                    "reconnecting",
+                    e.message ?: e::class.simpleName,
+                )
+                onConnectionCountChanged()
+                waitBackoffOrWake(backoffMs)
+                backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
+            } finally {
+                activeSocket = null
+            }
+        }
+    }
+
+    private suspend fun waitBackoffOrWake(delayMs: Long) {
+        withTimeoutOrNull(delayMs) {
+            wakeChannel.receive()
+        }
+    }
+
+    private suspend fun runConfigStream(socket: EffectRpcSocket) {
+        val payload = buildJsonObject {
+            put("omitKeybindings", true)
+            put("workspaceSnapshotsOnDemand", true)
+        }
+        runCatching {
+            socket.subscribe(T3RpcMethods.SUBSCRIBE_SERVER_CONFIG, payload).collect { elem ->
+                val obj = elem as? JsonObject ?: return@collect
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull
+                if (type == "snapshot") {
+                    val config = obj["config"] as? JsonObject ?: return@collect
+                    val providers = T3ProtocolParser.parseProvidersFromConfig(config)
+                    if (providers.isNotEmpty()) {
+                        val encoded = json.encodeToString(
+                            ListSerializer(ProviderOption.serializer()),
+                            providers,
+                        )
+                        db.environments().updateProvidersJson(envId, encoded)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runShellStream(socket: EffectRpcSocket) {
+        val env = db.environments().getById(envId)
+        val payload = buildJsonObject {
+            if (env?.lastShellSequence != null) {
+                put("afterSequence", env.lastShellSequence)
+            }
+            put("requestCompletionMarker", true)
+            put("omitIdleSubagents", true)
+        }
+        socket.subscribe(T3RpcMethods.SUBSCRIBE_SHELL, payload).collect { elem ->
+            val obj = elem as? JsonObject ?: return@collect
+            when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
+                "snapshot" -> {
+                    val snap = obj["snapshot"] as? JsonObject ?: return@collect
+                    applyShellSnapshot(snap)
+                    batchSyncTrigger.trySend(Unit)
+                }
+                "synchronized" -> {
+                    batchSyncTrigger.trySend(Unit)
+                }
+                "project.updated" -> {
+                    obj["sequence"]?.jsonPrimitive?.longOrNull?.let {
+                        db.environments().updateShellSequence(envId, it)
+                    }
+                    val projectObj = obj["project"] as? JsonObject ?: return@collect
+                    T3ProtocolParser.parseProject(projectObj)?.let { p ->
+                        db.projects().upsert(p.toEntity(envId))
+                    }
+                }
+                "project.removed" -> {
+                    obj["sequence"]?.jsonPrimitive?.longOrNull?.let {
+                        db.environments().updateShellSequence(envId, it)
+                    }
+                    val projectId = obj["projectId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                    db.projects().delete(envId, projectId)
+                }
+                "thread.updated" -> {
+                    obj["sequence"]?.jsonPrimitive?.longOrNull?.let {
+                        db.environments().updateShellSequence(envId, it)
+                    }
+                    val location = obj["location"]?.jsonPrimitive?.contentOrNull
+                    val threadObj = obj["thread"] as? JsonObject ?: return@collect
+                    val parsed = T3ProtocolParser.parseThreadShell(
+                        threadObj,
+                        forcedArchived = location == "archive",
+                    ) ?: return@collect
+                    if (parsed.deletedAt != null) {
+                        db.threads().delete(envId, parsed.threadId)
+                        db.threadItems().deleteByThread(envId, parsed.threadId)
+                        db.pendingRequests().deleteByThread(envId, parsed.threadId)
+                        return@collect
+                    }
+                    val previous = db.threads().getById(envId, parsed.threadId)
+                    db.threads().upsert(parsed.toEntity(envId, previous?.lastSyncedSequence))
+                    maybeNotifyShellChange(previous, parsed)
+                    // If a background thread updated and isn't currently focused, catch it up silently!
+                    if (parsed.threadId != focusedThreadIdFlow.value && parsed.archivedAt == null) {
+                        batchSyncTrigger.trySend(Unit)
+                    }
+                }
+                "thread.removed" -> {
+                    obj["sequence"]?.jsonPrimitive?.longOrNull?.let {
+                        db.environments().updateShellSequence(envId, it)
+                    }
+                    val threadId = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                    db.threads().delete(envId, threadId)
+                    db.threadItems().deleteByThread(envId, threadId)
+                    db.pendingRequests().deleteByThread(envId, threadId)
+                }
+            }
+        }
+    }
+
+    private suspend fun applyShellSnapshot(snapshot: JsonObject) {
+        val seq = snapshot["snapshotSequence"]?.jsonPrimitive?.longOrNull
+        val projectsArr = snapshot["projects"] as? JsonArray ?: JsonArray(emptyList())
+        val projects = projectsArr.mapNotNull { elem ->
+            (elem as? JsonObject)?.let { T3ProtocolParser.parseProject(it)?.toEntity(envId) }
+        }
+        if (projects.isNotEmpty()) {
+            db.projects().upsertAll(projects)
+        }
+
+        val activeArr = snapshot["threads"] as? JsonArray ?: JsonArray(emptyList())
+        val archivedArr = snapshot["archivedThreads"] as? JsonArray ?: JsonArray(emptyList())
+
+        val activeEntities = mutableListOf<ThreadEntity>()
+        val activeIds = mutableListOf<String>()
+        for (elem in activeArr) {
+            val obj = elem as? JsonObject ?: continue
+            val parsed = T3ProtocolParser.parseThreadShell(obj, forcedArchived = false) ?: continue
+            if (parsed.deletedAt != null) continue
+            val prev = db.threads().getById(envId, parsed.threadId)
+            activeEntities.add(parsed.toEntity(envId, prev?.lastSyncedSequence))
+            activeIds.add(parsed.threadId)
+        }
+
+        val archivedEntities = mutableListOf<ThreadEntity>()
+        for (elem in archivedArr) {
+            val obj = elem as? JsonObject ?: continue
+            val parsed = T3ProtocolParser.parseThreadShell(obj, forcedArchived = true) ?: continue
+            if (parsed.deletedAt != null) continue
+            val prev = db.threads().getById(envId, parsed.threadId)
+            archivedEntities.add(parsed.toEntity(envId, prev?.lastSyncedSequence))
+        }
+
+        if (activeEntities.isNotEmpty()) {
+            db.threads().upsertAll(activeEntities)
+            db.threads().pruneActiveThreadsNotIn(envId, activeIds)
+        }
+        if (archivedEntities.isNotEmpty()) {
+            db.threads().upsertAll(archivedEntities)
+        }
+        if (seq != null) {
+            db.environments().updateShellSequence(envId, seq)
+        }
+    }
+
+    private suspend fun maybeNotifyShellChange(previous: ThreadEntity?, next: ParsedThreadShell) {
+        if (!isNotificationsEnabled()) return
+        val (focusedEnv, focusedThread) = focusedThreadProvider()
+        val isOnScreen = focusedEnv == envId && focusedThread == next.threadId
+        if (isOnScreen) return
+
+        // 1. New pending approval or user question
+        if (next.hasPendingRequest && next.pendingRequestId != null) {
+            val key = "$envId:${next.threadId}:${next.pendingRequestId}"
+            if (notifiedRequests.add(key)) {
+                notifier.notifyPendingRequest(
+                    envId = envId,
+                    threadId = next.threadId,
+                    requestId = next.pendingRequestId,
+                    threadTitle = next.title,
+                    kind = next.pendingRequestKind ?: "approval",
+                    prompt = next.latestVisibleMessageText,
+                )
+            }
+            return
+        }
+
+        // 2. Agent run transitioned from active -> idle/completed
+        val activeStatuses = setOf("running", "starting", "preparing", "waiting", "queued")
+        val wasActive = previous != null && previous.status in activeStatuses
+        val isNowDone = next.status !in activeStatuses && next.status != "failed"
+        if (wasActive && isNowDone) {
+            notifier.notifyAgentCompleted(
+                envId = envId,
+                threadId = next.threadId,
+                threadTitle = next.title,
+                preview = next.latestVisibleMessageText,
+            )
+        }
+    }
+
+    /**
+     * Rex-inspired prioritized batch sync: catches up focused thread first, then top 20 recent/active
+     * threads in one compressed pass so opening ANY conversation is instant from Room SQLite.
+     */
+    private suspend fun runBackgroundBatchSyncLoop(socket: EffectRpcSocket) {
+        for (ignored in batchSyncTrigger) {
+            // Brief coalesce window so bursts of shell updates batch cleanly.
+            delay(120L)
+            while (batchSyncTrigger.tryReceive().isSuccess) {
+                // drain coalesced signals
+            }
+            val env = db.environments().getById(envId) ?: continue
+            val cursors = db.threads().getTopCursorsForSync(envId, limit = 20)
+            if (cursors.isEmpty()) continue
+
+            val priorityId = focusedThreadIdFlow.value
+            if (env.supportsBatchSync) {
+                val success = runCatching {
+                    runServerBatchSync(socket, priorityId, cursors.map { it.threadId to it.lastSyncedSequence })
+                    true
+                }.getOrElse { err ->
+                    if (err is RpcFailureException && err.message?.contains("syncThreads", ignoreCase = true) == true) {
+                        db.environments().updateSupportsBatchSync(envId, false)
+                        false
+                    } else if (err is CancellationException) {
+                        throw err
+                    } else {
+                        false
+                    }
+                }
+                if (!success) {
+                    runFallbackSequentialCatchUp(socket, priorityId, cursors.map { it.threadId to it.lastSyncedSequence })
+                }
+            } else {
+                runFallbackSequentialCatchUp(socket, priorityId, cursors.map { it.threadId to it.lastSyncedSequence })
+            }
+        }
+    }
+
+    private suspend fun runServerBatchSync(
+        socket: EffectRpcSocket,
+        priorityThreadId: String?,
+        cursors: List<Pair<String, Long?>>,
+    ) {
+        val payload = buildJsonObject {
+            if (priorityThreadId != null) {
+                put("priorityThreadId", priorityThreadId)
+            }
+            put("acceptBoundedSnapshot", true)
+            put(
+                "threads",
+                buildJsonArray {
+                    for ((tid, seq) in cursors) {
+                        add(
+                            buildJsonObject {
+                                put("threadId", tid)
+                                if (seq != null) put("afterSequence", seq)
+                            },
+                        )
+                    }
+                },
+            )
+        }
+        socket.subscribe(T3RpcMethods.SYNC_THREADS, payload).collect { elem ->
+            val obj = elem as? JsonObject ?: return@collect
+            when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
+                "thread.up-to-date" -> {
+                    val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                    val seq = obj["sequence"]?.jsonPrimitive?.longOrNull ?: return@collect
+                    db.threads().updateSyncedSequence(envId, tid, seq)
+                }
+                "thread.snapshot" -> {
+                    val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                    val seq = obj["snapshotSequence"]?.jsonPrimitive?.longOrNull ?: return@collect
+                    val proj = obj["projection"] as? JsonObject ?: return@collect
+                    T3ProtocolParser.parseThreadProjection(proj, seq)?.let {
+                        persistThreadProjection(it)
+                    } ?: db.threads().updateSyncedSequence(envId, tid, seq)
+                }
+                "thread.event" -> {
+                    val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                    val seq = obj["sequence"]?.jsonPrimitive?.longOrNull ?: return@collect
+                    val ev = obj["event"] as? JsonObject ?: return@collect
+                    applyThreadDomainEvent(tid, seq, ev)
+                }
+                "thread.missing" -> {
+                    val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                    db.threads().delete(envId, tid)
+                    db.threadItems().deleteByThread(envId, tid)
+                    db.pendingRequests().deleteByThread(envId, tid)
+                }
+                "batch.complete" -> Unit
+            }
+        }
+    }
+
+    /**
+     * Backwards-compatible fallback for older servers (e.g. `0.1.12`) without `orchestration.syncThreads`:
+     * pipelines one-shot `subscribeThread(requestCompletionMarker=true)` for the top recent threads,
+     * stopping each stream the instant `"synchronized"` arrives.
+     */
+    private suspend fun runFallbackSequentialCatchUp(
+        socket: EffectRpcSocket,
+        priorityThreadId: String?,
+        cursors: List<Pair<String, Long?>>,
+    ) {
+        val ordered = buildList {
+            if (priorityThreadId != null) {
+                cursors.firstOrNull { it.first == priorityThreadId }?.let { add(it) }
+            }
+            for (entry in cursors) {
+                if (entry.first != priorityThreadId) add(entry)
+            }
+        }.take(12)
+
+        for ((tid, afterSeq) in ordered) {
+            // Skip focused thread since `runFocusedThreadLoop` already holds a live subscription for it.
+            if (tid == focusedThreadIdFlow.value) continue
+            runCatching {
+                val payload = buildJsonObject {
+                    put("threadId", tid)
+                    if (afterSeq != null) put("afterSequence", afterSeq)
+                    put("requestCompletionMarker", true)
+                    put("acceptBoundedSnapshot", true)
+                }
+                withTimeoutOrNull(8_000L) {
+                    socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).collect { elem ->
+                        val obj = elem as? JsonObject ?: return@collect
+                        val done = handleThreadStreamItem(tid, obj)
+                        if (done) {
+                            throw CatchUpDoneSignal()
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException && err !is CatchUpDoneSignal) throw err
+            }
+        }
+    }
+
+    private class CatchUpDoneSignal : CancellationException("caught up")
+
+    /**
+     * Holds a live streaming subscription for whichever thread is currently open on screen,
+     * cancelling and switching instantaneously when the user navigates to another thread.
+     */
+    private suspend fun runFocusedThreadLoop(socket: EffectRpcSocket) {
+        var activeJob: Job? = null
+        coroutineScope {
+            focusedThreadIdFlow.collect { threadId ->
+                activeJob?.cancel()
+                activeJob = null
+                if (threadId == null) return@collect
+                activeJob = launch {
+                    val thread = db.threads().getById(envId, threadId)
+                    val payload = buildJsonObject {
+                        put("threadId", threadId)
+                        if (thread?.lastSyncedSequence != null) {
+                            put("afterSequence", thread.lastSyncedSequence)
+                        }
+                        put("requestCompletionMarker", true)
+                        put("acceptBoundedSnapshot", true)
+                    }
+                    runCatching {
+                        socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).collect { elem ->
+                            val obj = elem as? JsonObject ?: return@collect
+                            handleThreadStreamItem(threadId, obj)
+                        }
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleThreadStreamItem(threadId: String, obj: JsonObject): Boolean {
+        return when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
+            "snapshot" -> {
+                val seq = obj["snapshotSequence"]?.jsonPrimitive?.longOrNull ?: return false
+                val proj = obj["projection"] as? JsonObject ?: return false
+                T3ProtocolParser.parseThreadProjection(proj, seq)?.let {
+                    persistThreadProjection(it)
+                }
+                false
+            }
+            "event" -> {
+                val seq = obj["sequence"]?.jsonPrimitive?.longOrNull ?: return false
+                val ev = obj["event"] as? JsonObject ?: return false
+                applyThreadDomainEvent(threadId, seq, ev)
+                false
+            }
+            "unknown-event" -> {
+                obj["sequence"]?.jsonPrimitive?.longOrNull?.let {
+                    db.threads().updateSyncedSequence(envId, threadId, it)
+                }
+                false
+            }
+            "synchronized" -> true
+            else -> false
+        }
+    }
+
+    private suspend fun persistThreadProjection(projection: ParsedThreadProjection) {
+        val itemEntities = projection.items.map { it.toEntity(envId, projection.threadId) }
+        db.threadItems().replaceThreadItems(envId, projection.threadId, itemEntities)
+
+        val reqEntities = projection.requests.map { it.toEntity(envId, projection.threadId) }
+        db.pendingRequests().replaceForThread(envId, projection.threadId, reqEntities)
+
+        db.threads().updateSyncedSequence(envId, projection.threadId, projection.snapshotSequence)
+        db.threads().updateRuntimeMeta(
+            envId = envId,
+            threadId = projection.threadId,
+            status = projection.status,
+            activeRunId = projection.activeRunId,
+            title = projection.title,
+        )
+    }
+
+    private suspend fun applyThreadDomainEvent(threadId: String, sequence: Long, event: JsonObject) {
+        val type = event["type"]?.jsonPrimitive?.contentOrNull
+        val payload = event["payload"] as? JsonObject
+        when (type) {
+            "turn-item.updated" -> {
+                if (payload != null) {
+                    val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
+                    T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
+                        db.threadItems().upsert(parsed.toEntity(envId, threadId))
+                    }
+                }
+            }
+            "message.updated" -> {
+                // Only upsert as fallback if not already represented by a turn item.
+                if (payload != null) {
+                    val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
+                    T3ProtocolParser.parseMessageAsTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
+                        // Keep message stream smooth when server sends message.updated deltas.
+                        if (parsed.text.isNotEmpty()) {
+                            db.threadItems().upsert(parsed.toEntity(envId, threadId))
+                        }
+                    }
+                }
+            }
+            "runtime-request.updated" -> {
+                if (payload != null) {
+                    T3ProtocolParser.parseRuntimeRequest(payload)?.let { parsed ->
+                        db.pendingRequests().upsert(parsed.toEntity(envId, threadId))
+                    }
+                }
+            }
+            "run.created", "run.updated" -> {
+                if (payload != null) {
+                    val status = payload["status"]?.jsonPrimitive?.contentOrNull
+                    val runId = payload["id"]?.jsonPrimitive?.contentOrNull
+                    val isActive = status in setOf("queued", "preparing", "starting", "running", "waiting")
+                    db.threads().updateRuntimeMeta(
+                        envId = envId,
+                        threadId = threadId,
+                        status = status,
+                        activeRunId = if (isActive) runId else null,
+                        title = null,
+                    )
+                }
+            }
+            "thread.deleted" -> {
+                db.threads().delete(envId, threadId)
+                db.threadItems().deleteByThread(envId, threadId)
+                db.pendingRequests().deleteByThread(envId, threadId)
+                return
+            }
+        }
+        db.threads().updateSyncedSequence(envId, threadId, sequence)
+    }
+
+    private suspend fun runOutboxLoop(socket: EffectRpcSocket) {
+        for (ignored in outboxTrigger) {
+            val pending = db.outbox().getPendingForEnvironment(envId)
+            for (item in pending) {
+                db.outbox().updateStatus(item.commandId, "sending", null)
+                val cmd = T3Commands.messageDispatch(
+                    commandId = item.commandId,
+                    threadId = item.threadId,
+                    messageId = item.messageId,
+                    text = item.text,
+                    dispatchMode = item.dispatchMode,
+                    targetRunId = item.targetRunId,
+                    modelSelectionJson = item.modelSelectionJson,
+                )
+                try {
+                    socket.call(T3RpcMethods.DISPATCH_COMMAND, cmd)
+                    db.outbox().delete(item.commandId)
+                } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
+                    // Keep pending if socket dropped; mark failed only on explicit server rejection.
+                    if (err is RpcFailureException) {
+                        db.outbox().updateStatus(item.commandId, "failed", err.message)
+                    } else {
+                        db.outbox().updateStatus(item.commandId, "pending", err.message)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun codes.t3.android.protocol.ParsedProject.toEntity(envId: String) = ProjectEntity(
+        environmentId = envId,
+        projectId = projectId,
+        title = title,
+        workspaceRoot = workspaceRoot,
+        defaultModelInstanceId = defaultModelInstanceId,
+        defaultModel = defaultModel,
+        pinnedAt = pinnedAt,
+        archivedAt = archivedAt,
+        updatedAt = updatedAt,
+    )
+
+    private fun ParsedThreadShell.toEntity(envId: String, existingSyncedSeq: Long?) = ThreadEntity(
+        environmentId = envId,
+        threadId = threadId,
+        projectId = projectId,
+        title = title,
+        status = status,
+        branch = branch,
+        worktreePath = worktreePath,
+        providerInstanceId = providerInstanceId,
+        model = model,
+        modelOptionsJson = modelOptionsJson,
+        runtimeMode = runtimeMode,
+        interactionMode = interactionMode,
+        activeRunId = activeRunId,
+        latestVisibleMessageText = latestVisibleMessageText,
+        latestVisibleMessageRole = latestVisibleMessageRole,
+        hasPendingRequest = hasPendingRequest,
+        pendingRequestKind = pendingRequestKind,
+        pendingRequestId = pendingRequestId,
+        hasActionablePlan = hasActionablePlan,
+        pinnedAt = pinnedAt,
+        archivedAt = archivedAt,
+        settledOverride = settledOverride,
+        settledAt = settledAt,
+        linkedPrUrl = linkedPrUrl,
+        linkedPrNumber = linkedPrNumber,
+        linkedPrState = linkedPrState,
+        isSubagent = isSubagent,
+        lastSyncedSequence = existingSyncedSeq,
+        updatedAt = updatedAt,
+        createdAt = createdAt,
+        lastVisitedAt = lastVisitedAt,
+    )
+
+    private fun ParsedTurnItem.toEntity(envId: String, threadId: String) = ThreadItemEntity(
+        environmentId = envId,
+        threadId = threadId,
+        itemId = itemId,
+        ordinal = ordinal,
+        type = type,
+        role = role,
+        title = title,
+        text = text,
+        detailJson = detailJson,
+        streaming = streaming,
+        status = status,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+    )
+
+    private fun ParsedRuntimeRequest.toEntity(envId: String, threadId: String) =
+        PendingRequestEntity(
+            environmentId = envId,
+            threadId = threadId,
+            requestId = requestId,
+            kind = kind,
+            title = title,
+            prompt = prompt,
+            reason = reason,
+            payloadJson = payloadJson,
+            status = status,
+            createdAt = createdAt,
+        )
+}

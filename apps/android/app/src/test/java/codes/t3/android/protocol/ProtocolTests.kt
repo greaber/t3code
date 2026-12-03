@@ -1,0 +1,190 @@
+package codes.t3.android.protocol
+
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProtocolTests {
+    private val json: Json = T3AuthClient.DefaultJson
+
+    @Test
+    fun parseServerInput_handlesPairingLinksAndBareHosts() {
+        val fromQuery = T3AuthClient.parseServerInput("https://hetz.tail123.ts.net:3773/?token=t3p_abc")
+        assertEquals("https://hetz.tail123.ts.net:3773", fromQuery.baseUrl)
+        assertEquals("t3p_abc", fromQuery.credential)
+        assertEquals("hetz", fromQuery.suggestedLabel)
+
+        val fromFragment = T3AuthClient.parseServerInput("http://10.0.2.2:3773/#token=dev_123")
+        assertEquals("http://10.0.2.2:3773", fromFragment.baseUrl)
+        assertEquals("dev_123", fromFragment.credential)
+
+        val fromDeepLink = T3AuthClient.parseServerInput(
+            "t3code://pair?url=https%3A%2F%2Fmac.ts.net%3A3773&token=secret99",
+        )
+        assertEquals("https://mac.ts.net:3773", fromDeepLink.baseUrl)
+        assertEquals("secret99", fromDeepLink.credential)
+
+        val fromTailscaleIp = T3AuthClient.parseServerInput("100.64.0.5:3773", "tok_xyz")
+        assertEquals("http://100.64.0.5:3773", fromTailscaleIp.baseUrl)
+        assertEquals("tok_xyz", fromTailscaleIp.credential)
+        assertEquals("100.64.0.5", fromTailscaleIp.suggestedLabel)
+    }
+
+    @Test
+    fun buildWebSocketUrl_setsProtocolAndFrameParts() {
+        val url = T3AuthClient.buildWebSocketUrl("https://hetz.ts.net:3773/", "abc+123")
+        assertEquals(
+            "wss://hetz.ts.net:3773/ws?orchestrationProtocol=2&frameParts=1&wsTicket=abc%2B123",
+            url,
+        )
+    }
+
+    @Test
+    fun effectRpcSocket_handlesStreamsAcksAndSplitFrameParts() = runBlocking {
+        val server = MockWebServer()
+        val receivedAcks = mutableListOf<String>()
+
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val obj = json.parseToJsonElement(text).jsonObject
+                        when (obj["_tag"]?.jsonPrimitive?.contentOrNull) {
+                            "Request" -> {
+                                val id = obj["id"]!!.jsonPrimitive.content
+                                val fullChunk =
+                                    """{"_tag":"Chunk","requestId":"$id","values":[{"kind":"thread.up-to-date","threadId":"t1","sequence":42}]}"""
+                                // Split across two frameParts (\u001e prefix on part 1)
+                                val splitAt = fullChunk.length / 2
+                                webSocket.send("\u001e" + fullChunk.substring(0, splitAt))
+                                webSocket.send(fullChunk.substring(splitAt))
+                            }
+                            "Ack" -> {
+                                val reqId = obj["requestId"]!!.jsonPrimitive.content
+                                receivedAcks.add(reqId)
+                                webSocket.send(
+                                    """{"_tag":"Exit","requestId":"$reqId","exit":{"_tag":"Success","value":null}}""",
+                                )
+                                webSocket.close(1000, "done")
+                            }
+                        }
+                    }
+
+                    override fun onOpen(webSocket: WebSocket, response: Response) = Unit
+                },
+            ),
+        )
+        server.start()
+
+        try {
+            val client = OkHttpClient()
+            val wsUrl = server.url("/ws").toString().replaceFirst("http://", "ws://")
+            val socket = EffectRpcSocket(
+                httpClient = client,
+                wsUrl = wsUrl,
+                scope = this,
+                pingIntervalMs = 60_000L,
+            )
+            socket.connect()
+
+            val items = socket.subscribe(
+                T3RpcMethods.SYNC_THREADS,
+                buildJsonObject { put("acceptBoundedSnapshot", true) },
+            ).toList()
+
+            assertEquals(1, items.size)
+            val first = items.first() as JsonObject
+            assertEquals("thread.up-to-date", first["kind"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("t1", first["threadId"]?.jsonPrimitive?.contentOrNull)
+            assertTrue("Expected stream Ack backpressure frame", receivedAcks.isNotEmpty())
+            socket.close()
+            client.dispatcher.executorService.shutdown()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun protocolParser_decodesProjectionAndUserQuestions() {
+        val projectionJson = json.parseToJsonElement(
+            """
+            {
+              "thread": { "id": "thread:1", "title": "Fix sync" },
+              "runs": [{ "id": "run:1", "status": "running" }],
+              "messages": [{ "id": "m1", "role": "user", "text": "Hello agent" }],
+              "visibleTurnItems": [
+                {
+                  "item": {
+                    "id": "item:1",
+                    "type": "user_message",
+                    "messageId": "m1",
+                    "text": "",
+                    "ordinal": 0,
+                    "createdAt": "2026-12-03T10:00:00Z",
+                    "updatedAt": "2026-12-03T10:00:00Z"
+                  }
+                },
+                {
+                  "item": {
+                    "id": "item:2",
+                    "type": "assistant_message",
+                    "messageId": "m2",
+                    "text": "On it!",
+                    "streaming": true,
+                    "ordinal": 1,
+                    "createdAt": "2026-12-03T10:00:01Z",
+                    "updatedAt": "2026-12-03T10:00:02Z"
+                  }
+                }
+              ],
+              "runtimeRequests": [
+                {
+                  "id": "req:1",
+                  "kind": "user_input",
+                  "status": "pending",
+                  "createdAt": "2026-12-03T10:00:03Z",
+                  "questions": [
+                    {
+                      "id": "q1",
+                      "header": "Transport",
+                      "question": "Use direct Tailscale?",
+                      "options": [{ "label": "Yes", "description": "1-hop" }]
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val parsed = T3ProtocolParser.parseThreadProjection(projectionJson, 99L)!!
+        assertEquals("thread:1", parsed.threadId)
+        assertEquals("running", parsed.status)
+        assertEquals("run:1", parsed.activeRunId)
+        assertEquals(2, parsed.items.size)
+        assertEquals("Hello agent", parsed.items[0].text)
+        assertEquals("On it!", parsed.items[1].text)
+        assertTrue(parsed.items[1].streaming)
+        assertEquals(1, parsed.requests.size)
+
+        val questions = T3ProtocolParser.parseQuestionsFromPayload(parsed.requests[0].payloadJson)
+        assertEquals(1, questions.size)
+        assertEquals("Use direct Tailscale?", questions[0].question)
+        assertEquals("Yes", questions[0].options[0].label)
+    }
+}

@@ -1,0 +1,299 @@
+package codes.t3.android.protocol
+
+import java.net.URI
+import java.net.URLDecoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+@Serializable
+data class ParsedServerInput(
+    val baseUrl: String,
+    val credential: String?,
+    val suggestedLabel: String,
+)
+
+@Serializable
+data class PairedEnvironmentCredentials(
+    val baseUrl: String,
+    val accessToken: String,
+    val label: String,
+    val requiresAuth: Boolean = true,
+)
+
+class T3AuthException(
+    message: String,
+    val statusCode: Int? = null,
+    val isAuthInvalid: Boolean = false,
+) : Exception(message)
+
+class T3AuthClient(
+    private val httpClient: OkHttpClient,
+    private val json: Json = DefaultJson,
+) {
+    companion object {
+        private const val GRANT_TYPE_TOKEN_EXCHANGE =
+            "urn:ietf:params:oauth:grant-type:token-exchange"
+        private const val TOKEN_TYPE_BOOTSTRAP =
+            "urn:t3:params:oauth:token-type:environment-bootstrap"
+        private const val TOKEN_TYPE_ACCESS =
+            "urn:ietf:params:oauth:token-type:access_token"
+
+        val DefaultJson: Json = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+            coerceInputValues = true
+        }
+
+        /**
+         * Accepts a full pairing URL (e.g. `https://hetz.ts.net:3773/?token=abc` or
+         * `http://10.0.2.2:3773/#token=abc` or `t3code://pair?url=...&token=...`) or
+         * a bare host/URL plus an optional separate token.
+         */
+        fun parseServerInput(rawUrl: String, rawToken: String = ""): ParsedServerInput {
+            val trimmedUrl = rawUrl.trim()
+            require(trimmedUrl.isNotEmpty()) { "Server URL is required." }
+
+            val normalizedInput =
+                if ("://" in trimmedUrl) trimmedUrl
+                else if (trimmedUrl.startsWith("localhost") ||
+                    trimmedUrl.startsWith("127.") ||
+                    trimmedUrl.startsWith("10.") ||
+                    trimmedUrl.startsWith("192.168.") ||
+                    trimmedUrl.startsWith("100.")
+                ) {
+                    "http://$trimmedUrl"
+                } else {
+                    "https://$trimmedUrl"
+                }
+
+            val uri = URI(normalizedInput)
+            val queryParams = parseQueryParams(uri.rawQuery)
+            val fragmentParams = parseQueryParams(uri.rawFragment?.removePrefix("?"))
+
+            // Handle deep-link format: t3code://pair?url=https://...&token=...
+            if (uri.scheme.equals("t3code", ignoreCase = true)) {
+                val nestedUrl = queryParams["url"] ?: queryParams["origin"] ?: queryParams["host"]
+                    ?: throw IllegalArgumentException("Pairing link is missing a server URL.")
+                val nestedToken = rawToken.trim().ifEmpty {
+                    queryParams["token"] ?: queryParams["credential"] ?: queryParams["code"] ?: ""
+                }
+                return parseServerInput(nestedUrl, nestedToken)
+            }
+
+            val tokenFromUrl =
+                queryParams["token"]
+                    ?: queryParams["credential"]
+                    ?: queryParams["code"]
+                    ?: fragmentParams["token"]
+                    ?: fragmentParams["credential"]
+                    ?: fragmentParams["code"]
+
+            val token = rawToken.trim().ifEmpty { tokenFromUrl?.trim().orEmpty() }.ifEmpty { null }
+
+            val scheme = (uri.scheme ?: "https").lowercase()
+            val host = uri.host ?: throw IllegalArgumentException("Invalid server URL: $rawUrl")
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val cleanBaseUrl = "$scheme://$host$portPart"
+            val isIpAddress = host.all { it.isDigit() || it == '.' || it == ':' }
+            val label = if (isIpAddress) host else host.substringBefore('.').ifBlank { host }
+
+            return ParsedServerInput(
+                baseUrl = cleanBaseUrl,
+                credential = token,
+                suggestedLabel = label,
+            )
+        }
+
+        private fun parseQueryParams(raw: String?): Map<String, String> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            return raw.split('&')
+                .mapNotNull { part ->
+                    val idx = part.indexOf('=')
+                    if (idx <= 0) return@mapNotNull null
+                    val k = URLDecoder.decode(part.substring(0, idx), "UTF-8")
+                    val v = URLDecoder.decode(part.substring(idx + 1), "UTF-8")
+                    k to v
+                }
+                .toMap()
+        }
+
+        fun buildWebSocketUrl(baseUrl: String, wsTicket: String?): String {
+            val wsBase = when {
+                baseUrl.startsWith("https://") -> "wss://${baseUrl.removePrefix("https://")}"
+                baseUrl.startsWith("http://") -> "ws://${baseUrl.removePrefix("http://")}"
+                else -> "wss://$baseUrl"
+            }.trimEnd('/')
+
+            val params = buildList {
+                add("orchestrationProtocol=2")
+                add("frameParts=1")
+                if (!wsTicket.isNullOrBlank()) {
+                    add("wsTicket=${java.net.URLEncoder.encode(wsTicket, "UTF-8")}")
+                }
+            }.joinToString("&")
+
+            return "$wsBase/ws?$params"
+        }
+    }
+
+    suspend fun pair(
+        rawUrl: String,
+        rawToken: String,
+        customLabel: String = "",
+    ): PairedEnvironmentCredentials = withContext(Dispatchers.IO) {
+        val parsed = parseServerInput(rawUrl, rawToken)
+        val label = customLabel.trim().ifEmpty { parsed.suggestedLabel }
+
+        // If no credential provided, check if the server allows unauthenticated access (e.g. unsafe-no-auth).
+        if (parsed.credential == null) {
+            val session = fetchSession(parsed.baseUrl, null)
+            if (session.authenticated) {
+                return@withContext PairedEnvironmentCredentials(
+                    baseUrl = parsed.baseUrl,
+                    accessToken = "",
+                    label = label,
+                    requiresAuth = false,
+                )
+            }
+            throw T3AuthException(
+                "This server requires a pairing token. Paste a pairing link or run `t3 pair` on the host.",
+                statusCode = 401,
+                isAuthInvalid = true,
+            )
+        }
+
+        // First try exchanging the bootstrap/pairing credential for a long-lived Bearer access token.
+        val formBody = FormBody.Builder()
+            .add("grant_type", GRANT_TYPE_TOKEN_EXCHANGE)
+            .add("subject_token", parsed.credential)
+            .add("subject_token_type", TOKEN_TYPE_BOOTSTRAP)
+            .add("requested_token_type", TOKEN_TYPE_ACCESS)
+            .add("client_label", "T3 Android")
+            .add("client_device_type", "mobile")
+            .add("client_os", "Android")
+            .build()
+
+        val request = Request.Builder()
+            .url("${parsed.baseUrl}/oauth/token")
+            .post(formBody)
+            .header("Accept", "application/json")
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val bodyText = response.body?.string().orEmpty()
+            if (response.isSuccessful) {
+                val obj = json.parseToJsonElement(bodyText).jsonObject
+                val accessToken = obj["access_token"]?.jsonPrimitive?.contentOrNull
+                    ?: throw T3AuthException("Server returned an empty access token.", response.code)
+                return@withContext PairedEnvironmentCredentials(
+                    baseUrl = parsed.baseUrl,
+                    accessToken = accessToken,
+                    label = label,
+                    requiresAuth = true,
+                )
+            }
+
+            // If the user pasted an already-minted Bearer token directly, validate it via /api/auth/session.
+            val directSession = runCatching { fetchSession(parsed.baseUrl, parsed.credential) }.getOrNull()
+            if (directSession?.authenticated == true) {
+                return@withContext PairedEnvironmentCredentials(
+                    baseUrl = parsed.baseUrl,
+                    accessToken = parsed.credential,
+                    label = label,
+                    requiresAuth = true,
+                )
+            }
+
+            val detail = extractErrorDetail(bodyText) ?: "HTTP ${response.code}"
+            throw T3AuthException(
+                "Pairing failed: $detail",
+                statusCode = response.code,
+                isAuthInvalid = response.code == 401 || response.code == 403,
+            )
+        }
+    }
+
+    suspend fun mintWebSocketTicket(
+        baseUrl: String,
+        accessToken: String,
+    ): String? = withContext(Dispatchers.IO) {
+        if (accessToken.isBlank()) {
+            return@withContext null
+        }
+
+        // Try scoped /api/auth/websocket-ticket/rpc first, fall back to legacy /api/auth/websocket-ticket.
+        val endpoints = listOf(
+            "$baseUrl/api/auth/websocket-ticket/rpc",
+            "$baseUrl/api/auth/websocket-ticket",
+        )
+        var lastError: T3AuthException? = null
+        for (url in endpoints) {
+            val request = Request.Builder()
+                .url(url)
+                .post("".toRequestBody(null))
+                .header("Authorization", "Bearer $accessToken")
+                .header("Accept", "application/json")
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    val obj = json.parseToJsonElement(bodyText).jsonObject
+                    val ticket = obj["ticket"]?.jsonPrimitive?.contentOrNull
+                        ?: throw T3AuthException("Missing ticket in response.", response.code)
+                    return@withContext ticket
+                }
+                if (response.code == 404) {
+                    lastError = T3AuthException("Endpoint $url not found", 404)
+                    return@use
+                }
+                val detail = extractErrorDetail(bodyText) ?: "HTTP ${response.code}"
+                throw T3AuthException(
+                    "Could not mint WebSocket ticket: $detail",
+                    statusCode = response.code,
+                    isAuthInvalid = response.code == 401 || response.code == 403,
+                )
+            }
+        }
+        throw lastError ?: T3AuthException("Could not mint WebSocket ticket.")
+    }
+
+    private data class SessionInfo(val authenticated: Boolean)
+
+    private fun fetchSession(baseUrl: String, accessToken: String?): SessionInfo {
+        val builder = Request.Builder()
+            .url("$baseUrl/api/auth/session")
+            .get()
+            .header("Accept", "application/json")
+        if (!accessToken.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $accessToken")
+        }
+        httpClient.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) return SessionInfo(false)
+            val body = response.body?.string().orEmpty()
+            val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            val authenticated = obj?.get("authenticated")?.jsonPrimitive?.booleanOrNull == true
+            return SessionInfo(authenticated)
+        }
+    }
+
+    private fun extractErrorDetail(body: String): String? {
+        if (body.isBlank()) return null
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return body.take(160)
+        return obj["message"]?.jsonPrimitive?.contentOrNull
+            ?: obj["reason"]?.jsonPrimitive?.contentOrNull
+            ?: obj["error"]?.jsonPrimitive?.contentOrNull
+            ?: obj["code"]?.jsonPrimitive?.contentOrNull
+    }
+}

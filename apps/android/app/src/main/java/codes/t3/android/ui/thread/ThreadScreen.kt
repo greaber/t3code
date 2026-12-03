@@ -1,0 +1,1212 @@
+package codes.t3.android.ui.thread
+
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Difference
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.PendingRequestEntity
+import codes.t3.android.data.ThreadEntity
+import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.protocol.ProviderOption
+import codes.t3.android.protocol.T3AuthClient
+import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.MarkdownText
+import codes.t3.android.ui.components.copyToClipboard
+import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.ListSerializer
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ThreadScreen(
+    envId: String,
+    threadId: String,
+    syncManager: T3SyncManager,
+    onBack: () -> Unit,
+    onOpenDiff: (envId: String, threadId: String) -> Unit,
+    onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    DisposableEffect(envId, threadId) {
+        syncManager.setFocusedThread(envId, threadId)
+        onDispose {
+            syncManager.setFocusedThread(null, null)
+        }
+    }
+
+    val env by syncManager.db.environments().observeById(envId).collectAsState(initial = null)
+    val thread by syncManager.db.threads().observeById(envId, threadId).collectAsState(initial = null)
+    val projects by syncManager.db.projects().observeByEnvironment(envId).collectAsState(initial = emptyList())
+    val items by syncManager.db.threadItems().observeByThread(envId, threadId).collectAsState(initial = emptyList())
+    val pendingRequests by syncManager.db.pendingRequests().observePendingForThread(envId, threadId)
+        .collectAsState(initial = emptyList())
+    val outbox by syncManager.db.outbox().observeForThread(envId, threadId).collectAsState(initial = emptyList())
+
+    val project = remember(projects, thread) {
+        projects.firstOrNull { it.projectId == thread?.projectId }
+    }
+    val providers = remember(env?.providersJson) {
+        val raw = env?.providersJson ?: return@remember emptyList<ProviderOption>()
+        runCatching {
+            T3AuthClient.DefaultJson.decodeFromString(ListSerializer(ProviderOption.serializer()), raw)
+        }.getOrDefault(emptyList())
+    }
+
+    var composerText by remember { mutableStateOf("") }
+    var headerMenuExpanded by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var showModelSheet by remember { mutableStateOf(false) }
+    var showModeSheet by remember { mutableStateOf(false) }
+    var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
+
+    val listState = rememberLazyListState()
+    val displayEntries = remember(items) { groupTimelineItems(items) }
+    val totalListCount = displayEntries.size + pendingRequests.size + outbox.size
+    var hasInitialScrolled by remember(envId, threadId) { mutableStateOf(false) }
+
+    // Jump straight to the latest message when opening a thread, then follow new arrivals near the bottom.
+    LaunchedEffect(totalListCount) {
+        if (totalListCount > 0) {
+            val target = (totalListCount - 1).coerceAtLeast(0)
+            if (!hasInitialScrolled) {
+                hasInitialScrolled = true
+                listState.scrollToItem(target)
+            } else {
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                if (lastVisible >= totalListCount - 4) {
+                    listState.animateScrollToItem(target)
+                }
+            }
+        }
+    }
+
+    val isLive = thread?.status in setOf("running", "starting", "preparing", "waiting", "queued")
+    val workspaceCwd = thread?.worktreePath ?: project?.workspaceRoot
+
+    Scaffold(
+        containerColor = T3Colors.Background,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = T3Colors.Background,
+                    titleContentColor = T3Colors.Foreground,
+                ),
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                title = {
+                    Column {
+                        Text(
+                            text = thread?.title ?: "Thread",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (isLive) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(T3Colors.Accent),
+                                )
+                            }
+                            val subtitle = buildList {
+                                project?.title?.let { add(it) }
+                                thread?.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                if (env?.connectionState != "connected" && env != null) {
+                                    add("Offline")
+                                }
+                            }.joinToString(" · ")
+                            Text(
+                                text = subtitle.ifEmpty { threadId },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (env?.connectionState == "connected") T3Colors.Muted else T3Colors.Warning,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { onOpenDiff(envId, threadId) }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Difference,
+                            contentDescription = "View diff",
+                            tint = T3Colors.Muted,
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { headerMenuExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.MoreVert,
+                                contentDescription = "Thread actions",
+                                tint = T3Colors.Muted,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = headerMenuExpanded,
+                            onDismissRequest = { headerMenuExpanded = false },
+                            containerColor = T3Colors.SurfaceElevated,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Copy thread ID") },
+                                leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)) },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    copyToClipboard(context, "thread ID", threadId)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copy thread reference") },
+                                leadingIcon = { Icon(Icons.Outlined.Code, null, Modifier.size(18.dp)) },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    val title = thread?.title ?: threadId
+                                    copyToClipboard(context, "thread reference", "$title ($threadId)")
+                                },
+                            )
+                            if (!workspaceCwd.isNullOrBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text("Browse files") },
+                                    leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(18.dp)) },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        onOpenFiles(envId, workspaceCwd, project?.title ?: "Files")
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Rename") },
+                                leadingIcon = { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)) },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    showRenameDialog = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (thread?.pinnedAt != null) "Unpin" else "Pin") },
+                                leadingIcon = { Icon(Icons.Outlined.PushPin, null, Modifier.size(18.dp)) },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.togglePin(envId, threadId, thread?.pinnedAt == null)
+                                        }.onFailure {
+                                            Toast.makeText(context, it.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (thread?.settledOverride == "settled") "Move to Active" else "Settle") },
+                                leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.toggleSettle(
+                                                envId,
+                                                threadId,
+                                                thread?.settledOverride != "settled",
+                                            )
+                                        }
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (thread?.archivedAt != null) "Unarchive" else "Archive") },
+                                leadingIcon = {
+                                    Icon(
+                                        if (thread?.archivedAt != null) Icons.Outlined.Unarchive else Icons.Outlined.Archive,
+                                        null,
+                                        Modifier.size(18.dp),
+                                    )
+                                },
+                                onClick = {
+                                    headerMenuExpanded = false
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.toggleArchive(envId, threadId, thread?.archivedAt == null)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            ThreadComposerBar(
+                thread = thread,
+                isLive = isLive,
+                text = composerText,
+                onTextChange = { composerText = it },
+                activeDispatchMode = activeDispatchMode,
+                onToggleDispatchMode = {
+                    activeDispatchMode = if (activeDispatchMode == "steer_active") {
+                        "queue_after_active"
+                    } else {
+                        "steer_active"
+                    }
+                },
+                onOpenModelPicker = { showModelSheet = true },
+                onOpenModePicker = { showModeSheet = true },
+                onStop = {
+                    scope.launch {
+                        runCatching {
+                            syncManager.stopThread(envId, threadId, thread?.activeRunId)
+                        }.onFailure {
+                            Toast.makeText(context, it.message ?: "Could not stop", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onSend = {
+                    val textToSend = composerText.trim()
+                    if (textToSend.isEmpty()) return@ThreadComposerBar
+                    composerText = ""
+                    val mode = if (isLive) activeDispatchMode else "start_immediately"
+                    val modelSelectionJson = thread?.let { t ->
+                        if (t.providerInstanceId.isNotBlank() && t.model.isNotBlank()) {
+                            T3Commands.buildModelSelection(t.providerInstanceId, t.model).toString()
+                        } else null
+                    }
+                    scope.launch {
+                        syncManager.sendMessage(
+                            envId = envId,
+                            threadId = threadId,
+                            text = textToSend,
+                            dispatchMode = mode,
+                            targetRunId = thread?.activeRunId,
+                            modelSelectionJson = modelSelectionJson,
+                        )
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (items.isEmpty() && outbox.isEmpty()) {
+                item(key = "empty") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 40.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (thread?.lastSyncedSequence == null) "Syncing thread…" else "No messages yet",
+                            color = T3Colors.Muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+
+            items(items = displayEntries, key = { it.key }) { entry ->
+                when (entry) {
+                    is TimelineDisplayEntry.Single -> TimelineItemRow(item = entry.item)
+                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(steps = entry.items)
+                }
+            }
+
+            items(items = pendingRequests, key = { "req:${it.requestId}" }) { req ->
+                PendingRequestCard(
+                    request = req,
+                    onApprove = { decision ->
+                        scope.launch {
+                            runCatching {
+                                syncManager.respondApproval(envId, threadId, req.requestId, decision)
+                            }.onFailure {
+                                Toast.makeText(context, it.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onAnswerQuestions = { answers ->
+                        scope.launch {
+                            runCatching {
+                                syncManager.respondUserInput(envId, threadId, req.requestId, answers)
+                            }.onFailure {
+                                Toast.makeText(context, it.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                )
+            }
+
+            items(items = outbox, key = { "outbox:${it.commandId}" }) { entry ->
+                OutboxMessageCard(
+                    entry = entry,
+                    onRetry = {
+                        scope.launch { syncManager.retryOutboxMessage(entry.commandId, envId) }
+                    },
+                    onCancel = {
+                        scope.launch { syncManager.cancelOutboxMessage(entry.commandId) }
+                    },
+                )
+            }
+        }
+    }
+
+    if (showRenameDialog) {
+        var draftTitle by remember(thread?.title) { mutableStateOf(thread?.title.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = T3Colors.SurfaceElevated,
+            title = { Text("Rename thread") },
+            text = {
+                OutlinedTextField(
+                    value = draftTitle,
+                    onValueChange = { draftTitle = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRenameDialog = false
+                        scope.launch {
+                            runCatching { syncManager.renameThread(envId, threadId, draftTitle) }
+                        }
+                    },
+                ) {
+                    Text("Save", color = T3Colors.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel", color = T3Colors.Muted)
+                }
+            },
+        )
+    }
+
+    if (showModelSheet) {
+        ModelPickerSheet(
+            providers = providers,
+            currentInstanceId = thread?.providerInstanceId.orEmpty(),
+            currentModel = thread?.model.orEmpty(),
+            onSelect = { instanceId, model, effort ->
+                showModelSheet = false
+                scope.launch {
+                    runCatching {
+                        syncManager.setModelSelection(envId, threadId, instanceId, model, effort)
+                    }.onFailure {
+                        Toast.makeText(context, it.message ?: "Failed to update model", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onDismiss = { showModelSheet = false },
+        )
+    }
+
+    if (showModeSheet) {
+        ModePickerSheet(
+            currentRuntimeMode = thread?.runtimeMode ?: "auto",
+            currentInteractionMode = thread?.interactionMode ?: "default",
+            onSelectRuntimeMode = { mode ->
+                scope.launch {
+                    runCatching { syncManager.setRuntimeMode(envId, threadId, mode) }
+                }
+            },
+            onSelectInteractionMode = { mode ->
+                scope.launch {
+                    runCatching { syncManager.setInteractionMode(envId, threadId, mode) }
+                }
+            },
+            onDismiss = { showModeSheet = false },
+        )
+    }
+}
+
+private val WORK_GROUP_TYPES = setOf(
+    "reasoning",
+    "command_execution",
+    "file_change",
+    "file_search",
+    "web_search",
+    "dynamic_tool",
+    "subagent",
+    "checkpoint",
+)
+
+private sealed interface TimelineDisplayEntry {
+    val key: String
+
+    data class Single(val item: ThreadItemEntity) : TimelineDisplayEntry {
+        override val key: String get() = item.itemId
+    }
+
+    data class WorkGroup(val items: List<ThreadItemEntity>) : TimelineDisplayEntry {
+        override val key: String get() = "work:${items.first().itemId}"
+    }
+}
+
+private fun groupTimelineItems(items: List<ThreadItemEntity>): List<TimelineDisplayEntry> {
+    val result = mutableListOf<TimelineDisplayEntry>()
+    val workBuf = mutableListOf<ThreadItemEntity>()
+
+    fun flushWork() {
+        if (workBuf.isEmpty()) return
+        if (workBuf.size == 1) {
+            result.add(TimelineDisplayEntry.Single(workBuf[0]))
+        } else {
+            result.add(TimelineDisplayEntry.WorkGroup(workBuf.toList()))
+        }
+        workBuf.clear()
+    }
+
+    for (item in items) {
+        if (item.type in WORK_GROUP_TYPES) {
+            workBuf.add(item)
+        } else {
+            flushWork()
+            result.add(TimelineDisplayEntry.Single(item))
+        }
+    }
+    flushWork()
+    return result
+}
+
+@Composable
+private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
+    var expanded by remember(steps.first().itemId) { mutableStateOf(false) }
+    val anyStreaming = steps.any { it.streaming }
+    val summary = remember(steps) {
+        val last = steps.lastOrNull { !it.title.isNullOrBlank() }?.title
+        val countLabel = "${steps.size} steps"
+        if (!last.isNullOrBlank()) "Worked · $countLabel · $last" else "Worked · $countLabel"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(T3Colors.Surface)
+            .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (anyStreaming) T3Colors.Accent else T3Colors.Subtle),
+                )
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = T3Colors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = null,
+                tint = T3Colors.Subtle,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (step in steps) {
+                    CollapsibleWorkCard(item = step)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineItemRow(item: ThreadItemEntity) {
+    when (item.type) {
+        "user_message" -> {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(0.90f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(T3Colors.SurfaceElevated)
+                        .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 13.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = T3Colors.Foreground,
+                    )
+                }
+            }
+        }
+
+        "assistant_message", "proposed_plan" -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (item.type == "proposed_plan") {
+                    Text(
+                        text = "PROPOSED PLAN",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = T3Colors.Accent,
+                    )
+                }
+                MarkdownText(markdown = item.text)
+                if (item.streaming) {
+                    Text(
+                        text = "Streaming…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = T3Colors.Accent,
+                    )
+                }
+            }
+        }
+
+        "reasoning", "command_execution", "file_change", "file_search", "web_search",
+        "dynamic_tool", "subagent", "todo_list", "checkpoint" -> {
+            CollapsibleWorkCard(item = item)
+        }
+
+        "error" -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(T3Colors.DestructiveSurface)
+                    .border(1.dp, T3Colors.Destructive.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("Error", style = MaterialTheme.typography.labelMedium, color = T3Colors.Destructive)
+                Text(item.text, style = MaterialTheme.typography.bodySmall, color = T3Colors.Foreground)
+            }
+        }
+
+        else -> {
+            if (item.text.isNotBlank() || !item.title.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(T3Colors.Surface)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = item.title ?: item.type,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = T3Colors.Muted,
+                    )
+                    if (item.text.isNotBlank()) {
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = T3Colors.Muted,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleWorkCard(item: ThreadItemEntity) {
+    var expanded by remember(item.itemId) { mutableStateOf(item.type == "todo_list") }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(T3Colors.Surface)
+            .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (item.streaming) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(T3Colors.Accent),
+                    )
+                }
+                Text(
+                    text = item.title ?: item.type.replace('_', ' '),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = if (item.type == "command_execution" || item.type == "file_change") {
+                        FontFamily.Monospace
+                    } else {
+                        FontFamily.SansSerif
+                    },
+                    color = T3Colors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = null,
+                tint = T3Colors.Subtle,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (expanded && item.text.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = item.text.take(4000),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = if (item.type == "command_execution" || item.type == "file_change") {
+                    FontFamily.Monospace
+                } else {
+                    FontFamily.SansSerif
+                },
+                color = T3Colors.Foreground.copy(alpha = 0.85f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingRequestCard(
+    request: PendingRequestEntity,
+    onApprove: (decision: String) -> Unit,
+    onAnswerQuestions: (Map<String, String>) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(T3Colors.WarningSurface)
+            .border(1.dp, T3Colors.Warning.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = request.title,
+            style = MaterialTheme.typography.titleSmall,
+            color = T3Colors.Warning,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (!request.prompt.isNullOrBlank()) {
+            Text(
+                text = request.prompt,
+                style = MaterialTheme.typography.bodyMedium,
+                color = T3Colors.Foreground,
+            )
+        }
+        if (!request.reason.isNullOrBlank()) {
+            Text(
+                text = request.reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = T3Colors.Muted,
+            )
+        }
+
+        if (request.kind == "user_input") {
+            val questions = remember(request.payloadJson) {
+                T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
+            }
+            val answers = remember(request.requestId) { mutableStateMapOf<String, String>() }
+            for (q in questions) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(q.question, style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
+                    for (opt in q.options) {
+                        val value = opt.value ?: opt.label
+                        val selected = answers[q.id] == value
+                        OutlinedButton(
+                            onClick = { answers[q.id] = value },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (selected) T3Colors.AccentSurface else Color.Transparent,
+                                contentColor = if (selected) T3Colors.Accent else T3Colors.Foreground,
+                            ),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(opt.label, fontWeight = FontWeight.Medium)
+                                if (opt.description.isNotBlank()) {
+                                    Text(opt.description, style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+                                }
+                            }
+                        }
+                    }
+                    if (q.allowCustomAnswer) {
+                        OutlinedTextField(
+                            value = answers[q.id].orEmpty(),
+                            onValueChange = { answers[q.id] = it },
+                            placeholder = { Text("Custom answer…") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+            Button(
+                onClick = { onAnswerQuestions(answers.toMap()) },
+                enabled = answers.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = T3Colors.Accent,
+                    contentColor = Color(0xFF042016),
+                ),
+            ) {
+                Text("Submit Answer")
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onApprove("accept") },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = T3Colors.Accent,
+                        contentColor = Color(0xFF042016),
+                    ),
+                ) {
+                    Text("Approve")
+                }
+                OutlinedButton(onClick = { onApprove("acceptForSession") }) {
+                    Text("Always", color = T3Colors.Foreground)
+                }
+                OutlinedButton(onClick = { onApprove("decline") }) {
+                    Text("Deny", color = T3Colors.Destructive)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OutboxMessageCard(
+    entry: OutboxEntity,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.90f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(T3Colors.SurfaceElevated.copy(alpha = 0.7f))
+                .border(
+                    1.dp,
+                    if (entry.status == "failed") T3Colors.Destructive else T3Colors.Accent.copy(alpha = 0.4f),
+                    RoundedCornerShape(14.dp),
+                )
+                .padding(horizontal = 13.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(entry.text, style = MaterialTheme.typography.bodyLarge, color = T3Colors.Foreground)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = when (entry.status) {
+                        "sending" -> "Sending…"
+                        "failed" -> entry.error ?: "Failed to send"
+                        else -> "Queued · will send on connect"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (entry.status == "failed") T3Colors.Destructive else T3Colors.Muted,
+                    modifier = Modifier.weight(1f),
+                )
+                if (entry.status == "failed") {
+                    IconButton(onClick = onRetry, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Outlined.Refresh, "Retry", tint = T3Colors.Accent, modifier = Modifier.size(16.dp))
+                    }
+                }
+                IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Outlined.Delete, "Discard", tint = T3Colors.Muted, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThreadComposerBar(
+    thread: ThreadEntity?,
+    isLive: Boolean,
+    text: String,
+    onTextChange: (String) -> Unit,
+    activeDispatchMode: String,
+    onToggleDispatchMode: () -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onOpenModePicker: () -> Unit,
+    onStop: () -> Unit,
+    onSend: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(T3Colors.Surface)
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        HorizontalDivider(color = T3Colors.Border)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+        // Model / Mode controls bar (desktop-style quick pills)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val modelLabel = thread?.model?.takeIf { it.isNotBlank() } ?: "Select model"
+            PillButton(text = modelLabel, onClick = onOpenModelPicker)
+            val modeLabel = buildString {
+                append(thread?.runtimeMode ?: "auto")
+                if (thread?.interactionMode == "plan") append(" · plan")
+            }
+            PillButton(text = modeLabel, onClick = onOpenModePicker)
+            Spacer(Modifier.weight(1f))
+            if (isLive) {
+                PillButton(
+                    text = if (activeDispatchMode == "steer_active") "Steer" else "Queue",
+                    accent = true,
+                    onClick = onToggleDispatchMode,
+                )
+                IconButton(onClick = onStop, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.StopCircle,
+                        contentDescription = "Stop run",
+                        tint = T3Colors.Destructive,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = onTextChange,
+                placeholder = {
+                    Text(
+                        if (isLive) {
+                            if (activeDispatchMode == "steer_active") "Steer running agent…" else "Queue follow-up…"
+                        } else {
+                            "Message agent…"
+                        },
+                        color = T3Colors.Subtle,
+                    )
+                },
+                maxLines = 5,
+                modifier = Modifier.weight(1f),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = T3Colors.Accent,
+                    unfocusedBorderColor = T3Colors.Border,
+                    focusedContainerColor = T3Colors.Background,
+                    unfocusedContainerColor = T3Colors.Background,
+                ),
+            )
+            IconButton(
+                onClick = onSend,
+                enabled = text.isNotBlank(),
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(if (text.isNotBlank()) T3Colors.Accent else T3Colors.SurfaceElevated),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "Send",
+                    tint = if (text.isNotBlank()) Color(0xFF042016) else T3Colors.Subtle,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun PillButton(
+    text: String,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (accent) T3Colors.Accent else T3Colors.Muted,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (accent) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
+            .border(1.dp, if (accent) T3Colors.Accent.copy(alpha = 0.4f) else T3Colors.Border, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModelPickerSheet(
+    providers: List<ProviderOption>,
+    currentInstanceId: String,
+    currentModel: String,
+    onSelect: (instanceId: String, model: String, effort: String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = T3Colors.Surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Provider & Model", style = MaterialTheme.typography.titleMedium, color = T3Colors.Foreground)
+            if (providers.isEmpty()) {
+                Text("Waiting for provider catalog from server…", color = T3Colors.Muted)
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(bottom = 28.dp),
+                ) {
+                    for (provider in providers) {
+                        item(key = "hdr:${provider.instanceId}") {
+                            Text(
+                                text = "${provider.label} (${provider.state})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = T3Colors.Accent,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                            )
+                        }
+                        items(provider.models, key = { "${provider.instanceId}:${it.slug}" }) { model ->
+                            val selected = provider.instanceId == currentInstanceId && model.slug == currentModel
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
+                                    .clickable { onSelect(provider.instanceId, model.slug, null) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = model.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (selected) T3Colors.Accent else T3Colors.Foreground,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                                if (model.effortValues.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.padding(top = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        for (effort in model.effortValues) {
+                                            PillButton(
+                                                text = "effort: $effort",
+                                                onClick = { onSelect(provider.instanceId, model.slug, effort) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModePickerSheet(
+    currentRuntimeMode: String,
+    currentInteractionMode: String,
+    onSelectRuntimeMode: (String) -> Unit,
+    onSelectInteractionMode: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = T3Colors.Surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Execution Mode", style = MaterialTheme.typography.titleMedium)
+            val runtimeModes = listOf(
+                "approval-required" to "Supervised (ask before actions)",
+                "auto-accept-edits" to "Auto-accept edits",
+                "auto" to "Auto",
+                "full-access" to "Full access",
+            )
+            for ((value, label) in runtimeModes) {
+                val selected = value == currentRuntimeMode
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
+                        .clickable {
+                            onSelectRuntimeMode(value)
+                            onDismiss()
+                        }
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) T3Colors.Accent else T3Colors.Foreground,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = T3Colors.Border)
+            Text("Interaction Mode", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((value, label) in listOf("default" to "Default", "plan" to "Plan")) {
+                    val selected = value == currentInteractionMode
+                    Button(
+                        onClick = {
+                            onSelectInteractionMode(value)
+                            onDismiss()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selected) T3Colors.Accent else T3Colors.SurfaceElevated,
+                            contentColor = if (selected) Color(0xFF042016) else T3Colors.Foreground,
+                        ),
+                    ) {
+                        Text(label)
+                    }
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+        }
+    }
+}

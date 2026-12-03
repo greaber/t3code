@@ -1,0 +1,138 @@
+package codes.t3.android.data
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "environments")
+data class EnvironmentEntity(
+    @PrimaryKey val id: String,
+    val label: String,
+    val baseUrl: String,
+    val accessToken: String,
+    val enabled: Boolean = true,
+    val lastShellSequence: Long? = null,
+    val connectionState: String = "disconnected", // "connecting" | "connected" | "reconnecting" | "offline" | "auth_error"
+    val lastError: String? = null,
+    val lastConnectedAt: Long? = null,
+    val providersJson: String? = null,
+    val supportsBatchSync: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "projects",
+    primaryKeys = ["environmentId", "projectId"],
+    indices = [Index(value = ["environmentId", "updatedAt"])],
+)
+data class ProjectEntity(
+    val environmentId: String,
+    val projectId: String,
+    val title: String,
+    val workspaceRoot: String,
+    val defaultModelInstanceId: String?,
+    val defaultModel: String?,
+    val pinnedAt: Long?,
+    val archivedAt: Long?,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "threads",
+    primaryKeys = ["environmentId", "threadId"],
+    indices = [
+        Index(value = ["environmentId", "updatedAt"]),
+        Index(value = ["archivedAt", "updatedAt"]),
+        Index(value = ["hasPendingRequest", "updatedAt"]),
+    ],
+)
+data class ThreadEntity(
+    val environmentId: String,
+    val threadId: String,
+    val projectId: String,
+    val title: String,
+    val status: String,
+    val branch: String?,
+    val worktreePath: String?,
+    val providerInstanceId: String,
+    val model: String,
+    val modelOptionsJson: String?,
+    val runtimeMode: String,
+    val interactionMode: String,
+    val activeRunId: String?,
+    val latestVisibleMessageText: String?,
+    val latestVisibleMessageRole: String?,
+    val hasPendingRequest: Boolean,
+    val pendingRequestKind: String?,
+    val pendingRequestId: String?,
+    val hasActionablePlan: Boolean,
+    val pinnedAt: Long?,
+    val archivedAt: Long?,
+    val settledOverride: String?,
+    val settledAt: Long?,
+    val linkedPrUrl: String?,
+    val linkedPrNumber: Int?,
+    val linkedPrState: String?,
+    val isSubagent: Boolean = false,
+    val lastSyncedSequence: Long? = null,
+    val updatedAt: Long,
+    val createdAt: Long,
+    val lastVisitedAt: Long?,
+)
+
+@Entity(
+    tableName = "thread_items",
+    primaryKeys = ["environmentId", "threadId", "itemId"],
+    indices = [Index(value = ["environmentId", "threadId", "ordinal", "createdAt"])],
+)
+data class ThreadItemEntity(
+    val environmentId: String,
+    val threadId: String,
+    val itemId: String,
+    val ordinal: Int,
+    val type: String,
+    val role: String,
+    val title: String?,
+    val text: String,
+    val detailJson: String?,
+    val streaming: Boolean,
+    val status: String?,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "pending_requests",
+    primaryKeys = ["environmentId", "threadId", "requestId"],
+    indices = [Index(value = ["status", "createdAt"])],
+)
+data class PendingRequestEntity(
+    val environmentId: String,
+    val threadId: String,
+    val requestId: String,
+    val kind: String,
+    val title: String,
+    val prompt: String?,
+    val reason: String?,
+    val payloadJson: String,
+    val status: String,
+    val createdAt: Long,
+)
+
+@Entity(
+    tableName = "outbox_messages",
+    indices = [Index(value = ["environmentId", "threadId", "createdAt"])],
+)
+data class OutboxEntity(
+    @PrimaryKey val commandId: String,
+    val environmentId: String,
+    val threadId: String,
+    val messageId: String,
+    val text: String,
+    val dispatchMode: String, // "start_immediately" | "steer_active" | "queue_after_active"
+    val targetRunId: String?,
+    val modelSelectionJson: String?,
+    val status: String = "pending", // "pending" | "sending" | "failed"
+    val error: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+)

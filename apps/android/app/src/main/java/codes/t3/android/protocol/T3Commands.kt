@@ -1,0 +1,228 @@
+package codes.t3.android.protocol
+
+import java.time.Instant
+import java.util.UUID
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+object T3Commands {
+    private val json: Json = T3AuthClient.DefaultJson
+
+    fun newCommandId(): String = "cmd:${UUID.randomUUID()}"
+    fun newMessageId(): String = "msg:${UUID.randomUUID()}"
+    fun newThreadId(): String = "thread:${UUID.randomUUID()}"
+
+    fun messageDispatch(
+        commandId: String,
+        threadId: String,
+        messageId: String,
+        text: String,
+        dispatchMode: String,
+        targetRunId: String? = null,
+        modelSelectionJson: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("type", "message.dispatch")
+        put("createdBy", "user")
+        put("creationSource", "mobile")
+        put("commandId", commandId)
+        put("threadId", threadId)
+        put("messageId", messageId)
+        put("text", text)
+        put("attachments", buildJsonArray {})
+        if (!modelSelectionJson.isNullOrBlank()) {
+            runCatching { json.parseToJsonElement(modelSelectionJson) }
+                .getOrNull()
+                ?.let { put("modelSelection", it) }
+        }
+        put(
+            "dispatchMode",
+            buildJsonObject {
+                when (dispatchMode) {
+                    "steer_active" -> {
+                        put("type", "steer_active")
+                        put("targetRunId", targetRunId ?: "")
+                    }
+                    "queue_after_active" -> put("type", "queue_after_active")
+                    else -> put("type", "start_immediately")
+                }
+            },
+        )
+    }
+
+    fun runInterrupt(threadId: String, runId: String): JsonObject = buildJsonObject {
+        put("type", "run.interrupt")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("runId", runId)
+        put("reason", "Stopped from T3 Android")
+    }
+
+    fun threadStop(threadId: String): JsonObject = buildJsonObject {
+        put("type", "thread.stop")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("reason", "Stopped from T3 Android")
+    }
+
+    fun respondApproval(
+        threadId: String,
+        requestId: String,
+        decision: String, // "accept" | "acceptForSession" | "decline" | "cancel"
+        feedback: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("type", "runtime-request.respond")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("requestId", requestId)
+        put("decision", decision)
+        if (!feedback.isNullOrBlank()) {
+            put("feedback", feedback)
+        }
+    }
+
+    fun respondUserInput(
+        threadId: String,
+        requestId: String,
+        answers: Map<String, String>,
+    ): JsonObject = buildJsonObject {
+        put("type", "runtime-request.respond")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("requestId", requestId)
+        put(
+            "answers",
+            buildJsonObject {
+                for ((questionId, answer) in answers) {
+                    put(questionId, answer)
+                }
+            },
+        )
+    }
+
+    fun renameThread(threadId: String, title: String): JsonObject = buildJsonObject {
+        put("type", "thread.metadata.update")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("title", title.trim())
+    }
+
+    fun pinThread(threadId: String, pin: Boolean): JsonObject = buildJsonObject {
+        put("type", if (pin) "thread.pin" else "thread.unpin")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+    }
+
+    fun archiveThread(threadId: String, archive: Boolean): JsonObject = buildJsonObject {
+        put("type", if (archive) "thread.archive" else "thread.unarchive")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+    }
+
+    fun settleThread(threadId: String, settle: Boolean): JsonObject = buildJsonObject {
+        put("type", if (settle) "thread.settle" else "thread.unsettle")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        if (!settle) {
+            put("reason", "user")
+        }
+    }
+
+    fun visitThread(threadId: String): JsonObject = buildJsonObject {
+        put("type", "thread.visit")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("visitedAt", Instant.now().toString())
+        put("opened", true)
+    }
+
+    fun setModelSelection(
+        threadId: String,
+        instanceId: String,
+        model: String,
+        effort: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("type", "thread.model-selection.set")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("modelSelection", buildModelSelection(instanceId, model, effort))
+    }
+
+    fun setRuntimeMode(threadId: String, runtimeMode: String): JsonObject = buildJsonObject {
+        put("type", "thread.runtime-mode.set")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("runtimeMode", runtimeMode)
+    }
+
+    fun setInteractionMode(threadId: String, interactionMode: String): JsonObject = buildJsonObject {
+        put("type", "thread.interaction-mode.set")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("interactionMode", interactionMode)
+    }
+
+    fun buildModelSelection(
+        instanceId: String,
+        model: String,
+        effort: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("instanceId", instanceId)
+        put("model", model)
+        if (!effort.isNullOrBlank()) {
+            put("options", buildJsonObject { put("effort", effort) })
+        }
+    }
+
+    fun launchThread(
+        projectId: String,
+        title: String,
+        instanceId: String,
+        model: String,
+        effort: String? = null,
+        runtimeMode: String = "auto",
+        interactionMode: String = "default",
+        useWorktree: Boolean = false,
+        baseRef: String? = null,
+        initialPrompt: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("commandId", newCommandId())
+        put("creationSource", "mobile")
+        put("projectId", projectId)
+        put("title", title.ifBlank { "New thread" })
+        put("generateTitle", title.isBlank())
+        put("modelSelection", buildModelSelection(instanceId, model, effort))
+        put("runtimeMode", runtimeMode)
+        put("interactionMode", interactionMode)
+        put(
+            "workspaceStrategy",
+            if (useWorktree) {
+                buildJsonObject {
+                    put("type", "worktree")
+                    if (!baseRef.isNullOrBlank()) {
+                        put("baseRef", baseRef)
+                    }
+                    put("startFromOrigin", true)
+                }
+            } else {
+                buildJsonObject { put("type", "root") }
+            },
+        )
+        if (!initialPrompt.isNullOrBlank()) {
+            put(
+                "initialMessage",
+                buildJsonObject {
+                    put("messageId", newMessageId())
+                    put("text", initialPrompt)
+                    put("attachments", buildJsonArray {})
+                },
+            )
+        }
+    }
+}

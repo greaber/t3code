@@ -1,0 +1,3 @@
+-keepattributes *Annotation*, InnerClasses
+-dontwarn okio.**
+-dontwarn okhttp3.**
