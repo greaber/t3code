@@ -201,6 +201,7 @@ import {
   resolveOpenDiscoveryForConfig,
   subscribeOrchestrationV2Shell,
   subscribeOrchestrationV2Thread,
+  syncOrchestrationV2Threads,
   WS_RPC_SERVER_OPTIONS,
   withLateConfigDiscovery,
 } from "./ws.ts";
@@ -498,6 +499,86 @@ it.effect("coalesces streaming replay before synchronization and the live tail",
       ],
     );
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect(
+  "syncOrchestrationV2Threads streams priorityThreadId first, replays deltas, marks up-to-date, and reports missing",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-10-27T00:00:00.000Z";
+      const bgThread = ThreadId.make("thread:sync-bg");
+      const priorityThread = ThreadId.make("thread:sync-priority");
+      const upToDateThread = ThreadId.make("thread:sync-uptodate");
+      const missingThread = ThreadId.make("thread:sync-missing");
+
+      const insertMsg = (threadId: ThreadId, version: number, text: string) =>
+        sql<{ sequence: number }>`
+          INSERT INTO orchestration_events (
+            event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+          ) VALUES (
+            ${`sync:${threadId}:${version}`}, 'thread', ${threadId}, ${version}, 'message.updated',
+            ${now}, 'server', ${JSON.stringify({
+              createdBy: "agent",
+              creationSource: "web",
+              id: `msg:${threadId}:${version}`,
+              threadId,
+              runId: null,
+              nodeId: null,
+              role: "assistant",
+              text,
+              attachments: [],
+              streaming: false,
+              createdAt: now,
+              updatedAt: now,
+            })}, '{}', 2
+          ) RETURNING sequence
+        `;
+
+      const [bgSeq1] = yield* insertMsg(bgThread, 0, "bg-1");
+      const [bgSeq2] = yield* insertMsg(bgThread, 1, "bg-2");
+      const [prioSeq1] = yield* insertMsg(priorityThread, 0, "prio-1");
+      const [prioSeq2] = yield* insertMsg(priorityThread, 1, "prio-2");
+      const [upSeq1] = yield* insertMsg(upToDateThread, 0, "same");
+
+      const existing = new Set<string>([bgThread, priorityThread, upToDateThread]);
+      const items = yield* syncOrchestrationV2Threads({
+        priorityThreadId: priorityThread,
+        threads: [
+          { threadId: bgThread, afterSequence: bgSeq1!.sequence },
+          { threadId: upToDateThread, afterSequence: upSeq1!.sequence },
+          { threadId: priorityThread, afterSequence: prioSeq1!.sequence },
+          { threadId: missingThread, afterSequence: 0 },
+        ],
+      }).pipe(
+        Effect.flatMap(Stream.runCollect),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: (id: ThreadId) =>
+            Effect.succeed(existing.has(id) ? { id, deletedAt: null } : null),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      );
+
+      assert.deepEqual(
+        items.map((item) =>
+          item.kind === "thread.event"
+            ? [item.kind, item.threadId, item.sequence]
+            : item.kind === "thread.up-to-date"
+              ? [item.kind, item.threadId, item.sequence]
+              : item.kind === "thread.missing"
+                ? [item.kind, item.threadId]
+                : [item.kind],
+        ),
+        [
+          ["thread.event", priorityThread, prioSeq2!.sequence],
+          ["thread.event", bgThread, bgSeq2!.sequence],
+          ["thread.up-to-date", upToDateThread, upSeq1!.sequence],
+          ["thread.missing", missingThread],
+          ["batch.complete"],
+        ],
+      );
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 it.effect("shell groups read distinct threads once and keep each event's own sequence", () =>

@@ -81,6 +81,8 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2SyncThreadsInput,
+  type OrchestrationV2SyncThreadsItem,
   type OrchestrationV2ThreadStreamItem,
   type ApplicationStoredEvent,
   type ProjectEntriesFailure,
@@ -1186,6 +1188,191 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     return yield* snapshotThenLive();
   },
 );
+
+export const syncOrchestrationV2Threads = Effect.fn("ws.orchestrationV2.syncThreads")(function* (
+  input: OrchestrationV2SyncThreadsInput,
+) {
+  const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
+  const useBoundedSnapshot = input.acceptBoundedSnapshot !== false;
+
+  const seen = new Set<ThreadId>();
+  const ordered: Array<{ readonly threadId: ThreadId; readonly afterSequence?: number }> = [];
+  if (input.priorityThreadId !== undefined) {
+    const priorityEntry = input.threads.find((entry) => entry.threadId === input.priorityThreadId);
+    if (priorityEntry !== undefined) {
+      seen.add(priorityEntry.threadId);
+      ordered.push(priorityEntry);
+    }
+  }
+  for (const entry of input.threads) {
+    if (seen.has(entry.threadId)) continue;
+    seen.add(entry.threadId);
+    ordered.push(entry);
+  }
+
+  const syncOne = Effect.fn("ws.orchestrationV2.syncOneThread")(
+    function* (cursor: { readonly threadId: ThreadId; readonly afterSequence?: number }) {
+      const shell = yield* threadManagement.getThreadShell(cursor.threadId);
+      if (shell === null || shell.deletedAt !== null) {
+        const missing: ReadonlyArray<OrchestrationV2SyncThreadsItem> = [
+          { kind: "thread.missing", threadId: cursor.threadId },
+        ];
+        return missing;
+      }
+
+      yield* threadManagement.ensureLegacyTranscript(cursor.threadId);
+
+      const loadSnapshotItem = Effect.fn("ws.orchestrationV2.syncOneThread.loadSnapshot")(
+        function* () {
+          if (useBoundedSnapshot) {
+            const snapshot = yield* threadManagement.getThreadSnapshotWindow(cursor.threadId, {
+              rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+              deferWork: false,
+              userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+            });
+            const bounded = buildBoundedThreadStreamSnapshot({
+              ...snapshot,
+              compactTurnItems: false,
+              dedupeBodies: false,
+              compactIds: false,
+            });
+            const items: ReadonlyArray<OrchestrationV2SyncThreadsItem> = [
+              {
+                kind: "thread.snapshot",
+                threadId: cursor.threadId,
+                snapshotSequence: bounded.snapshotSequence,
+                projection: bounded.projection,
+                ...(bounded.historyCursor !== undefined
+                  ? { historyCursor: bounded.historyCursor }
+                  : {}),
+                ...(bounded.hasMoreHistory !== undefined
+                  ? { hasMoreHistory: bounded.hasMoreHistory }
+                  : {}),
+                ...(bounded.latestLocalTurnOrdinal !== undefined
+                  ? { latestLocalTurnOrdinal: bounded.latestLocalTurnOrdinal }
+                  : {}),
+              },
+            ];
+            return items;
+          }
+          const snapshot = yield* threadManagement.getThreadSnapshot(cursor.threadId);
+          const items: ReadonlyArray<OrchestrationV2SyncThreadsItem> = [
+            {
+              kind: "thread.snapshot",
+              threadId: cursor.threadId,
+              snapshotSequence: snapshot.snapshotSequence,
+              projection: projectThreadProjectionForWire(snapshot.projection),
+            },
+          ];
+          return items;
+        },
+      );
+
+      if (cursor.afterSequence !== undefined) {
+        const highWater = yield* applicationEvents.latestAgentSequence(cursor.threadId);
+        const prunedThrough = yield* applicationEvents.prunedThroughSequence;
+        if (cursor.afterSequence === highWater) {
+          const items: ReadonlyArray<OrchestrationV2SyncThreadsItem> = [
+            {
+              kind: "thread.up-to-date",
+              threadId: cursor.threadId,
+              sequence: highWater,
+            },
+          ];
+          return items;
+        }
+        if (cursor.afterSequence < highWater && cursor.afterSequence >= prunedThrough) {
+          const stats = yield* applicationEvents.getAgentReplayStats({
+            threadId: cursor.threadId,
+            afterSequence: cursor.afterSequence,
+            throughSequence: highWater,
+            maxEvents: THREAD_RESUME_MAX_REPLAY_EVENTS,
+          });
+          if (
+            !stats.hasCreateEvent &&
+            stats.eventCount <= THREAD_RESUME_MAX_REPLAY_EVENTS &&
+            isThreadReplayRawPayloadSafe(stats.rawPayloadBytes)
+          ) {
+            const replayed = yield* applicationEvents
+              .readAgentEvents({
+                threadId: cursor.threadId,
+                afterSequence: cursor.afterSequence,
+                throughSequence: highWater,
+                limit: THREAD_RESUME_MAX_REPLAY_EVENTS + 1,
+                skipUnknownEventTypes: true,
+              })
+              .pipe(
+                Stream.map((stored) => ({
+                  kind: "event" as const,
+                  sequence: stored.sequence,
+                  event: projectDomainEventForWire(stored.event),
+                })),
+                Stream.runCollect,
+                Effect.map((items) => Array.from(items)),
+              );
+            const currentPruned = yield* applicationEvents.prunedThroughSequence;
+            if (cursor.afterSequence >= currentPruned) {
+              const deletion = replayed.findLastIndex(
+                (item) => item.event.type === "thread.deleted",
+              );
+              const replay = coalesceLiveUpdatedEvents(
+                deletion === -1 ? replayed : replayed.slice(deletion),
+              );
+              const plan = decideThreadResume({
+                afterSequence: cursor.afterSequence,
+                highWater,
+                replayEventCount: replay.length,
+                replayEncodedBytes: threadReplayEncodedBytes(replay),
+              });
+              if (plan.mode === "replay") {
+                if (replay.length === 0) {
+                  const items: ReadonlyArray<OrchestrationV2SyncThreadsItem> = [
+                    {
+                      kind: "thread.up-to-date",
+                      threadId: cursor.threadId,
+                      sequence: highWater,
+                    },
+                  ];
+                  return items;
+                }
+                const items: ReadonlyArray<OrchestrationV2SyncThreadsItem> = replay.map((item) => ({
+                  kind: "thread.event",
+                  threadId: cursor.threadId,
+                  sequence: item.sequence,
+                  event: item.event,
+                }));
+                return items;
+              }
+            }
+          }
+        }
+      }
+
+      return yield* loadSnapshotItem();
+    },
+    (effect, cursor) =>
+      Effect.mapError(
+        effect,
+        (cause) =>
+          new OrchestrationV2GetThreadProjectionError({
+            threadId: cursor.threadId,
+            message: `Failed to sync orchestration V2 thread ${cursor.threadId}`,
+            cause,
+          }),
+      ),
+  );
+
+  const stream: Stream.Stream<
+    OrchestrationV2SyncThreadsItem,
+    OrchestrationV2GetThreadProjectionError
+  > = Stream.fromIterable(ordered).pipe(
+    Stream.mapEffect(syncOne, { concurrency: 1 }),
+    Stream.flatMap((items) => rpcInitialItems(items)),
+    Stream.concat(Stream.make({ kind: "batch.complete" as const })),
+  );
+  return stream;
+});
 
 export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subscribeShell")(
   function* (input: {
@@ -2454,6 +2641,8 @@ export const layerWsRpc = (
               Effect.andThen(subscribeOrchestrationV2Thread(input)),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.syncThreads]: (input) =>
+          Stream.unwrap(syncOrchestrationV2Threads(input)),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(

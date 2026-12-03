@@ -4276,6 +4276,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
+  syncThreads: "orchestration.syncThreads",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
 } as const;
@@ -4501,6 +4502,50 @@ export const OrchestrationV2SubscribeThreadInput = Schema.Struct({
   acceptCompactIds: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SubscribeThreadInput = typeof OrchestrationV2SubscribeThreadInput.Type;
+
+export const OrchestrationV2SyncThreadCursor = Schema.Struct({
+  threadId: ThreadId,
+  afterSequence: Schema.optionalKey(NonNegativeInt),
+});
+export type OrchestrationV2SyncThreadCursor = typeof OrchestrationV2SyncThreadCursor.Type;
+
+export const OrchestrationV2SyncThreadsInput = Schema.Struct({
+  priorityThreadId: Schema.optionalKey(ThreadId),
+  threads: Schema.Array(OrchestrationV2SyncThreadCursor).check(Schema.isMaxLength(32)),
+  acceptBoundedSnapshot: Schema.optionalKey(Schema.Boolean),
+});
+export type OrchestrationV2SyncThreadsInput = typeof OrchestrationV2SyncThreadsInput.Type;
+
+export const OrchestrationV2SyncThreadsItem = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("thread.up-to-date"),
+    threadId: ThreadId,
+    sequence: NonNegativeInt,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("thread.snapshot"),
+    threadId: ThreadId,
+    snapshotSequence: NonNegativeInt,
+    projection: OrchestrationV2ThreadProjection,
+    historyCursor: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+    hasMoreHistory: Schema.optionalKey(Schema.Boolean),
+    latestLocalTurnOrdinal: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("thread.event"),
+    threadId: ThreadId,
+    sequence: NonNegativeInt,
+    event: OrchestrationV2DomainEvent,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("thread.missing"),
+    threadId: ThreadId,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("batch.complete"),
+  }),
+]);
+export type OrchestrationV2SyncThreadsItem = typeof OrchestrationV2SyncThreadsItem.Type;
 
 /**
  * Server-side only: set it on a response for a client that opted in, and the
@@ -5001,6 +5046,10 @@ export const OrchestrationV2RpcSchemas = {
   subscribeThread: {
     input: OrchestrationV2SubscribeThreadInput,
     output: OrchestrationV2ThreadStreamItem,
+  },
+  syncThreads: {
+    input: OrchestrationV2SyncThreadsInput,
+    output: OrchestrationV2SyncThreadsItem,
   },
   subscribeCommandOutput: {
     input: OrchestrationV2SubscribeCommandOutputInput,
