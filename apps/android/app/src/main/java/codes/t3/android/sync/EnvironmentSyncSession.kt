@@ -60,7 +60,7 @@ import okhttp3.OkHttpClient
 class EnvironmentSyncSession(
     private val envId: String,
     private val db: T3Database,
-    private val httpClient: OkHttpClient,
+    private val httpClientForEnv: (EnvironmentEntity) -> OkHttpClient,
     private val authClient: T3AuthClient,
     private val notifier: T3Notifier,
     private val isNotificationsEnabled: suspend () -> Boolean,
@@ -142,10 +142,10 @@ class EnvironmentSyncSession(
                 )
                 onConnectionCountChanged()
 
-                val wsTicket = authClient.mintWebSocketTicket(env.baseUrl, env.accessToken)
+                val wsTicket = authClient.mintWebSocketTicket(env.baseUrl, env.accessToken, env.tailnetId)
                 val wsUrl = T3AuthClient.buildWebSocketUrl(env.baseUrl, wsTicket)
                 val socket = EffectRpcSocket(
-                    httpClient = httpClient,
+                    httpClient = httpClientForEnv(env),
                     wsUrl = wsUrl,
                     scope = scope,
                     json = json,

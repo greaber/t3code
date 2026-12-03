@@ -4,6 +4,18 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+@Entity(tableName = "tailnets")
+data class TailnetEntity(
+    @PrimaryKey val id: String,
+    val label: String,
+    val hostname: String = "t3-android",
+    val enabled: Boolean = true,
+    val tailnetName: String? = null,
+    val magicDnsSuffix: String? = null,
+    val selfIp: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
 @Entity(tableName = "environments")
 data class EnvironmentEntity(
     @PrimaryKey val id: String,
@@ -11,6 +23,7 @@ data class EnvironmentEntity(
     val baseUrl: String,
     val accessToken: String,
     val enabled: Boolean = true,
+    val tailnetId: String? = null,
     val lastShellSequence: Long? = null,
     val connectionState: String = "disconnected", // "connecting" | "connected" | "reconnecting" | "offline" | "auth_error"
     val lastError: String? = null,

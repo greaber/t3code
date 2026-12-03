@@ -10,8 +10,8 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class codes.t3.android.protocol.**$$serializer { *; }
--keepclassmembers class codes.t3.android.protocol.** {
+-keep,includedescriptorclasses class codes.t3.android.**$$serializer { *; }
+-keepclassmembers class codes.t3.android.** {
     *** Companion;
 }
 -keepclasseswithmembers class codes.t3.android.protocol.** {

@@ -38,9 +38,13 @@ class T3AuthException(
 ) : Exception(message)
 
 class T3AuthClient(
-    private val httpClient: OkHttpClient,
+    private val httpClientForUrl: (baseUrl: String, explicitTailnetId: String?) -> OkHttpClient,
     private val json: Json = DefaultJson,
 ) {
+    constructor(
+        httpClient: OkHttpClient,
+        json: Json = DefaultJson,
+    ) : this({ _, _ -> httpClient }, json)
     companion object {
         private const val GRANT_TYPE_TOKEN_EXCHANGE =
             "urn:ietf:params:oauth:grant-type:token-exchange"
@@ -154,13 +158,15 @@ class T3AuthClient(
         rawUrl: String,
         rawToken: String,
         customLabel: String = "",
+        tailnetId: String? = null,
     ): PairedEnvironmentCredentials = withContext(Dispatchers.IO) {
         val parsed = parseServerInput(rawUrl, rawToken)
         val label = customLabel.trim().ifEmpty { parsed.suggestedLabel }
+        val client = httpClientForUrl(parsed.baseUrl, tailnetId)
 
         // If no credential provided, check if the server allows unauthenticated access (e.g. unsafe-no-auth).
         if (parsed.credential == null) {
-            val session = fetchSession(parsed.baseUrl, null)
+            val session = fetchSession(client, parsed.baseUrl, null)
             if (session.authenticated) {
                 return@withContext PairedEnvironmentCredentials(
                     baseUrl = parsed.baseUrl,
@@ -193,7 +199,7 @@ class T3AuthClient(
             .header("Accept", "application/json")
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             val bodyText = response.body?.string().orEmpty()
             if (response.isSuccessful) {
                 val obj = json.parseToJsonElement(bodyText).jsonObject
@@ -208,7 +214,7 @@ class T3AuthClient(
             }
 
             // If the user pasted an already-minted Bearer token directly, validate it via /api/auth/session.
-            val directSession = runCatching { fetchSession(parsed.baseUrl, parsed.credential) }.getOrNull()
+            val directSession = runCatching { fetchSession(client, parsed.baseUrl, parsed.credential) }.getOrNull()
             if (directSession?.authenticated == true) {
                 return@withContext PairedEnvironmentCredentials(
                     baseUrl = parsed.baseUrl,
@@ -230,11 +236,13 @@ class T3AuthClient(
     suspend fun mintWebSocketTicket(
         baseUrl: String,
         accessToken: String,
+        tailnetId: String? = null,
     ): String? = withContext(Dispatchers.IO) {
         if (accessToken.isBlank()) {
             return@withContext null
         }
 
+        val client = httpClientForUrl(baseUrl, tailnetId)
         // Try scoped /api/auth/websocket-ticket/rpc first, fall back to legacy /api/auth/websocket-ticket.
         val endpoints = listOf(
             "$baseUrl/api/auth/websocket-ticket/rpc",
@@ -249,7 +257,7 @@ class T3AuthClient(
                 .header("Accept", "application/json")
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
                     val obj = json.parseToJsonElement(bodyText).jsonObject
@@ -274,7 +282,7 @@ class T3AuthClient(
 
     private data class SessionInfo(val authenticated: Boolean)
 
-    private fun fetchSession(baseUrl: String, accessToken: String?): SessionInfo {
+    private fun fetchSession(client: OkHttpClient, baseUrl: String, accessToken: String?): SessionInfo {
         val builder = Request.Builder()
             .url("$baseUrl/api/auth/session")
             .get()
@@ -282,7 +290,7 @@ class T3AuthClient(
         if (!accessToken.isNullOrBlank()) {
             builder.header("Authorization", "Bearer $accessToken")
         }
-        httpClient.newCall(builder.build()).execute().use { response ->
+        client.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) return SessionInfo(false)
             val body = response.body?.string().orEmpty()
             val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()

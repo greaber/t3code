@@ -50,14 +50,20 @@ class T3SyncService : Service() {
         manager.start()
 
         val initialNotification = manager.notifier.buildForegroundNotification(0, 0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                T3Notifier.FOREGROUND_NOTIFICATION_ID,
-                initialNotification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(T3Notifier.FOREGROUND_NOTIFICATION_ID, initialNotification)
+        val startedFg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    T3Notifier.FOREGROUND_NOTIFICATION_ID,
+                    initialNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(T3Notifier.FOREGROUND_NOTIFICATION_ID, initialNotification)
+            }
+        }.isSuccess
+        if (!startedFg) {
+            stopSelf()
+            return
         }
 
         val notifManager = getSystemService(NotificationManager::class.java)
@@ -132,7 +138,11 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 val prefs = app.syncManager.preferences.current()
                 if (prefs.alwaysOnSyncEnabled && app.syncManager.db.environments().getEnabled().isNotEmpty()) {
-                    T3SyncService.start(context)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        SyncWorker.schedule(context)
+                    } else {
+                        T3SyncService.start(context)
+                    }
                 }
             } finally {
                 pendingResult.finish()

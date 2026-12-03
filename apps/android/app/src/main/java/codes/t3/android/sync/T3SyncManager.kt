@@ -2,6 +2,7 @@ package codes.t3.android.sync
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -12,6 +13,7 @@ import codes.t3.android.data.T3Preferences
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3RpcMethods
+import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -65,7 +67,16 @@ class T3SyncManager(private val appContext: Context) {
         .retryOnConnectionFailure(true)
         .build()
 
-    val authClient: T3AuthClient = T3AuthClient(httpClient)
+    val tsnet: TsnetManager = TsnetManager(
+        appContext = appContext,
+        db = db,
+        baseHttpClient = httpClient,
+        onTailnetReady = { wakeAll() },
+    )
+
+    val authClient: T3AuthClient = T3AuthClient(
+        httpClientForUrl = { url, tailnetId -> tsnet.httpClientFor(url, tailnetId) },
+    )
     val appUpdater: AppUpdater = AppUpdater(appContext, httpClient)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,6 +97,7 @@ class T3SyncManager(private val appContext: Context) {
     fun start() {
         if (started) return
         started = true
+        tsnet.start()
         registerNetworkCallback()
         scope.launch {
             db.environments().observeAll().collect { environments ->
@@ -109,11 +121,19 @@ class T3SyncManager(private val appContext: Context) {
                         val handle = network.networkHandle
                         val changed = activeNetworkId != null && activeNetworkId != handle
                         activeNetworkId = handle
+                        tsnet.updateSystemDns()
                         if (changed) {
                             sessions.values.forEach { it.triggerReconnectNow() }
                         } else {
                             sessions.values.forEach { it.wakeNow() }
                         }
+                    }
+
+                    override fun onLinkPropertiesChanged(
+                        network: Network,
+                        linkProperties: LinkProperties,
+                    ) {
+                        tsnet.updateSystemDns()
                     }
 
                     override fun onCapabilitiesChanged(
@@ -147,7 +167,7 @@ class T3SyncManager(private val appContext: Context) {
                 EnvironmentSyncSession(
                     envId = id,
                     db = db,
-                    httpClient = httpClient,
+                    httpClientForEnv = { e -> tsnet.httpClientFor(e.baseUrl, e.tailnetId) },
                     authClient = authClient,
                     notifier = notifier,
                     isNotificationsEnabled = { preferences.current().notificationsEnabled },
@@ -187,14 +207,20 @@ class T3SyncManager(private val appContext: Context) {
         }
     }
 
-    suspend fun addServer(rawUrl: String, rawToken: String, customLabel: String = ""): EnvironmentEntity {
-        val paired = authClient.pair(rawUrl, rawToken, customLabel)
+    suspend fun addServer(
+        rawUrl: String,
+        rawToken: String,
+        customLabel: String = "",
+        tailnetId: String? = null,
+    ): EnvironmentEntity {
+        val paired = authClient.pair(rawUrl, rawToken, customLabel, tailnetId)
         val env = EnvironmentEntity(
             id = "env:${UUID.randomUUID()}",
             label = paired.label,
             baseUrl = paired.baseUrl,
             accessToken = paired.accessToken,
             enabled = true,
+            tailnetId = tailnetId,
             connectionState = "connecting",
         )
         db.environments().upsert(env)
