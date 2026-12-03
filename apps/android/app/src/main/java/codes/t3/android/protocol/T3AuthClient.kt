@@ -81,9 +81,12 @@ class T3AuthClient(
             val queryParams = parseQueryParams(uri.rawQuery)
             val fragmentParams = parseQueryParams(uri.rawFragment?.removePrefix("?"))
 
-            // Handle deep-link format: t3code://pair?url=https://...&token=...
+            // Handle deep-link format: t3code://pair?pairingUrl=https://... or t3code://pair?url=...&token=...
             if (uri.scheme.equals("t3code", ignoreCase = true)) {
-                val nestedUrl = queryParams["url"] ?: queryParams["origin"] ?: queryParams["host"]
+                val nestedUrl = queryParams["pairingUrl"]
+                    ?: queryParams["url"]
+                    ?: queryParams["origin"]
+                    ?: queryParams["host"]
                     ?: throw IllegalArgumentException("Pairing link is missing a server URL.")
                 val nestedToken = rawToken.trim().ifEmpty {
                     queryParams["token"] ?: queryParams["credential"] ?: queryParams["code"] ?: ""

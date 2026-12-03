@@ -39,6 +39,13 @@ class ProtocolTests {
         assertEquals("https://mac.ts.net:3773", fromDeepLink.baseUrl)
         assertEquals("secret99", fromDeepLink.credential)
 
+        val fromOfficialPairingUrl = T3AuthClient.parseServerInput(
+            "t3code://pair?pairingUrl=https%3A%2F%2Fhetz.tail6d5af7.ts.net%3A8443%2Fpair%23token%3D7ZGSLT4HFEUX",
+        )
+        assertEquals("https://hetz.tail6d5af7.ts.net:8443", fromOfficialPairingUrl.baseUrl)
+        assertEquals("7ZGSLT4HFEUX", fromOfficialPairingUrl.credential)
+        assertEquals("hetz", fromOfficialPairingUrl.suggestedLabel)
+
         val fromTailscaleIp = T3AuthClient.parseServerInput("100.64.0.5:3773", "tok_xyz")
         assertEquals("http://100.64.0.5:3773", fromTailscaleIp.baseUrl)
         assertEquals("tok_xyz", fromTailscaleIp.credential)
