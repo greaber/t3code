@@ -6,11 +6,14 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -76,6 +79,25 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        val dataUri = intent.data
+        if (dataUri != null && dataUri.scheme.equals("t3code", ignoreCase = true)) {
+            val rawLink = dataUri.toString()
+            val syncManager = (application as T3Application).syncManager
+            lifecycleScope.launch {
+                runCatching { syncManager.addServer(rawLink, "") }
+                    .onSuccess { env ->
+                        Toast.makeText(this@MainActivity, "Paired ${env.label}", Toast.LENGTH_SHORT).show()
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            err.message ?: "Pairing link failed",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+            }
+            return
+        }
         val envId = intent.getStringExtra(T3Notifier.EXTRA_ENV_ID)
         val threadId = intent.getStringExtra(T3Notifier.EXTRA_THREAD_ID)
         if (!envId.isNullOrBlank() && !threadId.isNullOrBlank()) {

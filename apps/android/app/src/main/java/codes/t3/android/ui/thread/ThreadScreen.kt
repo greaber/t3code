@@ -91,6 +91,7 @@ import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.copyToClipboard
+import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
@@ -138,6 +139,7 @@ fun ThreadScreen(
     var showRenameDialog by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
+    var showPrSheet by remember { mutableStateOf(false) }
     var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
 
     val listState = rememberLazyListState()
@@ -215,6 +217,15 @@ fun ThreadScreen(
                     }
                 },
                 actions = {
+                    if (!thread?.linkedPrUrl.isNullOrBlank()) {
+                        TextButton(onClick = { showPrSheet = true }) {
+                            Text(
+                                text = thread?.linkedPrNumber?.let { "PR #$it" } ?: "PR",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = T3Colors.Info,
+                            )
+                        }
+                    }
                     IconButton(onClick = { onOpenDiff(envId, threadId) }) {
                         Icon(
                             imageVector = Icons.Outlined.Difference,
@@ -492,6 +503,17 @@ fun ThreadScreen(
                 }
             },
             onDismiss = { showModelSheet = false },
+        )
+    }
+
+    if (showPrSheet && !thread?.linkedPrUrl.isNullOrBlank()) {
+        PullRequestSheet(
+            envId = envId,
+            prUrl = thread!!.linkedPrUrl!!,
+            prNumber = thread?.linkedPrNumber,
+            cwd = workspaceCwd,
+            syncManager = syncManager,
+            onDismiss = { showPrSheet = false },
         )
     }
 

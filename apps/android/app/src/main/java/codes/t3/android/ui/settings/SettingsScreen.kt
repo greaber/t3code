@@ -1,5 +1,7 @@
 package codes.t3.android.ui.settings
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
@@ -22,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
@@ -29,6 +32,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,6 +44,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,10 +57,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import codes.t3.android.BuildConfig
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.T3UserPreferences
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.theme.T3Colors
+import codes.t3.android.update.AppReleaseInfo
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -74,6 +81,11 @@ fun SettingsScreen(
     var labelInput by remember { mutableStateOf("") }
     var pairing by remember { mutableStateOf(false) }
     var pairError by remember { mutableStateOf<String?>(null) }
+
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var availableRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+    var downloadingProgress by remember { mutableFloatStateOf(-1f) }
 
     val powerManager = context.getSystemService(PowerManager::class.java)
     val ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
@@ -123,8 +135,24 @@ fun SettingsScreen(
                         value = urlInput,
                         onValueChange = { urlInput = it; pairError = null },
                         label = { Text("Server URL or Pairing Link") },
-                        placeholder = { Text("https://hetz.ts.net:3773/?token=…") },
+                        placeholder = { Text("https://hetz.ts.net:8443/pair#token=…") },
                         singleLine = true,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                    if (!pasted.isNullOrBlank()) {
+                                        urlInput = pasted
+                                        pairError = null
+                                    } else {
+                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste pairing link", tint = T3Colors.Accent)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -273,6 +301,96 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = T3Colors.Accent,
                         )
+                    }
+                }
+            }
+
+            item(key = "app_updates") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(T3Colors.Surface)
+                        .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("App Updates", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "Installed version: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = T3Colors.Muted,
+                    )
+                    if (updateStatus != null) {
+                        Text(
+                            text = updateStatus.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (availableRelease?.isNewer == true) T3Colors.Accent else T3Colors.Muted,
+                        )
+                    }
+                    if (downloadingProgress >= 0f) {
+                        LinearProgressIndicator(
+                            progress = { downloadingProgress },
+                            color = T3Colors.Accent,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                checkingUpdate = true
+                                updateStatus = "Checking GitHub Releases…"
+                                scope.launch {
+                                    runCatching { syncManager.appUpdater.checkForUpdate() }
+                                        .onSuccess { rel ->
+                                            availableRelease = rel
+                                            updateStatus = when {
+                                                rel == null -> "No Android releases published yet."
+                                                rel.isNewer -> "Update available: v${rel.versionName}"
+                                                else -> "You're up to date (v${rel.versionName})."
+                                            }
+                                            checkingUpdate = false
+                                        }
+                                        .onFailure { err ->
+                                            updateStatus = err.message ?: "Update check failed"
+                                            checkingUpdate = false
+                                        }
+                                }
+                            },
+                            enabled = !checkingUpdate && downloadingProgress < 0f,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(if (checkingUpdate) "Checking…" else "Check for Updates", color = T3Colors.Foreground)
+                        }
+                        val release = availableRelease
+                        if (release != null && release.isNewer) {
+                            Button(
+                                onClick = {
+                                    downloadingProgress = 0f
+                                    updateStatus = "Downloading v${release.versionName}…"
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.appUpdater.downloadAndInstall(release) { p ->
+                                                downloadingProgress = p
+                                            }
+                                        }.onSuccess {
+                                            downloadingProgress = -1f
+                                            updateStatus = "Installer opened for v${release.versionName}"
+                                        }.onFailure { err ->
+                                            downloadingProgress = -1f
+                                            updateStatus = err.message ?: "Download failed"
+                                        }
+                                    }
+                                },
+                                enabled = downloadingProgress < 0f,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = T3Colors.Accent,
+                                    contentColor = Color(0xFF042016),
+                                ),
+                            ) {
+                                Text("Install v${release.versionName}")
+                            }
+                        }
                     }
                 }
             }

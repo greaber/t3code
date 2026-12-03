@@ -12,6 +12,7 @@ import codes.t3.android.data.T3Preferences
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3RpcMethods
+import codes.t3.android.update.AppUpdater
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -38,6 +39,19 @@ data class ProjectFileEntry(
     val kind: String, // "file" | "directory"
 )
 
+data class PullRequestCheckItem(
+    val name: String,
+    val status: String,
+)
+
+data class PullRequestInfo(
+    val title: String,
+    val state: String,
+    val headRef: String?,
+    val baseRef: String?,
+    val checks: List<PullRequestCheckItem>,
+)
+
 class T3SyncManager(private val appContext: Context) {
     val db: T3Database = T3Database.get(appContext)
     val preferences: T3Preferences = T3Preferences(appContext)
@@ -52,6 +66,7 @@ class T3SyncManager(private val appContext: Context) {
         .build()
 
     val authClient: T3AuthClient = T3AuthClient(httpClient)
+    val appUpdater: AppUpdater = AppUpdater(appContext, httpClient)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = ConcurrentHashMap<String, EnvironmentSyncSession>()
@@ -365,6 +380,51 @@ class T3SyncManager(private val appContext: Context) {
         }
         val result = callRpc(envId, T3RpcMethods.PROJECTS_READ_FILE, payload)
         return (result as? JsonObject)?.get("contents")?.jsonPrimitive?.contentOrNull ?: ""
+    }
+
+    suspend fun fetchPullRequestInfo(envId: String, prUrl: String, cwd: String?): PullRequestInfo {
+        val refPayload = buildJsonObject {
+            put("url", prUrl)
+            if (!cwd.isNullOrBlank()) put("cwd", cwd)
+        }
+        val detail = runCatching {
+            callRpc(envId, T3RpcMethods.PULL_REQUESTS_DETAIL, refPayload) as? JsonObject
+        }.getOrNull()
+        val checksObj = runCatching {
+            callRpc(envId, T3RpcMethods.PULL_REQUESTS_CHECKS, refPayload) as? JsonObject
+        }.getOrNull()
+
+        val title = detail?.get("title")?.jsonPrimitive?.contentOrNull ?: prUrl
+        val state = detail?.get("state")?.jsonPrimitive?.contentOrNull ?: "open"
+        val headRef = detail?.get("headRefName")?.jsonPrimitive?.contentOrNull
+            ?: detail?.get("headBranch")?.jsonPrimitive?.contentOrNull
+        val baseRef = detail?.get("baseRefName")?.jsonPrimitive?.contentOrNull
+            ?: detail?.get("baseBranch")?.jsonPrimitive?.contentOrNull
+
+        val checksArr = (checksObj?.get("checks") as? JsonArray)
+            ?: (checksObj?.get("items") as? JsonArray)
+            ?: (detail?.get("checks") as? JsonArray)
+            ?: JsonArray(emptyList())
+
+        val checks = checksArr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull
+                ?: obj["context"]?.jsonPrimitive?.contentOrNull
+                ?: return@mapNotNull null
+            val status = obj["conclusion"]?.jsonPrimitive?.contentOrNull
+                ?: obj["state"]?.jsonPrimitive?.contentOrNull
+                ?: obj["status"]?.jsonPrimitive?.contentOrNull
+                ?: "pending"
+            PullRequestCheckItem(name = name, status = status)
+        }
+
+        return PullRequestInfo(
+            title = title,
+            state = state,
+            headRef = headRef,
+            baseRef = baseRef,
+            checks = checks,
+        )
     }
 
     private suspend fun dispatchCommand(envId: String, command: JsonObject): JsonElement =
