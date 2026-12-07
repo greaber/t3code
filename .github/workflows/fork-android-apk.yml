@@ -78,14 +78,14 @@ jobs:
         run: command -v cargo-ndk >/dev/null || cargo install --locked cargo-ndk
 
       - name: Build libt3_link_ffi.so (arm64-v8a)
+        working-directory: native/t3-link
         run: |
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
             -p 29 \
-            -o apps/android/app/src/main/jniLibs \
+            -o ../../apps/android/app/src/main/jniLibs \
             build --locked --release \
-            --manifest-path native/t3-link/Cargo.toml \
             -p t3-link-ffi
 
       - name: Run Android unit tests
