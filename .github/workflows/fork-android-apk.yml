@@ -48,52 +48,41 @@ jobs:
           go-version-file: apps/android/tsnet-helper/go.mod
           cache-dependency-path: apps/android/tsnet-helper/go.sum
 
-      - name: Build libt3tsnet.so for Android ABIs
-        working-directory: apps/android/tsnet-helper
-        run: |
-          set -euo pipefail
-          tags="ts_omit_aws,ts_omit_bird,ts_omit_capture,ts_omit_completion,ts_omit_drive,ts_omit_kube,ts_omit_posture,ts_omit_printer,ts_omit_relayserver,ts_omit_serve,ts_omit_ssh,ts_omit_taildrop,ts_omit_tap,ts_omit_tpm,ts_omit_webclient"
-          build_abi() {
-            local goarch="$1" abi="$2" extra="${3:-}"
-            local out="../app/src/main/jniLibs/${abi}"
-            mkdir -p "$out"
-            env GOOS=android GOARCH="$goarch" CGO_ENABLED=0 ${extra:+$extra} \
-              go build -tags "$tags" -trimpath -ldflags="-s -w" -o "$out/libt3tsnet.so" .
-          }
-          build_abi arm64 arm64-v8a
-          build_abi arm armeabi-v7a GOARM=7
-          build_abi amd64 x86_64
+      - name: Build libt3tsnet.so (arm64-v8a)
+        run: bash apps/android/build-tsnet.sh
 
-      - name: Setup Rust + Android targets
+      - name: Setup Rust + Android target
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android
 
       - name: Ensure cmake, ninja, and Android NDK
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build
-          if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "${ANDROID_NDK_HOME}" ]]; then
+          ndk_dir="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [[ -z "$ndk_dir" || ! -d "$ndk_dir" ]]; then
+            export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
             ndk_ver="$(sdkmanager --list_installed 2>/dev/null | awk -F'|' '/ndk;/{gsub(/ /,"",$1); print $1}' | sort -V | tail -n1 || true)"
             if [[ -z "$ndk_ver" ]]; then
               ndk_ver="ndk;27.2.12479018"
               yes | sdkmanager "$ndk_ver" >/dev/null
             fi
-            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/${ndk_ver/;//}" >> "$GITHUB_ENV"
+            ndk_dir="${ANDROID_HOME}/${ndk_ver/;//}"
           fi
+          echo "ANDROID_NDK_HOME=${ndk_dir}" >> "$GITHUB_ENV"
 
       - name: Install cargo-ndk
         run: command -v cargo-ndk >/dev/null || cargo install --locked cargo-ndk
 
-      - name: Build libt3_link_ffi.so for Android ABIs
+      - name: Build libt3_link_ffi.so (arm64-v8a)
         run: |
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
-            -t armeabi-v7a \
-            -t x86_64 \
+            -p 29 \
             -o apps/android/app/src/main/jniLibs \
             build --locked --release \
             --manifest-path native/t3-link/Cargo.toml \
@@ -156,9 +145,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            signing_note="Signed release build (\`codes.t3.android\`, in-place upgrade over previous signed releases)."
+          else
+            signing_note="Debug-signed build (\`codes.t3.android.debug\`, installs side-by-side with release builds; add \`ANDROID_KEYSTORE_*\` secrets for release signing)."
+          fi
           gh release create "$GITHUB_REF_NAME" "${{ steps.apk.outputs.path }}" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "T3 Android $GITHUB_REF_NAME" \
-            --notes "Native Android APK with bundled Rust t3-link post-quantum QUIC JNI library (${GITHUB_SHA::10})." \
+            --notes "Native Android APK (\`arm64-v8a\`) with bundled Rust \`t3-link\` post-quantum QUIC JNI library and embedded multi-tailnet \`tsnet\` helper (${GITHUB_SHA::10}). ${signing_note}" \
             --prerelease=false
