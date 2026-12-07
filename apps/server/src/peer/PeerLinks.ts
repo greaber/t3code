@@ -40,6 +40,7 @@ import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassifi
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -275,10 +276,20 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const isOwnLoopback = yield* LoopbackHost;
   const reconnectSchedule = yield* ReconnectSchedule;
-  const enabled = serverSettings.getSettings.pipe(
-    Effect.map((settings) => settings.linkedEnvironmentsEnabled),
-    Effect.orElseSucceed(() => false),
-  );
+  const enabled = Effect.suspend(() => {
+    if (ClusterPeerLinks.resolveClusterHubUrl() !== null) return Effect.succeed(true);
+    return serverSettings.getSettings.pipe(
+      Effect.map((settings) => settings.linkedEnvironmentsEnabled),
+      Effect.orElseSucceed(() => false),
+    );
+  });
+
+  const discoverClusterPeers = Effect.gen(function* () {
+    const hubOrigin = ClusterPeerLinks.resolveClusterHubUrl();
+    if (hubOrigin === null) return [] as ReadonlyArray<ClusterPeerLinks.DiscoveredClusterPeer>;
+    const selfId = yield* environment.getEnvironmentId;
+    return yield* ClusterPeerLinks.listClusterPeers(peerHttpClient, selfId, hubOrigin);
+  });
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -666,26 +677,42 @@ const make = Effect.gen(function* () {
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
     const now = yield* DateTime.now;
-    return yield* Effect.forEach(links, (link) => statusOf(link, now), {
+    const manual = yield* Effect.forEach(links, (link) => statusOf(link, now), {
       concurrency: "unbounded",
     });
+    const manualIds = new Set(manual.map((item) => item.environmentId));
+    const cluster = (yield* discoverClusterPeers)
+      .filter((peer) => !manualIds.has(peer.link.environmentId))
+      .map((peer) => peer.summary);
+    return [...manual, ...cluster];
   });
 
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
     const now = yield* DateTime.now;
-    return links.flatMap((link) =>
+    const manual = links.flatMap((link) =>
       DateTime.isGreaterThan(link.expiresAt, now)
         ? [{ environmentId: link.environmentId, label: link.label }]
         : [],
     );
+    const manualIds = new Set(manual.map((item) => item.environmentId));
+    const cluster = (yield* discoverClusterPeers)
+      .filter((peer) => !manualIds.has(peer.link.environmentId))
+      .map((peer) => ({ environmentId: peer.link.environmentId, label: peer.link.label }));
+    return [...manual, ...cluster];
   });
 
   const get: PeerLinks["Service"]["get"] = (environmentId) =>
     readRow(environmentId).pipe(
       Effect.flatMap(
         Option.match({
-          onNone: () => Effect.succeedNone,
+          onNone: () =>
+            discoverClusterPeers.pipe(
+              Effect.map((peers) => {
+                const found = peers.find((peer) => peer.link.environmentId === environmentId);
+                return found === undefined ? Option.none() : Option.some(found.link);
+              }),
+            ),
           onSome: (row) => Effect.asSome(toLink(row)),
         }),
       ),
@@ -758,7 +785,34 @@ const make = Effect.gen(function* () {
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
       const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) return yield* notLinked;
+      if (Option.isNone(row)) {
+        const clusterPeer = (yield* discoverClusterPeers).find(
+          (peer) => peer.link.environmentId === environmentId,
+        );
+        if (clusterPeer === undefined) return yield* notLinked;
+        if (clusterPeer.summary.status !== "reachable") {
+          return yield* new PeerLinkError({
+            reason: "unreachable",
+            message: `${clusterPeer.link.label} is currently asleep in the t3-link cluster.`,
+          });
+        }
+        const descriptor = yield* ClusterPeerLinks.probeClusterPeerDescriptor(
+          peerHttpClient,
+          clusterPeer.url,
+        );
+        if (descriptor === null || descriptor.environmentId !== environmentId) {
+          return yield* new PeerLinkError({
+            reason: "unreachable",
+            message: `${clusterPeer.link.label} did not answer through t3-link at ${clusterPeer.url}.`,
+          });
+        }
+        return {
+          link: { ...clusterPeer.link, label: descriptor.label },
+          url: clusterPeer.url,
+          token: ClusterPeerLinks.CLUSTER_HUB_TOKEN_SENTINEL,
+          capabilities: descriptor.capabilities,
+        };
+      }
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
         return yield* new PeerLinkError({

@@ -43,3 +43,15 @@ describe("KeepAwake.inhibitorCommand", () => {
     ).toBe(String.raw`D:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`);
   });
 });
+
+describe("KeepAwake.isPermissionDeniedInhibitorStderr", () => {
+  it("recognizes headless logind authorization denials", () => {
+    expect(KeepAwake.isPermissionDeniedInhibitorStderr("Failed to inhibit: Access denied")).toBe(
+      true,
+    );
+    expect(
+      KeepAwake.isPermissionDeniedInhibitorStderr("Interactive authentication required."),
+    ).toBe(true);
+    expect(KeepAwake.isPermissionDeniedInhibitorStderr("Temporary bus failure")).toBe(false);
+  });
+});

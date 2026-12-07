@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -75,6 +79,38 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
     val prefs by syncManager.preferences.flow.collectAsState(initial = T3UserPreferences())
+    val t3LinkBaseUrl by syncManager.t3LinkBaseUrl.collectAsState()
+    val t3LinkStatus by syncManager.t3LinkStatus.collectAsState()
+    val t3LinkError by syncManager.t3LinkError.collectAsState()
+
+    var linkConfigInput by remember { mutableStateOf("") }
+    var applyingLink by remember { mutableStateOf(false) }
+    var syncingCluster by remember { mutableStateOf(false) }
+    var linkFeedback by remember { mutableStateOf<String?>(null) }
+
+    val importPhoneJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?.trim()
+                .orEmpty()
+        }.onSuccess { text ->
+            if (text.isNotBlank()) {
+                linkConfigInput = text
+                linkFeedback = "Loaded config JSON (${text.length} bytes). Tap Save & Connect."
+            } else {
+                Toast.makeText(context, "Selected file is empty", Toast.LENGTH_SHORT).show()
+            }
+        }.onFailure { err ->
+            linkFeedback = err.message ?: "Failed reading config file"
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        syncManager.refreshT3LinkStatus()
+    }
 
     var urlInput by remember { mutableStateOf("") }
     var tokenInput by remember { mutableStateOf("") }
@@ -114,6 +150,205 @@ fun SettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            // Post-Quantum Mesh (t3-link) Card
+            item(key = "t3_link_mesh") {
+                val hasSavedConfig = prefs.t3LinkConfigJson.isNotBlank()
+                val statusColor = when {
+                    t3LinkStatus.connected -> T3Colors.Accent
+                    t3LinkError != null -> T3Colors.Destructive
+                    t3LinkBaseUrl != null -> T3Colors.Warning
+                    else -> T3Colors.Muted
+                }
+                val statusSummary = when {
+                    t3LinkStatus.connected -> buildString {
+                        append("Connected")
+                        t3LinkStatus.transport?.let { append(" · $it") }
+                        t3LinkStatus.rttMs?.let { append(" · ${it}ms") }
+                        t3LinkStatus.negotiatedKx?.let { append(" · $it") }
+                        if (t3LinkStatus.knownNodes > 0) append(" · ${t3LinkStatus.knownNodes} nodes")
+                        if (t3LinkStatus.pendingOutbox > 0) append(" · ${t3LinkStatus.pendingOutbox} queued")
+                    }
+                    t3LinkBaseUrl != null -> "Connecting to hub… (QUIC + TLS/TCP fallback)"
+                    hasSavedConfig -> "Configured (stopped)"
+                    else -> "Not configured"
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(T3Colors.Surface)
+                        .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("t3-link Mesh (PQ QUIC)", style = MaterialTheme.typography.titleMedium)
+                        IconButton(
+                            onClick = { syncManager.refreshT3LinkStatus() },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Refresh,
+                                contentDescription = "Refresh t3-link status",
+                                tint = T3Colors.Muted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Import or paste `phone.json` from `t3-link add-node --json-out` to connect to all cluster hosts over HoL-free post-quantum QUIC without a VPN slot.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = T3Colors.Muted,
+                    )
+                    Text(
+                        text = statusSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = statusColor,
+                    )
+                    if (!t3LinkError.isNullOrBlank()) {
+                        Text(
+                            text = t3LinkError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = T3Colors.Destructive,
+                        )
+                    } else if (!t3LinkStatus.lastError.isNullOrBlank() && !t3LinkStatus.connected) {
+                        Text(
+                            text = t3LinkStatus.lastError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = T3Colors.Warning,
+                        )
+                    }
+                    OutlinedTextField(
+                        value = linkConfigInput,
+                        onValueChange = { linkConfigInput = it; linkFeedback = null },
+                        label = {
+                            Text(if (hasSavedConfig) "Replace phone.json (saved key hidden)" else "phone.json Config")
+                        },
+                        placeholder = {
+                            Text(
+                                if (hasSavedConfig) "Saved config active — paste new JSON to rotate or replace"
+                                else """{"node_id":"phone","hub_quic_endpoint":"..."}""",
+                            )
+                        },
+                        minLines = 3,
+                        maxLines = 6,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        trailingIcon = {
+                            Column {
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                        if (!pasted.isNullOrBlank()) {
+                                            linkConfigInput = pasted
+                                            linkFeedback = null
+                                        } else {
+                                            Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste phone.json", tint = T3Colors.Accent)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        importPhoneJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                    },
+                                ) {
+                                    Icon(Icons.Outlined.FileOpen, contentDescription = "Import phone.json file", tint = T3Colors.Accent)
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!linkFeedback.isNullOrBlank()) {
+                        Text(
+                            text = linkFeedback.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = T3Colors.Muted,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (linkConfigInput.isBlank()) return@Button
+                                applyingLink = true
+                                linkFeedback = null
+                                scope.launch {
+                                    syncManager.applyT3LinkConfig(linkConfigInput)
+                                        .onSuccess {
+                                            linkConfigInput = ""
+                                            linkFeedback = "t3-link started; discovering cluster nodes…"
+                                            Toast.makeText(context, "t3-link connected", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .onFailure { err ->
+                                            linkFeedback = err.message ?: "Failed starting t3-link"
+                                        }
+                                    applyingLink = false
+                                }
+                            },
+                            enabled = !applyingLink && linkConfigInput.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = T3Colors.Accent,
+                                contentColor = Color(0xFF042016),
+                            ),
+                        ) {
+                            Text(if (applyingLink) "Starting…" else "Save & Connect")
+                        }
+                        if (hasSavedConfig || t3LinkBaseUrl != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    applyingLink = true
+                                    scope.launch {
+                                        syncManager.applyT3LinkConfig("")
+                                        linkConfigInput = ""
+                                        linkFeedback = "t3-link disabled and saved config cleared."
+                                        applyingLink = false
+                                    }
+                                },
+                                enabled = !applyingLink,
+                            ) {
+                                Text("Disable", color = T3Colors.Destructive)
+                            }
+                        }
+                    }
+                    if (t3LinkBaseUrl != null) {
+                        OutlinedButton(
+                            onClick = {
+                                syncingCluster = true
+                                scope.launch {
+                                    syncManager.syncClusterNodes()
+                                        .onSuccess { count ->
+                                            linkFeedback = if (count == 0) {
+                                                "Connected catalog is empty yet — wait a moment and retry."
+                                            } else {
+                                                "Synced $count cluster node(s)."
+                                            }
+                                        }
+                                        .onFailure { err ->
+                                            linkFeedback = err.message ?: "Cluster sync failed"
+                                        }
+                                    syncingCluster = false
+                                }
+                            },
+                            enabled = !syncingCluster,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (syncingCluster) "Syncing Cluster Nodes…" else "Sync Cluster Nodes",
+                                color = T3Colors.Accent,
+                            )
+                        }
+                    }
+                }
+            }
+
             // Add Server Card
             item(key = "add_server") {
                 Column(
@@ -411,6 +646,7 @@ private fun ServerStatusCard(
     val stateColor = when (env.connectionState) {
         "connected" -> T3Colors.Accent
         "auth_error" -> T3Colors.Destructive
+        "asleep" -> T3Colors.Muted
         else -> T3Colors.Warning
     }
     Column(

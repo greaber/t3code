@@ -1,0 +1,142 @@
+name: Fork Android APK
+
+# Builds the native Kotlin/Compose Android client (`apps/android`) bundled with the
+# Rust `t3-link-ffi` post-quantum QUIC JNI library (`libt3_link_ffi.so`).
+# Pushing an `android-v<version>` tag publishes a GitHub Release discovered automatically
+# by `apps/android`'s built-in `AppUpdater`.
+
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Android APK + t3-link JNI
+    if: github.repository != 'pingdotgg/t3code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            apps/android
+            native/t3-link
+          sparse-checkout-cone-mode: true
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Setup Rust + Android targets
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Ensure cmake, ninja, and Android NDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+          if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "${ANDROID_NDK_HOME}" ]]; then
+            ndk_ver="$(sdkmanager --list_installed 2>/dev/null | awk -F'|' '/ndk;/{gsub(/ /,"",$1); print $1}' | sort -V | tail -n1 || true)"
+            if [[ -z "$ndk_ver" ]]; then
+              ndk_ver="ndk;27.2.12479018"
+              yes | sdkmanager "$ndk_ver" >/dev/null
+            fi
+            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/${ndk_ver/;//}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk >/dev/null || cargo install --locked cargo-ndk
+
+      - name: Build libt3_link_ffi.so for Android ABIs
+        run: |
+          set -euo pipefail
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o apps/android/app/src/main/jniLibs \
+            build --locked --release \
+            --manifest-path native/t3-link/Cargo.toml \
+            -p t3-link-ffi
+
+      - name: Run Android unit tests
+        working-directory: apps/android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Configure optional release signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ANDROID_KEYSTORE_B64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$RUNNER_TEMP/release.jks" \
+              "$ANDROID_KEYSTORE_PASSWORD" \
+              "$ANDROID_KEY_ALIAS" \
+              "$ANDROID_KEY_PASSWORD" \
+              > apps/android/keystore.properties
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        id: apk
+        working-directory: apps/android
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            ./gradlew :app:assembleRelease --no-daemon
+            apk_path="apps/android/app/build/outputs/apk/release/app-release.apk"
+          else
+            ./gradlew :app:assembleDebug --no-daemon
+            apk_path="apps/android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          tag_suffix="${GITHUB_REF_NAME#android-}"
+          out_name="t3-android-${tag_suffix}.apk"
+          cp "../../$apk_path" "$RUNNER_TEMP/$out_name"
+          echo "path=$RUNNER_TEMP/$out_name" >> "$GITHUB_OUTPUT"
+          echo "name=$out_name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: t3-android-apk
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on android-v* tags)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" "${{ steps.apk.outputs.path }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "T3 Android $GITHUB_REF_NAME" \
+            --notes "Native Android APK with bundled Rust t3-link post-quantum QUIC JNI library (${GITHUB_SHA::10})." \
+            --prerelease=false

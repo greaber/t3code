@@ -17,3 +17,8 @@
 -keepclasseswithmembers class codes.t3.android.protocol.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# Preserve JNI symbols exported by native `libt3_link_ffi.so`
+-keep class codes.t3.android.protocol.T3LinkNative {
+    *;
+}

@@ -1,0 +1,1369 @@
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use http::{HeaderMap, Method, StatusCode};
+use serde_json::Value;
+use t3_link_proto::frame::{read_frame, read_json_frame, write_json_frame};
+use t3_link_proto::priority::StreamPriority;
+use t3_link_proto::rpc::{synthetic_failure_exit, synthetic_queued_command_exit};
+use t3_link_proto::wire::{ControlMessage, NodeDescriptor, NodeStatus, PeerRole, StreamOpen};
+use t3_link_store::{ClusterStore, now_unix_ms};
+use t3_link_transport::handshake::{AuthorizedPeer, accept_authenticated_peer};
+use t3_link_transport::mux::{MuxRecvStream, MuxSendStream, MuxSession};
+use t3_link_transport::quic::{QuicServer, finish_incoming};
+use t3_link_transport::tcp_fallback::{TcpFallbackServer, finish_server_tcp};
+use tokio::sync::{RwLock, mpsc};
+
+use crate::config::{HubConfig, PeerConfig, load_toml};
+use crate::exec::{
+    ExecRequestBody, handle_local_exec_stream, run_local_exec_collected, run_remote_exec_collected,
+};
+use crate::http_proxy::{
+    LocalHttpClient, build_axum_response, collect_headers, execute_local_http,
+    forward_http_over_mux, handle_inbound_http_stream, new_local_http_client, plain_response,
+    send_http_error, splice_frames,
+};
+use crate::local_t3::LocalT3Bridge;
+use crate::rpc_demux::{
+    RpcTarget, extract_thread_id, handle_inbound_rpc_stream, replay_outbox_over_mux,
+    serve_client_ws_demux, try_cached_rpc_response,
+};
+
+struct LivePeer {
+    generation: u64,
+    role: PeerRole,
+    session: MuxSession,
+    descriptor: Option<NodeDescriptor>,
+}
+
+struct HubState {
+    config_path: Option<PathBuf>,
+    cfg: StdRwLock<HubConfig>,
+    store: ClusterStore,
+    http: LocalHttpClient,
+    local_t3: StdRwLock<Option<LocalT3Bridge>>,
+    next_gen: AtomicU64,
+    live_spokes: RwLock<HashMap<String, LivePeer>>,
+    live_sessions: RwLock<HashMap<u64, (String, MuxSession)>>,
+    control_txs: RwLock<HashMap<u64, (String, mpsc::Sender<ControlMessage>)>>,
+}
+
+pub struct RunningHub {
+    pub quic_addr: SocketAddr,
+    pub extra_quic_addrs: Vec<SocketAddr>,
+    pub tcp_addr: Option<SocketAddr>,
+    pub extra_tcp_addrs: Vec<SocketAddr>,
+    pub local_http_addr: Option<SocketAddr>,
+    state: Arc<HubState>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl RunningHub {
+    pub async fn reload_config(&self) -> anyhow::Result<usize> {
+        self.state.reload_config().await
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl HubState {
+    fn cfg_snapshot(&self) -> HubConfig {
+        self.cfg.read().expect("hub cfg lock poisoned").clone()
+    }
+
+    fn hub_node_id(&self) -> String {
+        self.cfg
+            .read()
+            .expect("hub cfg lock poisoned")
+            .hub_node_id
+            .clone()
+    }
+
+    fn local_t3_bridge(&self) -> Option<LocalT3Bridge> {
+        self.local_t3.read().expect("local_t3 lock poisoned").clone()
+    }
+
+    fn peer_config(&self, node_id: &str) -> Option<PeerConfig> {
+        self.cfg
+            .read()
+            .expect("hub cfg lock poisoned")
+            .peers
+            .iter()
+            .find(|p| p.node_id == node_id)
+            .cloned()
+    }
+
+    fn lookup_peer(&self, node_id: &str) -> Option<AuthorizedPeer> {
+        self.peer_config(node_id).map(|p| AuthorizedPeer {
+            node_id: p.node_id,
+            allowed_roles: p.allowed_roles,
+            trusted_keys: p.trusted_keys,
+        })
+    }
+
+    fn target_tags(&self, target_node_id: &str) -> Vec<String> {
+        if target_node_id == self.hub_node_id() {
+            return self
+                .cfg
+                .read()
+                .expect("hub cfg lock poisoned")
+                .local_tags
+                .clone();
+        }
+        self.store
+            .list_nodes()
+            .ok()
+            .and_then(|nodes| {
+                nodes
+                    .into_iter()
+                    .find(|n| n.node_id == target_node_id)
+                    .map(|n| n.tags)
+            })
+            .unwrap_or_default()
+    }
+
+    fn peer_allows_proxy(&self, caller_id: &str, target_node_id: &str) -> bool {
+        let Some(peer) = self.peer_config(caller_id) else {
+            return false;
+        };
+        let tags = self.target_tags(target_node_id);
+        peer.allows_proxy(target_node_id, &tags)
+    }
+
+    fn peer_allows_exec(&self, caller_id: &str, target_node_id: &str) -> bool {
+        let Some(peer) = self.peer_config(caller_id) else {
+            return false;
+        };
+        let tags = self.target_tags(target_node_id);
+        peer.allows_exec(target_node_id, &tags)
+    }
+
+    fn catalog_for_peer(&self, peer_id: &str) -> Vec<NodeDescriptor> {
+        let nodes = self.store.list_nodes().unwrap_or_default();
+        let Some(peer) = self.peer_config(peer_id) else {
+            return Vec::new();
+        };
+        nodes
+            .into_iter()
+            .filter(|n| peer.allows_catalog_entry(n))
+            .collect()
+    }
+
+    async fn reload_config(&self) -> anyhow::Result<usize> {
+        let Some(path) = self.config_path.as_deref() else {
+            anyhow::bail!("hub was started in-memory without a config file path");
+        };
+        let next: HubConfig = load_toml(path)?;
+        let peer_count = next.peers.len();
+        let active_peer_ids: HashSet<String> =
+            next.peers.iter().map(|p| p.node_id.clone()).collect();
+        let next_local_t3 = next
+            .local_t3_url
+            .clone()
+            .map(|url| LocalT3Bridge::new(url, next.local_t3_token.clone(), self.http.clone()));
+        {
+            let mut guard = self.cfg.write().expect("hub cfg lock poisoned");
+            guard.label = next.label;
+            guard.peers = next.peers;
+            guard.local_tags = next.local_tags;
+            guard.local_exec_enabled = next.local_exec_enabled;
+            guard.local_t3_url = next.local_t3_url;
+            guard.local_t3_token = next.local_t3_token;
+            guard.hub_signing_key = next.hub_signing_key;
+            guard.hub_trusted_keys = next.hub_trusted_keys;
+        }
+        *self.local_t3.write().expect("local_t3 lock poisoned") = next_local_t3;
+
+        // Immediately drop any live session whose peer entry was removed from hub.toml.
+        let revoked: Vec<MuxSession> = self
+            .live_sessions
+            .read()
+            .await
+            .values()
+            .filter(|(peer_id, _)| !active_peer_ids.contains(peer_id))
+            .map(|(_, sess)| sess.clone())
+            .collect();
+        for sess in revoked {
+            sess.close(403, "peer revoked");
+        }
+
+        self.refresh_self_descriptor().await;
+        self.broadcast_catalog().await;
+        tracing::info!(peers = peer_count, path = %path.display(), "reloaded hub config");
+        Ok(peer_count)
+    }
+
+    async fn resolve_target_node(&self, selector: &str) -> Option<String> {
+        self.resolve_target_node_for_peer(None, selector, false)
+            .await
+    }
+
+    async fn resolve_target_node_for_peer(
+        &self,
+        caller_id: Option<&str>,
+        selector: &str,
+        for_exec: bool,
+    ) -> Option<String> {
+        let hub_id = self.hub_node_id();
+        if selector == hub_id || selector == "self" || selector == "hub" {
+            return Some(hub_id);
+        }
+        let nodes = self.store.list_nodes().unwrap_or_default();
+        if let Some(tag) = selector.strip_prefix("tag:") {
+            let caller_peer = caller_id.and_then(|id| self.peer_config(id));
+            let is_allowed = |n: &&NodeDescriptor| match caller_peer.as_ref() {
+                None => true,
+                Some(p) if for_exec => p.allows_exec(&n.node_id, &n.tags),
+                Some(p) => p.allows_proxy(&n.node_id, &n.tags),
+            };
+            // Prefer an allowed online node matching the tag with the smallest pending queue.
+            let mut online: Vec<&NodeDescriptor> = nodes
+                .iter()
+                .filter(|n| n.status == NodeStatus::Online && n.tags.iter().any(|t| t == tag))
+                .filter(is_allowed)
+                .collect();
+            online.sort_by_key(|n| (n.pending_outbox, n.node_id.clone()));
+            if let Some(chosen) = online.first() {
+                return Some(chosen.node_id.clone());
+            }
+            if let Some(allowed_any) = nodes
+                .iter()
+                .filter(|n| n.tags.iter().any(|t| t == tag))
+                .find(is_allowed)
+            {
+                return Some(allowed_any.node_id.clone());
+            }
+            return nodes
+                .iter()
+                .find(|n| n.tags.iter().any(|t| t == tag))
+                .map(|n| n.node_id.clone());
+        }
+        if let Some(found) = nodes
+            .iter()
+            .find(|n| n.node_id == selector || n.environment_id.as_deref() == Some(selector))
+        {
+            return Some(found.node_id.clone());
+        }
+        Some(selector.to_owned())
+    }
+
+    async fn live_spoke_session(&self, node_id: &str) -> Option<MuxSession> {
+        self.live_spokes
+            .read()
+            .await
+            .get(node_id)
+            .filter(|p| !p.session.is_closed())
+            .map(|p| p.session.clone())
+    }
+
+    async fn broadcast_control(&self, msg: ControlMessage) {
+        let txs: Vec<mpsc::Sender<ControlMessage>> = self
+            .control_txs
+            .read()
+            .await
+            .values()
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        for tx in txs {
+            let _ = tx.try_send(msg.clone());
+        }
+    }
+
+    async fn broadcast_catalog(&self) {
+        let recipients: Vec<(String, mpsc::Sender<ControlMessage>)> =
+            self.control_txs.read().await.values().cloned().collect();
+        for (peer_id, tx) in recipients {
+            let nodes = self.catalog_for_peer(&peer_id);
+            let _ = tx.try_send(ControlMessage::CatalogSnapshot { nodes });
+        }
+    }
+
+    async fn drain_spoke_outbox(&self, node_id: &str, session: MuxSession) {
+        let Ok(pending) = self.store.list_pending_outbox(Some(node_id)) else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        tracing::info!(node_id, count = pending.len(), "draining queued outbox for woke spoke");
+        for entry in pending {
+            match replay_outbox_over_mux(
+                &session,
+                node_id,
+                &entry.rpc_tag,
+                &entry.command_id,
+                &entry.envelope_json,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let _ = self.store.mark_outbox_delivered(&entry.command_id);
+                }
+                Err(err) => {
+                    let _ = self
+                        .store
+                        .record_outbox_attempt_error(&entry.command_id, &err.to_string());
+                    tracing::warn!(
+                        node_id,
+                        command_id = %entry.command_id,
+                        error = %err,
+                        "outbox replay failed; retaining for next wakeup"
+                    );
+                    if session.is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.broadcast_catalog().await;
+    }
+
+    async fn refresh_self_descriptor(&self) {
+        let bridge = self.local_t3_bridge();
+        let (env_id, discovered_label, repos) = if let Some(bridge) = bridge.as_ref() {
+            let env = bridge.probe_environment().await;
+            let repos = bridge.probe_repos().await;
+            match env {
+                Some((id, lbl)) => (Some(id), lbl, repos),
+                None => (None, None, repos),
+            }
+        } else {
+            (None, None, Vec::new())
+        };
+        let cfg = self.cfg_snapshot();
+        let desc = NodeDescriptor {
+            node_id: cfg.hub_node_id,
+            label: discovered_label.unwrap_or(cfg.label),
+            environment_id: env_id,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            tags: cfg.local_tags,
+            repos,
+            status: NodeStatus::Online,
+            last_seen_unix_ms: now_unix_ms(),
+            exec_enabled: cfg.local_exec_enabled,
+            pending_outbox: 0,
+        };
+        let _ = self.store.upsert_node(&desc);
+    }
+}
+
+/// Starts the Rust hub server (`t3-link hub`) from an in-memory `HubConfig`.
+pub async fn start_hub(cfg: HubConfig) -> anyhow::Result<RunningHub> {
+    start_hub_inner(cfg, None).await
+}
+
+/// Starts the Rust hub server (`t3-link hub`) backed by `config_path` so `SIGHUP` and
+/// `POST /_cluster/reload` can hot-reload peers, keys, and ACLs without dropping connections.
+pub async fn start_hub_from_path(config_path: PathBuf) -> anyhow::Result<RunningHub> {
+    let cfg: HubConfig = load_toml(&config_path)?;
+    start_hub_inner(cfg, Some(config_path)).await
+}
+
+fn spawn_quic_accept_loop(
+    state: Arc<HubState>,
+    server: Arc<QuicServer>,
+    mut rx: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => {
+                    server.close();
+                    break;
+                }
+                maybe_incoming = server.accept_incoming() => {
+                    let Some(incoming) = maybe_incoming else { break; };
+                    let st = Arc::clone(&state);
+                    let strict_pq = server.strict_pq();
+                    tokio::spawn(async move {
+                        match finish_incoming(incoming, strict_pq).await {
+                            Ok(session) => handle_peer_session(st, session).await,
+                            Err(err) => tracing::debug!(error = %err, "QUIC incoming handshake failed"),
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn spawn_tcp_accept_loop(
+    state: Arc<HubState>,
+    server: Arc<TcpFallbackServer>,
+    mut rx: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => break,
+                res = server.accept_raw() => {
+                    let Ok((tcp, addr)) = res else { break; };
+                    let st = Arc::clone(&state);
+                    let acceptor = server.acceptor();
+                    let strict_pq = server.strict_pq();
+                    tokio::spawn(async move {
+                        match finish_server_tcp(tcp, addr, &acceptor, strict_pq).await {
+                            Ok(session) => handle_peer_session(st, session).await,
+                            Err(err) => tracing::debug!(%addr, error = %err, "TCP TLS fallback handshake failed"),
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+async fn start_hub_inner(
+    cfg: HubConfig,
+    config_path: Option<PathBuf>,
+) -> anyhow::Result<RunningHub> {
+    let cert_pem = std::fs::read_to_string(&cfg.cert_pem_path)?;
+    let key_pem = std::fs::read_to_string(&cfg.key_pem_path)?;
+    let store = ClusterStore::open(&cfg.db_path)?;
+    store.mark_all_nodes_asleep()?;
+
+    let http = new_local_http_client();
+    let local_t3 = cfg
+        .local_t3_url
+        .clone()
+        .map(|url| LocalT3Bridge::new(url, cfg.local_t3_token.clone(), http.clone()));
+
+    let quic_bind: SocketAddr = cfg.quic_bind.parse()?;
+    let quic_server = Arc::new(QuicServer::bind(
+        quic_bind,
+        &cert_pem,
+        &key_pem,
+        cfg.strict_pq,
+    )?);
+    let quic_addr = quic_server.local_addr()?;
+
+    let mut extra_quic_servers = Vec::with_capacity(cfg.extra_quic_binds.len());
+    let mut extra_quic_addrs = Vec::with_capacity(cfg.extra_quic_binds.len());
+    for bind in &cfg.extra_quic_binds {
+        let addr: SocketAddr = bind.parse()?;
+        let srv = Arc::new(QuicServer::bind(addr, &cert_pem, &key_pem, cfg.strict_pq)?);
+        extra_quic_addrs.push(srv.local_addr()?);
+        extra_quic_servers.push(srv);
+    }
+
+    let tcp_server = match cfg.tcp_fallback_bind.as_deref() {
+        Some(bind) => {
+            let addr: SocketAddr = bind.parse()?;
+            Some(Arc::new(
+                TcpFallbackServer::bind(addr, &cert_pem, &key_pem, cfg.strict_pq).await?,
+            ))
+        }
+        None => None,
+    };
+    let tcp_addr = tcp_server
+        .as_ref()
+        .map(|s| s.local_addr())
+        .transpose()?;
+
+    let mut extra_tcp_servers = Vec::with_capacity(cfg.extra_tcp_fallback_binds.len());
+    let mut extra_tcp_addrs = Vec::with_capacity(cfg.extra_tcp_fallback_binds.len());
+    for bind in &cfg.extra_tcp_fallback_binds {
+        let addr: SocketAddr = bind.parse()?;
+        let srv = Arc::new(TcpFallbackServer::bind(addr, &cert_pem, &key_pem, cfg.strict_pq).await?);
+        extra_tcp_addrs.push(srv.local_addr()?);
+        extra_tcp_servers.push(srv);
+    }
+
+    let state = Arc::new(HubState {
+        config_path,
+        cfg: StdRwLock::new(cfg.clone()),
+        store,
+        http,
+        local_t3: StdRwLock::new(local_t3),
+        next_gen: AtomicU64::new(1),
+        live_spokes: RwLock::new(HashMap::new()),
+        live_sessions: RwLock::new(HashMap::new()),
+        control_txs: RwLock::new(HashMap::new()),
+    });
+    state.refresh_self_descriptor().await;
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    spawn_quic_accept_loop(Arc::clone(&state), quic_server, shutdown_rx.clone());
+    for srv in extra_quic_servers {
+        spawn_quic_accept_loop(Arc::clone(&state), srv, shutdown_rx.clone());
+    }
+
+    if let Some(t) = tcp_server {
+        spawn_tcp_accept_loop(Arc::clone(&state), t, shutdown_rx.clone());
+    }
+    for srv in extra_tcp_servers {
+        spawn_tcp_accept_loop(Arc::clone(&state), srv, shutdown_rx.clone());
+    }
+
+    // Optional loopback HTTP/WS gateway on the hub machine itself.
+    let local_http_addr = if let Some(bind) = cfg.local_http_bind.as_deref() {
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let addr = listener.local_addr()?;
+        let router = build_hub_router(Arc::clone(&state));
+        let mut rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.changed().await;
+                })
+                .await;
+        });
+        Some(addr)
+    } else {
+        None
+    };
+
+    // Periodic refresh of hub's own `t3 serve` environment/repo descriptor.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = interval.tick() => {
+                        state.refresh_self_descriptor().await;
+                    }
+                }
+            }
+        });
+    }
+
+    tracing::info!(
+        hub = %cfg.hub_node_id,
+        %quic_addr,
+        ?extra_quic_addrs,
+        ?tcp_addr,
+        ?extra_tcp_addrs,
+        ?local_http_addr,
+        strict_pq = cfg.strict_pq,
+        "t3-link hub started"
+    );
+
+    Ok(RunningHub {
+        quic_addr,
+        extra_quic_addrs,
+        tcp_addr,
+        extra_tcp_addrs,
+        local_http_addr,
+        state,
+        shutdown_tx,
+    })
+}
+
+async fn handle_peer_session(state: Arc<HubState>, session: MuxSession) {
+    let remote = session.remote_addr();
+    let kind = session.kind().as_str();
+    let (hub_node_id, hub_signing_key) = {
+        let cfg = state.cfg.read().expect("hub cfg lock poisoned");
+        (cfg.hub_node_id.clone(), cfg.hub_signing_key.clone())
+    };
+    let authed = match accept_authenticated_peer(
+        &session,
+        &hub_node_id,
+        hub_signing_key.as_ref(),
+        |id| state.lookup_peer(id),
+        |peer_id| {
+            let nodes = state.catalog_for_peer(peer_id);
+            let ver = state.store.get_settings().ok().flatten().map(|s| s.version);
+            (nodes, ver)
+        },
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::warn!(%remote, transport = kind, error = %err, "peer auth rejected");
+            session.close(401, "auth failed");
+            return;
+        }
+    };
+
+    let generation = state.next_gen.fetch_add(1, Ordering::Relaxed);
+    let node_id = authed.node_id.clone();
+    let is_spoke = matches!(authed.role, PeerRole::Spoke | PeerRole::SpokeClient);
+    state
+        .live_sessions
+        .write()
+        .await
+        .insert(generation, (node_id.clone(), session.clone()));
+    tracing::info!(
+        node_id = %node_id,
+        role = ?authed.role,
+        transport = kind,
+        kx = %authed.negotiated_kx,
+        generation,
+        "peer connected"
+    );
+
+    if is_spoke {
+        let mut desc = authed.descriptor.unwrap_or_else(|| NodeDescriptor {
+            node_id: node_id.clone(),
+            label: state
+                .peer_config(&node_id)
+                .map(|p| p.label)
+                .unwrap_or_else(|| node_id.clone()),
+            environment_id: None,
+            os: "unknown".into(),
+            arch: "unknown".into(),
+            tags: vec![],
+            repos: vec![],
+            status: NodeStatus::Online,
+            last_seen_unix_ms: now_unix_ms(),
+            exec_enabled: false,
+            pending_outbox: 0,
+        });
+        desc.node_id = node_id.clone();
+        desc.status = NodeStatus::Online;
+        desc.last_seen_unix_ms = now_unix_ms();
+        let _ = state.store.upsert_node(&desc);
+
+        state.live_spokes.write().await.insert(
+            node_id.clone(),
+            LivePeer {
+                generation,
+                role: authed.role,
+                session: session.clone(),
+                descriptor: Some(desc),
+            },
+        );
+        state.broadcast_catalog().await;
+
+        let st_drain = Arc::clone(&state);
+        let nid_drain = node_id.clone();
+        let sess_drain = session.clone();
+        tokio::spawn(async move {
+            st_drain.drain_spoke_outbox(&nid_drain, sess_drain).await;
+        });
+    }
+
+    loop {
+        let (send, mut recv) = match session.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        let st = Arc::clone(&state);
+        let peer_id = node_id.clone();
+        tokio::spawn(async move {
+            let Ok(open) = read_json_frame::<_, StreamOpen>(&mut recv).await else {
+                return;
+            };
+            match open {
+                StreamOpen::Control => {
+                    handle_control_stream(st, generation, &peer_id, is_spoke, send, recv).await;
+                }
+                StreamOpen::RpcStream {
+                    target_node,
+                    rpc_tag,
+                    priority,
+                    command_id,
+                    ws_query,
+                } => {
+                    route_rpc_stream(
+                        st,
+                        &peer_id,
+                        &target_node,
+                        &rpc_tag,
+                        priority,
+                        command_id.as_deref(),
+                        ws_query.as_deref(),
+                        send,
+                        recv,
+                    )
+                    .await;
+                }
+                StreamOpen::HttpProxy {
+                    target_node,
+                    priority,
+                    method,
+                    path_and_query,
+                    headers,
+                } => {
+                    route_http_stream(
+                        st,
+                        &peer_id,
+                        &target_node,
+                        priority,
+                        method,
+                        path_and_query,
+                        headers,
+                        send,
+                        recv,
+                    )
+                    .await;
+                }
+                StreamOpen::NodeExec {
+                    target_node,
+                    command,
+                    cwd,
+                    timeout_secs,
+                } => {
+                    route_exec_stream(
+                        st,
+                        &peer_id,
+                        &target_node,
+                        command,
+                        cwd,
+                        timeout_secs,
+                        send,
+                        recv,
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
+    state.live_sessions.write().await.remove(&generation);
+    state.control_txs.write().await.remove(&generation);
+    if is_spoke {
+        let mut spokes = state.live_spokes.write().await;
+        if spokes
+            .get(&node_id)
+            .is_some_and(|p| p.generation == generation)
+        {
+            let _ = spokes.remove(&node_id).map(|p| (p.role, p.descriptor));
+            drop(spokes);
+            let _ = state.store.mark_node_asleep(&node_id);
+            state.broadcast_catalog().await;
+            tracing::info!(node_id = %node_id, generation, "spoke disconnected; marked asleep");
+        }
+    } else {
+        tracing::info!(node_id = %node_id, generation, "client disconnected");
+    }
+}
+
+async fn handle_control_stream(
+    state: Arc<HubState>,
+    generation: u64,
+    peer_id: &str,
+    is_spoke: bool,
+    mut send: MuxSendStream,
+    mut recv: MuxRecvStream,
+) {
+    send.set_priority(StreamPriority::Control);
+    let (tx, mut rx) = mpsc::channel::<ControlMessage>(64);
+    state
+        .control_txs
+        .write()
+        .await
+        .insert(generation, (peer_id.to_owned(), tx.clone()));
+
+    let nodes = state.catalog_for_peer(peer_id);
+    let _ = tx.try_send(ControlMessage::CatalogSnapshot { nodes });
+    if is_spoke && let Ok(Some(settings)) = state.store.get_settings() {
+        let _ = tx.try_send(ControlMessage::SettingsPush {
+            version: settings.version,
+            settings_json: settings.settings_json,
+        });
+    }
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if write_json_frame(&mut send, &msg, true).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Ok(msg) = read_json_frame::<_, ControlMessage>(&mut recv).await {
+        match msg {
+            ControlMessage::Ping { seq, sent_unix_ms } => {
+                let _ = tx.try_send(ControlMessage::Pong { seq, sent_unix_ms });
+            }
+            ControlMessage::Pong { .. } => {}
+            ControlMessage::UpdateDescriptor { mut descriptor } if is_spoke => {
+                descriptor.node_id = peer_id.to_owned();
+                descriptor.status = NodeStatus::Online;
+                descriptor.last_seen_unix_ms = now_unix_ms();
+                let _ = state.store.upsert_node(&descriptor);
+                state.broadcast_catalog().await;
+            }
+            ControlMessage::CacheShellSnapshot { payload_json, .. } if is_spoke => {
+                let _ = state.store.save_shell_snapshot(peer_id, &payload_json);
+            }
+            ControlMessage::CacheThreadSnapshot {
+                thread_id,
+                payload_json,
+                ..
+            } if is_spoke => {
+                let _ = state
+                    .store
+                    .save_thread_snapshot(peer_id, &thread_id, &payload_json);
+            }
+            _ => {}
+        }
+    }
+
+    writer.abort();
+    state.control_txs.write().await.remove(&generation);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_rpc_stream(
+    state: Arc<HubState>,
+    caller_peer_id: &str,
+    selector: &str,
+    rpc_tag: &str,
+    priority: StreamPriority,
+    command_id: Option<&str>,
+    ws_query: Option<&str>,
+    mut send: MuxSendStream,
+    mut recv: MuxRecvStream,
+) {
+    send.set_priority(priority);
+    let target = state
+        .resolve_target_node_for_peer(Some(caller_peer_id), selector, false)
+        .await
+        .unwrap_or_else(|| selector.to_owned());
+
+    if !state.peer_allows_proxy(caller_peer_id, &target) {
+        let req_id = match read_frame(&mut recv).await {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("id").and_then(|id| {
+                        id.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| id.as_u64().map(|n| n.to_string()))
+                    })
+                })
+                .unwrap_or_else(|| "0".to_owned()),
+            Err(_) => "0".to_owned(),
+        };
+        tracing::warn!(caller = caller_peer_id, target = %target, rpc_tag, "blocked RPC by peer ACL");
+        let exit = synthetic_failure_exit(
+            &req_id,
+            "AccessDenied",
+            &format!("peer '{caller_peer_id}' is not authorized to reach node '{target}'"),
+        );
+        let _ = write_json_frame(&mut send, &exit, false).await;
+        let _ = send.finish_stream().await;
+        return;
+    }
+
+    if target == state.hub_node_id() {
+        let bridge = state.local_t3_bridge();
+        handle_inbound_rpc_stream(
+            bridge.as_ref(),
+            Some(&state.store),
+            &target,
+            rpc_tag,
+            priority,
+            ws_query,
+            send,
+            recv,
+        )
+        .await;
+        return;
+    }
+
+    let Some(spoke_sess) = state.live_spoke_session(&target).await else {
+        // Spoke is asleep: serve cached snapshot for reads or enqueue idempotent commands durably!
+        let Ok(req_bytes) = read_frame(&mut recv).await else {
+            return;
+        };
+        let req_val: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+        let req_id = req_val
+            .get("id")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| "0".to_owned());
+
+        if let Some(cid) = command_id
+            && let Ok(env_json) = String::from_utf8(req_bytes)
+            && state
+                .store
+                .enqueue_outbox(cid, &target, rpc_tag, &env_json)
+                .is_ok()
+        {
+            state.broadcast_catalog().await;
+            let queued = synthetic_queued_command_exit(&req_id, cid, &target);
+            let _ = write_json_frame(&mut send, &queued, false).await;
+            let _ = send.finish_stream().await;
+            return;
+        }
+
+        let tid = extract_thread_id(rpc_tag, req_val.get("payload"));
+        if let Some(cached) =
+            try_cached_rpc_response(&state.store, &target, rpc_tag, tid.as_deref(), &req_id)
+        {
+            let _ = write_json_frame(&mut send, &cached, true).await;
+            let _ = send.finish_stream().await;
+            return;
+        }
+
+        let exit = synthetic_failure_exit(
+            &req_id,
+            "NodeAsleep",
+            &format!("node '{target}' is currently asleep"),
+        );
+        let _ = write_json_frame(&mut send, &exit, false).await;
+        let _ = send.finish_stream().await;
+        return;
+    };
+
+    let Ok((mut out_send, out_recv)) = spoke_sess.open_bi(priority).await else {
+        return;
+    };
+    let forward_open = StreamOpen::RpcStream {
+        target_node: target,
+        rpc_tag: rpc_tag.to_owned(),
+        priority,
+        command_id: command_id.map(str::to_owned),
+        ws_query: ws_query.map(str::to_owned),
+    };
+    if write_json_frame(&mut out_send, &forward_open, false)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    splice_frames(send, recv, out_send, out_recv).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_http_stream(
+    state: Arc<HubState>,
+    caller_peer_id: &str,
+    selector: &str,
+    priority: StreamPriority,
+    method: String,
+    path_and_query: String,
+    headers: Vec<(String, String)>,
+    mut send: MuxSendStream,
+    recv: MuxRecvStream,
+) {
+    send.set_priority(priority);
+    let target = state
+        .resolve_target_node_for_peer(Some(caller_peer_id), selector, false)
+        .await
+        .unwrap_or_else(|| selector.to_owned());
+
+    if !state.peer_allows_proxy(caller_peer_id, &target) {
+        tracing::warn!(caller = caller_peer_id, target = %target, %method, %path_and_query, "blocked HTTP proxy by peer ACL");
+        let _ = send_http_error(
+            &mut send,
+            403,
+            &format!("peer '{caller_peer_id}' is not authorized to reach node '{target}'"),
+        )
+        .await;
+        return;
+    }
+
+    if target == state.hub_node_id() {
+        let (local_url, local_token) = {
+            let cfg = state.cfg.read().expect("hub cfg lock poisoned");
+            (cfg.local_t3_url.clone(), cfg.local_t3_token.clone())
+        };
+        handle_inbound_http_stream(
+            &state.http,
+            local_url.as_deref(),
+            local_token.as_deref(),
+            priority,
+            method,
+            path_and_query,
+            headers,
+            send,
+            recv,
+        )
+        .await;
+        return;
+    }
+
+    let Some(spoke_sess) = state.live_spoke_session(&target).await else {
+        let _ = send_http_error(
+            &mut send,
+            503,
+            &format!("node '{target}' is asleep — will resume automatically when awake"),
+        )
+        .await;
+        return;
+    };
+    let Ok((mut out_send, out_recv)) = spoke_sess.open_bi(priority).await else {
+        let _ = send_http_error(&mut send, 502, "failed to open spoke stream").await;
+        return;
+    };
+    let forward_open = StreamOpen::HttpProxy {
+        target_node: target,
+        priority,
+        method,
+        path_and_query,
+        headers,
+    };
+    if write_json_frame(&mut out_send, &forward_open, false)
+        .await
+        .is_err()
+    {
+        let _ = send_http_error(&mut send, 502, "failed to send spoke header").await;
+        return;
+    }
+    splice_frames(send, recv, out_send, out_recv).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_exec_stream(
+    state: Arc<HubState>,
+    caller_peer_id: &str,
+    selector: &str,
+    command: Vec<String>,
+    cwd: Option<String>,
+    timeout_secs: u64,
+    mut send: MuxSendStream,
+    recv: MuxRecvStream,
+) {
+    let target = state
+        .resolve_target_node_for_peer(Some(caller_peer_id), selector, true)
+        .await
+        .unwrap_or_else(|| selector.to_owned());
+
+    if !state.peer_allows_exec(caller_peer_id, &target) {
+        tracing::warn!(caller = caller_peer_id, target = %target, "blocked NodeExec by peer ACL");
+        let _ = write_json_frame(
+            &mut send,
+            &t3_link_proto::wire::ExecStreamEvent::Error {
+                message: format!(
+                    "access denied: peer '{caller_peer_id}' is not authorized to exec on '{target}'"
+                ),
+            },
+            false,
+        )
+        .await;
+        let _ = send.finish_stream().await;
+        return;
+    }
+
+    if target == state.hub_node_id() {
+        let exec_enabled = state
+            .cfg
+            .read()
+            .expect("hub cfg lock poisoned")
+            .local_exec_enabled;
+        handle_local_exec_stream(exec_enabled, command, cwd, timeout_secs, send).await;
+        return;
+    }
+
+    let Some(spoke_sess) = state.live_spoke_session(&target).await else {
+        let _ = write_json_frame(
+            &mut send,
+            &t3_link_proto::wire::ExecStreamEvent::Error {
+                message: format!("node '{target}' is currently asleep"),
+            },
+            false,
+        )
+        .await;
+        let _ = send.finish_stream().await;
+        return;
+    };
+    let Ok((mut out_send, out_recv)) = spoke_sess.open_bi(StreamPriority::Interactive).await else {
+        return;
+    };
+    if write_json_frame(
+        &mut out_send,
+        &StreamOpen::NodeExec {
+            target_node: target,
+            command,
+            cwd,
+            timeout_secs,
+        },
+        false,
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    splice_frames(send, recv, out_send, out_recv).await;
+}
+
+fn build_hub_router(state: Arc<HubState>) -> Router {
+    Router::new()
+        .route("/_cluster/health", get(api_health))
+        .route("/_cluster/nodes", get(api_nodes))
+        .route("/_cluster/outbox", get(api_outbox))
+        .route("/_cluster/settings", get(api_get_settings).put(api_put_settings))
+        .route("/_cluster/reload", post(api_reload))
+        .route("/_cluster/exec", post(api_exec))
+        .route("/nodes/{node}/ws", get(api_node_ws))
+        .route("/nodes/{node}/{*path}", any(api_node_http))
+        .route("/ws", get(api_default_ws))
+        .route("/{*path}", any(api_default_http))
+        .route("/", any(api_root_http))
+        .with_state(state)
+}
+
+async fn api_health(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    let nodes = state.store.list_nodes().unwrap_or_default();
+    let online = nodes.iter().filter(|n| n.status == NodeStatus::Online).count();
+    let cfg = state.cfg_snapshot();
+    Json(serde_json::json!({
+        "ok": true,
+        "role": "hub",
+        "hubNodeId": cfg.hub_node_id,
+        "strictPq": cfg.strict_pq,
+        "certPin": cfg.cert_sha256_pin,
+        "nodesTotal": nodes.len(),
+        "nodesOnline": online,
+        "peersConfigured": cfg.peers.len(),
+    }))
+}
+
+async fn api_nodes(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    let hub_id = state.hub_node_id();
+    match state.store.list_nodes() {
+        Ok(nodes) => Json(serde_json::json!({
+            "hubNodeId": hub_id,
+            "nodes": nodes,
+        }))
+        .into_response(),
+        Err(err) => plain_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn api_reload(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    match state.reload_config().await {
+        Ok(peers) => Json(serde_json::json!({ "ok": true, "peersConfigured": peers })).into_response(),
+        Err(err) => plain_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+async fn api_outbox(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    match state.store.list_pending_outbox(None) {
+        Ok(entries) => Json(serde_json::json!({ "pending": entries })).into_response(),
+        Err(err) => plain_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn api_get_settings(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    match state.store.get_settings() {
+        Ok(Some(s)) => Json(s).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => plain_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn api_put_settings(State(state): State<Arc<HubState>>, body: Bytes) -> impl IntoResponse {
+    let Ok(text) = String::from_utf8(body.to_vec()) else {
+        return plain_response(StatusCode::BAD_REQUEST, "settings must be UTF-8 JSON");
+    };
+    if serde_json::from_str::<Value>(&text).is_err() {
+        return plain_response(StatusCode::BAD_REQUEST, "invalid JSON");
+    }
+    match state.store.set_settings(&text) {
+        Ok(saved) => {
+            state
+                .broadcast_control(ControlMessage::SettingsPush {
+                    version: saved.version,
+                    settings_json: saved.settings_json.clone(),
+                })
+                .await;
+            Json(saved).into_response()
+        }
+        Err(err) => plain_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn api_exec(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<ExecRequestBody>,
+) -> impl IntoResponse {
+    let target = state
+        .resolve_target_node(&req.target)
+        .await
+        .unwrap_or(req.target);
+    let timeout = req.timeout_secs.unwrap_or(120);
+    if target == state.hub_node_id() {
+        let exec_enabled = state
+            .cfg
+            .read()
+            .expect("hub cfg lock poisoned")
+            .local_exec_enabled;
+        return match run_local_exec_collected(
+            &target,
+            exec_enabled,
+            req.command,
+            req.cwd,
+            timeout,
+        )
+        .await
+        {
+            Ok(resp) => Json(resp).into_response(),
+            Err(err) => plain_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        };
+    }
+    let Some(session) = state.live_spoke_session(&target).await else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("node '{target}' is currently asleep"),
+        );
+    };
+    match run_remote_exec_collected(&session, &target, req.command, req.cwd, timeout).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => plain_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+    }
+}
+
+async fn api_default_ws(
+    State(state): State<Arc<HubState>>,
+    Query(params): Query<Vec<(String, String)>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let node = state.hub_node_id();
+    upgrade_ws_for_node(state, node, params, ws).await
+}
+
+async fn api_node_ws(
+    State(state): State<Arc<HubState>>,
+    Path(node): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    upgrade_ws_for_node(state, node, params, ws).await
+}
+
+async fn upgrade_ws_for_node(
+    state: Arc<HubState>,
+    selector: String,
+    params: Vec<(String, String)>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let target = state
+        .resolve_target_node(&selector)
+        .await
+        .unwrap_or(selector);
+    let ws_query = if params.is_empty() {
+        None
+    } else {
+        Some(
+            params
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&"),
+        )
+    };
+    ws.on_upgrade(move |socket| async move {
+        let store = state.store.clone();
+        let st = Arc::clone(&state);
+        serve_client_ws_demux(socket, target, ws_query, Some(store), move |node_id| {
+            if node_id == st.hub_node_id()
+                && let Some(bridge) = st.local_t3_bridge()
+            {
+                return RpcTarget::Local(bridge);
+            }
+            let session = st
+                .live_spokes
+                .try_read()
+                .ok()
+                .and_then(|map| map.get(node_id).filter(|p| !p.session.is_closed()).map(|p| p.session.clone()));
+            RpcTarget::Remote {
+                session,
+                target_node: node_id.to_owned(),
+            }
+        })
+        .await;
+    })
+}
+
+async fn api_root_http(
+    State(state): State<Arc<HubState>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let node = state.hub_node_id();
+    proxy_hub_http(state, node, "/".to_owned(), method, headers, body).await
+}
+
+async fn api_default_http(
+    State(state): State<Arc<HubState>>,
+    Path(path): Path<String>,
+    method: Method,
+    uri: http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| format!("/{path}"));
+    let node = state.hub_node_id();
+    proxy_hub_http(state, node, pq, method, headers, body).await
+}
+
+async fn api_node_http(
+    State(state): State<Arc<HubState>>,
+    Path((node, path)): Path<(String, String)>,
+    method: Method,
+    uri: http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let pq = match uri.query() {
+        Some(q) => format!("/{path}?{q}"),
+        None => format!("/{path}"),
+    };
+    proxy_hub_http(state, node, pq, method, headers, body).await
+}
+
+async fn proxy_hub_http(
+    state: Arc<HubState>,
+    selector: String,
+    path_and_query: String,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let target = state
+        .resolve_target_node(&selector)
+        .await
+        .unwrap_or(selector);
+    if target == state.hub_node_id() {
+        let (local_url, local_token) = {
+            let cfg = state.cfg.read().expect("hub cfg lock poisoned");
+            (cfg.local_t3_url.clone(), cfg.local_t3_token.clone())
+        };
+        let Some(base_url) = local_url.as_deref() else {
+            return plain_response(StatusCode::SERVICE_UNAVAILABLE, "hub has no local t3 serve");
+        };
+        let hdrs = collect_headers(&headers);
+        return match execute_local_http(
+            &state.http,
+            base_url,
+            local_token.as_deref(),
+            method.as_str(),
+            &path_and_query,
+            &hdrs,
+            body,
+        )
+        .await
+        {
+            Ok((status, resp_hdrs, resp_body)) => build_axum_response(status, &resp_hdrs, resp_body),
+            Err(err) => plain_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+        };
+    }
+
+    let Some(session) = state.live_spoke_session(&target).await else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("node '{target}' is currently asleep"),
+        );
+    };
+    forward_http_over_mux(&session, &target, &method, &path_and_query, &headers, body).await
+}

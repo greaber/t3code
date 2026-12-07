@@ -3,6 +3,7 @@ package codes.t3.android.data
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -13,18 +14,21 @@ private val Context.t3DataStore by preferencesDataStore(name = "t3_android_prefs
 data class T3UserPreferences(
     val alwaysOnSyncEnabled: Boolean = true,
     val notificationsEnabled: Boolean = true,
+    val t3LinkConfigJson: String = "",
 )
 
 class T3Preferences(private val context: Context) {
     private object Keys {
         val ALWAYS_ON_SYNC = booleanPreferencesKey("always_on_sync")
         val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
+        val T3_LINK_CONFIG_JSON = stringPreferencesKey("t3_link_config_json")
     }
 
     val flow: Flow<T3UserPreferences> = context.t3DataStore.data.map { prefs ->
         T3UserPreferences(
             alwaysOnSyncEnabled = prefs[Keys.ALWAYS_ON_SYNC] ?: true,
             notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
+            t3LinkConfigJson = prefs[Keys.T3_LINK_CONFIG_JSON] ?: "",
         )
     }
 
@@ -36,5 +40,9 @@ class T3Preferences(private val context: Context) {
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
         context.t3DataStore.edit { it[Keys.NOTIFICATIONS] = enabled }
+    }
+
+    suspend fun setT3LinkConfigJson(configJson: String) {
+        context.t3DataStore.edit { it[Keys.T3_LINK_CONFIG_JSON] = configJson.trim() }
     }
 }

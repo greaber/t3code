@@ -78,14 +78,13 @@ jobs:
             echo "::error::Release v$version already exists; bump the version." >&2
             exit 1
           fi
-          # The same public T3 Connect identifiers release.yml's preview builds use.
-          env_example() { sed -n "s|^T3CODE_$1=||p" .env.example; }
+          # Leave T3 Connect disabled in fork builds unless explicitly supplied via repo variables.
           {
             echo "version=$version"
-            echo "clerk_publishable_key=$(env_example CLERK_PUBLISHABLE_KEY)"
-            echo "clerk_jwt_template=$(env_example CLERK_JWT_TEMPLATE)"
-            echo "clerk_cli_oauth_client_id=$(env_example CLERK_CLI_OAUTH_CLIENT_ID)"
-            echo "relay_url=$(env_example RELAY_URL)"
+            echo "clerk_publishable_key=${T3CODE_CLERK_PUBLISHABLE_KEY:-}"
+            echo "clerk_jwt_template=${T3CODE_CLERK_JWT_TEMPLATE:-}"
+            echo "clerk_cli_oauth_client_id=${T3CODE_CLERK_CLI_OAUTH_CLIENT_ID:-}"
+            echo "relay_url=${T3CODE_RELAY_URL:-}"
           } >> "$GITHUB_OUTPUT"
 
   # Mirrors release.yml's build_bundle: the server bundle and web client, built once.
@@ -212,6 +211,9 @@ jobs:
       - name: Build resource monitor
         run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
 
+      - name: Build t3-link daemon
+        run: cargo build --locked --release --manifest-path native/t3-link/Cargo.toml -p t3-link-cli --target "${{ matrix.rust_target }}"
+
       - name: Apply web client branding
         run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
 
@@ -242,6 +244,12 @@ jobs:
 
       - name: Smoke-test CLI archive
         run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "$VERSION"
+
+      - name: Stage t3-link binary for release
+        run: |
+          set -euo pipefail
+          cp "native/t3-link/target/${{ matrix.rust_target }}/release/t3-link" \
+            "release-cli/t3-link-${VERSION}-${{ matrix.resource_key }}"
 
       - name: Upload CLI archive
         uses: actions/upload-artifact@v7
@@ -281,7 +289,8 @@ jobs:
             ls -la
             exit 1
           fi
-          sha256sum "${archives[@]}" > SHA256SUMS
+          link_bins=(t3-link-"$VERSION"-*)
+          sha256sum "${archives[@]}" "${link_bins[@]}" > SHA256SUMS
           cat SHA256SUMS
 
       # Marked latest and not a prerelease: scripts/install.sh resolves the

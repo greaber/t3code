@@ -66,6 +66,7 @@ class EnvironmentSyncSession(
     private val isNotificationsEnabled: suspend () -> Boolean,
     private val focusedThreadProvider: () -> Pair<String?, String?>,
     private val onConnectionCountChanged: () -> Unit,
+    private val resolveBaseUrl: (String) -> String? = { it },
 ) {
     private val json: Json = T3AuthClient.DefaultJson
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -135,6 +136,19 @@ class EnvironmentSyncSession(
             }
 
             try {
+                val resolvedBaseUrl = resolveBaseUrl(env.baseUrl)
+                if (resolvedBaseUrl == null) {
+                    db.environments().updateConnectionState(
+                        id = envId,
+                        state = "connecting",
+                        error = "Waiting for t3-link mesh tunnel…",
+                    )
+                    onConnectionCountChanged()
+                    waitBackoffOrWake(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(4_000L)
+                    continue
+                }
+
                 db.environments().updateConnectionState(
                     id = envId,
                     state = if (backoffMs == 500L) "connecting" else "reconnecting",
@@ -142,8 +156,8 @@ class EnvironmentSyncSession(
                 )
                 onConnectionCountChanged()
 
-                val wsTicket = authClient.mintWebSocketTicket(env.baseUrl, env.accessToken)
-                val wsUrl = T3AuthClient.buildWebSocketUrl(env.baseUrl, wsTicket)
+                val wsTicket = authClient.mintWebSocketTicket(resolvedBaseUrl, env.accessToken)
+                val wsUrl = T3AuthClient.buildWebSocketUrl(resolvedBaseUrl, wsTicket)
                 val socket = EffectRpcSocket(
                     httpClient = httpClient,
                     wsUrl = wsUrl,
@@ -189,8 +203,17 @@ class EnvironmentSyncSession(
             } catch (e: T3AuthException) {
                 activeSocket?.close("Auth error")
                 activeSocket = null
-                val state = if (e.isAuthInvalid) "auth_error" else "reconnecting"
-                db.environments().updateConnectionState(envId, state, e.message)
+                val isAsleep = e.statusCode == 503 && e.message?.contains("asleep", ignoreCase = true) == true
+                val state = when {
+                    e.isAuthInvalid -> "auth_error"
+                    isAsleep -> "asleep"
+                    else -> "reconnecting"
+                }
+                db.environments().updateConnectionState(
+                    envId,
+                    state,
+                    if (isAsleep) null else e.message,
+                )
                 onConnectionCountChanged()
                 if (e.isAuthInvalid) {
                     // Wait until user re-pairs or triggers wake.

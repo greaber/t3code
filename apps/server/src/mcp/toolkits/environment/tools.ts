@@ -148,9 +148,28 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
     servers: Schema.Record(McpServerName, mcpServerFields(McpValueRead)),
   }),
 }).annotate(Tool.Destructive, true);
+const NodeExecTool = Tool.make("t3_node_exec", {
+  ...shared,
+  description:
+    "Run a command on a `t3-link` cluster node by node id, environmentId, or capability tag (e.g. `tag:gpu`, `tag:macos`). Requires `T3CODE_CLUSTER_HUB_URL` and `exec_enabled = true` on the target node. Live full-access or default caller only.",
+  parameters: Schema.Struct({
+    target: TrimmedNonEmptyString,
+    command: Schema.NonEmptyArray(Schema.String),
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    timeoutSecs: Schema.optional(Schema.Number),
+  }),
+  success: Schema.Struct({
+    nodeId: Schema.String,
+    exitCode: Schema.Number,
+    timedOut: Schema.Boolean,
+    stdout: Schema.String,
+    stderr: Schema.String,
+  }),
+}).annotate(Tool.Destructive, true);
 export const EnvironmentToolkit = Toolkit.make(
   EnvironmentReadTool,
   EnvironmentPreferencesTool,
   McpServersReadTool,
   McpServerUpdateTool,
+  NodeExecTool,
 );

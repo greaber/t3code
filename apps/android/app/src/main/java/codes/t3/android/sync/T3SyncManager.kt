@@ -11,6 +11,8 @@ import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.T3LinkNative
+import codes.t3.android.protocol.T3LinkStatus
 import codes.t3.android.protocol.T3RpcMethods
 import codes.t3.android.update.AppUpdater
 import java.util.UUID
@@ -19,10 +21,12 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -33,6 +37,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
+import okhttp3.Request
 
 data class ProjectFileEntry(
     val path: String,
@@ -80,6 +85,15 @@ class T3SyncManager(private val appContext: Context) {
     private val _connectionSummary = MutableStateFlow(0 to 0)
     val connectionSummary: StateFlow<Pair<Int, Int>> = _connectionSummary.asStateFlow()
 
+    private val _t3LinkBaseUrl = MutableStateFlow<String?>(null)
+    val t3LinkBaseUrl: StateFlow<String?> = _t3LinkBaseUrl.asStateFlow()
+
+    private val _t3LinkStatus = MutableStateFlow(T3LinkStatus())
+    val t3LinkStatus: StateFlow<T3LinkStatus> = _t3LinkStatus.asStateFlow()
+
+    private val _t3LinkError = MutableStateFlow<String?>(null)
+    val t3LinkError: StateFlow<String?> = _t3LinkError.asStateFlow()
+
     @Volatile
     private var started = false
 
@@ -88,10 +102,127 @@ class T3SyncManager(private val appContext: Context) {
         started = true
         registerNetworkCallback()
         scope.launch {
+            val savedLinkConfig = preferences.current().t3LinkConfigJson
+            if (savedLinkConfig.isNotBlank()) {
+                T3LinkNative.start(savedLinkConfig)
+                    .onSuccess { url ->
+                        _t3LinkBaseUrl.value = url
+                        _t3LinkError.value = null
+                        refreshT3LinkStatus()
+                        wakeAll()
+                        syncClusterNodesAfterConnect()
+                    }
+                    .onFailure { err ->
+                        _t3LinkError.value = err.message ?: "Failed to start t3-link"
+                        _t3LinkStatus.value = T3LinkStatus(lastError = _t3LinkError.value)
+                    }
+            }
+        }
+        scope.launch {
             db.environments().observeAll().collect { environments ->
                 reconcileSessions(environments)
             }
         }
+    }
+
+    suspend fun applyT3LinkConfig(configJson: String): Result<String?> = withContext(Dispatchers.IO) {
+        val trimmed = configJson.trim()
+        if (trimmed.isEmpty()) {
+            preferences.setT3LinkConfigJson("")
+            stopT3Link()
+            return@withContext Result.success(null)
+        }
+        val startResult = T3LinkNative.start(trimmed)
+        startResult
+            .onSuccess { url ->
+                preferences.setT3LinkConfigJson(trimmed)
+                _t3LinkBaseUrl.value = url
+                _t3LinkError.value = null
+                refreshT3LinkStatus()
+                wakeAll()
+                scope.launch { syncClusterNodesAfterConnect() }
+            }
+            .onFailure { err ->
+                _t3LinkError.value = err.message ?: "Failed to start t3-link"
+                _t3LinkStatus.value = T3LinkNative.status()
+            }
+            .map { url -> url as String? }
+    }
+
+    fun refreshT3LinkStatus(): T3LinkStatus {
+        val st = T3LinkNative.status()
+        _t3LinkStatus.value = st
+        return st
+    }
+
+    suspend fun syncClusterNodes(): Result<Int> = withContext(Dispatchers.IO) {
+        val baseUrl = _t3LinkBaseUrl.value
+            ?: return@withContext Result.failure(IllegalStateException("t3-link is not running"))
+        runCatching {
+            val request = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/_cluster/nodes")
+                .get()
+                .header("Accept", "application/json")
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("Cluster catalog request failed (HTTP ${response.code})")
+                }
+                val root = T3AuthClient.DefaultJson.parseToJsonElement(body).jsonObject
+                val nodes = root["nodes"] as? JsonArray ?: JsonArray(emptyList())
+                var synced = 0
+                for (elem in nodes) {
+                    val obj = elem as? JsonObject ?: continue
+                    val nodeId = obj["node_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (nodeId.isEmpty()) continue
+                    val label = obj["label"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?.takeIf { it.isNotEmpty() } ?: nodeId
+                    val status = obj["status"]?.jsonPrimitive?.contentOrNull
+                    val envId = "t3link:$nodeId"
+                    val existing = db.environments().getById(envId)
+                    val initialState = if (status.equals("asleep", ignoreCase = true)) "asleep" else "connecting"
+                    db.environments().upsert(
+                        existing?.copy(
+                            label = label,
+                            baseUrl = "${T3LinkNative.SCHEME}$nodeId",
+                            accessToken = T3LinkNative.CLUSTER_TOKEN_SENTINEL,
+                        ) ?: EnvironmentEntity(
+                            id = envId,
+                            label = label,
+                            baseUrl = "${T3LinkNative.SCHEME}$nodeId",
+                            accessToken = T3LinkNative.CLUSTER_TOKEN_SENTINEL,
+                            enabled = true,
+                            connectionState = initialState,
+                        ),
+                    )
+                    synced += 1
+                }
+                refreshT3LinkStatus()
+                wakeAll()
+                synced
+            }
+        }
+    }
+
+    private suspend fun syncClusterNodesAfterConnect() {
+        repeat(15) {
+            if (_t3LinkBaseUrl.value == null) return
+            val st = refreshT3LinkStatus()
+            if (st.connected && st.knownNodes > 0) {
+                syncClusterNodes()
+                return
+            }
+            delay(400L)
+        }
+        refreshT3LinkStatus()
+    }
+
+    fun stopT3Link() {
+        T3LinkNative.stop()
+        _t3LinkBaseUrl.value = null
+        _t3LinkError.value = null
+        _t3LinkStatus.value = T3LinkStatus()
     }
 
     private fun registerNetworkCallback() {
@@ -109,10 +240,16 @@ class T3SyncManager(private val appContext: Context) {
                         val handle = network.networkHandle
                         val changed = activeNetworkId != null && activeNetworkId != handle
                         activeNetworkId = handle
-                        if (changed) {
-                            sessions.values.forEach { it.triggerReconnectNow() }
-                        } else {
-                            sessions.values.forEach { it.wakeNow() }
+                        // Migrate the embedded QUIC socket in place across Wi-Fi <-> cellular handoffs.
+                        // Keep `t3link:` loopback sockets open instead of bouncing them.
+                        T3LinkNative.rebindNetwork()
+                        refreshT3LinkStatus()
+                        for ((id, session) in sessions) {
+                            if (changed && !id.startsWith("t3link:")) {
+                                session.triggerReconnectNow()
+                            } else {
+                                session.wakeNow()
+                            }
                         }
                     }
 
@@ -121,6 +258,7 @@ class T3SyncManager(private val appContext: Context) {
                         caps: NetworkCapabilities,
                     ) {
                         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            T3LinkNative.rebindNetwork()
                             sessions.values.forEach { it.wakeNow() }
                         }
                     }
@@ -153,6 +291,7 @@ class T3SyncManager(private val appContext: Context) {
                     isNotificationsEnabled = { preferences.current().notificationsEnabled },
                     focusedThreadProvider = { focusedEnvId to focusedThreadId },
                     onConnectionCountChanged = { updateConnectionSummary() },
+                    resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
                     if (focusedEnvId == id) {
                         session.setFocusedThread(focusedThreadId)

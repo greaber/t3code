@@ -127,6 +127,15 @@ const retryWithBackoff =
       Effect.retry(backoff),
     );
 
+export function isPermissionDeniedInhibitorStderr(stderr: string): boolean {
+  const lower = stderr.toLowerCase();
+  return (
+    lower.includes("access denied") ||
+    lower.includes("interactive authentication required") ||
+    lower.includes("not authorized")
+  );
+}
+
 class KeepAwakeInhibitorExited extends Schema.TaggedError<KeepAwakeInhibitorExited>()(
   "KeepAwakeInhibitorExited",
   { exitCode: Schema.Number, stderr: Schema.String },
@@ -241,6 +250,14 @@ export const layer = Layer.effectDiscard(
       });
     }).pipe(Effect.scoped);
     const hold = holdOnce.pipe(
+      Effect.catchTags({
+        KeepAwakeInhibitorExited: (err) =>
+          isPermissionDeniedInhibitorStderr(err.stderr)
+            ? Effect.logInfo("keep-awake disabled: sleep inhibitor denied by host policy", {
+                stderr: err.stderr,
+              }).pipe(Effect.andThen(Effect.never))
+            : Effect.fail(err),
+      }),
       retryWithBackoff("keep-awake sleep inhibitor stopped"),
       Effect.ignore,
     );

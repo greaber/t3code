@@ -32,6 +32,7 @@ import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
@@ -203,7 +204,12 @@ const make = Effect.gen(function* () {
    */
   const forwardingCaller = (scope: Scope) =>
     readCaller().pipe(
-      Effect.tap((caller) => assertNotLinked(caller, "use this environment's links")),
+      // Inside a trusted t3-link cluster, nodes share mutual PQ/PSK membership so transitive routing is allowed.
+      Effect.tap((caller) =>
+        ClusterPeerLinks.resolveClusterHubUrl() !== null
+          ? Effect.void
+          : assertNotLinked(caller, "use this environment's links"),
+      ),
       Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provideService(ThreadManagement.ThreadManagementService, threads),
     );

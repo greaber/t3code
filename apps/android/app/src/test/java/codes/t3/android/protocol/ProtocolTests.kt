@@ -194,4 +194,35 @@ class ProtocolTests {
         assertEquals("Use direct Tailscale?", questions[0].question)
         assertEquals("Yes", questions[0].options[0].label)
     }
+
+    @Test
+    fun t3LinkNative_resolvesVirtualUrlsAndParsesStatus() {
+        assertEquals(
+            "http://127.0.0.1:41235/nodes/j3",
+            T3LinkNative.resolveBaseUrl("t3link://j3", "http://127.0.0.1:41235/"),
+        )
+        assertEquals(
+            "http://127.0.0.1:41235",
+            T3LinkNative.resolveBaseUrl("t3link://default", "http://127.0.0.1:41235"),
+        )
+        assertEquals(
+            null,
+            T3LinkNative.resolveBaseUrl("t3link://hetz", null),
+        )
+        assertEquals(
+            "https://hetz.ts.net:8443",
+            T3LinkNative.resolveBaseUrl("https://hetz.ts.net:8443", null),
+        )
+
+        val status = T3LinkNative.parseStatus(
+            """{"node_id":"phone","connected":true,"transport":"quic","negotiated_kx":"pq-enforced(MLKEM1024|X25519MLKEM768)","rtt_ms":12,"known_nodes":4,"pending_outbox":1}""",
+        )
+        assertTrue(status.started)
+        assertTrue(status.connected)
+        assertEquals("phone", status.nodeId)
+        assertEquals("quic", status.transport)
+        assertEquals(12L, status.rttMs)
+        assertEquals(4, status.knownNodes)
+        assertEquals(1, status.pendingOutbox)
+    }
 }
