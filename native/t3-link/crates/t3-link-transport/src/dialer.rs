@@ -6,7 +6,9 @@ use t3_link_proto::wire::{NodeDescriptor, PeerRole};
 use thiserror::Error;
 use tokio::net::lookup_host;
 
-use crate::handshake::{ClientAuthSuccess, HandshakeError, authenticate_to_hub};
+use crate::handshake::{
+    ClientAuthSuccess, HandshakeError, authenticate_to_hub, claim_pair_invite_on_session,
+};
 use crate::mux::MuxSession;
 use crate::quic::{QuicClient, QuicError};
 use crate::tcp_fallback::{TcpFallbackError, connect_tcp_fallback};
@@ -94,6 +96,19 @@ pub async fn dial_hub(
             quic_client,
             auth,
         })
+    })
+    .await
+    .map_err(|_| DialError::Timeout)?
+}
+
+/// Redeems a single-use pairing code over a cert-pinned PQ QUIC (or TLS/TCP fallback) session
+/// and returns the JSON-encoded `NodeConfig` minted by the hub.
+pub async fn claim_pair_invite(opts: &DialOptions, pair_code: &str) -> Result<String, DialError> {
+    tokio::time::timeout(opts.connect_timeout, async {
+        let (session, _quic_client) = connect_transport(opts).await?;
+        let res = claim_pair_invite_on_session(&session, pair_code).await;
+        session.close(0, "paired");
+        Ok(res?)
     })
     .await
     .map_err(|_| DialError::Timeout)?

@@ -70,6 +70,30 @@ pub struct ClientHello {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairClaimRequest {
+    pub protocol_version: u16,
+    pub pair_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairClaimResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// First JSON frame sent on the initial control stream. `PairClaim` requires `pair_code`
+/// (absent in `ClientHello`), keeping existing peers wire-compatible.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ClientFirstFrame {
+    PairClaim(PairClaimRequest),
+    Hello(ClientHello),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerChallenge {
     pub protocol_version: u16,
     pub hub_node_id: String,

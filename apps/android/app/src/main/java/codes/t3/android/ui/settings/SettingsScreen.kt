@@ -69,6 +69,7 @@ import codes.t3.android.BuildConfig
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.T3UserPreferences
 import codes.t3.android.data.TailnetEntity
+import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.tailnet.TailnetRuntimeState
 import codes.t3.android.ui.theme.T3Colors
@@ -223,7 +224,7 @@ fun SettingsScreen(
                         }
                     }
                     Text(
-                        text = "Import or paste `phone.json` from `t3-link add-node --json-out` to connect to all cluster hosts over HoL-free post-quantum QUIC without a VPN slot.",
+                        text = "Scan a `t3-link pair-invite` QR code with your camera, paste the one-time `t3code://link-pair?...` link, or import `phone.json` to connect to all cluster hosts over post-quantum QUIC without a VPN slot.",
                         style = MaterialTheme.typography.bodySmall,
                         color = T3Colors.Muted,
                     )
@@ -250,12 +251,12 @@ fun SettingsScreen(
                         value = linkConfigInput,
                         onValueChange = { linkConfigInput = it; linkFeedback = null },
                         label = {
-                            Text(if (hasSavedConfig) "Replace phone.json (saved key hidden)" else "phone.json Config")
+                            Text(if (hasSavedConfig) "Replace invite link or phone.json (key hidden)" else "Pairing Link or phone.json")
                         },
                         placeholder = {
                             Text(
-                                if (hasSavedConfig) "Saved config active — paste new JSON to rotate or replace"
-                                else """{"node_id":"phone","hub_quic_endpoint":"..."}""",
+                                if (hasSavedConfig) "Saved config active — paste a new link or JSON to rotate"
+                                else "t3code://link-pair?hub=...&pin=...&code=...",
                             )
                         },
                         minLines = 3,
@@ -321,7 +322,14 @@ fun SettingsScreen(
                                 contentColor = Color(0xFF042016),
                             ),
                         ) {
-                            Text(if (applyingLink) "Starting…" else "Save & Connect")
+                            Text(
+                                when {
+                                    applyingLink && T3LinkNative.isPairInviteUri(linkConfigInput) -> "Pairing…"
+                                    applyingLink -> "Starting…"
+                                    T3LinkNative.isPairInviteUri(linkConfigInput) -> "Pair & Connect"
+                                    else -> "Save & Connect"
+                                },
+                            )
                         }
                         if (hasSavedConfig || t3LinkBaseUrl != null) {
                             OutlinedButton(

@@ -224,5 +224,11 @@ class ProtocolTests {
         assertEquals(12L, status.rttMs)
         assertEquals(4, status.knownNodes)
         assertEquals(1, status.pendingOutbox)
+
+        assertTrue(T3LinkNative.isPairInviteUri("t3code://link-pair?hub=hz.fri.nz:443&pin=sha256:abc&code=0123456789abcdef"))
+        assertTrue(T3LinkNative.isPairInviteUri("  T3LINK://PAIR?hub=hz.fri.nz:443&pin=sha256:abc&code=0123456789abcdef  "))
+        assertEquals(false, T3LinkNative.isPairInviteUri("t3code://pair?pairingUrl=https://hetz.ts.net:8443"))
+        assertEquals(false, T3LinkNative.isPairInviteUri("""{"node_id":"phone"}"""))
+        assertEquals(false, T3LinkNative.isPairInviteUri(""))
     }
 }

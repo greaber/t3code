@@ -4,11 +4,11 @@ use t3_link_proto::auth::{
     AuthAlg, AuthDirection, AuthError, HandshakeTranscript, LocalKeyRecord, TrustedKeyRecord,
     create_proof, decode_nonce, encode_b64, random_bytes, verify_proof,
 };
-use t3_link_proto::frame::{FrameError, read_json_frame, write_json_frame};
+use t3_link_proto::frame::{FrameError, read_frame, read_json_frame, write_json_frame};
 use t3_link_proto::priority::StreamPriority;
 use t3_link_proto::wire::{
-    ClientAuth, ClientHello, NodeDescriptor, PROTOCOL_VERSION, PeerRole, ServerAuthResult,
-    ServerChallenge,
+    ClientAuth, ClientFirstFrame, ClientHello, NodeDescriptor, PROTOCOL_VERSION, PairClaimRequest,
+    PairClaimResponse, PeerRole, ServerAuthResult, ServerChallenge,
 };
 use thiserror::Error;
 
@@ -57,6 +57,20 @@ pub struct ClientAuthSuccess {
     pub settings_version: Option<u64>,
 }
 
+pub struct PairClaimOutcome {
+    pub node_id: String,
+    pub disconnect_previous: bool,
+    pub config_json: String,
+}
+
+pub enum IncomingSession {
+    Authenticated(AuthenticatedPeer),
+    PairClaimed {
+        node_id: String,
+        disconnect_previous: bool,
+    },
+}
+
 /// Server-side mutual channel-bound authentication over the first bidirectional stream.
 /// If `hub_signing_key` is `Some`, the hub proves itself asymmetrically with that key (unless the
 /// peer only uses `psk-blake3-v1` and `hub_signing_key` is `None`, in which case the hub proves
@@ -72,11 +86,109 @@ where
     F: Fn(&str) -> Option<AuthorizedPeer>,
     G: FnOnce(&str) -> (Vec<NodeDescriptor>, Option<u64>),
 {
+    match accept_authenticated_or_pair_claim(
+        session,
+        hub_node_id,
+        hub_signing_key,
+        lookup_peer,
+        snapshot_fn,
+        |_| Err("pairing invites are disabled on this hub".into()),
+    )
+    .await?
+    {
+        IncomingSession::Authenticated(peer) => Ok(peer),
+        IncomingSession::PairClaimed { .. } => {
+            Err(HandshakeError::Rejected("unexpected pairing claim".into()))
+        }
+    }
+}
+
+/// Server-side initial stream handler supporting both mutual channel-bound peer authentication
+/// and single-use cert-pinned pairing invite redemption over the same PQ TLS 1.3 transport.
+pub async fn accept_authenticated_or_pair_claim<F, G, C>(
+    session: &MuxSession,
+    hub_node_id: &str,
+    hub_signing_key: Option<&LocalKeyRecord>,
+    lookup_peer: F,
+    snapshot_fn: G,
+    claim_pair_fn: C,
+) -> Result<IncomingSession, HandshakeError>
+where
+    F: Fn(&str) -> Option<AuthorizedPeer>,
+    G: FnOnce(&str) -> (Vec<NodeDescriptor>, Option<u64>),
+    C: FnOnce(&str) -> Result<PairClaimOutcome, String>,
+{
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let (mut send, mut recv) = session.accept_bi().await?;
         send.set_priority(StreamPriority::Control);
 
-        let hello: ClientHello = read_json_frame(&mut recv).await?;
+        let first: ClientFirstFrame = read_json_frame(&mut recv).await?;
+        let hello = match first {
+            ClientFirstFrame::PairClaim(req) => {
+                if req.protocol_version != PROTOCOL_VERSION {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &PairClaimResponse {
+                            ok: false,
+                            config_json: None,
+                            error: Some(format!(
+                                "protocol version mismatch: got {}, expected {PROTOCOL_VERSION}",
+                                req.protocol_version
+                            )),
+                        },
+                        false,
+                    )
+                    .await;
+                    let _ = send.finish_stream().await;
+                    return Err(HandshakeError::ProtocolMismatch(req.protocol_version));
+                }
+                match claim_pair_fn(&req.pair_code) {
+                    Ok(outcome) => {
+                        write_json_frame(
+                            &mut send,
+                            &PairClaimResponse {
+                                ok: true,
+                                config_json: Some(outcome.config_json),
+                                error: None,
+                            },
+                            true,
+                        )
+                        .await?;
+                        let _ = send.finish_stream().await;
+                        // Wait for client FIN/close so QUIC CONNECTION_CLOSE never drops the response frame.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            read_frame(&mut recv),
+                        )
+                        .await;
+                        return Ok(IncomingSession::PairClaimed {
+                            node_id: outcome.node_id,
+                            disconnect_previous: outcome.disconnect_previous,
+                        });
+                    }
+                    Err(msg) => {
+                        let _ = write_json_frame(
+                            &mut send,
+                            &PairClaimResponse {
+                                ok: false,
+                                config_json: None,
+                                error: Some(msg.clone()),
+                            },
+                            false,
+                        )
+                        .await;
+                        let _ = send.finish_stream().await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            read_frame(&mut recv),
+                        )
+                        .await;
+                        return Err(HandshakeError::Rejected(msg));
+                    }
+                }
+            }
+            ClientFirstFrame::Hello(hello) => hello,
+        };
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(HandshakeError::ProtocolMismatch(hello.protocol_version));
         }
@@ -191,12 +303,44 @@ where
         .await?;
         let _ = send.finish_stream().await;
 
-        Ok(AuthenticatedPeer {
+        Ok(IncomingSession::Authenticated(AuthenticatedPeer {
             node_id: hello.node_id,
             role: hello.role,
             descriptor: hello.descriptor,
             negotiated_kx,
-        })
+        }))
+    })
+    .await
+    .map_err(|_| HandshakeError::Timeout)?
+}
+
+/// Client-side single-use pairing code redemption over an already cert-pinned PQ TLS 1.3 session.
+pub async fn claim_pair_invite_on_session(
+    session: &MuxSession,
+    pair_code: &str,
+) -> Result<String, HandshakeError> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (mut send, mut recv) = session.open_bi(StreamPriority::Control).await?;
+        write_json_frame(
+            &mut send,
+            &PairClaimRequest {
+                protocol_version: PROTOCOL_VERSION,
+                pair_code: pair_code.to_owned(),
+            },
+            false,
+        )
+        .await?;
+
+        let resp: PairClaimResponse = read_json_frame(&mut recv).await?;
+        let _ = send.finish_stream().await;
+        if !resp.ok {
+            return Err(HandshakeError::Rejected(
+                resp.error
+                    .unwrap_or_else(|| "invalid or expired pairing code".into()),
+            ));
+        }
+        resp.config_json
+            .ok_or_else(|| HandshakeError::Rejected("hub returned empty pairing config".into()))
     })
     .await
     .map_err(|_| HandshakeError::Timeout)?

@@ -915,3 +915,120 @@ async fn hot_reload_updates_peer_acls_and_revokes_removed_peers() {
     j3.shutdown();
     hub.shutdown();
 }
+
+#[tokio::test]
+async fn single_use_pair_invite_enrolls_persists_burns_and_rotates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (hetz_t3_addr, _) = start_mock_t3_server("env-hetz", "Hetz", 0).await;
+    let (cfg_path, mut hub_cfg) = init_hub(InitHubParams {
+        dir: tmp.path().join("hub"),
+        hub_node_id: "hetz".into(),
+        label: "Hetz".into(),
+        quic_bind: "127.0.0.1:0".into(),
+        tcp_fallback_bind: None,
+        local_http_bind: "127.0.0.1:0".into(),
+        public_host: "127.0.0.1".into(),
+        cert_kind: CertKeyKind::MlDsa65,
+        hub_auth_alg: AuthAlg::HybridMlDsa65SlhDsaV1,
+        local_t3_url: Some(format!("http://{hetz_t3_addr}")),
+        local_tags: vec!["hub".into()],
+        local_exec_enabled: false,
+    })
+    .unwrap();
+    hub_cfg.public_quic_endpoint = None;
+    hub_cfg.public_tcp_endpoint = None;
+    save_toml(&cfg_path, &hub_cfg).unwrap();
+
+    let hub = start_hub_from_path(cfg_path.clone()).await.unwrap();
+    let hub_http = format!("http://{}", hub.local_http_addr.unwrap());
+    let http = new_local_http_client();
+
+    // 1. Mint a single-use pairing invite for a new `phone` client over loopback HTTP.
+    let (status, _, body) = execute_local_http(
+        &http,
+        &hub_http,
+        None,
+        "POST",
+        "/_cluster/pair-invite",
+        &[("content-type".into(), "application/json".into())],
+        serde_json::to_vec(&json!({
+            "node_id": "phone",
+            "label": "Pixel",
+            "role": "client",
+            "ttl_secs": 120
+        }))
+        .unwrap()
+        .into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    let invite: Value = serde_json::from_slice(&body).unwrap();
+    let uri = invite["uri"].as_str().unwrap().to_owned();
+    assert!(uri.starts_with("t3code://link-pair?"));
+
+    // 2. Wrong pairing code is rejected over cert-pinned PQ QUIC and leaves hub.toml untouched.
+    let wrong_uri = format!(
+        "{}&code=WRONG_CODE_0123456789_INVALID",
+        uri.split("&code=").next().unwrap()
+    );
+    assert!(t3_link_core::config::claim_pair_invite_uri(&wrong_uri).await.is_err());
+    let persisted_before: t3_link_core::config::HubConfig =
+        t3_link_core::config::load_toml(&cfg_path).unwrap();
+    assert!(persisted_before.peers.is_empty());
+
+    // 3. Valid code succeeds once, returns a working NodeConfig JSON, and persists peer to hub.toml.
+    let claimed_json = t3_link_core::config::claim_pair_invite_uri(&uri).await.unwrap();
+    let claimed_cfg: t3_link_core::config::NodeConfig =
+        serde_json::from_str(&claimed_json).unwrap();
+    assert_eq!(claimed_cfg.node_id, "phone");
+    assert_eq!(claimed_cfg.role, PeerRole::Client);
+
+    let persisted_after: t3_link_core::config::HubConfig =
+        t3_link_core::config::load_toml(&cfg_path).unwrap();
+    assert_eq!(persisted_after.peers.len(), 1);
+    assert_eq!(persisted_after.peers[0].node_id, "phone");
+
+    // 4. Replaying the exact same single-use URI is immediately rejected.
+    assert!(t3_link_core::config::claim_pair_invite_uri(&uri).await.is_err());
+
+    // 5. Claimed config connects over strict PQ QUIC and proxies to hetz.
+    let phone1 = start_node_agent(claimed_cfg).await.unwrap();
+    assert!(phone1.wait_connected(Duration::from_secs(8)).await);
+    let phone1_http = format!("http://{}", phone1.local_http_addr.unwrap());
+    let (status, _, body) = execute_local_http(
+        &http,
+        &phone1_http,
+        None,
+        "GET",
+        "/nodes/hetz/.well-known/t3/environment",
+        &[],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["environmentId"], "env-hetz");
+
+    // 6. Re-pairing `phone` with default `replace_existing: true` rotates its key and drops phone1.
+    let invite2 = hub
+        .create_pair_invite(serde_json::from_str(r#"{"node_id":"phone"}"#).unwrap())
+        .unwrap();
+    let claimed2_json = t3_link_core::config::claim_pair_invite_uri(&invite2.uri)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while phone1.status().await.connected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!phone1.status().await.connected, "previous phone session must be disconnected on replace");
+
+    let claimed2_cfg: t3_link_core::config::NodeConfig =
+        serde_json::from_str(&claimed2_json).unwrap();
+    let phone2 = start_node_agent(claimed2_cfg).await.unwrap();
+    assert!(phone2.wait_connected(Duration::from_secs(8)).await);
+
+    phone1.shutdown();
+    phone2.shutdown();
+    hub.shutdown();
+}

@@ -41,6 +41,12 @@ object T3LinkNative {
 
     fun isVirtualUrl(url: String): Boolean = url.startsWith(SCHEME, ignoreCase = true)
 
+    fun isPairInviteUri(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return trimmed.startsWith("t3code://link-pair?", ignoreCase = true) ||
+            trimmed.startsWith("t3link://pair?", ignoreCase = true)
+    }
+
     /**
      * Resolves a stable `t3link://<node_id>` (or `t3link://default`) URL stored in Room against
      * the current ephemeral loopback URL returned by [start] (e.g. `http://127.0.0.1:41235`).
@@ -100,6 +106,22 @@ object T3LinkNative {
         }
     }
 
+    /**
+     * Redeems a single-use `t3code://link-pair?...` URI over cert-pinned PQ QUIC/TLS and returns
+     * the JSON-encoded `NodeConfig` minted by the hub.
+     */
+    fun claimInvite(uri: String): Result<String> {
+        if (!ensureLoaded()) {
+            return Result.failure(UnsatisfiedLinkError("libt3_link_ffi.so is not bundled in this APK"))
+        }
+        val result = nativeClaimInvite(uri.trim())
+        return if (result.startsWith("ERROR:")) {
+            Result.failure(IllegalStateException(result.removePrefix("ERROR:").trim()))
+        } else {
+            Result.success(result)
+        }
+    }
+
     /** Triggers live QUIC UDP socket rebinding on Wi-Fi <-> cellular transitions. */
     fun rebindNetwork(): Boolean = loaded.get() && nativeRebindNetwork()
 
@@ -148,6 +170,9 @@ object T3LinkNative {
 
     @JvmStatic
     private external fun nativeStart(configJson: String): String
+
+    @JvmStatic
+    private external fun nativeClaimInvite(uri: String): String
 
     @JvmStatic
     private external fun nativeRebindNetwork(): Boolean

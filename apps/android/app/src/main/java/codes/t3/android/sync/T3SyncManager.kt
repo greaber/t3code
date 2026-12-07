@@ -137,17 +137,27 @@ class T3SyncManager(private val appContext: Context) {
         }
     }
 
-    suspend fun applyT3LinkConfig(configJson: String): Result<String?> = withContext(Dispatchers.IO) {
-        val trimmed = configJson.trim()
+    suspend fun applyT3LinkConfig(configOrInvite: String): Result<String?> = withContext(Dispatchers.IO) {
+        val trimmed = configOrInvite.trim()
         if (trimmed.isEmpty()) {
             preferences.setT3LinkConfigJson("")
             stopT3Link()
             return@withContext Result.success(null)
         }
-        val startResult = T3LinkNative.start(trimmed)
+        val resolvedJson = if (T3LinkNative.isPairInviteUri(trimmed)) {
+            val claimed = T3LinkNative.claimInvite(trimmed)
+            claimed.getOrElse { err ->
+                _t3LinkError.value = err.message ?: "Failed redeeming t3-link pairing invite"
+                _t3LinkStatus.value = T3LinkNative.status()
+                return@withContext Result.failure(err)
+            }
+        } else {
+            trimmed
+        }
+        val startResult = T3LinkNative.start(resolvedJson)
         startResult
             .onSuccess { url ->
-                preferences.setT3LinkConfigJson(trimmed)
+                preferences.setT3LinkConfigJson(resolvedJson)
                 _t3LinkBaseUrl.value = url
                 _t3LinkError.value = null
                 refreshT3LinkStatus()

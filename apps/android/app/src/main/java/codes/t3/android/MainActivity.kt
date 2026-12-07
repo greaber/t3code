@@ -27,6 +27,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.sync.T3Notifier
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.home.HomeScreen
@@ -83,6 +84,27 @@ class MainActivity : ComponentActivity() {
         if (dataUri != null && dataUri.scheme.equals("t3code", ignoreCase = true)) {
             val rawLink = dataUri.toString()
             val syncManager = (application as T3Application).syncManager
+            if (T3LinkNative.isPairInviteUri(rawLink)) {
+                Toast.makeText(this, "Pairing t3-link mesh (PQ QUIC)…", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch {
+                    syncManager.applyT3LinkConfig(rawLink)
+                        .onSuccess {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Paired t3-link mesh — discovering servers…",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        .onFailure { err ->
+                            Toast.makeText(
+                                this@MainActivity,
+                                err.message ?: "t3-link pairing failed",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                }
+                return
+            }
             lifecycleScope.launch {
                 runCatching { syncManager.addServer(rawLink, "") }
                     .onSuccess { env ->

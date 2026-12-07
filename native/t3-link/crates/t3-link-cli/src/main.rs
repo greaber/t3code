@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use t3_link_core::config::{
-    AddNodeParams, HubConfig, InitHubParams, NodeConfig, add_node, init_hub, load_toml,
-    rotate_peer_key, save_toml,
+    AddNodeParams, HubConfig, InitHubParams, NodeConfig, PairInviteRequest, PairInviteResponse,
+    add_node, claim_pair_invite_uri, init_hub, load_toml, rotate_peer_key, save_toml,
+    to_toml_string, write_secret_file,
 };
 use t3_link_core::exec::{ExecRequestBody, ExecResponseBody};
 use t3_link_core::http_proxy::{execute_local_http, new_local_http_client};
@@ -176,6 +177,43 @@ enum Cmd {
     Reload {
         #[arg(long, default_value = "http://127.0.0.1:4480")]
         url: String,
+    },
+    /// Mint a single-use, short-lived `t3code://link-pair?...` QR/link invite on a running hub.
+    PairInvite {
+        #[arg(long, default_value = "http://127.0.0.1:4480")]
+        url: String,
+        #[arg(long, default_value = "phone")]
+        id: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliRole::Client)]
+        role: CliRole,
+        #[arg(long, value_enum, default_value_t = CliAlg::PskBlake3)]
+        alg: CliAlg,
+        #[arg(long, default_value_t = 300)]
+        ttl_secs: u64,
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        /// Keep existing keys when pairing an already-configured node id (default replaces them).
+        #[arg(long, default_value_t = false)]
+        keep_existing: bool,
+        #[arg(long, value_delimiter = ',')]
+        allow_proxy_to: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        allow_exec_to: Option<Vec<String>>,
+        /// Emit raw JSON response (`uri`, `node_id`, `ttl_secs`, `expires_at_unix_ms`).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Redeem a single-use `t3code://link-pair?...` URI over cert-pinned PQ QUIC/TLS.
+    PairClaim {
+        #[arg(long)]
+        uri: String,
+        /// Optional path to write the received config (0600); writes TOML unless --json or `.json` suffix.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Run a command on any cluster node (or capability selector like `tag:gpu` / `tag:macos`).
     Exec {
@@ -367,6 +405,84 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("reload failed ({status}): {}", String::from_utf8_lossy(&body));
             }
             println!("{}", String::from_utf8_lossy(&body));
+        }
+        Cmd::PairInvite {
+            url,
+            id,
+            label,
+            role,
+            alg,
+            ttl_secs,
+            tags,
+            keep_existing,
+            allow_proxy_to,
+            allow_exec_to,
+            json,
+        } => {
+            let normalize_acl = |opt: Option<Vec<String>>| {
+                opt.map(|items| items.into_iter().filter(|s| !s.is_empty()).collect())
+            };
+            let req = PairInviteRequest {
+                node_id: id,
+                label,
+                role: role.into(),
+                alg: alg.into(),
+                ttl_secs,
+                tags,
+                replace_existing: !keep_existing,
+                allow_proxy_to: normalize_acl(allow_proxy_to),
+                allow_exec_to: normalize_acl(allow_exec_to),
+            };
+            let client = new_local_http_client();
+            let body = serde_json::to_vec(&req)?;
+            let (status, _, resp_bytes) = execute_local_http(
+                &client,
+                &url,
+                None,
+                "POST",
+                "/_cluster/pair-invite",
+                &[("content-type".into(), "application/json".into())],
+                body.into(),
+            )
+            .await?;
+            if status != 200 {
+                anyhow::bail!(
+                    "pair-invite failed ({status}): {}",
+                    String::from_utf8_lossy(&resp_bytes)
+                );
+            }
+            if json {
+                println!("{}", String::from_utf8_lossy(&resp_bytes));
+            } else {
+                let resp: PairInviteResponse = serde_json::from_slice(&resp_bytes)?;
+                println!("{}", resp.uri);
+                eprintln!(
+                    "Single-use invite for node '{}' (expires in {}s).",
+                    resp.node_id, resp.ttl_secs
+                );
+            }
+        }
+        Cmd::PairClaim { uri, out, json } => {
+            let config_json = claim_pair_invite_uri(&uri).await?;
+            let node_cfg: NodeConfig = serde_json::from_str(&config_json)?;
+            if let Some(path) = out {
+                let as_json = json
+                    || path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                if as_json {
+                    let pretty = serde_json::to_string_pretty(&node_cfg)?;
+                    write_secret_file(&path, &pretty)?;
+                } else {
+                    save_toml(&path, &node_cfg)?;
+                }
+                println!("Paired node '{}' -> {} (0600)", node_cfg.node_id, path.display());
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(&node_cfg)?);
+            } else {
+                println!("{}", to_toml_string(&node_cfg)?);
+            }
         }
         Cmd::Exec {
             url,

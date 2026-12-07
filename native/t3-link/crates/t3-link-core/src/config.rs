@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use t3_link_proto::auth::{AuthAlg, LocalKeyRecord, TrustedKeyRecord, generate_keypair, random_key_id};
+use t3_link_proto::auth::{
+    AuthAlg, LocalKeyRecord, TrustedKeyRecord, generate_keypair, random_bytes, random_key_id,
+};
 use t3_link_proto::wire::{NodeDescriptor, PeerRole};
+use t3_link_transport::dialer::{DEFAULT_TCP_FALLBACK_DELAY, DialOptions, claim_pair_invite};
 use t3_link_transport::tls::{CertKeyKind, generate_self_signed_cert};
 
 fn default_true() -> bool {
@@ -171,11 +175,36 @@ pub fn write_secret_file(path: &Path, contents: &str) -> std::io::Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, contents)?;
+    let rand_suffix = random_bytes::<8>().unwrap_or([0u8; 8]);
+    let mut hex = String::with_capacity(16);
+    for b in rand_suffix {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{hex}", std::process::id()));
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, contents)?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
     Ok(())
 }
@@ -185,8 +214,12 @@ pub fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T>
     Ok(toml::from_str(&raw)?)
 }
 
+pub fn to_toml_string<T: Serialize>(value: &T) -> anyhow::Result<String> {
+    Ok(toml::to_string_pretty(value)?)
+}
+
 pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
-    let raw = toml::to_string_pretty(value)?;
+    let raw = to_toml_string(value)?;
     write_secret_file(path, &raw)?;
     Ok(())
 }
@@ -320,10 +353,35 @@ pub fn add_node(hub_cfg: &mut HubConfig, params: AddNodeParams) -> anyhow::Resul
         allow_exec_to: Some(params.allow_exec_to.unwrap_or(default_targets)),
     });
 
-    Ok(NodeConfig {
-        node_id: params.node_id,
-        label: params.label,
-        role: params.role,
+    Ok(build_node_config(
+        hub_cfg,
+        params.node_id,
+        params.label,
+        params.role,
+        local_key,
+        params.local_http_bind,
+        params.local_t3_url,
+        params.tags,
+        params.exec_enabled,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_node_config(
+    hub_cfg: &HubConfig,
+    node_id: String,
+    label: String,
+    role: PeerRole,
+    local_key: LocalKeyRecord,
+    local_http_bind: Option<String>,
+    local_t3_url: Option<String>,
+    tags: Vec<String>,
+    exec_enabled: bool,
+) -> NodeConfig {
+    NodeConfig {
+        node_id,
+        label,
+        role,
         hub_quic_endpoint: hub_cfg
             .public_quic_endpoint
             .clone()
@@ -338,14 +396,276 @@ pub fn add_node(hub_cfg: &mut HubConfig, params: AddNodeParams) -> anyhow::Resul
         local_key,
         hub_trusted_keys: hub_cfg.hub_trusted_keys.clone(),
         default_target_node: hub_cfg.hub_node_id.clone(),
-        local_http_bind: params.local_http_bind,
-        local_t3_url: params.local_t3_url,
+        local_http_bind,
+        local_t3_url,
         local_t3_token: None,
-        tags: params.tags,
-        exec_enabled: params.exec_enabled,
+        tags,
+        exec_enabled,
         db_path: None,
         fallback_delay_ms: default_fallback_delay_ms(),
+    }
+}
+
+/// Request body for loopback-only `POST /_cluster/pair-invite`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairInviteRequest {
+    #[serde(default = "default_pair_node_id")]
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default = "default_client_role")]
+    pub role: PeerRole,
+    #[serde(default = "default_pair_alg")]
+    pub alg: AuthAlg,
+    #[serde(default = "default_pair_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_true")]
+    pub replace_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_proxy_to: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_exec_to: Option<Vec<String>>,
+}
+
+fn default_pair_node_id() -> String {
+    "phone".to_owned()
+}
+
+fn default_client_role() -> PeerRole {
+    PeerRole::Client
+}
+
+fn default_pair_alg() -> AuthAlg {
+    AuthAlg::PskBlake3V1
+}
+
+fn default_pair_ttl_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairInviteResponse {
+    pub uri: String,
+    pub node_id: String,
+    pub ttl_secs: u64,
+    pub expires_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedPairInvite {
+    pub dial: DialOptions,
+    pub code: String,
+}
+
+fn percent_encode_query_val(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-escape in pairing URI".into());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex in pairing URI".to_owned())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex in pairing URI".to_owned())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "pairing URI contains invalid UTF-8".into())
+}
+
+fn extract_host_from_endpoint(endpoint: &str) -> Result<String, String> {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once("]:") else {
+            return Err(format!("invalid IPv6 endpoint '{endpoint}'"));
+        };
+        if after.parse::<u16>().is_err() || host.is_empty() {
+            return Err(format!("invalid port in endpoint '{endpoint}'"));
+        }
+        return Ok(host.to_owned());
+    }
+    let Some((host, port)) = trimmed.rsplit_once(':') else {
+        return Err(format!("endpoint '{endpoint}' must include :port"));
+    };
+    if host.is_empty() || host.contains(':') || port.parse::<u16>().is_err() {
+        return Err(format!("invalid endpoint '{endpoint}'"));
+    }
+    Ok(host.to_owned())
+}
+
+pub fn default_sni_for_endpoint(endpoint: &str) -> Result<String, String> {
+    let host = extract_host_from_endpoint(endpoint)?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Ok(default_server_name())
+    } else {
+        Ok(host)
+    }
+}
+
+pub fn format_pair_uri(
+    quic_endpoint: &str,
+    tcp_endpoint: Option<&str>,
+    server_name: &str,
+    cert_pin: &str,
+    strict_pq: bool,
+    code: &str,
+) -> String {
+    let mut uri = format!(
+        "t3code://link-pair?hub={}&pin={}&code={}",
+        percent_encode_query_val(quic_endpoint),
+        percent_encode_query_val(cert_pin),
+        percent_encode_query_val(code),
+    );
+    match tcp_endpoint {
+        None => uri.push_str("&tcp=none"),
+        Some(tcp) if tcp != quic_endpoint => {
+            uri.push_str("&tcp=");
+            uri.push_str(&percent_encode_query_val(tcp));
+        }
+        Some(_) => {}
+    }
+    let inferred_sni = default_sni_for_endpoint(quic_endpoint).unwrap_or_else(|_| default_server_name());
+    if !server_name.is_empty() && server_name != inferred_sni {
+        uri.push_str("&sni=");
+        uri.push_str(&percent_encode_query_val(server_name));
+    }
+    if !strict_pq {
+        uri.push_str("&pq=0");
+    }
+    uri
+}
+
+pub fn parse_pair_uri(raw: &str) -> Result<ParsedPairInvite, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let query = if lower.starts_with("t3code://link-pair?") {
+        &trimmed["t3code://link-pair?".len()..]
+    } else if lower.starts_with("t3link://pair?") {
+        &trimmed["t3link://pair?".len()..]
+    } else {
+        return Err("pairing URI must start with t3code://link-pair? or t3link://pair?".into());
+    };
+    let query = query.split('#').next().unwrap_or(query);
+
+    let mut hub: Option<String> = None;
+    let mut tcp: Option<String> = None;
+    let mut sni: Option<String> = None;
+    let mut pin: Option<String> = None;
+    let mut code: Option<String> = None;
+    let mut strict_pq = true;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let val = percent_decode(v)?;
+        match k {
+            "hub" => hub = Some(val),
+            "tcp" => tcp = Some(val),
+            "sni" => sni = Some(val),
+            "pin" => pin = Some(val),
+            "code" => code = Some(val),
+            "pq" => {
+                strict_pq = !matches!(val.to_ascii_lowercase().as_str(), "0" | "false" | "no");
+            }
+            _ => {}
+        }
+    }
+
+    let hub = hub
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "pairing URI missing 'hub' parameter".to_owned())?;
+    let inferred_sni = default_sni_for_endpoint(&hub)?;
+
+    let raw_pin = pin
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "pairing URI missing 'pin' parameter".to_owned())?;
+    let normalized_pin = if raw_pin.starts_with("sha256:") {
+        raw_pin
+    } else {
+        format!("sha256:{raw_pin}")
+    };
+
+    let code = code
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.len() >= 16)
+        .ok_or_else(|| "pairing URI missing valid 'code' parameter".to_owned())?;
+
+    let tcp_fallback_endpoint = match tcp.as_deref().map(str::trim) {
+        None => Some(hub.clone()),
+        Some("") | Some("none") => None,
+        Some(other) => {
+            extract_host_from_endpoint(other)?;
+            Some(other.to_owned())
+        }
+    };
+
+    let server_name = sni
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(inferred_sni);
+
+    Ok(ParsedPairInvite {
+        dial: DialOptions {
+            quic_endpoint: hub,
+            tcp_fallback_endpoint,
+            server_name,
+            pinned_cert_sha256: vec![normalized_pin],
+            strict_pq,
+            fallback_delay: DEFAULT_TCP_FALLBACK_DELAY,
+            connect_timeout: Duration::from_secs(20),
+        },
+        code,
     })
+}
+
+pub async fn claim_pair_invite_uri(uri: &str) -> anyhow::Result<String> {
+    let parsed = parse_pair_uri(uri).map_err(|e| anyhow::anyhow!(e))?;
+    let config_json = claim_pair_invite(&parsed.dial, &parsed.code).await?;
+    let _: NodeConfig = serde_json::from_str(&config_json)
+        .map_err(|e| anyhow::anyhow!("hub returned invalid node config JSON: {e}"))?;
+    Ok(config_json)
+}
+
+pub fn validate_node_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("node_id must be 1..=64 characters".into());
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("node_id may only contain ASCII letters, digits, '.', '-', '_'".into());
+    }
+    Ok(())
 }
 
 /// Adds a second active key for a peer (supports seamless algorithm migration & zero-downtime rotation).
@@ -368,4 +688,54 @@ pub fn rotate_peer_key(
     }
     peer.trusted_keys.push(trusted_key);
     Ok(local_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_uri_roundtrips_compact_and_custom_variants() {
+        let code = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+        let compact = format_pair_uri(
+            "hz.fri.nz:443",
+            Some("hz.fri.nz:443"),
+            "hz.fri.nz",
+            "sha256:8sfyG7Bz3ab8zba4YnCGE9XmSv8G8PYO0mQ73SHqttE",
+            true,
+            code,
+        );
+        assert!(compact.starts_with("t3code://link-pair?"));
+        assert!(!compact.contains("&tcp="));
+        assert!(!compact.contains("&sni="));
+        assert!(!compact.contains("&pq="));
+        assert!(compact.len() < 160, "expected compact QR URI, got {} bytes", compact.len());
+
+        let parsed = parse_pair_uri(&compact).expect("parse compact");
+        assert_eq!(parsed.dial.quic_endpoint, "hz.fri.nz:443");
+        assert_eq!(parsed.dial.tcp_fallback_endpoint.as_deref(), Some("hz.fri.nz:443"));
+        assert_eq!(parsed.dial.server_name, "hz.fri.nz");
+        assert_eq!(
+            parsed.dial.pinned_cert_sha256,
+            vec!["sha256:8sfyG7Bz3ab8zba4YnCGE9XmSv8G8PYO0mQ73SHqttE"]
+        );
+        assert!(parsed.dial.strict_pq);
+        assert_eq!(parsed.code, code);
+
+        let raw_ip = format_pair_uri(
+            "127.0.0.1:4433",
+            None,
+            "t3-link.local",
+            "sha256:abc",
+            false,
+            code,
+        );
+        let parsed_ip = parse_pair_uri(&raw_ip).expect("parse raw ip");
+        assert_eq!(parsed_ip.dial.server_name, "t3-link.local");
+        assert_eq!(parsed_ip.dial.tcp_fallback_endpoint, None);
+        assert!(!parsed_ip.dial.strict_pq);
+
+        assert!(parse_pair_uri("t3code://pair?pairingUrl=https://x").is_err());
+        assert!(parse_pair_uri("t3code://link-pair?hub=hz.fri.nz:443&pin=sha256:x&code=short").is_err());
+    }
 }

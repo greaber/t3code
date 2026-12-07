@@ -30,9 +30,9 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 
 ### Recommended: `t3-link` Mesh (PQ QUIC)
 
-1. Generate `phone.json` on the hub with `t3-link add-node --role client --json-out ~/.t3-link/phone.json` (or `t3-link export-json`).
-2. Open **Servers & Sync** (gear icon) in T3 Code on Android, paste or import `phone.json` in the **t3-link Mesh (PQ QUIC)** card, and tap **Save & Connect**.
-3. The app auto-discovers every authorized cluster host as a stable `t3link://<node_id>` server entry (survives ephemeral loopback port changes across restarts) and migrates QUIC sockets seamlessly across Wi-Fi ↔ cellular handoffs.
+1. Mint a single-use, 5-minute invite on the hub with `t3-link pair-invite --id phone` (renders a short `t3code://link-pair?...` link small enough for a standard QR code).
+2. Scan the QR code with Android's camera (opens T3 Code directly) or paste the link into **Servers & Sync → t3-link Mesh (PQ QUIC)** and tap **Pair & Connect**. *(Importing/pasting `phone.json` directly is also supported.)*
+3. The app redeems and burns the one-time code over cert-pinned PQ QUIC, stores its freshly minted key privately, auto-discovers every authorized cluster host as a stable `t3link://<node_id>` entry, and migrates QUIC sockets seamlessly across Wi-Fi ↔ cellular handoffs.
 
 ### Direct / Tailscale pairing
 

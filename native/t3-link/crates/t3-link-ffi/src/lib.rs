@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jstring};
-use t3_link_core::config::NodeConfig;
+use t3_link_core::config::{NodeConfig, claim_pair_invite_uri};
 use t3_link_core::node_agent::{RunningNodeAgent, start_node_agent};
 use tokio::runtime::Runtime;
 
@@ -71,6 +71,16 @@ fn status_json_internal() -> String {
     serde_json::to_string(&st).unwrap_or_else(|_| r#"{"started":true}"#.to_owned())
 }
 
+fn claim_invite_internal(uri: &str) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+    runtime
+        .block_on(claim_pair_invite_uri(uri))
+        .map_err(|e| e.to_string())
+}
+
 fn stop_internal() {
     let mut guard = slot().lock().expect("ffi slot mutex poisoned");
     if let Some(prev) = guard.take() {
@@ -93,6 +103,23 @@ pub unsafe extern "C" fn t3_link_start(config_json: *const c_char) -> *mut c_cha
     };
     match start_from_json(raw) {
         Ok(url) => to_c_string(&url),
+        Err(err) => to_c_string(&format!("ERROR: {err}")),
+    }
+}
+
+/// Redeems a single-use `t3code://link-pair?...` URI over cert-pinned PQ QUIC/TLS and returns
+/// the JSON-encoded `NodeConfig` (or `"ERROR: ..."`). Free with `t3_link_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn t3_link_claim_invite(uri: *const c_char) -> *mut c_char {
+    if uri.is_null() {
+        return to_c_string("ERROR: uri was null");
+    }
+    let raw = match unsafe { CStr::from_ptr(uri) }.to_str() {
+        Ok(s) => s,
+        Err(e) => return to_c_string(&format!("ERROR: invalid UTF-8: {e}")),
+    };
+    match claim_invite_internal(raw) {
+        Ok(json) => to_c_string(&json),
         Err(err) => to_c_string(&format!("ERROR: {err}")),
     }
 }
@@ -169,6 +196,30 @@ pub extern "system" fn Java_codes_t3_android_protocol_T3LinkNative_nativeStatusJ
     _class: JClass<'_>,
 ) -> jstring {
     env.new_string(status_json_internal())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_codes_t3_android_protocol_T3LinkNative_nativeClaimInvite(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    uri: JString<'_>,
+) -> jstring {
+    let input: String = match env.get_string(&uri) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            return env
+                .new_string(format!("ERROR: {e}"))
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+    let out = match claim_invite_internal(&input) {
+        Ok(json) => json,
+        Err(err) => format!("ERROR: {err}"),
+    };
+    env.new_string(out)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }

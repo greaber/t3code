@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
@@ -11,18 +11,24 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::Value;
+use t3_link_proto::auth::{AuthAlg, ct_eq_digest, encode_b64, hash_pair_code, random_bytes};
 use t3_link_proto::frame::{read_frame, read_json_frame, write_json_frame};
 use t3_link_proto::priority::StreamPriority;
 use t3_link_proto::rpc::{synthetic_failure_exit, synthetic_queued_command_exit};
 use t3_link_proto::wire::{ControlMessage, NodeDescriptor, NodeStatus, PeerRole, StreamOpen};
 use t3_link_store::{ClusterStore, now_unix_ms};
-use t3_link_transport::handshake::{AuthorizedPeer, accept_authenticated_peer};
+use t3_link_transport::handshake::{
+    AuthorizedPeer, IncomingSession, PairClaimOutcome, accept_authenticated_or_pair_claim,
+};
 use t3_link_transport::mux::{MuxRecvStream, MuxSendStream, MuxSession};
 use t3_link_transport::quic::{QuicServer, finish_incoming};
 use t3_link_transport::tcp_fallback::{TcpFallbackServer, finish_server_tcp};
 use tokio::sync::{RwLock, mpsc};
 
-use crate::config::{HubConfig, PeerConfig, load_toml};
+use crate::config::{
+    AddNodeParams, HubConfig, PairInviteRequest, PairInviteResponse, PeerConfig, add_node,
+    build_node_config, format_pair_uri, load_toml, rotate_peer_key, save_toml, validate_node_id,
+};
 use crate::exec::{
     ExecRequestBody, handle_local_exec_stream, run_local_exec_collected, run_remote_exec_collected,
 };
@@ -37,6 +43,23 @@ use crate::rpc_demux::{
     serve_client_ws_demux, try_cached_rpc_response,
 };
 
+const MAX_PENDING_PAIR_INVITES: usize = 16;
+const MIN_PAIR_TTL_SECS: u64 = 10;
+const MAX_PAIR_TTL_SECS: u64 = 3600;
+
+struct PendingPairInvite {
+    code_hash: [u8; 32],
+    node_id: String,
+    label: String,
+    role: PeerRole,
+    alg: AuthAlg,
+    tags: Vec<String>,
+    replace_existing: bool,
+    allow_proxy_to: Option<Vec<String>>,
+    allow_exec_to: Option<Vec<String>>,
+    expires_at_unix_ms: u64,
+}
+
 struct LivePeer {
     generation: u64,
     role: PeerRole,
@@ -46,10 +69,13 @@ struct LivePeer {
 
 struct HubState {
     config_path: Option<PathBuf>,
+    bound_quic_addr: SocketAddr,
+    bound_tcp_addr: Option<SocketAddr>,
     cfg: StdRwLock<HubConfig>,
     store: ClusterStore,
     http: LocalHttpClient,
     local_t3: StdRwLock<Option<LocalT3Bridge>>,
+    pair_invites: StdMutex<Vec<PendingPairInvite>>,
     next_gen: AtomicU64,
     live_spokes: RwLock<HashMap<String, LivePeer>>,
     live_sessions: RwLock<HashMap<u64, (String, MuxSession)>>,
@@ -69,6 +95,12 @@ pub struct RunningHub {
 impl RunningHub {
     pub async fn reload_config(&self) -> anyhow::Result<usize> {
         self.state.reload_config().await
+    }
+
+    pub fn create_pair_invite(&self, req: PairInviteRequest) -> anyhow::Result<PairInviteResponse> {
+        self.state
+            .create_pair_invite(req)
+            .map_err(|(_, msg)| anyhow::anyhow!(msg))
     }
 
     pub fn shutdown(&self) {
@@ -201,6 +233,210 @@ impl HubState {
         self.broadcast_catalog().await;
         tracing::info!(peers = peer_count, path = %path.display(), "reloaded hub config");
         Ok(peer_count)
+    }
+
+    fn create_pair_invite(
+        &self,
+        req: PairInviteRequest,
+    ) -> Result<PairInviteResponse, (StatusCode, String)> {
+        let node_id = req.node_id.trim().to_owned();
+        validate_node_id(&node_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if req.role == PeerRole::Hub {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "cannot mint a pairing invite for role 'hub'".into(),
+            ));
+        }
+        if !(MIN_PAIR_TTL_SECS..=MAX_PAIR_TTL_SECS).contains(&req.ttl_secs) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("ttl_secs must be between {MIN_PAIR_TTL_SECS} and {MAX_PAIR_TTL_SECS}"),
+            ));
+        }
+
+        let cfg = self.cfg_snapshot();
+        if node_id == cfg.hub_node_id {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("node_id '{node_id}' conflicts with hub_node_id"),
+            ));
+        }
+        if req.alg != AuthAlg::PskBlake3V1 && cfg.hub_signing_key.is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "hub has no asymmetric signing key; use alg psk-blake3-v1".into(),
+            ));
+        }
+
+        let raw_code = random_bytes::<32>()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let code = encode_b64(&raw_code);
+        let code_hash = hash_pair_code(&code);
+
+        let now = now_unix_ms();
+        let expires_at_unix_ms = now.saturating_add(req.ttl_secs.saturating_mul(1000));
+        let label = req
+            .label
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| node_id.clone());
+
+        {
+            let mut invites = self.pair_invites.lock().expect("pair_invites lock poisoned");
+            invites.retain(|inv| inv.expires_at_unix_ms > now);
+            if invites.len() >= MAX_PENDING_PAIR_INVITES {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("too many pending pairing invites (max {MAX_PENDING_PAIR_INVITES})"),
+                ));
+            }
+            invites.push(PendingPairInvite {
+                code_hash,
+                node_id: node_id.clone(),
+                label,
+                role: req.role,
+                alg: req.alg,
+                tags: req.tags,
+                replace_existing: req.replace_existing,
+                allow_proxy_to: req.allow_proxy_to,
+                allow_exec_to: req.allow_exec_to,
+                expires_at_unix_ms,
+            });
+        }
+
+        let quic_endpoint = cfg
+            .public_quic_endpoint
+            .clone()
+            .unwrap_or_else(|| self.bound_quic_addr.to_string());
+        let tcp_endpoint = cfg
+            .public_tcp_endpoint
+            .clone()
+            .or_else(|| self.bound_tcp_addr.map(|a| a.to_string()));
+        let uri = format_pair_uri(
+            &quic_endpoint,
+            tcp_endpoint.as_deref(),
+            &cfg.public_server_name,
+            &cfg.cert_sha256_pin,
+            cfg.strict_pq,
+            &code,
+        );
+        tracing::info!(
+            node_id = %node_id,
+            ttl_secs = req.ttl_secs,
+            replace_existing = req.replace_existing,
+            "issued single-use pairing invite"
+        );
+        Ok(PairInviteResponse {
+            uri,
+            node_id,
+            ttl_secs: req.ttl_secs,
+            expires_at_unix_ms,
+        })
+    }
+
+    fn claim_pair_invite(&self, raw_code: &str) -> Result<PairClaimOutcome, String> {
+        let trimmed = raw_code.trim();
+        if trimmed.len() < 16 {
+            return Err("invalid or expired pairing code".into());
+        }
+        let candidate = hash_pair_code(trimmed);
+        let now = now_unix_ms();
+        let invite = {
+            let mut invites = self.pair_invites.lock().expect("pair_invites lock poisoned");
+            invites.retain(|inv| inv.expires_at_unix_ms > now);
+            let mut matched_idx: Option<usize> = None;
+            for (idx, inv) in invites.iter().enumerate() {
+                if ct_eq_digest(&inv.code_hash, &candidate) {
+                    matched_idx = Some(idx);
+                }
+            }
+            matched_idx.map(|idx| invites.remove(idx))
+        }
+        .ok_or_else(|| "invalid or expired pairing code".to_owned())?;
+
+        let local_http_bind = match invite.role {
+            PeerRole::Client => Some("127.0.0.1:0".to_owned()),
+            _ => Some("127.0.0.1:4480".to_owned()),
+        };
+        let local_t3_url = match invite.role {
+            PeerRole::Spoke | PeerRole::SpokeClient => Some("http://127.0.0.1:3773".to_owned()),
+            _ => None,
+        };
+
+        let mut cfg_guard = self.cfg.write().expect("hub cfg lock poisoned");
+        let mut next_cfg = cfg_guard.clone();
+        let existed = next_cfg.peers.iter().any(|p| p.node_id == invite.node_id);
+
+        let mut node_cfg = if existed {
+            let local_key = rotate_peer_key(
+                &mut next_cfg,
+                &invite.node_id,
+                invite.alg,
+                invite.replace_existing,
+            )
+            .map_err(|e| format!("failed to rotate peer key: {e}"))?;
+            if let Some(peer) = next_cfg.peers.iter_mut().find(|p| p.node_id == invite.node_id) {
+                if !peer.allowed_roles.contains(&invite.role) {
+                    peer.allowed_roles.push(invite.role);
+                }
+                if invite.allow_proxy_to.is_some() {
+                    peer.allow_proxy_to = invite.allow_proxy_to;
+                }
+                if invite.allow_exec_to.is_some() {
+                    peer.allow_exec_to = invite.allow_exec_to;
+                }
+            }
+            build_node_config(
+                &next_cfg,
+                invite.node_id.clone(),
+                invite.label,
+                invite.role,
+                local_key,
+                local_http_bind,
+                local_t3_url,
+                invite.tags,
+                false,
+            )
+        } else {
+            add_node(
+                &mut next_cfg,
+                AddNodeParams {
+                    node_id: invite.node_id.clone(),
+                    label: invite.label,
+                    role: invite.role,
+                    alg: invite.alg,
+                    tags: invite.tags,
+                    local_http_bind,
+                    local_t3_url,
+                    exec_enabled: false,
+                    allow_proxy_to: invite.allow_proxy_to,
+                    allow_exec_to: invite.allow_exec_to,
+                },
+            )
+            .map_err(|e| format!("failed to enroll peer: {e}"))?
+        };
+
+        if next_cfg.public_quic_endpoint.is_none() {
+            node_cfg.hub_quic_endpoint = self.bound_quic_addr.to_string();
+        }
+        if next_cfg.public_tcp_endpoint.is_none() {
+            node_cfg.hub_tcp_fallback_endpoint = self.bound_tcp_addr.map(|a| a.to_string());
+        }
+
+        let config_json = serde_json::to_string(&node_cfg)
+            .map_err(|e| format!("failed to serialize peer config: {e}"))?;
+        if let Some(path) = self.config_path.as_deref() {
+            save_toml(path, &next_cfg)
+                .map_err(|e| format!("hub failed to persist peer config: {e}"))?;
+        }
+        *cfg_guard = next_cfg;
+        drop(cfg_guard);
+
+        Ok(PairClaimOutcome {
+            node_id: invite.node_id,
+            disconnect_previous: existed && invite.replace_existing,
+            config_json,
+        })
     }
 
     async fn resolve_target_node(&self, selector: &str) -> Option<String> {
@@ -482,10 +718,13 @@ async fn start_hub_inner(
 
     let state = Arc::new(HubState {
         config_path,
+        bound_quic_addr: quic_addr,
+        bound_tcp_addr: tcp_addr,
         cfg: StdRwLock::new(cfg.clone()),
         store,
         http,
         local_t3: StdRwLock::new(local_t3),
+        pair_invites: StdMutex::new(Vec::new()),
         next_gen: AtomicU64::new(1),
         live_spokes: RwLock::new(HashMap::new()),
         live_sessions: RwLock::new(HashMap::new()),
@@ -571,7 +810,7 @@ async fn handle_peer_session(state: Arc<HubState>, session: MuxSession) {
         let cfg = state.cfg.read().expect("hub cfg lock poisoned");
         (cfg.hub_node_id.clone(), cfg.hub_signing_key.clone())
     };
-    let authed = match accept_authenticated_peer(
+    let incoming = match accept_authenticated_or_pair_claim(
         &session,
         &hub_node_id,
         hub_signing_key.as_ref(),
@@ -581,15 +820,47 @@ async fn handle_peer_session(state: Arc<HubState>, session: MuxSession) {
             let ver = state.store.get_settings().ok().flatten().map(|s| s.version);
             (nodes, ver)
         },
+        |code| state.claim_pair_invite(code),
     )
     .await
     {
-        Ok(a) => a,
+        Ok(i) => i,
         Err(err) => {
             tracing::warn!(%remote, transport = kind, error = %err, "peer auth rejected");
             session.close(401, "auth failed");
             return;
         }
+    };
+
+    let authed = match incoming {
+        IncomingSession::PairClaimed {
+            node_id,
+            disconnect_previous,
+        } => {
+            tracing::info!(
+                node_id = %node_id,
+                %remote,
+                transport = kind,
+                disconnect_previous,
+                "redeemed single-use pairing invite"
+            );
+            if disconnect_previous {
+                let stale: Vec<MuxSession> = state
+                    .live_sessions
+                    .read()
+                    .await
+                    .values()
+                    .filter(|(peer_id, _)| peer_id == &node_id)
+                    .map(|(_, sess)| sess.clone())
+                    .collect();
+                for sess in stale {
+                    sess.close(403, "peer key rotated by pairing invite");
+                }
+            }
+            session.close(0, "paired");
+            return;
+        }
+        IncomingSession::Authenticated(a) => a,
     };
 
     let generation = state.next_gen.fetch_add(1, Ordering::Relaxed);
@@ -1099,6 +1370,7 @@ fn build_hub_router(state: Arc<HubState>) -> Router {
         .route("/_cluster/outbox", get(api_outbox))
         .route("/_cluster/settings", get(api_get_settings).put(api_put_settings))
         .route("/_cluster/reload", post(api_reload))
+        .route("/_cluster/pair-invite", post(api_pair_invite))
         .route("/_cluster/exec", post(api_exec))
         .route("/nodes/{node}/ws", get(api_node_ws))
         .route("/nodes/{node}/{*path}", any(api_node_http))
@@ -1140,6 +1412,20 @@ async fn api_reload(State(state): State<Arc<HubState>>) -> impl IntoResponse {
     match state.reload_config().await {
         Ok(peers) => Json(serde_json::json!({ "ok": true, "peersConfigured": peers })).into_response(),
         Err(err) => plain_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+async fn api_pair_invite(
+    State(state): State<Arc<HubState>>,
+    body: Option<Json<PairInviteRequest>>,
+) -> impl IntoResponse {
+    let req = match body {
+        Some(Json(r)) => r,
+        None => serde_json::from_str::<PairInviteRequest>("{}").expect("defaults valid"),
+    };
+    match state.create_pair_invite(req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err((status, msg)) => plain_response(status, &msg),
     }
 }
 

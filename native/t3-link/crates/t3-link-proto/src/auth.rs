@@ -16,6 +16,15 @@ use zeroize::Zeroizing;
 use crate::wire::{AuthProofWire, PeerRole};
 
 const AUTH_CONTEXT: &[u8] = b"t3-link-auth-v1";
+const PAIR_INVITE_CONTEXT: &str = "t3-link/pair-invite/v1";
+
+pub fn hash_pair_code(code: &str) -> [u8; 32] {
+    blake3::derive_key(PAIR_INVITE_CONTEXT, code.as_bytes())
+}
+
+pub fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    bool::from(a.ct_eq(b))
+}
 const NONCE_BYTES: usize = 32;
 const PSK_BYTES: usize = 32;
 const SLH_SEED_PART_BYTES: usize = 16; // Shake128s N = 16
