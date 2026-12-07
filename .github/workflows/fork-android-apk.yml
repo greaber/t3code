@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build
+          sudo apt-get install -y cmake ninja-build libclang-dev
           ndk_dir="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
           if [[ -z "$ndk_dir" || ! -d "$ndk_dir" ]]; then
             export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
@@ -83,7 +83,7 @@ jobs:
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
-            -p 29 \
+            --platform 29 \
             -o ../../apps/android/app/src/main/jniLibs \
             build --locked --release \
             -p t3-link-ffi
