@@ -92,17 +92,17 @@ cmd_init() {
 
 cmd_backup() {
   require_cmd restic
-  local stage_dir=""
-  local zfs_snap=""
-  cleanup() {
-    if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
-      rm -rf "$stage_dir"
+  _T3_STAGE_DIR=""
+  _T3_ZFS_SNAP=""
+  cleanup_backup() {
+    if [[ -n "${_T3_STAGE_DIR:-}" && -d "${_T3_STAGE_DIR}" ]]; then
+      rm -rf "${_T3_STAGE_DIR}"
     fi
-    if [[ -n "$zfs_snap" ]]; then
-      zfs destroy "$zfs_snap" 2>/dev/null || true
+    if [[ -n "${_T3_ZFS_SNAP:-}" ]]; then
+      zfs destroy "${_T3_ZFS_SNAP}" 2>/dev/null || true
     fi
   }
-  trap cleanup EXIT
+  trap cleanup_backup EXIT
 
   local -a paths=()
   local -a excludes=(
@@ -121,23 +121,23 @@ cmd_backup() {
   if [[ -n "${T3_ZFS_DATASET:-}" ]]; then
     require_cmd zfs
     local snap_name="t3backup-$(date -u +%Y%m%dT%H%M%SZ)"
-    zfs_snap="${T3_ZFS_DATASET}@${snap_name}"
-    zfs snapshot "$zfs_snap"
+    _T3_ZFS_SNAP="${T3_ZFS_DATASET}@${snap_name}"
+    zfs snapshot "$_T3_ZFS_SNAP"
     local mountpoint
     mountpoint="$(zfs get -H -o value mountpoint "$T3_ZFS_DATASET")"
     paths+=("${mountpoint}/.zfs/snapshot/${snap_name}")
   else
-    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/t3-backup.XXXXXX")"
-    chmod 700 "$stage_dir"
+    _T3_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/t3-backup.XXXXXX")"
+    chmod 700 "$_T3_STAGE_DIR"
 
     # Never copy live SQLite files raw on XFS/ext4 — use SQLite's online read-only backup API.
     if [[ -f "$USERDATA/statev2.sqlite" ]]; then
-      sqlite_backup "$USERDATA/statev2.sqlite" "$stage_dir/statev2.sqlite"
+      sqlite_backup "$USERDATA/statev2.sqlite" "$_T3_STAGE_DIR/statev2.sqlite"
     fi
     if [[ -f "$T3_LINK_DIR/hub-state.sqlite" ]]; then
-      sqlite_backup "$T3_LINK_DIR/hub-state.sqlite" "$stage_dir/hub-state.sqlite"
+      sqlite_backup "$T3_LINK_DIR/hub-state.sqlite" "$_T3_STAGE_DIR/hub-state.sqlite"
     fi
-    paths+=("$stage_dir")
+    paths+=("$_T3_STAGE_DIR")
     excludes+=(
       "--exclude=$USERDATA/statev2.sqlite"
       "--exclude=$USERDATA/statev2.sqlite-wal"
@@ -184,7 +184,14 @@ cmd_backup() {
     fi
   fi
 
+  local -a extra_opts=()
+  if [[ "${RESTIC_REPOSITORY:-}" == s3:* ]]; then
+    extra_opts+=("-o" "s3.connections=${RESTIC_S3_CONNECTIONS:-3}")
+  fi
+
   restic backup \
+    "${extra_opts[@]}" \
+    --pack-size "${RESTIC_PACK_SIZE:-64}" \
     --compression "${RESTIC_COMPRESSION:-auto}" \
     --host "$NODE_ID" \
     --tag "t3-node:${NODE_ID}" \
@@ -204,17 +211,16 @@ cmd_verify() {
   require_cmd restic
   restic check --read-data-subset=5%
 
-  local tmp_dir
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/t3-verify.XXXXXX")"
-  trap 'rm -rf "$tmp_dir"' EXIT
+  _T3_VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/t3-verify.XXXXXX")"
+  trap 'rm -rf "${_T3_VERIFY_DIR:-}"' EXIT
   restic restore latest \
     --host "$NODE_ID" \
     --tag "t3-node:${NODE_ID}" \
     --include '*statev2.sqlite' \
-    --target "$tmp_dir"
+    --target "$_T3_VERIFY_DIR"
 
   local db
-  db="$(find "$tmp_dir" -name 'statev2.sqlite' -type f | head -n 1 || true)"
+  db="$(find "$_T3_VERIFY_DIR" -name 'statev2.sqlite' -type f | head -n 1 || true)"
   if [[ -n "$db" ]]; then
     local result
     result="$(sqlite_quick_check "$db")"
