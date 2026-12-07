@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - The HTTPS test server needs certificate bytes.
 import * as NodeFS from "node:fs";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - A local mock t3-link hub HTTP listener.
+import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - A peer with a certificate this machine does not trust.
 import * as NodeHttps from "node:https";
 import { NodeHttpServer } from "@effect/platform-node";
@@ -967,3 +969,90 @@ it("reads Node's TLS verification code from anywhere in a cause chain", () => {
   expect(PeerLinks.certificateErrorCode({ cause: { code: "ECONNREFUSED" } })).toBeUndefined();
   expect(PeerLinks.certificateErrorCode(new Error("timed out"))).toBeUndefined();
 });
+
+const setClusterHubEnv = (value: string | undefined): string | undefined => {
+  const prev = process.env.T3CODE_CLUSTER_HUB_URL;
+  if (value === undefined) delete process.env.T3CODE_CLUSTER_HUB_URL;
+  else process.env.T3CODE_CLUSTER_HUB_URL = value;
+  return prev;
+};
+
+const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor) =>
+  Effect.acquireRelease(
+    Effect.callback<NodeHttp.Server>((resume) => {
+      const server = NodeHttp.createServer((req, res) => {
+        res.setHeader("content-type", "application/json");
+        res.setHeader("connection", "close");
+        if (req.url === "/_cluster/nodes") {
+          res.end(
+            JSON.stringify({
+              nodes: [
+                {
+                  node_id: "box",
+                  label: peerDescriptor.label,
+                  environment_id: peerDescriptor.environmentId,
+                  status: "online",
+                  last_seen_unix_ms: 1_796_000_000_000,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === "/nodes/box/.well-known/t3/environment") {
+          res.end(JSON.stringify(peerDescriptor));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+    }),
+    (server) =>
+      Effect.callback<void>((resume) => {
+        server.closeAllConnections();
+        server.close(() => resume(Effect.void));
+      }),
+  ).pipe(
+    Effect.map((server) => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("expected a TCP address");
+      return `http://127.0.0.1:${addr.port}`;
+    }),
+  );
+
+it.effect("prefers a reachable t3-link cluster peer over a stale manual link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const pairing = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+      // Point the old manual row at a dead address so resolving it would fail.
+      yield* a.sql`
+        UPDATE peer_environment_links
+        SET urls_json = ${JSON.stringify(["http://127.0.0.1:1"])}
+        WHERE environment_id = ${box.environmentId}
+      `;
+
+      const hubUrl = yield* serveMockClusterHub(box);
+      const prev = setClusterHubEnv(hubUrl);
+      yield* Effect.addFinalizer(() => Effect.sync(() => void setClusterHubEnv(prev)));
+
+      const listed = yield* a.links.list;
+      expect(listed).toHaveLength(1);
+      expect(listed[0]?.environmentId).toBe(box.environmentId);
+      expect(listed[0]?.status).toBe("reachable");
+
+      const resolved = yield* a.links.resolve(box.environmentId);
+      expect(resolved.url).toBe(`${hubUrl}/nodes/box`);
+      expect(resolved.token).toBe("t3-link-cluster");
+
+      const fetched = yield* a.links.get(box.environmentId);
+      expect(Option.isSome(fetched)).toBe(true);
+      if (Option.isSome(fetched)) {
+        expect(fetched.value.urls).toEqual([`${hubUrl}/nodes/box`]);
+      }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

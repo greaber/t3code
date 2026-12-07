@@ -675,47 +675,55 @@ const make = Effect.gen(function* () {
   });
 
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
-    const links = yield* Effect.forEach(yield* readRows, toLink);
-    const now = yield* DateTime.now;
-    const manual = yield* Effect.forEach(links, (link) => statusOf(link, now), {
-      concurrency: "unbounded",
-    });
-    const manualIds = new Set(manual.map((item) => item.environmentId));
-    const cluster = (yield* discoverClusterPeers)
-      .filter((peer) => !manualIds.has(peer.link.environmentId))
-      .map((peer) => peer.summary);
-    return [...manual, ...cluster];
+    const [links, cluster, now] = yield* Effect.all([
+      readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink))),
+      discoverClusterPeers,
+      DateTime.now,
+    ]);
+    const clusterIds = new Set(cluster.map((peer) => peer.link.environmentId));
+    const manual = yield* Effect.forEach(
+      links.filter((link) => !clusterIds.has(link.environmentId)),
+      (link) => statusOf(link, now),
+      { concurrency: "unbounded" },
+    );
+    return [...cluster.map((peer) => peer.summary), ...manual];
   });
 
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
-    const links = yield* Effect.forEach(yield* readRows, toLink);
-    const now = yield* DateTime.now;
+    const [links, cluster, now] = yield* Effect.all([
+      readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink))),
+      discoverClusterPeers,
+      DateTime.now,
+    ]);
+    const clusterIds = new Set(cluster.map((peer) => peer.link.environmentId));
     const manual = links.flatMap((link) =>
-      DateTime.isGreaterThan(link.expiresAt, now)
+      !clusterIds.has(link.environmentId) && DateTime.isGreaterThan(link.expiresAt, now)
         ? [{ environmentId: link.environmentId, label: link.label }]
         : [],
     );
-    const manualIds = new Set(manual.map((item) => item.environmentId));
-    const cluster = (yield* discoverClusterPeers)
-      .filter((peer) => !manualIds.has(peer.link.environmentId))
-      .map((peer) => ({ environmentId: peer.link.environmentId, label: peer.link.label }));
-    return [...manual, ...cluster];
+    return [
+      ...cluster.map((peer) => ({
+        environmentId: peer.link.environmentId,
+        label: peer.link.label,
+      })),
+      ...manual,
+    ];
   });
 
   const get: PeerLinks["Service"]["get"] = (environmentId) =>
-    readRow(environmentId).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () =>
-            discoverClusterPeers.pipe(
-              Effect.map((peers) => {
-                const found = peers.find((peer) => peer.link.environmentId === environmentId);
-                return found === undefined ? Option.none() : Option.some(found.link);
-              }),
-            ),
-          onSome: (row) => Effect.asSome(toLink(row)),
-        }),
-      ),
+    discoverClusterPeers.pipe(
+      Effect.flatMap((peers) => {
+        const found = peers.find((peer) => peer.link.environmentId === environmentId);
+        if (found !== undefined) return Effect.succeedSome(found.link);
+        return readRow(environmentId).pipe(
+          Effect.flatMap(
+            Option.match({
+              onNone: () => Effect.succeedNone,
+              onSome: (row) => Effect.asSome(toLink(row)),
+            }),
+          ),
+        );
+      }),
     );
 
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
@@ -784,34 +792,33 @@ const make = Effect.gen(function* () {
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
-      const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) {
-        const clusterPeer = (yield* discoverClusterPeers).find(
-          (peer) => peer.link.environmentId === environmentId,
-        );
-        if (clusterPeer === undefined) return yield* notLinked;
-        if (clusterPeer.summary.status !== "reachable") {
-          return yield* new PeerLinkError({
-            reason: "unreachable",
-            message: `${clusterPeer.link.label} is currently asleep in the t3-link cluster.`,
-          });
-        }
+      const clusterPeer = (yield* discoverClusterPeers).find(
+        (peer) => peer.link.environmentId === environmentId,
+      );
+      if (clusterPeer !== undefined && clusterPeer.summary.status === "reachable") {
         const descriptor = yield* ClusterPeerLinks.probeClusterPeerDescriptor(
           peerHttpClient,
           clusterPeer.url,
         );
-        if (descriptor === null || descriptor.environmentId !== environmentId) {
-          return yield* new PeerLinkError({
-            reason: "unreachable",
-            message: `${clusterPeer.link.label} did not answer through t3-link at ${clusterPeer.url}.`,
-          });
+        if (descriptor !== null && descriptor.environmentId === environmentId) {
+          return {
+            link: { ...clusterPeer.link, label: descriptor.label },
+            url: clusterPeer.url,
+            token: ClusterPeerLinks.CLUSTER_HUB_TOKEN_SENTINEL,
+            capabilities: descriptor.capabilities,
+          };
         }
-        return {
-          link: { ...clusterPeer.link, label: descriptor.label },
-          url: clusterPeer.url,
-          token: ClusterPeerLinks.CLUSTER_HUB_TOKEN_SENTINEL,
-          capabilities: descriptor.capabilities,
-        };
+      }
+      const row = yield* readRow(environmentId);
+      if (Option.isNone(row)) {
+        if (clusterPeer === undefined) return yield* notLinked;
+        return yield* new PeerLinkError({
+          reason: "unreachable",
+          message:
+            clusterPeer.summary.status !== "reachable"
+              ? `${clusterPeer.link.label} is currently asleep in the t3-link cluster.`
+              : `${clusterPeer.link.label} did not answer through t3-link at ${clusterPeer.url}.`,
+        });
       }
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
