@@ -16,6 +16,7 @@ import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3AuthException
 import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.T3RpcMethods
 import java.util.concurrent.ConcurrentHashMap
@@ -60,7 +61,7 @@ import okhttp3.OkHttpClient
 class EnvironmentSyncSession(
     private val envId: String,
     private val db: T3Database,
-    private val httpClient: OkHttpClient,
+    private val httpClientForEnv: (EnvironmentEntity) -> OkHttpClient,
     private val authClient: T3AuthClient,
     private val notifier: T3Notifier,
     private val isNotificationsEnabled: suspend () -> Boolean,
@@ -156,10 +157,11 @@ class EnvironmentSyncSession(
                 )
                 onConnectionCountChanged()
 
-                val wsTicket = authClient.mintWebSocketTicket(resolvedBaseUrl, env.accessToken)
+                val tailnetId = if (T3LinkNative.isVirtualUrl(env.baseUrl)) null else env.tailnetId
+                val wsTicket = authClient.mintWebSocketTicket(resolvedBaseUrl, env.accessToken, tailnetId)
                 val wsUrl = T3AuthClient.buildWebSocketUrl(resolvedBaseUrl, wsTicket)
                 val socket = EffectRpcSocket(
-                    httpClient = httpClient,
+                    httpClient = httpClientForEnv(env),
                     wsUrl = wsUrl,
                     scope = scope,
                     json = json,

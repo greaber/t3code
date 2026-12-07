@@ -7,3 +7,4 @@ keystore.properties
 *.iml
 *.keystore
 *.jks
+app/src/main/jniLibs/

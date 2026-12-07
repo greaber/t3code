@@ -14,6 +14,41 @@ data class ThreadCursorRow(
 )
 
 @Dao
+interface TailnetDao {
+    @Query("SELECT * FROM tailnets ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<TailnetEntity>>
+
+    @Query("SELECT * FROM tailnets ORDER BY createdAt ASC")
+    suspend fun getAll(): List<TailnetEntity>
+
+    @Query("SELECT * FROM tailnets WHERE id = :id")
+    suspend fun getById(id: String): TailnetEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: TailnetEntity)
+
+    @Query(
+        """
+        UPDATE tailnets
+        SET tailnetName = COALESCE(:tailnetName, tailnetName),
+            magicDnsSuffix = COALESCE(:magicDnsSuffix, magicDnsSuffix),
+            selfIp = COALESCE(:selfIp, selfIp),
+            label = CASE WHEN label = 'Tailnet' AND :tailnetName IS NOT NULL THEN :tailnetName ELSE label END
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateMetadata(
+        id: String,
+        tailnetName: String?,
+        magicDnsSuffix: String?,
+        selfIp: String?,
+    )
+
+    @Query("DELETE FROM tailnets WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
 interface EnvironmentDao {
     @Query("SELECT * FROM environments ORDER BY createdAt ASC")
     fun observeAll(): Flow<List<EnvironmentEntity>>
@@ -54,6 +89,9 @@ interface EnvironmentDao {
 
     @Query("UPDATE environments SET supportsBatchSync = :supported WHERE id = :id")
     suspend fun updateSupportsBatchSync(id: String, supported: Boolean)
+
+    @Query("UPDATE environments SET tailnetId = :tailnetId WHERE id = :id")
+    suspend fun updateTailnetId(id: String, tailnetId: String?)
 
     @Query("DELETE FROM environments WHERE id = :id")
     suspend fun deleteById(id: String)

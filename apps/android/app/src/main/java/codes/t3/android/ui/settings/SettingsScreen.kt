@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,12 +24,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,7 +68,9 @@ import androidx.compose.ui.unit.dp
 import codes.t3.android.BuildConfig
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.T3UserPreferences
+import codes.t3.android.data.TailnetEntity
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.tailnet.TailnetRuntimeState
 import codes.t3.android.ui.theme.T3Colors
 import codes.t3.android.update.AppReleaseInfo
 import kotlinx.coroutines.launch
@@ -78,6 +84,9 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
+    val tailnets by syncManager.db.tailnets().observeAll().collectAsState(initial = emptyList())
+    val tailnetRuntimes by syncManager.tsnet.runtimeStates.collectAsState()
+    val tsnetHelperError by syncManager.tsnet.helperError.collectAsState()
     val prefs by syncManager.preferences.flow.collectAsState(initial = T3UserPreferences())
     val t3LinkBaseUrl by syncManager.t3LinkBaseUrl.collectAsState()
     val t3LinkStatus by syncManager.t3LinkStatus.collectAsState()
@@ -110,6 +119,19 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         syncManager.refreshT3LinkStatus()
+    }
+
+    var pendingAutoOpenTailnetId by remember { mutableStateOf<String?>(null) }
+    var addingTailnet by remember { mutableStateOf(false) }
+
+    // Auto-open Tailscale sign-in page once when the user taps "+ Add Tailnet"
+    LaunchedEffect(pendingAutoOpenTailnetId, tailnetRuntimes) {
+        val targetId = pendingAutoOpenTailnetId ?: return@LaunchedEffect
+        val url = tailnetRuntimes[targetId]?.authUrl ?: return@LaunchedEffect
+        pendingAutoOpenTailnetId = null
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }
     }
 
     var urlInput by remember { mutableStateOf("") }
@@ -349,6 +371,85 @@ fun SettingsScreen(
                 }
             }
 
+            // Built-in Multi-Tailnet Userspace Tailscale
+            item(key = "built_in_tailnets") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(T3Colors.Surface)
+                        .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Built-in Tailscale (Multi-Tailnet)", style = MaterialTheme.typography.titleMedium)
+                        OutlinedButton(
+                            onClick = {
+                                addingTailnet = true
+                                scope.launch {
+                                    runCatching { syncManager.tsnet.addTailnet() }
+                                        .onSuccess { entity ->
+                                            pendingAutoOpenTailnetId = entity.id
+                                            addingTailnet = false
+                                        }
+                                        .onFailure { err ->
+                                            addingTailnet = false
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: "Failed to add tailnet",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            enabled = !addingTailnet,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp), tint = T3Colors.Accent)
+                            Spacer(Modifier.size(4.dp))
+                            Text(if (addingTailnet) "Starting…" else "Add Tailnet", color = T3Colors.Accent)
+                        }
+                    }
+                    Text(
+                        text = "Runs userspace Tailscale inside T3 without Android's VPN slot — NordVPN stays on and you can connect multiple tailnets (work + personal) simultaneously.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = T3Colors.Muted,
+                    )
+                    if (!tsnetHelperError.isNullOrBlank()) {
+                        Text(
+                            text = tsnetHelperError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = T3Colors.Destructive,
+                        )
+                    }
+                    for (tn in tailnets) {
+                        TailnetRow(
+                            entity = tn,
+                            runtime = tailnetRuntimes[tn.id],
+                            onOpenLogin = { url ->
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                }.onFailure {
+                                    Toast.makeText(context, "Could not open browser", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onRetryLogin = {
+                                pendingAutoOpenTailnetId = tn.id
+                                scope.launch { syncManager.tsnet.triggerLogin(tn.id) }
+                            },
+                            onRemove = {
+                                scope.launch { syncManager.tsnet.removeTailnet(tn.id, logout = true) }
+                            },
+                        )
+                    }
+                }
+            }
+
             // Add Server Card
             item(key = "add_server") {
                 Column(
@@ -450,8 +551,12 @@ fun SettingsScreen(
                     Text("Configured Servers", style = MaterialTheme.typography.titleMedium)
                 }
                 items(environments, key = { it.id }) { env ->
+                    val routeLabel = remember(env.baseUrl, env.tailnetId, tailnetRuntimes) {
+                        syncManager.tsnet.routeLabelFor(env.baseUrl, env.tailnetId)
+                    }
                     ServerStatusCard(
                         env = env,
+                        routeLabel = routeLabel,
                         onForceResync = {
                             scope.launch { syncManager.forceResync(env.id) }
                             Toast.makeText(context, "Resyncing ${env.label}…", Toast.LENGTH_SHORT).show()
@@ -638,8 +743,105 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun TailnetRow(
+    entity: TailnetEntity,
+    runtime: TailnetRuntimeState?,
+    onOpenLogin: (String) -> Unit,
+    onRetryLogin: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val status = runtime?.status ?: "starting"
+    val dotColor = when (status) {
+        "running" -> T3Colors.Accent
+        "error" -> T3Colors.Destructive
+        else -> T3Colors.Warning
+    }
+    val displayTitle = runtime?.tailnetName?.ifBlank { null }
+        ?: entity.tailnetName?.ifBlank { null }
+        ?: entity.label
+    val suffix = runtime?.magicDnsSuffix?.ifBlank { null } ?: entity.magicDnsSuffix
+    val selfIp = runtime?.selfIp?.ifBlank { null } ?: entity.selfIp
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(T3Colors.Background)
+            .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Column {
+                    Text(
+                        text = displayTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = when (status) {
+                            "running" -> listOfNotNull("Connected", selfIp, suffix).joinToString(" · ")
+                            "needs_login" -> "Sign in required"
+                            "starting" -> "Connecting to Tailscale…"
+                            "error" -> runtime?.lastError ?: "Connection error"
+                            else -> status
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (status == "running") T3Colors.Accent else T3Colors.Muted,
+                    )
+                }
+            }
+            IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Outlined.Delete, "Remove tailnet", tint = T3Colors.Destructive, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        val authUrl = runtime?.authUrl
+        if (status == "needs_login") {
+            if (!authUrl.isNullOrBlank()) {
+                Button(
+                    onClick = { onOpenLogin(authUrl) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = T3Colors.Accent,
+                        contentColor = Color(0xFF042016),
+                    ),
+                ) {
+                    Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text("Sign in with Tailscale")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onRetryLogin,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Request Sign-in Link…", color = T3Colors.Foreground)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ServerStatusCard(
     env: EnvironmentEntity,
+    routeLabel: String?,
     onForceResync: () -> Unit,
     onRemove: () -> Unit,
 ) {
@@ -684,6 +886,7 @@ private fun ServerStatusCard(
         Text(
             text = buildString {
                 append(env.connectionState.replace('_', ' ').replaceFirstChar { it.uppercase() })
+                if (!routeLabel.isNullOrBlank()) append(" · via $routeLabel")
                 env.lastShellSequence?.let { append(" · seq #$it") }
                 append(if (env.supportsBatchSync) " · batch sync" else " · compat sync")
             },

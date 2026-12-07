@@ -42,6 +42,28 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      - name: Setup Go (for tsnet multi-tailnet helper)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/android/tsnet-helper/go.mod
+          cache-dependency-path: apps/android/tsnet-helper/go.sum
+
+      - name: Build libt3tsnet.so for Android ABIs
+        working-directory: apps/android/tsnet-helper
+        run: |
+          set -euo pipefail
+          tags="ts_omit_aws,ts_omit_bird,ts_omit_capture,ts_omit_completion,ts_omit_drive,ts_omit_kube,ts_omit_posture,ts_omit_printer,ts_omit_relayserver,ts_omit_serve,ts_omit_ssh,ts_omit_taildrop,ts_omit_tap,ts_omit_tpm,ts_omit_webclient"
+          build_abi() {
+            local goarch="$1" abi="$2" extra="${3:-}"
+            local out="../app/src/main/jniLibs/${abi}"
+            mkdir -p "$out"
+            env GOOS=android GOARCH="$goarch" CGO_ENABLED=0 ${extra:+$extra} \
+              go build -tags "$tags" -trimpath -ldflags="-s -w" -o "$out/libt3tsnet.so" .
+          }
+          build_abi arm64 arm64-v8a
+          build_abi arm armeabi-v7a GOARM=7
+          build_abi amd64 x86_64
+
       - name: Setup Rust + Android targets
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:

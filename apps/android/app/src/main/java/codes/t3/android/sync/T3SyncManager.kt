@@ -2,6 +2,7 @@ package codes.t3.android.sync
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -14,6 +15,7 @@ import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.protocol.T3LinkStatus
 import codes.t3.android.protocol.T3RpcMethods
+import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -70,7 +72,16 @@ class T3SyncManager(private val appContext: Context) {
         .retryOnConnectionFailure(true)
         .build()
 
-    val authClient: T3AuthClient = T3AuthClient(httpClient)
+    val tsnet: TsnetManager = TsnetManager(
+        appContext = appContext,
+        db = db,
+        baseHttpClient = httpClient,
+        onTailnetReady = { wakeAll() },
+    )
+
+    val authClient: T3AuthClient = T3AuthClient(
+        httpClientForUrl = { url, tailnetId -> tsnet.httpClientFor(url, tailnetId) },
+    )
     val appUpdater: AppUpdater = AppUpdater(appContext, httpClient)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -100,6 +111,7 @@ class T3SyncManager(private val appContext: Context) {
     fun start() {
         if (started) return
         started = true
+        tsnet.start()
         registerNetworkCallback()
         scope.launch {
             val savedLinkConfig = preferences.current().t3LinkConfigJson
@@ -240,10 +252,11 @@ class T3SyncManager(private val appContext: Context) {
                         val handle = network.networkHandle
                         val changed = activeNetworkId != null && activeNetworkId != handle
                         activeNetworkId = handle
-                        // Migrate the embedded QUIC socket in place across Wi-Fi <-> cellular handoffs.
-                        // Keep `t3link:` loopback sockets open instead of bouncing them.
+                        // Migrate the embedded QUIC socket in place across Wi-Fi <-> cellular handoffs
+                        // and refresh tsnet DNS. Keep `t3link:` loopback sockets open instead of bouncing them.
                         T3LinkNative.rebindNetwork()
                         refreshT3LinkStatus()
+                        tsnet.updateSystemDns()
                         for ((id, session) in sessions) {
                             if (changed && !id.startsWith("t3link:")) {
                                 session.triggerReconnectNow()
@@ -251,6 +264,13 @@ class T3SyncManager(private val appContext: Context) {
                                 session.wakeNow()
                             }
                         }
+                    }
+
+                    override fun onLinkPropertiesChanged(
+                        network: Network,
+                        linkProperties: LinkProperties,
+                    ) {
+                        tsnet.updateSystemDns()
                     }
 
                     override fun onCapabilitiesChanged(
@@ -285,7 +305,10 @@ class T3SyncManager(private val appContext: Context) {
                 EnvironmentSyncSession(
                     envId = id,
                     db = db,
-                    httpClient = httpClient,
+                    httpClientForEnv = { e ->
+                        if (T3LinkNative.isVirtualUrl(e.baseUrl)) httpClient
+                        else tsnet.httpClientFor(e.baseUrl, e.tailnetId)
+                    },
                     authClient = authClient,
                     notifier = notifier,
                     isNotificationsEnabled = { preferences.current().notificationsEnabled },
@@ -326,14 +349,20 @@ class T3SyncManager(private val appContext: Context) {
         }
     }
 
-    suspend fun addServer(rawUrl: String, rawToken: String, customLabel: String = ""): EnvironmentEntity {
-        val paired = authClient.pair(rawUrl, rawToken, customLabel)
+    suspend fun addServer(
+        rawUrl: String,
+        rawToken: String,
+        customLabel: String = "",
+        tailnetId: String? = null,
+    ): EnvironmentEntity {
+        val paired = authClient.pair(rawUrl, rawToken, customLabel, tailnetId)
         val env = EnvironmentEntity(
             id = "env:${UUID.randomUUID()}",
             label = paired.label,
             baseUrl = paired.baseUrl,
             accessToken = paired.accessToken,
             enabled = true,
+            tailnetId = tailnetId,
             connectionState = "connecting",
         )
         db.environments().upsert(env)
