@@ -22,6 +22,7 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ClusterPeerLinks from "../peer/ClusterPeerLinks.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ToolFailures from "./ToolFailures.ts";
 import {
@@ -479,7 +480,50 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
-        if (target === undefined) return yield* here(params);
+        if (target === undefined) {
+          const canClusterFallback =
+            name === "t3_thread_read" &&
+            environmentId === undefined &&
+            scope.client?.linked !== true &&
+            scope.linkedEnvironments !== false &&
+            Option.isSome(forwarding) &&
+            ClusterPeerLinks.resolveClusterHubUrl() !== undefined;
+          if (!canClusterFallback) return yield* here(params);
+          return yield* here(params).pipe(
+            Effect.catchIf(
+              (error) => ToolFailures.declaredFailureCode(error) === "thread_not_found",
+              (notFound) =>
+                Effect.gen(function* () {
+                  yield* (remote as RemoteCheck<typeof params>)(params);
+                  const listed = yield* forwarding.value
+                    .links(scope)
+                    .pipe(Effect.orElseSucceed(() => ({ links: [] as const })));
+                  const reachable = listed.links.filter((link) => link.status === "reachable");
+                  if (reachable.length === 0) return yield* Effect.fail(notFound);
+                  const probes = yield* Effect.forEach(
+                    reachable,
+                    (link) =>
+                      forwarding.value
+                        .call(scope, tool, link.environmentId, {
+                          ...params,
+                          environmentId: link.environmentId,
+                        })
+                        .pipe(
+                          Effect.map((result) => Option.some({ link, result })),
+                          Effect.orElseSucceed(() => Option.none()),
+                        ),
+                    { concurrency: 4 },
+                  );
+                  const matched = probes.find(Option.isSome);
+                  if (matched === undefined) return yield* Effect.fail(notFound);
+                  const { link, result } = matched.value;
+                  return forwarded === undefined
+                    ? result
+                    : yield* forwarded(params, link.environmentId, result);
+                }),
+            ),
+          );
+        }
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;

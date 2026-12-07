@@ -65,6 +65,18 @@ The most common defect in this repo is a change that works on the path you teste
 - **Languages.** Translate user-facing copy in `apps/{web,mobile}/src/i18n/translations` (`vp run i18n:generate` / `vp run i18n:check`) and `apps/marketing/src/i18n`. See [14_i18n.md](docs/internals/14_i18n.md).
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
+## Worktrees and branches (fork rule)
+
+- **Keep the primary checkout untouched.** Treat `/d/repos/t3code` (the root checkout) as a coordination checkout only — do not edit tracked files, create commits, or switch branches there (switching branches triggers `"Branch changed — Restore branch"` banners in other threads). If it is already dirty, leave those edits alone and report them instead of resetting or stashing them.
+- **One task, one dedicated worktree.** Start any task that may modify tracked files in a sibling worktree next to this checkout (not in `/tmp`), or launch the thread with T3 Code's worktree workspace strategy. Base new fork work on fetched `origin/grant/main` (not a potentially stale local branch):
+  ```bash
+  git fetch origin grant/main
+  git worktree add --no-track ../t3code-<task> -b grant/<task> origin/grant/main
+  cd ../t3code-<task>
+  ```
+- **Verify ownership and cwd.** Only reuse an existing worktree when you created it for the current task or the user named it explicitly. Confirm `git rev-parse --show-toplevel` points at the task worktree before editing, begin shell commands that touch it with an explicit `cd`, and remove the worktree after landing.
+- **No running uncommitted/unpushed binaries.** Per [fork-release.md](docs/operations/fork-release.md), commit, merge/fast-forward to `origin/grant/main`, and push before installing live binaries or cutting tags.
+
 ## Dev servers and test data
 
 See [00_development.md](docs/operations/00_development.md) for setup, ports, seeding (`vp run migrate-dev-db`), and [reusable dev auth](docs/operations/00_development.md#reusable-dev-credential). Agent-specific rules:

@@ -534,3 +534,92 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
     );
   }),
 );
+
+function setClusterHubEnv(value: string | undefined): string | undefined {
+  const prev = process.env.T3CODE_CLUSTER_HUB_URL;
+  if (value === undefined) delete process.env.T3CODE_CLUSTER_HUB_URL;
+  else process.env.T3CODE_CLUSTER_HUB_URL = value;
+  return prev;
+}
+
+it.effect(
+  "auto-resolves t3_thread_read across reachable cluster peers when environmentId is omitted",
+  () =>
+    Effect.gen(function* () {
+      const prev = setClusterHubEnv("http://127.0.0.1:4480");
+      yield* Effect.addFinalizer(() => Effect.sync(() => setClusterHubEnv(prev)));
+
+      const sleeping = EnvironmentId.make("environment-asleep");
+      const probed: Array<EnvironmentId> = [];
+      const ReadToolkit = Toolkit.make(Tool.make("t3_thread_read", linkedProbe));
+      const server = McpHttpServer.toolkitRegistration(
+        ReadToolkit,
+        McpToolAccess.toLayer(ReadToolkit, {
+          t3_thread_read: McpToolAccess.reads(() =>
+            Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The thread was not found.",
+              }),
+            ),
+          ),
+        }),
+      ).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(PeerForwarding.PeerForwarding)({
+            links: () =>
+              Effect.succeed({
+                environmentId: here,
+                notListed: "",
+                links: [
+                  {
+                    environmentId: sleeping,
+                    label: "Sleeping Mac",
+                    status: "unreachable",
+                    access: "full-access",
+                    expiresAt: "2126-01-01T00:00:00.000Z",
+                    lastError: null,
+                  },
+                  {
+                    environmentId: box,
+                    label: "MacBook Pro",
+                    status: "reachable",
+                    access: "full-access",
+                    expiresAt: "2126-01-01T00:00:00.000Z",
+                    lastError: null,
+                  },
+                ],
+              }),
+            call: (_scope, _tool, environmentId) =>
+              Effect.sync(() => {
+                probed.push(environmentId);
+                return { ran: `found on ${environmentId}` } as never;
+              }),
+          }),
+        ),
+      );
+
+      expect(yield* call("t3_thread_read", supervised, {}).pipe(Effect.provide(server))).toBe(
+        "found on environment-box",
+      );
+      expect(probed).toEqual([box]);
+
+      // Explicit local environmentId and incoming peer-forwarded calls do not fan out.
+      probed.length = 0;
+      expect(
+        yield* call("t3_thread_read", supervised, { environmentId: here }).pipe(
+          Effect.provide(server),
+        ),
+      ).toBe("thread_not_found");
+      expect(
+        yield* call("t3_thread_read", fullAccessLinkedClient, {}).pipe(Effect.provide(server)),
+      ).toBe("thread_not_found");
+      expect(probed).toEqual([]);
+    }),
+);

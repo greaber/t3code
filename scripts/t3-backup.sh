@@ -44,6 +44,47 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || { echo "error: missing required command '$1'" >&2; exit 1; }
 }
 
+sqlite_backup() {
+  local src="$1"
+  local dst="$2"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 -readonly "$src" ".timeout 10000" ".backup '$dst'"
+  else
+    require_cmd python3
+    python3 - "$src" "$dst" <<'PY'
+import sqlite3, sys
+from urllib.parse import quote
+src_uri = f"file:{quote(sys.argv[1], safe='/')}?mode=ro"
+src = sqlite3.connect(src_uri, uri=True, timeout=10.0)
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+PY
+  fi
+}
+
+sqlite_quick_check() {
+  local db="$1"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 -readonly "$db" 'PRAGMA quick_check;'
+  else
+    require_cmd python3
+    python3 - "$db" <<'PY'
+import sqlite3, sys
+from urllib.parse import quote
+conn = sqlite3.connect(f"file:{quote(sys.argv[1], safe='/')}?mode=ro", uri=True)
+try:
+    rows = conn.execute("PRAGMA quick_check;").fetchall()
+    print("\n".join(r[0] for r in rows))
+finally:
+    conn.close()
+PY
+  fi
+}
+
 cmd_init() {
   require_cmd restic
   restic init
@@ -86,16 +127,15 @@ cmd_backup() {
     mountpoint="$(zfs get -H -o value mountpoint "$T3_ZFS_DATASET")"
     paths+=("${mountpoint}/.zfs/snapshot/${snap_name}")
   else
-    require_cmd sqlite3
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/t3-backup.XXXXXX")"
     chmod 700 "$stage_dir"
 
-    # Never copy live SQLite files raw on XFS/ext4 — use SQLite's online backup API.
+    # Never copy live SQLite files raw on XFS/ext4 — use SQLite's online read-only backup API.
     if [[ -f "$USERDATA/statev2.sqlite" ]]; then
-      sqlite3 "$USERDATA/statev2.sqlite" ".timeout 10000" ".backup '$stage_dir/statev2.sqlite'"
+      sqlite_backup "$USERDATA/statev2.sqlite" "$stage_dir/statev2.sqlite"
     fi
     if [[ -f "$T3_LINK_DIR/hub-state.sqlite" ]]; then
-      sqlite3 "$T3_LINK_DIR/hub-state.sqlite" ".timeout 10000" ".backup '$stage_dir/hub-state.sqlite'"
+      sqlite_backup "$T3_LINK_DIR/hub-state.sqlite" "$stage_dir/hub-state.sqlite"
     fi
     paths+=("$stage_dir")
     excludes+=(
@@ -145,7 +185,7 @@ cmd_backup() {
   fi
 
   restic backup \
-    --compression max \
+    --compression "${RESTIC_COMPRESSION:-auto}" \
     --host "$NODE_ID" \
     --tag "t3-node:${NODE_ID}" \
     "${excludes[@]}" \
@@ -162,7 +202,6 @@ cmd_backup() {
 
 cmd_verify() {
   require_cmd restic
-  require_cmd sqlite3
   restic check --read-data-subset=5%
 
   local tmp_dir
@@ -178,7 +217,7 @@ cmd_verify() {
   db="$(find "$tmp_dir" -name 'statev2.sqlite' -type f | head -n 1 || true)"
   if [[ -n "$db" ]]; then
     local result
-    result="$(sqlite3 "$db" 'PRAGMA quick_check;')"
+    result="$(sqlite_quick_check "$db")"
     echo "sqlite3 quick_check ($db): $result"
     [[ "$result" == "ok" ]]
   else
