@@ -83,6 +83,7 @@ const failLoadSessionAfterConfigReplay =
   process.env.T3_ACP_FAIL_LOAD_SESSION_AFTER_CONFIG_REPLAY === "1";
 const emitLoadReplay = process.env.T3_ACP_EMIT_LOAD_REPLAY === "1";
 const loadReplayTail = process.env.T3_ACP_LOAD_REPLAY_TAIL;
+const resumeResponse = process.env.T3_ACP_RESUME_RESPONSE;
 const pendingLoadReplayTails = new Set<string>();
 let resumesWithoutConfiguration = Number(process.env.T3_ACP_RESUMES_WITHOUT_CONFIGURATION ?? 0);
 const delayLoadSessionAfterReplay = process.env.T3_ACP_DELAY_LOAD_SESSION_AFTER_REPLAY === "1";
@@ -640,6 +641,19 @@ const program = Effect.gen(function* () {
           currentAntigravityThoughtLevel = antigravityResumeThoughtLevel;
         }
         yield* publishAntigravityCommands(request.sessionId);
+      }
+      if (resumeResponse === "hang") return yield* Effect.never;
+      if (resumeResponse === "config-update") {
+        yield* agent.client.sessionUpdate({
+          sessionId: request.sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { configId: "resumed-only", name: "Resumed", type: "boolean", currentValue: true },
+            ],
+          },
+        });
+        return {};
       }
       const omitConfigOptions = resumesWithoutConfiguration > 0;
       if (omitConfigOptions) resumesWithoutConfiguration -= 1;

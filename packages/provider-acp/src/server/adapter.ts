@@ -618,12 +618,13 @@ export interface AcpAdapterV2Flavor {
    * Subagents the agent goes on running after its prompt, with no update when one ends. Asked
    * when the prompt ends and whenever a reply ends, including mid-prompt and in a steered prompt
    * that stays open; the native task ids it returns hold the turn open and the rest become idle.
+   * An incomplete scan returns undefined, leaving existing statuses unchanged.
    */
   readonly subagentsOutlivingPrompt?: (input: {
     readonly sessionId: string;
     readonly nativeTaskIds: ReadonlyArray<string>;
     readonly childSessionIds?: ReadonlyMap<string, string>;
-  }) => Effect.Effect<ReadonlyArray<string>>;
+  }) => Effect.Effect<ReadonlyArray<string> | undefined>;
   /** Tool calls that can wake, park, or kill an outliving subagent (e.g. Antigravity swarm tools). */
   readonly toolMayChangeOutlivingSubagents?: (toolCall: AcpToolCallState) => boolean;
   /**
@@ -5743,13 +5744,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 childSessionIds.set(taskId, subagent.childSessionId);
               }
             }
-            const atWork = new Set(
-              yield* flavor.subagentsOutlivingPrompt({
-                sessionId: context.nativeThreadId,
-                nativeTaskIds: [...candidates.keys()],
-                ...(childSessionIds.size === 0 ? {} : { childSessionIds }),
-              }),
-            );
+            const runningIds = yield* flavor.subagentsOutlivingPrompt({
+              sessionId: context.nativeThreadId,
+              nativeTaskIds: [...candidates.keys()],
+              ...(childSessionIds.size === 0 ? {} : { childSessionIds }),
+            });
+            if (runningIds === undefined) return;
+            const atWork = new Set(runningIds);
             for (const [taskId, candidate] of candidates) {
               if (!(yield* isTurnActive)) return;
               const { subagent } = candidate;

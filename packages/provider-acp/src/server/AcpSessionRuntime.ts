@@ -1325,6 +1325,10 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const activePromptRef = yield* Ref.make<Option.Option<AcpActivePrompt>>(Option.none());
   const assistantUpdatesOpenRef = yield* Ref.make(true);
   const sessionLoadGateRef = yield* Ref.make<Option.Option<SessionLoadGate>>(Option.none());
+  const resumingSessionRef = yield* Ref.make<{
+    readonly sessionId: string;
+    readonly configOptions?: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+  } | null>(null);
   // When replay idle makes a loaded session usable first, the agent's real
   // session/load response is still pending; it is adopted once it arrives.
   const lateSessionLoadRef = yield* Ref.make<
@@ -1864,6 +1868,16 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             );
           }
           return;
+        }
+        if (notification.update.sessionUpdate === "config_option_update") {
+          const resuming = yield* Ref.get(resumingSessionRef);
+          if (resuming?.sessionId === notification.sessionId) {
+            yield* Ref.set(resumingSessionRef, {
+              ...resuming,
+              configOptions: notification.update.configOptions,
+            });
+            return;
+          }
         }
         // One runtime projects one root ACP session. Child-session updates need
         // explicit lineage routing and must never be flattened into this stream.
@@ -2732,21 +2746,36 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     resumeSession: (sessionId, activationOptions) =>
       start.pipe(
-        Effect.tap(() => cancelLateSessionLoad),
-        Effect.flatMap((started) => {
-          const requestPayload = {
-            sessionId,
-            cwd: options.cwd,
-            ...sessionSetupFields(started.initializeResult),
-            mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
-          } satisfies EffectAcpSchema.ResumeSessionRequest;
-          return runLoggedRequest(
-            "session/resume",
-            requestPayload,
-            acp.agent.resumeSession(requestPayload),
-          );
-        }),
-        Effect.flatMap((response) => adoptSession(sessionId, response)),
+        Effect.flatMap((started) =>
+          sessionLoadSemaphore.withPermit(
+            Effect.gen(function* () {
+              yield* cancelLateSessionLoad;
+              yield* Ref.set(resumingSessionRef, { sessionId });
+              const requestPayload = {
+                sessionId,
+                cwd: options.cwd,
+                ...sessionSetupFields(started.initializeResult),
+                mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
+              } satisfies EffectAcpSchema.ResumeSessionRequest;
+              const response = yield* runLoggedRequest(
+                "session/resume",
+                requestPayload,
+                withStartupTimeout("session/resume", acp.agent.resumeSession(requestPayload)),
+              );
+              return yield* notificationSemaphore.withPermit(
+                Effect.gen(function* () {
+                  const candidate = yield* Ref.getAndSet(resumingSessionRef, null);
+                  return yield* adoptSession(
+                    sessionId,
+                    response.configOptions == null && candidate?.configOptions !== undefined
+                      ? { ...response, configOptions: candidate.configOptions }
+                      : response,
+                  );
+                }),
+              );
+            }).pipe(Effect.ensuring(Ref.set(resumingSessionRef, null))),
+          ),
+        ),
       ),
     forkSession: (sessionId, activationOptions, meta) =>
       start.pipe(

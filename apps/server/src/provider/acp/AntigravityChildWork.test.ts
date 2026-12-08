@@ -898,6 +898,29 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             childSessionIds: new Map([["call_worker_1", workingWorker]]),
           }),
         ).toEqual(["call_worker_1"]);
+
+        // Neither inbox alone exceeds the budget. Together they leave work state unknown.
+        const largeMessage = JSON.stringify({ sender: "system", content: "x".repeat(1_000_000) });
+        yield* writeFile([ROOT, ".system_generated", "messages", "corrupt.json"], largeMessage);
+        yield* Effect.forEach(
+          [ROOT, classicChild].flatMap((id) =>
+            Array.from({ length: 9 }, (_, index) => [
+              id,
+              ".system_generated",
+              "messages",
+              `large-${index}.json`,
+            ]),
+          ),
+          (segments) => writeFile(segments, largeMessage),
+          { concurrency: 8, discard: true },
+        );
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_classic"],
+          }),
+        ).toBeUndefined();
       }),
   );
 

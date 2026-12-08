@@ -2151,6 +2151,7 @@ effectIt.effect.each([
             scriptId: "setup",
             scriptName: "Setup",
             scriptCommand: "setup",
+            commandDispatchStatus: Effect.succeed("started" as const),
             terminalId: "setup-test",
             cwd: worktreePath,
             async: input.async,

@@ -103,6 +103,7 @@ interface HarnessOptions {
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly projectNewWorktreesStartFromOrigin?: boolean;
   readonly setupScript?: "started" | "no-script" | "fails" | "dies";
+  readonly setupDispatch?: "pending" | "skipped";
   readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
@@ -273,6 +274,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
           scriptId: "setup",
           scriptName: "Setup",
           scriptCommand: "vp install",
+          commandDispatchStatus: Effect.succeed(options.setupDispatch ?? ("started" as const)),
           terminalId: "setup-terminal",
           cwd: input.worktreePath,
         } as const);
@@ -693,6 +695,22 @@ describe("t3_worktree_handoff", () => {
       expect(Exit.isSuccess(firstExit)).toBe(true);
       expect(harness.createWorktree).toHaveBeenCalledTimes(1);
     }),
+  );
+
+  it.effect.each(["pending", "skipped"] as const)(
+    "reports a %s setup dispatch without failing the handoff",
+    (setupDispatch) => {
+      const harness = makeHarness({ setupDispatch });
+      return Effect.gen(function* () {
+        const result = yield* runHandoff(harness, { branch: "feature/setup-dispatch" });
+        expect(result.setupScript).toEqual(
+          setupDispatch === "pending"
+            ? { status: "pending", scriptName: "Setup", terminalId: "setup-terminal" }
+            : { status: "skipped" },
+        );
+        expect(harness.dispatch).toHaveBeenCalled();
+      });
+    },
   );
 
   it.effect("reports a setup script defect without failing the handoff", () => {

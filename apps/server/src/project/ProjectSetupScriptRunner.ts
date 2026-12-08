@@ -35,6 +35,7 @@ export interface ProjectSetupScriptRunnerResultStarted {
   readonly terminalId: string;
   readonly cwd: string;
   readonly async: boolean;
+  readonly commandDispatchStatus: Effect.Effect<"pending" | "started" | "skipped" | "failed">;
   /** Null exit code means the terminal exited or closed before the sentinel. */
   readonly completion?: Effect.Effect<ProjectSetupScriptCompletion>;
 }
@@ -639,7 +640,7 @@ export const make = Effect.gen(function* () {
     ).pipe(
       Effect.flatMap(
         Effect.fnUntraced(function* (shell) {
-          if (shell === "exited" || commandLine === null) return;
+          if (shell === "exited" || commandLine === null) return "failed" as const;
           const writeInput = {
             threadId: input.threadId,
             terminalId,
@@ -653,10 +654,20 @@ export const make = Effect.gen(function* () {
           };
           if (input.canWriteCommand === undefined) {
             yield* terminalManager.write(writeInput);
-            return;
+            return "started" as const;
           }
-          const written = yield* terminalManager.writeAuthorized(writeInput, input.canWriteCommand);
-          if (!written) yield* observed?.abandon(true) ?? Effect.void;
+          if (yield* terminalManager.writeAuthorized(writeInput, input.canWriteCommand)) {
+            return "started" as const;
+          }
+          yield* observed?.abandon(true) ?? Effect.void;
+          if (shellPid !== null) {
+            yield* terminalManager.closeIdle({
+              threadId: input.threadId,
+              terminalId,
+              expectedPid: shellPid,
+            });
+          }
+          return "skipped" as const;
         }),
       ),
       Effect.catchCause((cause) =>
@@ -664,7 +675,7 @@ export const make = Effect.gen(function* () {
           ...errorContext,
           terminalId,
           cause,
-        }).pipe(Effect.andThen(observed?.abandon() ?? Effect.void)),
+        }).pipe(Effect.andThen(observed?.abandon() ?? Effect.void), Effect.as("failed" as const)),
       ),
       Effect.ensuring(Effect.sync(() => readiness.unsubscribe())),
       Effect.forkIn(serviceScope),
@@ -707,6 +718,10 @@ export const make = Effect.gen(function* () {
       terminalId,
       cwd,
       async: script.async !== false,
+      commandDispatchStatus: Effect.sync(() => {
+        const state = commandWriter.pollUnsafe();
+        return state === undefined ? "pending" : state._tag === "Success" ? state.value : "failed";
+      }),
       ...(completion ? { completion } : {}),
     } as const;
   });

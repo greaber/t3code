@@ -438,16 +438,24 @@ const make = Effect.gen(function* () {
               },
             })
             .pipe(
-              Effect.map((result): WorktreeMcpSetupScriptStatus =>
+              Effect.flatMap((result) =>
                 result.status === "started"
-                  ? {
-                      status: "started",
-                      scriptName: result.scriptName,
-                      terminalId: result.terminalId,
-                    }
-                  : result.status === "skipped-for-link"
-                    ? { status: "skipped" }
-                    : { status: "no-script" },
+                  ? result.commandDispatchStatus.pipe(
+                      Effect.map((status): WorktreeMcpSetupScriptStatus => {
+                        if (status === "skipped") return { status };
+                        if (status === "failed") {
+                          return { status, detail: "The setup command did not reach the shell." };
+                        }
+                        return {
+                          status,
+                          scriptName: result.scriptName,
+                          terminalId: result.terminalId,
+                        };
+                      }),
+                    )
+                  : Effect.succeed<WorktreeMcpSetupScriptStatus>({
+                      status: result.status === "skipped-for-link" ? "skipped" : "no-script",
+                    }),
               ),
               reportFailed("worktree handoff setup script failed"),
             );

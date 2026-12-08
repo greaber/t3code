@@ -1385,6 +1385,45 @@ describe("AcpSessionRuntime", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.effect.each(["hang", "config-update"] as const)(
+    "reactivates an ACP session with a %s resume response",
+    (behavior) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Deferred.make<void>();
+        const services = yield* Layer.build(
+          AcpSessionRuntime.layer({
+            ...mockRuntimeOptions,
+            spawn: { ...mockRuntimeOptions.spawn, env: { T3_ACP_RESUME_RESPONSE: behavior } },
+            requestLogger: (event) =>
+              event.method === "session/resume" && event.status === "started"
+                ? Deferred.succeed(dispatched, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          }),
+        );
+        const runtime = yield* AcpSessionRuntime.AcpSessionRuntime.pipe(Effect.provide(services));
+        const started = yield* runtime.start();
+        if (behavior === "hang") {
+          const pending = yield* runtime.resumeSession("resumed-session").pipe(Effect.forkScoped);
+          yield* Deferred.await(dispatched);
+          yield* TestClock.adjust("90 seconds");
+          expect(pending.pollUnsafe()).toMatchObject({ _tag: "Failure" });
+          expect(yield* Fiber.join(pending).pipe(Effect.flip)).toMatchObject({
+            _tag: "AcpTransportError",
+            method: "session/resume",
+          });
+          expect((yield* runtime.start()).sessionId).toBe(started.sessionId);
+          return;
+        }
+        const resumed = yield* runtime.resumeSession("resumed-session");
+        expect(resumed.sessionSetupResult.configOptions?.map((option) => option.id)).toEqual([
+          "resumed-only",
+        ]);
+        expect((yield* runtime.getConfigOptions).map((option) => option.id)).toEqual([
+          "resumed-only",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("keeps active configuration after a candidate session load fails", () =>
     Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;
