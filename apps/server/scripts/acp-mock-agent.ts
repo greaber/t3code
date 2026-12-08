@@ -643,7 +643,14 @@ const program = Effect.gen(function* () {
         yield* publishAntigravityCommands(request.sessionId);
       }
       if (resumeResponse === "hang") return yield* Effect.never;
-      if (resumeResponse === "config-update") {
+      if (resumeResponse === "config-update" || resumeResponse === "empty-config") {
+        yield* agent.client.sessionUpdate({
+          sessionId: request.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "old reply replayed by session/resume" },
+          },
+        });
         yield* agent.client.sessionUpdate({
           sessionId: request.sessionId,
           update: {
@@ -653,7 +660,7 @@ const program = Effect.gen(function* () {
             ],
           },
         });
-        return {};
+        return resumeResponse === "empty-config" ? { configOptions: [] } : {};
       }
       const omitConfigOptions = resumesWithoutConfiguration > 0;
       if (omitConfigOptions) resumesWithoutConfiguration -= 1;

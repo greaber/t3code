@@ -1869,15 +1869,16 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           }
           return;
         }
-        if (notification.update.sessionUpdate === "config_option_update") {
-          const configOptions = notification.update.configOptions;
-          const captured = yield* Ref.modify(resumingSessionRef, (current) =>
-            current?.sessionId === notification.sessionId
-              ? [true, { ...current, configOptions }]
-              : [false, current],
-          );
-          if (captured) return;
-        }
+        const configOptions =
+          notification.update.sessionUpdate === "config_option_update"
+            ? notification.update.configOptions
+            : undefined;
+        const resumingThisSession = yield* Ref.modify(resumingSessionRef, (current) =>
+          current?.sessionId === notification.sessionId
+            ? [true, configOptions === undefined ? current : { ...current, configOptions }]
+            : [false, current],
+        );
+        if (resumingThisSession) return;
         // One runtime projects one root ACP session. Child-session updates need
         // explicit lineage routing and must never be flattened into this stream.
         if (
@@ -2709,7 +2710,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     handleTerminalWaitForExit: acp.handleTerminalWaitForExit,
     handleTerminalKill: acp.handleTerminalKill,
     handleTerminalRelease: acp.handleTerminalRelease,
-    handleSessionUpdate: acp.handleSessionUpdate,
+    handleSessionUpdate: (handler) =>
+      acp.handleSessionUpdate((notification) =>
+        Ref.get(resumingSessionRef).pipe(
+          Effect.flatMap((resuming) =>
+            resuming?.sessionId === notification.sessionId &&
+            notification.update.sessionUpdate !== "available_commands_update"
+              ? Effect.void
+              : handler(notification),
+          ),
+        ),
+      ),
     handleElicitationComplete: acp.handleElicitationComplete,
     handleUnknownExtRequest: acp.handleUnknownExtRequest,
     handleUnknownExtNotification: acp.handleUnknownExtNotification,
@@ -2766,7 +2777,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                   const candidate = yield* Ref.getAndSet(resumingSessionRef, null);
                   return yield* adoptSession(
                     sessionId,
-                    response.configOptions == null && candidate?.configOptions !== undefined
+                    !response.configOptions?.length && candidate?.configOptions !== undefined
                       ? { ...response, configOptions: candidate.configOptions }
                       : response,
                   );

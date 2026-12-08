@@ -719,6 +719,7 @@ export const make = Effect.gen(function* () {
       cwd,
       async: script.async !== false,
       commandDispatchStatus: Effect.sync(() => {
+        if (commandLine === null) return "failed";
         const state = commandWriter.pollUnsafe();
         return state === undefined ? "pending" : state._tag === "Success" ? state.value : "failed";
       }),

@@ -899,7 +899,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           }),
         ).toEqual(["call_worker_1"]);
 
-        // Neither inbox alone exceeds the budget. Together they leave work state unknown.
+        // The classic scan exhausts its budget without invalidating the working roster entry.
         const largeMessage = JSON.stringify({ sender: "system", content: "x".repeat(1_000_000) });
         yield* writeFile([ROOT, ".system_generated", "messages", "corrupt.json"], largeMessage);
         yield* Effect.forEach(
@@ -918,9 +918,19 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           yield* readAntigravityChildrenAtWork({
             profileDirectory: profile,
             rootSessionId: ROOT,
-            toolCallIds: ["call_classic"],
+            toolCallIds: ["call_worker_1", "call_classic"],
+            childSessionIds: new Map([["call_worker_1", workingWorker]]),
           }),
-        ).toBeUndefined();
+        ).toEqual(["call_worker_1"]);
+
+        yield* Effect.forEach(
+          Array.from({ length: 8 }, (_, index) => `big-${index}.json`),
+          (name) => writeFile([ROOT, ".system_generated", "messages", name], largeMessage),
+          { concurrency: 8, discard: true },
+        );
+        expect(
+          yield* readAntigravityPendingReply({ profileDirectory: profile, sessionId: ROOT }),
+        ).toBe(false);
       }),
   );
 

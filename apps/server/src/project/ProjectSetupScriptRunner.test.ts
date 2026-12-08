@@ -373,10 +373,13 @@ describe("ProjectSetupScriptRunner", () => {
     "does not type into a shell that exits during startup (before shell lookup: %s)",
     (beforeShellLookup) =>
       Effect.gen(function* () {
-        const { completion, writes, emit, listeners } = yield* setup(
+        const { result, completion, writes, emit, listeners } = yield* setup(
           beforeShellLookup ? { shell: null } : {},
         );
-        if (!beforeShellLookup) {
+        if (result.status !== "started") return yield* Effect.die("setup did not open a shell");
+        if (beforeShellLookup) {
+          expect(yield* result.commandDispatchStatus).toBe("failed");
+        } else {
           yield* emit({ ...event, type: "exited", exitCode: 1, exitSignal: null });
         }
         expect(yield* completion).toMatchObject({ exitCode: null });

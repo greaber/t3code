@@ -1385,7 +1385,7 @@ describe("AcpSessionRuntime", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.effect.each(["hang", "config-update"] as const)(
+  it.effect.each(["hang", "config-update", "empty-config"] as const)(
     "reactivates an ACP session with a %s resume response",
     (behavior) =>
       Effect.gen(function* () {
@@ -1414,12 +1414,29 @@ describe("AcpSessionRuntime", () => {
           expect((yield* runtime.start()).sessionId).toBe(started.sessionId);
           return;
         }
-        const resumed = yield* runtime.resumeSession("resumed-session");
+        const rawUpdates: EffectAcpSchema.SessionNotification[] = [];
+        yield* runtime.handleSessionUpdate((notification) =>
+          Effect.sync(() => {
+            rawUpdates.push(notification);
+          }),
+        );
+        const resumed = yield* runtime.resumeSession(started.sessionId);
         expect(resumed.sessionSetupResult.configOptions?.map((option) => option.id)).toEqual([
           "resumed-only",
         ]);
         expect((yield* runtime.getConfigOptions).map((option) => option.id)).toEqual([
           "resumed-only",
+        ]);
+        expect(rawUpdates.map(({ update }) => update.sessionUpdate)).not.toContain(
+          "agent_message_chunk",
+        );
+        yield* runtime.prompt({ prompt: [{ type: "text", text: "fresh prompt" }] });
+        const events = yield* Stream.runCollect(Stream.take(runtime.getEvents(), 4));
+        expect(Array.from(events, (event) => event._tag)).toEqual([
+          "PlanUpdated",
+          "AssistantItemStarted",
+          "ContentDelta",
+          "AssistantItemCompleted",
         ]);
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
