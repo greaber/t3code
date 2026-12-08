@@ -62,24 +62,26 @@ const pickPort = Command.make("pick-port", {
   ),
 );
 
-const probe = (port: number, probeTimeoutMs: number) =>
+export const probe = (port: number, probeTimeoutMs: number) =>
   new Promise<"ready" | "refused" | "not-ready">((resolve) => {
-    const request = NodeHttp.get(
-      { hostname: "127.0.0.1", port, path: "/", timeout: probeTimeoutMs },
-      (response) => {
-        response.resume();
-        response.once("end", () => {
-          const status = response.statusCode ?? 0;
-          resolve(status >= 200 && status < 300 ? "ready" : "not-ready");
-        });
-      },
-    );
-    request.once("timeout", () => {
-      request.destroy();
-      resolve("not-ready");
+    const finish = (result: "ready" | "refused" | "not-ready") => {
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const request = NodeHttp.get({ hostname: "127.0.0.1", port, path: "/" }, (response) => {
+      response.once("end", () => {
+        const status = response.statusCode ?? 0;
+        finish(status >= 200 && status < 300 ? "ready" : "not-ready");
+      });
+      response.once("close", () => finish("not-ready"));
+      response.resume();
     });
+    const timer = setTimeout(() => {
+      request.destroy();
+      finish("not-ready");
+    }, probeTimeoutMs);
     request.once("error", (error: NodeJS.ErrnoException) =>
-      resolve(error.code === "ECONNREFUSED" ? "refused" : "not-ready"),
+      finish(error.code === "ECONNREFUSED" ? "refused" : "not-ready"),
     );
   });
 
@@ -90,13 +92,15 @@ const waitReady = Command.make("wait-ready", {
 }).pipe(
   Command.withHandler(({ port, timeoutMs, probeTimeoutMs }) =>
     Effect.promise(async () => {
-      const deadline = Date.now() + timeoutMs;
+      const deadline = performance.now() + timeoutMs;
       let refusedOnly = true;
-      while (Date.now() < deadline) {
-        const result = await probe(port, probeTimeoutMs);
+      for (let remaining = timeoutMs; remaining > 0; remaining = deadline - performance.now()) {
+        const result = await probe(port, Math.min(probeTimeoutMs, remaining));
         if (result === "ready") return;
         refusedOnly &&= result === "refused";
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        const retryDelay = Math.min(100, deadline - performance.now());
+        if (retryDelay <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, retryDelay));
       }
       // The launcher reads 2 as "nothing listens on this port".
       process.exitCode = refusedOnly ? 2 : 1;

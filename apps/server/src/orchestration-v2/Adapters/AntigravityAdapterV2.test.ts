@@ -5061,6 +5061,111 @@ describe("AntigravityAdapterV2 runtime mode ceiling", () => {
   );
 });
 
+describe("AntigravityAdapterV2 runtime recovery", () => {
+  const afterRuntimeExit = (env: Record<string, string>) =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      let terminate: AntigravityAdapterV2RuntimeInput["onTermination"];
+      const instanceId = ProviderInstanceId.make("antigravity-recovery-test");
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) => {
+          terminate = input.onTermination;
+          return makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1", ...env },
+            },
+          }).pipe(Effect.provideService(SecureRandom.SecureRandom, crypto));
+        },
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      const threadId = ThreadId.make("thread-antigravity-recovery");
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-recovery"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const send = (ordinal: number) =>
+        Effect.gen(function* () {
+          yield* session.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              modelSelection,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
+          for (;;) {
+            const event = yield* Queue.take(events);
+            observed.push(event);
+            if (event.type === "turn.terminal") return { status: event.status, observed };
+          }
+        });
+      assert.equal((yield* send(1)).status, "completed");
+      yield* terminate!(
+        new EffectAcpErrors.AcpTransportError({ detail: "agent exited", cause: "exit" }),
+      );
+      return send;
+    });
+
+  it.live("does not project a delayed history replay into the first reply after recovery", () =>
+    Effect.gen(function* () {
+      const oldReply = "old reply replayed by session/load";
+      const send = yield* afterRuntimeExit({ T3_ACP_LOAD_REPLAY_TAIL: oldReply });
+      const { status, observed } = yield* send(2);
+      assert.equal(status, "completed");
+      const replies = observed.flatMap((event) =>
+        event.type === "message.updated" && event.message.role === "assistant"
+          ? [event.message.text]
+          : [],
+      );
+      assert.include(replies, "hello from mock");
+      assert.notInclude(replies.join("\n"), oldReply);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.live("reactivates a recovered session if the first model configuration failed", () =>
+    Effect.gen(function* () {
+      const send = yield* afterRuntimeExit({ T3_ACP_RESUMES_WITHOUT_CONFIGURATION: "1" });
+      assert.instanceOf(yield* Effect.flip(send(2)), ProviderAdapter.ProviderAdapterTurnStartError);
+      assert.equal((yield* send(3)).status, "completed");
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+});
+
 describe("AntigravityAdapterV2 session system prompt", () => {
   it.effect.each(["1.5.1"])(
     "carries PR linking once per turn on %s, which does not advertise a system prompt append",
