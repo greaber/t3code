@@ -1870,14 +1870,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           return;
         }
         if (notification.update.sessionUpdate === "config_option_update") {
-          const resuming = yield* Ref.get(resumingSessionRef);
-          if (resuming?.sessionId === notification.sessionId) {
-            yield* Ref.set(resumingSessionRef, {
-              ...resuming,
-              configOptions: notification.update.configOptions,
-            });
-            return;
-          }
+          const configOptions = notification.update.configOptions;
+          const captured = yield* Ref.modify(resumingSessionRef, (current) =>
+            current?.sessionId === notification.sessionId
+              ? [true, { ...current, configOptions }]
+              : [false, current],
+          );
+          if (captured) return;
         }
         // One runtime projects one root ACP session. Child-session updates need
         // explicit lineage routing and must never be flattened into this stream.
