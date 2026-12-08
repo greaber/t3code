@@ -900,10 +900,15 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         ).toEqual(["call_worker_1"]);
 
         // The classic scan exhausts its budget without invalidating the working roster entry.
+        const classicSibling = "66666666-6666-4000-8000-666666666666";
+        yield* writeFile(
+          [ROOT, ".system_generated", "subagents", `${classicSibling}.json`],
+          JSON.stringify({ conversationId: classicSibling, state: "SUBAGENT_STATE_ALIVE" }),
+        );
         const largeMessage = JSON.stringify({ sender: "system", content: "x".repeat(1_000_000) });
         yield* writeFile([ROOT, ".system_generated", "messages", "corrupt.json"], largeMessage);
         yield* Effect.forEach(
-          [ROOT, classicChild].flatMap((id) =>
+          [ROOT, classicChild, classicSibling].flatMap((id) =>
             Array.from({ length: 9 }, (_, index) => [
               id,
               ".system_generated",
@@ -922,6 +927,17 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             childSessionIds: new Map([["call_worker_1", workingWorker]]),
           }),
         ).toEqual(["call_worker_1"]);
+
+        const knownWorking = yield* readAntigravityChildrenAtWork({
+          profileDirectory: profile,
+          rootSessionId: ROOT,
+          toolCallIds: ["call_classic", "call_sibling"],
+          childSessionIds: new Map([
+            ["call_classic", classicChild],
+            ["call_sibling", classicSibling],
+          ]),
+        });
+        expect(new Set(knownWorking)).toEqual(new Set(["call_classic", "call_sibling"]));
 
         yield* Effect.forEach(
           Array.from({ length: 8 }, (_, index) => `big-${index}.json`),

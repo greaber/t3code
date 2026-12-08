@@ -1249,9 +1249,8 @@ async function forEachInboxMessage(
   const names = (await NodeFSP.readdir(inbox.path)).filter(
     (name) => name.endsWith(".json") && name !== "read.json",
   );
-  if (names.length > MAX_MESSAGE_FILES || names.length > budget.files) {
-    throw inboxScanBudgetExceeded;
-  }
+  if (names.length > MAX_MESSAGE_FILES) throw new Error("Too many messages in inbox");
+  if (names.length > budget.files) throw inboxScanBudgetExceeded;
   budget.files -= names.length;
   for (let offset = 0; offset < names.length; offset += INBOX_READ_CONCURRENCY) {
     const files = await Promise.all(
@@ -1527,7 +1526,8 @@ async function hasUnreadWakingInboxMessage(
   }
   const unreadNames = messageNames.filter((name) => readReceipts[name.slice(0, -5)] !== true);
   if (unreadNames.length > MAX_MESSAGE_FILES) return false;
-  for (const name of unreadNames) {
+  // A budget-limited scan must select the same prefix regardless of directory enumeration order.
+  for (const name of unreadNames.sort()) {
     const file = await antigravityManagedPath(profileRoot, [...directory, name], "file");
     if (file === undefined || file.info.size > MAX_STEP_BYTES) continue;
     if (file.info.size > budget.bytes) return false;
@@ -1750,16 +1750,32 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         }
         return reported;
       };
-      for (const childId of childIds) {
+      const canBeWorking = async (childId: string) => {
         if (!swarmMembers.has(childId)) {
           const reportedIds = await getReported();
-          if (reportedIds === null || reportedIds.has(childId)) continue;
+          if (reportedIds === null || reportedIds.has(childId)) return false;
         }
+        // `manage_subagents` kill only marks the record; a killed child never reports.
+        return !(await isKilled(childId));
+      };
+      const checkedClassic = new Map<string, boolean>();
+      // A sibling's historical launch scan must not hide an already identified classic child.
+      for (const [childId, taskIds] of taskIdsByChild) {
+        if (!childIds.has(childId) || swarmMembers.has(childId)) continue;
         try {
-          // `manage_subagents` kill only marks the record; a killed child never reports.
-          if (await isKilled(childId)) continue;
-          for (const taskId of taskIdsByChild.get(childId) ?? []) confirmWorking(taskId);
-          if (unresolved.size === 0) break;
+          const working = await canBeWorking(childId);
+          checkedClassic.set(childId, working);
+          if (working) for (const taskId of taskIds) confirmWorking(taskId);
+        } catch (error) {
+          if (error === inboxScanBudgetExceeded) return [...atWork];
+          throw error;
+        }
+      }
+      if (unresolved.size === 0) return [...atWork];
+
+      for (const childId of childIds) {
+        try {
+          if (!(checkedClassic.get(childId) ?? (await canBeWorking(childId)))) continue;
           const inboxMatches = new Set<string>();
           await forEachInboxMessage(profileRoot, childId, budget, (message) => {
             const launch = detachedLaunchCall(message, rootSessionId);
