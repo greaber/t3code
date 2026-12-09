@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::local_t3::LocalT3Bridge;
 
-const MAX_INITIAL_MIRROR_THREADS: usize = 50;
+const MAX_INITIAL_MIRROR_THREADS: usize = 200;
 const SYNC_THREADS_BATCH_SIZE: usize = 25;
 
 /// Maintains a canonical, live-merged `OrchestrationV2ShellSnapshot` for one node
@@ -458,7 +458,10 @@ async fn sync_threads_batch(
     mirrored_updated_at: &mut HashMap<String, String>,
     thread_ids: &[String],
 ) {
-    for chunk in thread_ids.chunks(SYNC_THREADS_BATCH_SIZE) {
+    for (idx, chunk) in thread_ids.chunks(SYNC_THREADS_BATCH_SIZE).enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         let ok = try_batch_sync_threads(node_id, backend, store, shell_state, mirrored_updated_at, chunk)
             .await;
         if !ok {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -23,7 +23,7 @@ use crate::exec::{
     ExecRequestBody, handle_local_exec_stream, run_local_exec_collected, run_remote_exec_collected,
 };
 use crate::http_proxy::{
-    LocalHttpClient, build_axum_response, collect_headers, execute_local_http,
+    LocalHttpClient, MAX_HTTP_BODY_BYTES, build_axum_response, collect_headers, execute_local_http,
     forward_http_over_mux, handle_inbound_http_stream, new_local_http_client, plain_response,
     select_local_token,
 };
@@ -545,12 +545,14 @@ fn build_agent_router(state: Arc<AgentState>) -> Router {
         .route("/_cluster/settings", get(api_settings))
         .route("/_cluster/rebind", post(api_rebind))
         .route("/_cluster/exec", post(api_exec))
-        .route("/_cluster/mirror/{*path}", get(api_mirror_proxy))
+        .route("/_cluster/mirror/{*path}", any(api_mirror_proxy))
+        .route("/_cluster/blobs/{*path}", any(api_blob_proxy))
         .route("/nodes/{node}/ws", get(api_node_ws))
         .route("/nodes/{node}/{*path}", any(api_node_http))
         .route("/ws", get(api_default_ws))
         .route("/{*path}", any(api_default_http))
         .route("/", any(api_root_http))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
 
@@ -717,8 +719,10 @@ async fn api_default_http(
 async fn api_mirror_proxy(
     State(state): State<Arc<AgentState>>,
     Path(path): Path<String>,
+    method: Method,
     uri: http::Uri,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let pq = match uri.query() {
         Some(q) => format!("/_cluster/mirror/{path}?{q}"),
@@ -727,16 +731,45 @@ async fn api_mirror_proxy(
     let Some(link) = state.hub_link_rx.borrow().clone() else {
         return plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            "hub temporarily unreachable; cannot read cluster mirror",
+            "hub temporarily unreachable; cannot access cluster mirror",
         );
     };
     forward_http_over_mux(
         &link.session,
         &state.cfg.default_target_node,
-        &Method::GET,
+        &method,
         &pq,
         &headers,
-        Bytes::new(),
+        body,
+    )
+    .await
+}
+
+async fn api_blob_proxy(
+    State(state): State<Arc<AgentState>>,
+    Path(path): Path<String>,
+    method: Method,
+    uri: http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let pq = match uri.query() {
+        Some(q) => format!("/_cluster/blobs/{path}?{q}"),
+        None => format!("/_cluster/blobs/{path}"),
+    };
+    let Some(link) = state.hub_link_rx.borrow().clone() else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hub temporarily unreachable; cannot access cluster blob store",
+        );
+    };
+    forward_http_over_mux(
+        &link.session,
+        &state.cfg.default_target_node,
+        &method,
+        &pq,
+        &headers,
+        body,
     )
     .await
 }

@@ -1,13 +1,18 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use t3_link_proto::wire::{NodeDescriptor, NodeStatus, RepoInfo};
 use thiserror::Error;
 
 use crate::schema::SCHEMA_SQL;
+
+pub const DEFAULT_MAX_BLOB_STORE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_FTS_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -38,9 +43,46 @@ pub struct CanonicalSettings {
     pub updated_unix_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchHit {
+    pub node_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub snippet: String,
+    pub updated_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobMeta {
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub content_type: String,
+    pub kind: String,
+    pub created_unix_ms: u64,
+    pub last_accessed_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadBundleRecord {
+    pub node_id: String,
+    pub thread_id: String,
+    pub branch: Option<String>,
+    pub tip: String,
+    pub snapshot: String,
+    pub repo_canonical_key: Option<String>,
+    pub bundle_sha256: String,
+    pub bundle_bytes: u64,
+    pub updated_unix_ms: u64,
+}
+
 #[derive(Clone)]
 pub struct ClusterStore {
     conn: Arc<Mutex<Connection>>,
+    blobs_dir: Option<PathBuf>,
+    mem_blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -50,18 +92,91 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn extract_thread_index_text(payload_json: &str) -> (String, String) {
+    let Ok(val) = serde_json::from_str::<Value>(payload_json) else {
+        return (String::new(), String::new());
+    };
+    let proj = if val.get("_tag").and_then(Value::as_str) == Some("Exit") {
+        val.get("exit").and_then(|e| e.get("value")).unwrap_or(&val)
+    } else if let Some(p) = val.get("projection") {
+        p
+    } else {
+        &val
+    };
+    let title = proj
+        .get("thread")
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut body = String::new();
+    if let Some(messages) = proj.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            if let Some(text) = msg.get("text").and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                let remaining = MAX_FTS_BODY_BYTES.saturating_sub(body.len());
+                if remaining == 0 {
+                    break;
+                }
+                if trimmed.len() <= remaining {
+                    body.push_str(trimmed);
+                } else {
+                    let mut end = remaining;
+                    while end > 0 && !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    body.push_str(&trimmed[..end]);
+                    break;
+                }
+            }
+        }
+    }
+    (title, body)
+}
+
+fn build_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| !t.is_empty())
+        .take(12)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
 impl ClusterStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if let Some(parent) = path.parent()
+        let blobs_dir = if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
-        }
+            Some(parent.join("blobs"))
+        } else {
+            Some(PathBuf::from("blobs"))
+        };
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
-        Ok(Self {
+        let store = Self {
             conn: Arc::new(Mutex::new(conn)),
-        })
+            blobs_dir,
+            mem_blobs: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let _ = store.backfill_search_index_if_empty();
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -69,7 +184,35 @@ impl ClusterStore {
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            blobs_dir: None,
+            mem_blobs: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn backfill_search_index_if_empty(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let fts_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM thread_search_fts", [], |row| row.get(0))?;
+        if fts_count > 0 {
+            return Ok(());
+        }
+        let mut stmt =
+            conn.prepare("SELECT node_id, thread_id, payload_json FROM thread_cache")?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        for (node_id, thread_id, payload_json) in rows {
+            let (title, body) = extract_thread_index_text(&payload_json);
+            if !title.is_empty() || !body.is_empty() {
+                let _ = conn.execute(
+                    "INSERT INTO thread_search_fts (node_id, thread_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![node_id, thread_id, title, body],
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn upsert_node(&self, node: &NodeDescriptor) -> Result<(), StoreError> {
@@ -232,6 +375,7 @@ impl ClusterStore {
         thread_id: &str,
         payload_json: &str,
     ) -> Result<(), StoreError> {
+        let (title, body) = extract_thread_index_text(payload_json);
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             r#"
@@ -243,6 +387,16 @@ impl ClusterStore {
             "#,
             params![node_id, thread_id, payload_json, now_unix_ms() as i64],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM thread_search_fts WHERE node_id = ?1 AND thread_id = ?2",
+            params![node_id, thread_id],
+        );
+        if !title.is_empty() || !body.is_empty() {
+            let _ = conn.execute(
+                "INSERT INTO thread_search_fts (node_id, thread_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+                params![node_id, thread_id, title, body],
+            );
+        }
         Ok(())
     }
 
@@ -268,7 +422,311 @@ impl ClusterStore {
             "DELETE FROM thread_cache WHERE node_id = ?1 AND thread_id = ?2",
             params![node_id, thread_id],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM thread_search_fts WHERE node_id = ?1 AND thread_id = ?2",
+            params![node_id, thread_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM thread_bundles WHERE node_id = ?1 AND thread_id = ?2",
+            params![node_id, thread_id],
+        );
         Ok(())
+    }
+
+    pub fn search_threads(
+        &self,
+        query: &str,
+        node_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ThreadSearchHit>, StoreError> {
+        let Some(fts_query) = build_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let cap = limit.clamp(1, 100) as i64;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut out = Vec::new();
+        if let Some(node) = node_filter {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT
+                    f.node_id,
+                    f.thread_id,
+                    f.title,
+                    snippet(thread_search_fts, 3, '[', ']', '...', 18),
+                    COALESCE(c.updated_unix_ms, 0)
+                FROM thread_search_fts f
+                LEFT JOIN thread_cache c
+                    ON c.node_id = f.node_id AND c.thread_id = f.thread_id
+                WHERE thread_search_fts MATCH ?1 AND f.node_id = ?2
+                ORDER BY bm25(thread_search_fts) ASC, c.updated_unix_ms DESC
+                LIMIT ?3
+                "#,
+            )?;
+            let rows = stmt.query_map(params![fts_query, node, cap], |row| {
+                Ok(ThreadSearchHit {
+                    node_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    title: row.get(2)?,
+                    snippet: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    updated_unix_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT
+                    f.node_id,
+                    f.thread_id,
+                    f.title,
+                    snippet(thread_search_fts, 3, '[', ']', '...', 18),
+                    COALESCE(c.updated_unix_ms, 0)
+                FROM thread_search_fts f
+                LEFT JOIN thread_cache c
+                    ON c.node_id = f.node_id AND c.thread_id = f.thread_id
+                WHERE thread_search_fts MATCH ?1
+                ORDER BY bm25(thread_search_fts) ASC, c.updated_unix_ms DESC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![fts_query, cap], |row| {
+                Ok(ThreadSearchHit {
+                    node_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    title: row.get(2)?,
+                    snippet: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    updated_unix_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn blob_disk_path(&self, sha256: &str) -> Option<PathBuf> {
+        let root = self.blobs_dir.as_ref()?;
+        Some(root.join(&sha256[..2]).join(sha256))
+    }
+
+    pub fn put_blob(
+        &self,
+        sha256: &str,
+        content_type: &str,
+        kind: &str,
+        bytes: &[u8],
+        max_total_bytes: u64,
+    ) -> Result<BlobMeta, StoreError> {
+        if !is_valid_sha256_hex(sha256) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid sha256 hex digest",
+            )));
+        }
+        if let Some(dest) = self.blob_disk_path(sha256) {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if !dest.exists() {
+                let tmp = dest.with_extension(format!("tmp.{}", now_unix_ms()));
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(&tmp, &dest)?;
+            }
+        } else {
+            self.mem_blobs
+                .lock()
+                .expect("mem_blobs mutex poisoned")
+                .insert(sha256.to_owned(), bytes.to_vec());
+        }
+
+        let now = now_unix_ms();
+        let size_bytes = bytes.len() as u64;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO blob_meta (sha256, size_bytes, content_type, kind, created_unix_ms, last_accessed_unix_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(sha256) DO UPDATE SET
+                last_accessed_unix_ms = excluded.last_accessed_unix_ms
+            "#,
+            params![
+                sha256,
+                size_bytes as i64,
+                content_type,
+                kind,
+                now as i64,
+                now as i64,
+            ],
+        )?;
+
+        // Enforce LRU storage budget without evicting the newly stored blob.
+        let mut total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM blob_meta",
+            [],
+            |row| row.get(0),
+        )?;
+        if total as u64 > max_total_bytes {
+            let mut stmt = conn.prepare(
+                "SELECT sha256, size_bytes FROM blob_meta WHERE sha256 != ?1 ORDER BY last_accessed_unix_ms ASC",
+            )?;
+            let victims: Vec<(String, i64)> = stmt
+                .query_map(params![sha256], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(Result::ok)
+                .collect();
+            drop(stmt);
+            for (victim_sha, victim_size) in victims {
+                if (total as u64) <= max_total_bytes {
+                    break;
+                }
+                conn.execute("DELETE FROM blob_meta WHERE sha256 = ?1", params![victim_sha])?;
+                if let Some(p) = self.blob_disk_path(&victim_sha) {
+                    let _ = std::fs::remove_file(p);
+                } else {
+                    self.mem_blobs
+                        .lock()
+                        .expect("mem_blobs mutex poisoned")
+                        .remove(&victim_sha);
+                }
+                total = (total - victim_size).max(0);
+            }
+        }
+
+        Ok(BlobMeta {
+            sha256: sha256.to_owned(),
+            size_bytes,
+            content_type: content_type.to_owned(),
+            kind: kind.to_owned(),
+            created_unix_ms: now,
+            last_accessed_unix_ms: now,
+        })
+    }
+
+    pub fn head_blob(&self, sha256: &str) -> Result<Option<BlobMeta>, StoreError> {
+        if !is_valid_sha256_hex(sha256) {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let meta = conn
+            .query_row(
+                "SELECT sha256, size_bytes, content_type, kind, created_unix_ms, last_accessed_unix_ms FROM blob_meta WHERE sha256 = ?1",
+                params![sha256],
+                |row| {
+                    Ok(BlobMeta {
+                        sha256: row.get(0)?,
+                        size_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                        content_type: row.get(2)?,
+                        kind: row.get(3)?,
+                        created_unix_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                        last_accessed_unix_ms: row.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref m) = meta
+            && let Some(p) = self.blob_disk_path(&m.sha256)
+            && !p.exists()
+        {
+            return Ok(None);
+        }
+        Ok(meta)
+    }
+
+    pub fn get_blob(&self, sha256: &str) -> Result<Option<(BlobMeta, Vec<u8>)>, StoreError> {
+        let Some(meta) = self.head_blob(sha256)? else {
+            return Ok(None);
+        };
+        let bytes = if let Some(p) = self.blob_disk_path(sha256) {
+            match std::fs::read(&p) {
+                Ok(b) => b,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        } else {
+            match self
+                .mem_blobs
+                .lock()
+                .expect("mem_blobs mutex poisoned")
+                .get(sha256)
+                .cloned()
+            {
+                Some(b) => b,
+                None => return Ok(None),
+            }
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let _ = conn.execute(
+            "UPDATE blob_meta SET last_accessed_unix_ms = ?2 WHERE sha256 = ?1",
+            params![sha256, now_unix_ms() as i64],
+        );
+        Ok(Some((meta, bytes)))
+    }
+
+    pub fn save_thread_bundle(&self, record: &ThreadBundleRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO thread_bundles (
+                node_id, thread_id, branch, tip, snapshot, repo_canonical_key,
+                bundle_sha256, bundle_bytes, updated_unix_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(node_id, thread_id) DO UPDATE SET
+                branch = excluded.branch,
+                tip = excluded.tip,
+                snapshot = excluded.snapshot,
+                repo_canonical_key = excluded.repo_canonical_key,
+                bundle_sha256 = excluded.bundle_sha256,
+                bundle_bytes = excluded.bundle_bytes,
+                updated_unix_ms = excluded.updated_unix_ms
+            "#,
+            params![
+                record.node_id,
+                record.thread_id,
+                record.branch,
+                record.tip,
+                record.snapshot,
+                record.repo_canonical_key,
+                record.bundle_sha256,
+                record.bundle_bytes as i64,
+                record.updated_unix_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread_bundle(
+        &self,
+        node_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<ThreadBundleRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT node_id, thread_id, branch, tip, snapshot, repo_canonical_key,
+                       bundle_sha256, bundle_bytes, updated_unix_ms
+                FROM thread_bundles
+                WHERE node_id = ?1 AND thread_id = ?2
+                "#,
+                params![node_id, thread_id],
+                |row| {
+                    Ok(ThreadBundleRecord {
+                        node_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        branch: row.get(2)?,
+                        tip: row.get(3)?,
+                        snapshot: row.get(4)?,
+                        repo_canonical_key: row.get(5)?,
+                        bundle_sha256: row.get(6)?,
+                        bundle_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+                        updated_unix_ms: row.get::<_, i64>(8)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn mirror_summary_for_node(&self, node_id: &str) -> Result<(Option<u64>, usize), StoreError> {
@@ -487,5 +945,64 @@ mod tests {
         assert_eq!(v1.version, 1);
         assert_eq!(v2.version, 2);
         assert_eq!(store.get_settings().unwrap().unwrap().version, 2);
+    }
+
+    #[test]
+    fn indexes_threads_for_fts5_search_and_cleans_up_on_delete() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let payload = r#"{
+            "_tag": "Exit",
+            "exit": {
+                "_tag": "Success",
+                "value": {
+                    "thread": { "id": "t-gpu", "title": "Tune CUDA kernel throughput" },
+                    "messages": [
+                        { "role": "user", "text": "Profile flash attention on j5 H100" },
+                        { "role": "assistant", "text": "Measured 412 TFLOPS after warp tiling" }
+                    ]
+                }
+            }
+        }"#;
+        store.save_thread_snapshot("j5", "t-gpu", payload).unwrap();
+        let hits = store.search_threads("flash attention", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node_id, "j5");
+        assert_eq!(hits[0].thread_id, "t-gpu");
+        assert!(store.search_threads("flash", Some("hetz"), 10).unwrap().is_empty());
+
+        store.delete_thread_snapshot("j5", "t-gpu").unwrap();
+        assert!(store.search_threads("flash", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stores_blobs_with_lru_eviction_and_thread_bundles() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        store
+            .put_blob(&sha_a, "application/x-git-bundle", "git_bundle", &[1u8; 60], 100)
+            .unwrap();
+        store
+            .put_blob(&sha_b, "application/x-git-bundle", "git_bundle", &[2u8; 60], 100)
+            .unwrap();
+        // Total 120 > 100 => sha_a evicted, sha_b kept.
+        assert!(store.head_blob(&sha_a).unwrap().is_none());
+        let (meta, bytes) = store.get_blob(&sha_b).unwrap().unwrap();
+        assert_eq!(meta.size_bytes, 60);
+        assert_eq!(bytes, vec![2u8; 60]);
+
+        let rec = ThreadBundleRecord {
+            node_id: "macbook".into(),
+            thread_id: "t-1".into(),
+            branch: Some("grant/main".into()),
+            tip: "111111".into(),
+            snapshot: "222222".into(),
+            repo_canonical_key: Some("github.com/greaber/t3code".into()),
+            bundle_sha256: sha_b.clone(),
+            bundle_bytes: 60,
+            updated_unix_ms: 12345,
+        };
+        store.save_thread_bundle(&rec).unwrap();
+        assert_eq!(store.get_thread_bundle("macbook", "t-1").unwrap(), Some(rec));
     }
 }

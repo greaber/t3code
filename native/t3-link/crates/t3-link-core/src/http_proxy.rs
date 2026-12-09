@@ -11,8 +11,8 @@ use t3_link_proto::priority::{StreamPriority, classify_http_path};
 use t3_link_proto::wire::{HttpResponseHead, StreamOpen};
 use t3_link_transport::mux::{MuxRecvStream, MuxSendStream, MuxSession};
 
-const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
-const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 pub type LocalHttpClient = Client<HttpConnector, Full<Bytes>>;
 

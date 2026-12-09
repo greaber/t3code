@@ -52,4 +52,37 @@ CREATE TABLE IF NOT EXISTS settings_state (
     settings_json TEXT NOT NULL,
     updated_unix_ms INTEGER NOT NULL
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS thread_search_fts USING fts5(
+    node_id UNINDEXED,
+    thread_id UNINDEXED,
+    title,
+    body,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS blob_meta (
+    sha256 TEXT PRIMARY KEY,
+    size_bytes INTEGER NOT NULL,
+    content_type TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'attachment',
+    created_unix_ms INTEGER NOT NULL,
+    last_accessed_unix_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_blob_meta_lru
+    ON blob_meta (last_accessed_unix_ms ASC);
+
+CREATE TABLE IF NOT EXISTS thread_bundles (
+    node_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    branch TEXT,
+    tip TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    repo_canonical_key TEXT,
+    bundle_sha256 TEXT NOT NULL,
+    bundle_bytes INTEGER NOT NULL,
+    updated_unix_ms INTEGER NOT NULL,
+    PRIMARY KEY (node_id, thread_id)
+);
 "#;

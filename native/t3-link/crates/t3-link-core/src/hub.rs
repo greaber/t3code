@@ -5,18 +5,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::Value;
 use t3_link_proto::auth::{AuthAlg, ct_eq_digest, encode_b64, hash_pair_code, random_bytes};
-use t3_link_proto::frame::{read_frame, read_json_frame, write_json_frame};
+use t3_link_proto::frame::{FrameError, read_frame, read_json_frame, write_frame, write_json_frame};
 use t3_link_proto::priority::StreamPriority;
 use t3_link_proto::rpc::{synthetic_failure_exit, synthetic_queued_command_exit};
 use t3_link_proto::wire::{ControlMessage, NodeDescriptor, NodeStatus, PeerRole, StreamOpen};
-use t3_link_store::{ClusterStore, now_unix_ms};
+use t3_link_store::{
+    ClusterStore, DEFAULT_MAX_BLOB_STORE_BYTES, ThreadBundleRecord, is_valid_sha256_hex,
+    now_unix_ms,
+};
 use t3_link_transport::handshake::{
     AuthorizedPeer, IncomingSession, PairClaimOutcome, accept_authenticated_or_pair_claim,
 };
@@ -33,9 +36,9 @@ use crate::exec::{
     ExecRequestBody, handle_local_exec_stream, run_local_exec_collected, run_remote_exec_collected,
 };
 use crate::http_proxy::{
-    LocalHttpClient, build_axum_response, collect_headers, execute_local_http,
-    forward_http_over_mux, handle_inbound_http_stream, new_local_http_client, plain_response,
-    select_local_token, send_http_error, splice_frames,
+    LocalHttpClient, MAX_HTTP_BODY_BYTES, STREAM_CHUNK_BYTES, build_axum_response,
+    collect_headers, execute_local_http, forward_http_over_mux, handle_inbound_http_stream,
+    new_local_http_client, plain_response, select_local_token, send_http_error, splice_frames,
 };
 use crate::local_t3::LocalT3Bridge;
 use crate::mirror::{
@@ -1249,16 +1252,51 @@ async fn route_http_stream(
 ) {
     send.set_priority(priority);
 
-    // Serve central mirror reads directly from hub-state.sqlite with per-target ACL enforcement.
-    if method.eq_ignore_ascii_case("GET") && path_and_query.starts_with("/_cluster/mirror/") {
-        let (status, body) = handle_mirror_http_query(&state, Some(caller_peer_id), &path_and_query);
+    // Serve central mirror and content-addressed blob requests directly on the hub.
+    if path_and_query.starts_with("/_cluster/mirror/")
+        || path_and_query.starts_with("/_cluster/blobs/")
+    {
+        let mut req_body = Vec::new();
+        let mut recv = recv;
+        loop {
+            match read_frame(&mut recv).await {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(chunk) => {
+                    if req_body.len() + chunk.len() > MAX_HTTP_BODY_BYTES {
+                        let _ = send_http_error(&mut send, 413, "request body exceeds limit").await;
+                        return;
+                    }
+                    req_body.extend_from_slice(&chunk);
+                }
+                Err(FrameError::Eof) => break,
+                Err(err) => {
+                    let _ = send_http_error(&mut send, 400, &format!("frame read error: {err}"))
+                        .await;
+                    return;
+                }
+            }
+        }
+        let (status, resp_headers, body) = handle_cluster_mirror_or_blob_http(
+            &state,
+            Some(caller_peer_id),
+            &method,
+            &path_and_query,
+            &headers,
+            &req_body,
+        );
         let head = t3_link_proto::wire::HttpResponseHead {
             status: status.as_u16(),
-            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            headers: resp_headers,
         };
         if write_json_frame(&mut send, &head, false).await.is_ok() {
-            let _ = t3_link_proto::frame::write_frame(&mut send, &body, true).await;
-            let _ = t3_link_proto::frame::write_frame(&mut send, &[], false).await;
+            if !method.eq_ignore_ascii_case("HEAD") {
+                for chunk in body.chunks(STREAM_CHUNK_BYTES) {
+                    if write_frame(&mut send, chunk, true).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = write_frame(&mut send, &[], false).await;
             let _ = send.finish_stream().await;
         }
         return;
@@ -1420,16 +1458,26 @@ fn build_hub_router(state: Arc<HubState>) -> Router {
         .route("/_cluster/pair-invite", post(api_pair_invite))
         .route("/_cluster/exec", post(api_exec))
         .route("/_cluster/mirror/nodes", get(api_mirror_nodes))
+        .route("/_cluster/mirror/search", get(api_mirror_search))
         .route("/_cluster/mirror/nodes/{node}/shell", get(api_mirror_node_shell))
         .route(
             "/_cluster/mirror/nodes/{node}/threads/{thread_id}",
             get(api_mirror_node_thread),
+        )
+        .route(
+            "/_cluster/mirror/nodes/{node}/threads/{thread_id}/bundle",
+            get(api_mirror_get_bundle).put(api_mirror_put_bundle),
+        )
+        .route(
+            "/_cluster/blobs/{sha256}",
+            get(api_blob_get).head(api_blob_head).put(api_blob_put),
         )
         .route("/nodes/{node}/ws", get(api_node_ws))
         .route("/nodes/{node}/{*path}", any(api_node_http))
         .route("/ws", get(api_default_ws))
         .route("/{*path}", any(api_default_http))
         .route("/", any(api_root_http))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
 
@@ -1558,16 +1606,173 @@ async fn api_exec(
     }
 }
 
-fn handle_mirror_http_query(
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(part), String::new()),
+        })
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn json_resp(status: StatusCode, value: Value) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+    (
+        status,
+        vec![("content-type".to_owned(), "application/json".to_owned())],
+        serde_json::to_vec(&value).unwrap_or_default(),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutBundlePayload {
+    branch: Option<String>,
+    tip: String,
+    snapshot: String,
+    repo_canonical_key: Option<String>,
+    bundle_sha256: String,
+    bundle_bytes: u64,
+}
+
+fn handle_cluster_mirror_or_blob_http(
     state: &HubState,
     caller_peer_id: Option<&str>,
+    method: &str,
     path_and_query: &str,
-) -> (StatusCode, Vec<u8>) {
-    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
-    let rest = path.strip_prefix("/_cluster/mirror/").unwrap_or("");
-    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    headers: &[(String, String)],
+    req_body: &[u8],
+) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_and_query, ""),
+    };
 
-    if segments == ["nodes"] {
+    if let Some(sha_raw) = raw_path.strip_prefix("/_cluster/blobs/") {
+        let sha256 = percent_decode(sha_raw).to_ascii_lowercase();
+        if !is_valid_sha256_hex(&sha256) {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "invalid sha256 hex digest" }),
+            );
+        }
+        if method.eq_ignore_ascii_case("PUT") {
+            let actual = sha256_hex(req_body);
+            if actual != sha256 {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "error": format!("sha256 mismatch: expected {sha256}, got {actual}")
+                    }),
+                );
+            }
+            let content_type = header_value(headers, "content-type")
+                .unwrap_or("application/octet-stream");
+            let kind = header_value(headers, "x-t3-blob-kind").unwrap_or("attachment");
+            return match state.store.put_blob(
+                &sha256,
+                content_type,
+                kind,
+                req_body,
+                DEFAULT_MAX_BLOB_STORE_BYTES,
+            ) {
+                Ok(meta) => json_resp(StatusCode::OK, serde_json::to_value(meta).unwrap_or_default()),
+                Err(err) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        if method.eq_ignore_ascii_case("HEAD") {
+            return match state.store.head_blob(&sha256) {
+                Ok(Some(meta)) => (
+                    StatusCode::OK,
+                    vec![
+                        ("content-type".to_owned(), meta.content_type),
+                        ("content-length".to_owned(), meta.size_bytes.to_string()),
+                        ("x-t3-blob-kind".to_owned(), meta.kind),
+                    ],
+                    Vec::new(),
+                ),
+                Ok(None) => json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "error": "blob not found" })),
+                Err(err) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        if method.eq_ignore_ascii_case("GET") {
+            return match state.store.get_blob(&sha256) {
+                Ok(Some((meta, bytes))) => (
+                    StatusCode::OK,
+                    vec![
+                        ("content-type".to_owned(), meta.content_type),
+                        ("cache-control".to_owned(), "private, max-age=31536000, immutable".to_owned()),
+                        ("x-t3-blob-kind".to_owned(), meta.kind),
+                    ],
+                    bytes,
+                ),
+                Ok(None) => json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "error": "blob not found" })),
+                Err(err) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        return json_resp(StatusCode::METHOD_NOT_ALLOWED, serde_json::json!({ "error": "method not allowed" }));
+    }
+
+    let rest = raw_path.strip_prefix("/_cluster/mirror/").unwrap_or("");
+    let segments: Vec<String> = rest
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect();
+    let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+
+    if method.eq_ignore_ascii_case("GET") && seg_refs == ["nodes"] {
         let nodes = match caller_peer_id {
             Some(peer_id) => state.catalog_for_peer(peer_id),
             None => state.store.list_nodes().unwrap_or_default(),
@@ -1590,21 +1795,51 @@ fn handle_mirror_http_query(
                 })
             })
             .collect();
-        return (
-            StatusCode::OK,
-            serde_json::to_vec(&serde_json::json!({ "nodes": summaries })).unwrap_or_default(),
-        );
+        return json_resp(StatusCode::OK, serde_json::json!({ "nodes": summaries }));
     }
 
-    if segments.len() == 3 && segments[0] == "nodes" && segments[2] == "shell" {
-        let node_id = segments[1];
+    if method.eq_ignore_ascii_case("GET") && seg_refs == ["search"] {
+        let pairs = parse_query_pairs(raw_query);
+        let q = pairs
+            .iter()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        let node_filter = pairs
+            .iter()
+            .find(|(k, _)| k == "node")
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty());
+        let limit = pairs
+            .iter()
+            .find(|(k, _)| k == "limit")
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+            .unwrap_or(25);
+        if let (Some(peer_id), Some(node_id)) = (caller_peer_id, node_filter)
+            && !state.peer_allows_proxy(peer_id, node_id)
+        {
+            return json_resp(StatusCode::FORBIDDEN, serde_json::json!({ "error": "forbidden" }));
+        }
+        let mut hits = state
+            .store
+            .search_threads(q, node_filter, limit)
+            .unwrap_or_default();
+        if let Some(peer_id) = caller_peer_id {
+            hits.retain(|hit| state.peer_allows_proxy(peer_id, &hit.node_id));
+        }
+        return json_resp(StatusCode::OK, serde_json::json!({ "hits": hits }));
+    }
+
+    if method.eq_ignore_ascii_case("GET")
+        && seg_refs.len() == 3
+        && seg_refs[0] == "nodes"
+        && seg_refs[2] == "shell"
+    {
+        let node_id = seg_refs[1];
         if let Some(peer_id) = caller_peer_id
             && !state.peer_allows_proxy(peer_id, node_id)
         {
-            return (
-                StatusCode::FORBIDDEN,
-                serde_json::to_vec(&serde_json::json!({ "error": "forbidden" })).unwrap_or_default(),
-            );
+            return json_resp(StatusCode::FORBIDDEN, serde_json::json!({ "error": "forbidden" }));
         }
         let node_desc = state
             .store
@@ -1613,45 +1848,43 @@ fn handle_mirror_http_query(
             .and_then(|ns| ns.into_iter().find(|n| n.node_id == node_id));
         let Some((stored_json, updated_ms)) = state.store.get_shell_snapshot(node_id).ok().flatten()
         else {
-            return (
+            return json_resp(
                 StatusCode::NOT_FOUND,
-                serde_json::to_vec(&serde_json::json!({
+                serde_json::json!({
                     "error": format!("no mirrored shell snapshot cached for node '{node_id}'")
-                }))
-                .unwrap_or_default(),
+                }),
             );
         };
         let Some(snapshot) = extract_shell_snapshot(&stored_json) else {
-            return (
+            return json_resp(
                 StatusCode::NOT_FOUND,
-                serde_json::to_vec(&serde_json::json!({ "error": "cached shell snapshot malformed" }))
-                    .unwrap_or_default(),
+                serde_json::json!({ "error": "cached shell snapshot malformed" }),
             );
         };
-        return (
+        return json_resp(
             StatusCode::OK,
-            serde_json::to_vec(&serde_json::json!({
+            serde_json::json!({
                 "nodeId": node_id,
                 "environmentId": node_desc.as_ref().and_then(|n| n.environment_id.clone()),
                 "label": node_desc.as_ref().map(|n| n.label.clone()).unwrap_or_else(|| node_id.to_owned()),
                 "status": node_desc.as_ref().map(|n| n.status).unwrap_or(NodeStatus::Asleep),
                 "updatedUnixMs": updated_ms,
                 "snapshot": snapshot,
-            }))
-            .unwrap_or_default(),
+            }),
         );
     }
 
-    if segments.len() == 4 && segments[0] == "nodes" && segments[2] == "threads" {
-        let node_id = segments[1];
-        let thread_id = segments[3];
+    if method.eq_ignore_ascii_case("GET")
+        && seg_refs.len() == 4
+        && seg_refs[0] == "nodes"
+        && seg_refs[2] == "threads"
+    {
+        let node_id = seg_refs[1];
+        let thread_id = seg_refs[3];
         if let Some(peer_id) = caller_peer_id
             && !state.peer_allows_proxy(peer_id, node_id)
         {
-            return (
-                StatusCode::FORBIDDEN,
-                serde_json::to_vec(&serde_json::json!({ "error": "forbidden" })).unwrap_or_default(),
-            );
+            return json_resp(StatusCode::FORBIDDEN, serde_json::json!({ "error": "forbidden" }));
         }
         let node_desc = state
             .store
@@ -1664,48 +1897,134 @@ fn handle_mirror_http_query(
             .ok()
             .flatten()
         else {
-            return (
+            return json_resp(
                 StatusCode::NOT_FOUND,
-                serde_json::to_vec(&serde_json::json!({
+                serde_json::json!({
                     "error": format!("no mirrored thread '{thread_id}' cached for node '{node_id}'")
-                }))
-                .unwrap_or_default(),
+                }),
             );
         };
         let Some(projection) = extract_thread_projection(&stored_json) else {
-            return (
+            return json_resp(
                 StatusCode::NOT_FOUND,
-                serde_json::to_vec(&serde_json::json!({ "error": "cached thread projection malformed" }))
-                    .unwrap_or_default(),
+                serde_json::json!({ "error": "cached thread projection malformed" }),
             );
         };
-        return (
+        return json_resp(
             StatusCode::OK,
-            serde_json::to_vec(&serde_json::json!({
+            serde_json::json!({
                 "nodeId": node_id,
                 "environmentId": node_desc.as_ref().and_then(|n| n.environment_id.clone()),
                 "label": node_desc.as_ref().map(|n| n.label.clone()).unwrap_or_else(|| node_id.to_owned()),
                 "status": node_desc.as_ref().map(|n| n.status).unwrap_or(NodeStatus::Asleep),
                 "updatedUnixMs": updated_ms,
                 "projection": projection,
-            }))
-            .unwrap_or_default(),
+            }),
         );
     }
 
-    (
+    if seg_refs.len() == 5
+        && seg_refs[0] == "nodes"
+        && seg_refs[2] == "threads"
+        && seg_refs[4] == "bundle"
+    {
+        let node_id = seg_refs[1];
+        let thread_id = seg_refs[3];
+        if method.eq_ignore_ascii_case("GET") {
+            if let Some(peer_id) = caller_peer_id
+                && !state.peer_allows_proxy(peer_id, node_id)
+            {
+                return json_resp(StatusCode::FORBIDDEN, serde_json::json!({ "error": "forbidden" }));
+            }
+            return match state.store.get_thread_bundle(node_id, thread_id) {
+                Ok(Some(rec)) => {
+                    json_resp(StatusCode::OK, serde_json::to_value(rec).unwrap_or_default())
+                }
+                Ok(None) => json_resp(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": "no WIP bundle cached for thread" }),
+                ),
+                Err(err) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        if method.eq_ignore_ascii_case("PUT") {
+            if let Some(peer_id) = caller_peer_id
+                && peer_id != node_id
+            {
+                return json_resp(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "error": "nodes may only publish bundles for themselves" }),
+                );
+            }
+            let Ok(payload) = serde_json::from_slice::<PutBundlePayload>(req_body) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "invalid bundle metadata JSON" }),
+                );
+            };
+            if !is_valid_sha256_hex(&payload.bundle_sha256) {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "invalid bundleSha256" }),
+                );
+            }
+            let record = ThreadBundleRecord {
+                node_id: node_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                branch: payload.branch,
+                tip: payload.tip,
+                snapshot: payload.snapshot,
+                repo_canonical_key: payload.repo_canonical_key,
+                bundle_sha256: payload.bundle_sha256,
+                bundle_bytes: payload.bundle_bytes,
+                updated_unix_ms: now_unix_ms(),
+            };
+            return match state.store.save_thread_bundle(&record) {
+                Ok(()) => json_resp(StatusCode::OK, serde_json::to_value(record).unwrap_or_default()),
+                Err(err) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        return json_resp(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "method not allowed" }),
+        );
+    }
+
+    json_resp(
         StatusCode::NOT_FOUND,
-        serde_json::to_vec(&serde_json::json!({ "error": "unknown mirror path" })).unwrap_or_default(),
+        serde_json::json!({ "error": "unknown mirror path" }),
     )
 }
 
 async fn api_mirror_nodes(State(state): State<Arc<HubState>>) -> Response {
-    let (status, body) = handle_mirror_http_query(&state, None, "/_cluster/mirror/nodes");
-    build_axum_response(
-        status.as_u16(),
-        &[("content-type".to_owned(), "application/json".to_owned())],
-        Bytes::from(body),
-    )
+    let (status, headers, body) = handle_cluster_mirror_or_blob_http(
+        &state,
+        None,
+        "GET",
+        "/_cluster/mirror/nodes",
+        &[],
+        &[],
+    );
+    build_axum_response(status.as_u16(), &headers, Bytes::from(body))
+}
+
+async fn api_mirror_search(
+    State(state): State<Arc<HubState>>,
+    uri: http::Uri,
+) -> Response {
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/_cluster/mirror/search");
+    let (status, headers, body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "GET", pq, &[], &[]);
+    build_axum_response(status.as_u16(), &headers, Bytes::from(body))
 }
 
 async fn api_mirror_node_shell(
@@ -1713,12 +2032,9 @@ async fn api_mirror_node_shell(
     Path(node): Path<String>,
 ) -> Response {
     let path = format!("/_cluster/mirror/nodes/{node}/shell");
-    let (status, body) = handle_mirror_http_query(&state, None, &path);
-    build_axum_response(
-        status.as_u16(),
-        &[("content-type".to_owned(), "application/json".to_owned())],
-        Bytes::from(body),
-    )
+    let (status, headers, body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "GET", &path, &[], &[]);
+    build_axum_response(status.as_u16(), &headers, Bytes::from(body))
 }
 
 async fn api_mirror_node_thread(
@@ -1726,12 +2042,65 @@ async fn api_mirror_node_thread(
     Path((node, thread_id)): Path<(String, String)>,
 ) -> Response {
     let path = format!("/_cluster/mirror/nodes/{node}/threads/{thread_id}");
-    let (status, body) = handle_mirror_http_query(&state, None, &path);
-    build_axum_response(
-        status.as_u16(),
-        &[("content-type".to_owned(), "application/json".to_owned())],
-        Bytes::from(body),
-    )
+    let (status, headers, body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "GET", &path, &[], &[]);
+    build_axum_response(status.as_u16(), &headers, Bytes::from(body))
+}
+
+async fn api_mirror_get_bundle(
+    State(state): State<Arc<HubState>>,
+    Path((node, thread_id)): Path<(String, String)>,
+) -> Response {
+    let path = format!("/_cluster/mirror/nodes/{node}/threads/{thread_id}/bundle");
+    let (status, headers, body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "GET", &path, &[], &[]);
+    build_axum_response(status.as_u16(), &headers, Bytes::from(body))
+}
+
+async fn api_mirror_put_bundle(
+    State(state): State<Arc<HubState>>,
+    Path((node, thread_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/_cluster/mirror/nodes/{node}/threads/{thread_id}/bundle");
+    let hdrs = collect_headers(&headers);
+    let (status, resp_headers, resp_body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "PUT", &path, &hdrs, &body);
+    build_axum_response(status.as_u16(), &resp_headers, Bytes::from(resp_body))
+}
+
+async fn api_blob_get(
+    State(state): State<Arc<HubState>>,
+    Path(sha256): Path<String>,
+) -> Response {
+    let path = format!("/_cluster/blobs/{sha256}");
+    let (status, headers, body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "GET", &path, &[], &[]);
+    build_axum_response(status.as_u16(), &headers, Bytes::from(body))
+}
+
+async fn api_blob_head(
+    State(state): State<Arc<HubState>>,
+    Path(sha256): Path<String>,
+) -> Response {
+    let path = format!("/_cluster/blobs/{sha256}");
+    let (status, headers, _body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "HEAD", &path, &[], &[]);
+    build_axum_response(status.as_u16(), &headers, Bytes::new())
+}
+
+async fn api_blob_put(
+    State(state): State<Arc<HubState>>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/_cluster/blobs/{sha256}");
+    let hdrs = collect_headers(&headers);
+    let (status, resp_headers, resp_body) =
+        handle_cluster_mirror_or_blob_http(&state, None, "PUT", &path, &hdrs, &body);
+    build_axum_response(status.as_u16(), &resp_headers, Bytes::from(resp_body))
 }
 
 async fn api_default_ws(
