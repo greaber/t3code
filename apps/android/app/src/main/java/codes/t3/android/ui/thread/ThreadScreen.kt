@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -648,9 +649,14 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
 
 @Composable
 private fun TimelineItemRow(item: ThreadItemEntity) {
+    val context = LocalContext.current
     when (item.type) {
         "user_message" -> {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth(0.90f)
@@ -659,11 +665,26 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
                         .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
                         .padding(horizontal = 13.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = item.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = T3Colors.Foreground,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = T3Colors.Foreground,
+                        )
+                    }
+                }
+                if (item.text.isNotBlank()) {
+                    IconButton(
+                        onClick = { copyToClipboard(context, "message", item.text) },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = "Copy message",
+                            tint = T3Colors.Subtle,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
         }
@@ -689,6 +710,18 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
                         style = MaterialTheme.typography.labelSmall,
                         color = T3Colors.Accent,
                     )
+                } else if (item.text.isNotBlank()) {
+                    IconButton(
+                        onClick = { copyToClipboard(context, "message", item.text) },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = "Copy message",
+                            tint = T3Colors.Subtle,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
         }
@@ -708,8 +741,29 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("Error", style = MaterialTheme.typography.labelMedium, color = T3Colors.Destructive)
-                Text(item.text, style = MaterialTheme.typography.bodySmall, color = T3Colors.Foreground)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Error", style = MaterialTheme.typography.labelMedium, color = T3Colors.Destructive)
+                    if (item.text.isNotBlank()) {
+                        IconButton(
+                            onClick = { copyToClipboard(context, "error", item.text) },
+                            modifier = Modifier.size(24.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentCopy,
+                                contentDescription = "Copy error",
+                                tint = T3Colors.Muted,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
+                SelectionContainer {
+                    Text(item.text, style = MaterialTheme.typography.bodySmall, color = T3Colors.Foreground)
+                }
             }
         }
 
@@ -918,6 +972,7 @@ private fun OutboxMessageCard(
     onRetry: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val context = LocalContext.current
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(
             modifier = Modifier
@@ -932,22 +987,38 @@ private fun OutboxMessageCard(
                 .padding(horizontal = 13.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(entry.text, style = MaterialTheme.typography.bodyLarge, color = T3Colors.Foreground)
+            SelectionContainer {
+                Text(entry.text, style = MaterialTheme.typography.bodyLarge, color = T3Colors.Foreground)
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    text = when (entry.status) {
-                        "sending" -> "Sending…"
-                        "failed" -> entry.error ?: "Failed to send"
-                        else -> "Queued · will send on connect"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (entry.status == "failed") T3Colors.Destructive else T3Colors.Muted,
-                    modifier = Modifier.weight(1f),
-                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when (entry.status) {
+                            "sending" -> "Sending…"
+                            "failed" -> entry.error ?: "Failed to send"
+                            else -> "Queued · will send on connect"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (entry.status == "failed") T3Colors.Destructive else T3Colors.Muted,
+                    )
+                }
+                if (entry.text.isNotBlank()) {
+                    IconButton(
+                        onClick = { copyToClipboard(context, "message", entry.text) },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = "Copy message",
+                            tint = T3Colors.Muted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
                 if (entry.status == "failed") {
                     IconButton(onClick = onRetry, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Outlined.Refresh, "Retry", tint = T3Colors.Accent, modifier = Modifier.size(16.dp))

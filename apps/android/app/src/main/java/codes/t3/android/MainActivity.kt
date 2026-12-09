@@ -3,7 +3,6 @@ package codes.t3.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -148,21 +147,17 @@ private fun T3NavApp(
     var showCommandPalette by remember { mutableStateOf(false) }
     var showNewThread by remember { mutableStateOf(false) }
 
-    val deepLink by pendingThreadTarget.collectAsState()
-    LaunchedEffect(deepLink) {
-        val target = deepLink ?: return@LaunchedEffect
-        pendingThreadTarget.value = null
-        val encodedEnv = Uri.encode(target.first)
-        val encodedThread = Uri.encode(target.second)
-        navController.navigate("thread/$encodedEnv/$encodedThread") {
+    fun openThread(envId: String, threadId: String) {
+        navController.navigate("thread/${NavArgCodec.encode(envId)}/${NavArgCodec.encode(threadId)}") {
             launchSingleTop = true
         }
     }
 
-    fun openThread(envId: String, threadId: String) {
-        navController.navigate("thread/${Uri.encode(envId)}/${Uri.encode(threadId)}") {
-            launchSingleTop = true
-        }
+    val deepLink by pendingThreadTarget.collectAsState()
+    LaunchedEffect(deepLink) {
+        val target = deepLink ?: return@LaunchedEffect
+        pendingThreadTarget.value = null
+        openThread(target.first, target.second)
     }
 
     NavHost(navController = navController, startDestination = "home") {
@@ -183,19 +178,19 @@ private fun T3NavApp(
                 navArgument("threadId") { type = NavType.StringType },
             ),
         ) { backStack ->
-            val envId = Uri.decode(backStack.arguments?.getString("envId").orEmpty())
-            val threadId = Uri.decode(backStack.arguments?.getString("threadId").orEmpty())
+            val envId = NavArgCodec.decode(backStack.arguments?.getString("envId").orEmpty())
+            val threadId = NavArgCodec.decode(backStack.arguments?.getString("threadId").orEmpty())
             ThreadScreen(
                 envId = envId,
                 threadId = threadId,
                 syncManager = syncManager,
                 onBack = { navController.popBackStack() },
                 onOpenDiff = { e, t ->
-                    navController.navigate("diff/${Uri.encode(e)}/${Uri.encode(t)}")
+                    navController.navigate("diff/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
                 },
                 onOpenFiles = { e, cwd, title ->
                     navController.navigate(
-                        "files/${Uri.encode(e)}/${Uri.encode(cwd)}/${Uri.encode(title)}",
+                        "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
                     )
                 },
             )
@@ -208,8 +203,8 @@ private fun T3NavApp(
                 navArgument("threadId") { type = NavType.StringType },
             ),
         ) { backStack ->
-            val envId = Uri.decode(backStack.arguments?.getString("envId").orEmpty())
-            val threadId = Uri.decode(backStack.arguments?.getString("threadId").orEmpty())
+            val envId = NavArgCodec.decode(backStack.arguments?.getString("envId").orEmpty())
+            val threadId = NavArgCodec.decode(backStack.arguments?.getString("threadId").orEmpty())
             DiffScreen(
                 envId = envId,
                 threadId = threadId,
@@ -226,9 +221,9 @@ private fun T3NavApp(
                 navArgument("title") { type = NavType.StringType },
             ),
         ) { backStack ->
-            val envId = Uri.decode(backStack.arguments?.getString("envId").orEmpty())
-            val cwd = Uri.decode(backStack.arguments?.getString("cwd").orEmpty())
-            val title = Uri.decode(backStack.arguments?.getString("title").orEmpty())
+            val envId = NavArgCodec.decode(backStack.arguments?.getString("envId").orEmpty())
+            val cwd = NavArgCodec.decode(backStack.arguments?.getString("cwd").orEmpty())
+            val title = NavArgCodec.decode(backStack.arguments?.getString("title").orEmpty())
             FilesScreen(
                 envId = envId,
                 cwd = cwd,
