@@ -575,6 +575,7 @@ it.effect.each([
   WS_METHODS.threadHandoffStart,
   WS_METHODS.threadHandoffCancel,
   WS_METHODS.threadHandoffAdopt,
+  WS_METHODS.threadHandoffResumeFromMirror,
 ] as const)("requires thread operation for %s", (tag) =>
   Effect.gen(function* () {
     const registry = yield* setup;

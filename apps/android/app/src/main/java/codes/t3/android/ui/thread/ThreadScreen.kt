@@ -81,8 +81,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
+import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.ProviderOption
@@ -106,6 +108,7 @@ fun ThreadScreen(
     onBack: () -> Unit,
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
+    onOpenThread: (envId: String, threadId: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -117,6 +120,8 @@ fun ThreadScreen(
         }
     }
 
+    val allEnvironments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
+    val allProjects by syncManager.db.projects().observeAll().collectAsState(initial = emptyList())
     val env by syncManager.db.environments().observeById(envId).collectAsState(initial = null)
     val thread by syncManager.db.threads().observeById(envId, threadId).collectAsState(initial = null)
     val projects by syncManager.db.projects().observeByEnvironment(envId).collectAsState(initial = emptyList())
@@ -124,6 +129,10 @@ fun ThreadScreen(
     val pendingRequests by syncManager.db.pendingRequests().observePendingForThread(envId, threadId)
         .collectAsState(initial = emptyList())
     val outbox by syncManager.db.outbox().observeForThread(envId, threadId).collectAsState(initial = emptyList())
+
+    val otherOnlineEnvs = remember(allEnvironments, envId) {
+        allEnvironments.filter { it.id != envId && it.connectionState == "connected" }
+    }
 
     val project = remember(projects, thread) {
         projects.firstOrNull { it.projectId == thread?.projectId }
@@ -138,6 +147,7 @@ fun ThreadScreen(
     var composerText by remember { mutableStateOf("") }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showResumeMirrorDialog by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showPrSheet by remember { mutableStateOf(false) }
@@ -264,6 +274,16 @@ fun ThreadScreen(
                                     copyToClipboard(context, "thread reference", "$title ($threadId)")
                                 },
                             )
+                            if (otherOnlineEnvs.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Resume on another machine…") },
+                                    leadingIcon = { Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp)) },
+                                    onClick = {
+                                        headerMenuExpanded = false
+                                        showResumeMirrorDialog = true
+                                    },
+                                )
+                            }
                             if (!workspaceCwd.isNullOrBlank()) {
                                 DropdownMenuItem(
                                     text = { Text("Browse files") },
@@ -452,6 +472,33 @@ fun ThreadScreen(
                 )
             }
         }
+    }
+
+    if (showResumeMirrorDialog) {
+        ResumeFromMirrorDialog(
+            sourceLabel = env?.label ?: envId.removePrefix("t3link:"),
+            candidates = otherOnlineEnvs,
+            allProjects = allProjects,
+            onResume = { targetEnv, projectId ->
+                syncManager.resumeThreadFromMirror(
+                    targetEnvId = targetEnv.id,
+                    sourceEnvId = envId,
+                    sourceThreadId = threadId,
+                    projectId = projectId,
+                )
+            },
+            onSuccess = { targetEnv, result ->
+                showResumeMirrorDialog = false
+                val detail = if (result.bundleApplied) " (git work restored)" else ""
+                Toast.makeText(
+                    context,
+                    "Resumed on ${targetEnv.label}$detail",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                onOpenThread(targetEnv.id, result.threadId)
+            },
+            onDismiss = { showResumeMirrorDialog = false },
+        )
     }
 
     if (showRenameDialog) {
@@ -1302,4 +1349,130 @@ private fun ModePickerSheet(
             Spacer(Modifier.height(18.dp))
         }
     }
+}
+
+@Composable
+private fun ResumeFromMirrorDialog(
+    sourceLabel: String,
+    candidates: List<EnvironmentEntity>,
+    allProjects: List<ProjectEntity>,
+    onResume: suspend (targetEnv: EnvironmentEntity, projectId: String?) -> codes.t3.android.sync.MirrorResumeResult,
+    onSuccess: (targetEnv: EnvironmentEntity, result: codes.t3.android.sync.MirrorResumeResult) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var selectedEnvId by remember(candidates) { mutableStateOf(candidates.firstOrNull()?.id) }
+    var selectedProjectId by remember(selectedEnvId) { mutableStateOf<String?>(null) }
+    var isResuming by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    val selectedEnv = candidates.firstOrNull { it.id == selectedEnvId } ?: candidates.firstOrNull()
+    val targetProjects = remember(allProjects, selectedEnv?.id) {
+        if (selectedEnv == null) emptyList()
+        else allProjects.filter { it.environmentId == selectedEnv.id }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isResuming) onDismiss() },
+        containerColor = T3Colors.SurfaceElevated,
+        title = { Text("Resume from cluster mirror") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Resume this thread from $sourceLabel with its conversation and latest mirrored git work, even while $sourceLabel is asleep.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = T3Colors.Muted,
+                )
+                for (candidate in candidates) {
+                    val isSelected = candidate.id == selectedEnv?.id
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isSelected) T3Colors.AccentSurface else T3Colors.Surface)
+                            .clickable(enabled = !isResuming) {
+                                selectedEnvId = candidate.id
+                                selectedProjectId = null
+                                errorText = null
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = candidate.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (isSelected) T3Colors.Accent else T3Colors.Foreground,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                }
+                if (targetProjects.isNotEmpty() && errorText != null) {
+                    Text(
+                        text = "Pick a destination project (optional):",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = T3Colors.Muted,
+                    )
+                    for (proj in targetProjects.take(6)) {
+                        val isPicked = proj.projectId == selectedProjectId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isPicked) T3Colors.AccentSurface else T3Colors.Surface)
+                                .clickable(enabled = !isResuming) {
+                                    selectedProjectId = if (isPicked) null else proj.projectId
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = proj.title,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isPicked) T3Colors.Accent else T3Colors.Foreground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                if (errorText != null) {
+                    Text(
+                        text = errorText!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = T3Colors.Destructive,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedEnv != null && !isResuming,
+                onClick = {
+                    val envTarget = selectedEnv ?: return@TextButton
+                    isResuming = true
+                    errorText = null
+                    scope.launch {
+                        runCatching { onResume(envTarget, selectedProjectId) }
+                            .onSuccess { res ->
+                                isResuming = false
+                                onSuccess(envTarget, res)
+                            }
+                            .onFailure { err ->
+                                isResuming = false
+                                errorText = err.message ?: "Failed to resume from mirror"
+                            }
+                    }
+                },
+            ) {
+                Text(
+                    text = if (isResuming) "Resuming…" else "Resume",
+                    color = T3Colors.Accent,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isResuming, onClick = onDismiss) {
+                Text("Cancel", color = T3Colors.Muted)
+            }
+        },
+    )
 }

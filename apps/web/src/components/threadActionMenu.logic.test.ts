@@ -90,4 +90,15 @@ describe("buildThreadActionMenuItems", () => {
     const items = buildThreadActionMenuItems({ ...baseState, canRename: false });
     expect(items.filter((item) => item.disabled).map((item) => item.id)).toEqual(["rename"]);
   });
+
+  it("keeps resume-from-mirror enabled even when the source environment is read-only", () => {
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      canOperate: false,
+      canResumeFromMirror: true,
+    });
+    const resumeItem = items.find((item) => item.id === "resume-from-mirror");
+    expect(resumeItem).toBeDefined();
+    expect(resumeItem?.disabled).not.toBe(true);
+  });
 });

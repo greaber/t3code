@@ -318,6 +318,10 @@ describe("ClusterThreadResume", () => {
                   sourceEnvironmentId: sourceEnvId,
                   sourceThreadId,
                 }),
+                resumedByNodeId: svc.resumeFromMirror({
+                  sourceEnvironmentId: EnvironmentId.make("macbook"),
+                  sourceThreadId,
+                }),
               }),
             ),
             Effect.provide(testLayer),
@@ -325,10 +329,13 @@ describe("ClusterThreadResume", () => {
 
           expect(result.search.hits).toHaveLength(1);
           expect(result.search.hits[0]?.nodeId).toBe("macbook");
+          expect(result.search.hits[0]?.nodeLabel).toBe("MacBook Pro (53)");
+          expect(result.search.hits[0]?.environmentId).toBe(sourceEnvId);
           expect(result.resumed.threadId).toBe(importedThreadId);
           expect(result.resumed.projectId).toBe(localProjectId);
           expect(result.resumed.bundleApplied).toBe(true);
           expect(result.resumed.branch).toBe("grant/feature");
+          expect(result.resumedByNodeId.threadId).toBe(importedThreadId);
           expect(appliedBranch).toBe("grant/feature");
           expect(importedTitle).toBe("Asleep MacBook feature");
           expect(importedMessageCount).toBe(1);

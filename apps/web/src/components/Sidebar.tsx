@@ -147,6 +147,7 @@ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import {
+  readEnvironment,
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
   useEnvironmentMachines,
@@ -172,7 +173,12 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
-import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHandoff";
+import {
+  openResumeFromMirrorDialog,
+  openThreadHandoffDialog,
+  readCanMoveThreads,
+  readCanResumeThreadFromMirror,
+} from "../state/threadHandoff";
 import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
@@ -2796,6 +2802,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               canContinueElsewhere:
                 threadCanStartHandoff(thread.handoff) &&
                 readCanMoveThreads(threadRef.environmentId),
+              canResumeFromMirror: readCanResumeThreadFromMirror(threadRef.environmentId),
               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
               canRename: !fromSearch,
               supports: {
@@ -2930,6 +2937,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "continue-elsewhere":
             openThreadHandoffDialog(threadRef);
+            return;
+          case "resume-from-mirror":
+            openResumeFromMirrorDialog({
+              sourceEnvironmentId: threadRef.environmentId,
+              sourceLabel:
+                readEnvironment(threadRef.environmentId)?.label ?? threadRef.environmentId,
+              sourceThreadId: threadRef.threadId,
+              title: thread.title,
+            });
             return;
           case "regenerate-title": {
             if (isRegeneratingTitle) return;

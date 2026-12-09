@@ -193,6 +193,7 @@ private fun T3NavApp(
                         "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
                     )
                 },
+                onOpenThread = ::openThread,
             )
         }
 

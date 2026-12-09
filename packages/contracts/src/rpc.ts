@@ -1084,6 +1084,8 @@ const WsThreadHandoffResumeFromMirrorRpc = Rpc.make(WS_METHODS.threadHandoffResu
 
 export const ClusterMirrorSearchHit = Schema.Struct({
   nodeId: Schema.String,
+  nodeLabel: Schema.optional(Schema.String),
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   threadId: ThreadId,
   title: Schema.String,
   snippet: Schema.String,

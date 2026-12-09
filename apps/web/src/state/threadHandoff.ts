@@ -1,7 +1,7 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
 import { createThreadHandoffEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { registerThreadOverlay } from "../components/chat/threadOverlayRetention";
@@ -23,6 +23,36 @@ export const canMoveThreadsAtom = Atom.family((environmentId: EnvironmentId) =>
 
 export function readCanMoveThreads(environmentId: EnvironmentId): boolean {
   return appAtomRegistry.get(canMoveThreadsAtom(environmentId));
+}
+
+export function readCanResumeThreadFromMirror(sourceEnvironmentId: EnvironmentId): boolean {
+  const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
+  for (const [environmentId, presentation] of presentations) {
+    if (
+      environmentId !== sourceEnvironmentId &&
+      presentation.connection.phase === "connected" &&
+      appAtomRegistry.get(threadHandoffEnvironment.resumeFromMirror.permissionAtom(environmentId))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ResumeFromMirrorTarget {
+  readonly sourceEnvironmentId: EnvironmentId;
+  readonly sourceLabel: string;
+  readonly sourceThreadId: ThreadId;
+  readonly title: string;
+}
+
+export const resumeFromMirrorDialogTargetAtom = Atom.make<ResumeFromMirrorTarget | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("thread-handoff:resume-from-mirror-target"),
+);
+
+export function openResumeFromMirrorDialog(target: ResumeFromMirrorTarget): void {
+  appAtomRegistry.set(resumeFromMirrorDialogTargetAtom, target);
 }
 
 /**

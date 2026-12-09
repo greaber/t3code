@@ -28,6 +28,8 @@ object T3RpcMethods {
     const val PROJECTS_READ_FILE = "projects.readFile"
     const val PULL_REQUESTS_DETAIL = "pullRequests.detail"
     const val PULL_REQUESTS_CHECKS = "pullRequests.checks"
+    const val THREAD_HANDOFF_RESUME_FROM_MIRROR = "threadHandoff.resumeFromMirror"
+    const val CLUSTER_MIRROR_SEARCH = "clusterMirror.search"
 }
 
 @Serializable

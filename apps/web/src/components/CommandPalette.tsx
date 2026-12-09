@@ -1048,6 +1048,7 @@ function OpenCommandPaletteDialog(props: {
   const {
     threadItems: allThreadItems,
     threadMessageItems,
+    clusterMirrorItems,
     now: searchNow,
     isSearchPending: isThreadSearchPending,
     isSearchFailed: isThreadSearchFailed,
@@ -2026,6 +2027,7 @@ function OpenCommandPaletteDialog(props: {
             )
           : allThreadItems,
       threadMessageItems: isLinkedThreadSearch ? [] : threadMessageItems,
+      clusterMirrorItems: isLinkedThreadSearch ? [] : clusterMirrorItems,
       now: searchNow,
     },
     messages,

@@ -217,6 +217,24 @@ export function createThreadHandoffEnvironmentAtoms<R, E>(
       tag: WS_METHODS.threadHandoffCancel,
       concurrency: sameThread,
     }),
+    resumeFromMirror: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:thread-handoff:resume-from-mirror",
+      tag: WS_METHODS.threadHandoffResumeFromMirror,
+      concurrency: {
+        mode: "singleFlight",
+        key: (target) =>
+          JSON.stringify([
+            target.environmentId,
+            target.input.sourceEnvironmentId,
+            target.input.sourceThreadId,
+          ]),
+      },
+    }),
+    searchClusterMirror: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:cluster-mirror:search",
+      tag: WS_METHODS.clusterMirrorSearch,
+      staleTimeMs: 10_000,
+    }),
   };
 }
 

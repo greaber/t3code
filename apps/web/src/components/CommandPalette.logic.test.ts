@@ -1003,3 +1003,53 @@ describe("newThreadNoProjectIndex", () => {
     expect(newThreadNoProjectIndex([entry(true), entry(true, false, true), entry()])).toBe(1);
   });
 });
+
+describe("filterCommandPaletteGroups clusterMirrorItems", () => {
+  it("appends non-duplicate cluster mirror results and drops already-listed threads", () => {
+    const liveEnv = EnvironmentId.make("env-live");
+    const asleepEnv = EnvironmentId.make("env-asleep");
+    const liveThreadId = ThreadId.make("thread-live");
+    const asleepThreadId = ThreadId.make("thread-asleep");
+    const groups = filterCommandPaletteGroups({
+      activeGroups: [],
+      query: "benchmark",
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: [
+        {
+          kind: "action",
+          value: `thread:${liveEnv}:${liveThreadId}`,
+          threadRef: { environmentId: liveEnv, threadId: liveThreadId },
+          title: "Benchmark live thread",
+          searchTerms: ["benchmark"],
+          icon: null,
+          run: async () => {},
+        },
+      ],
+      clusterMirrorItems: [
+        {
+          kind: "action",
+          value: `cluster-mirror:hetz:${liveThreadId}`,
+          threadRef: { environmentId: liveEnv, threadId: liveThreadId },
+          title: "Benchmark live thread",
+          searchTerms: ["benchmark"],
+          icon: null,
+          run: async () => {},
+        },
+        {
+          kind: "action",
+          value: `cluster-mirror:macbook:${asleepThreadId}`,
+          threadRef: { environmentId: asleepEnv, threadId: asleepThreadId },
+          title: "Benchmark asleep thread",
+          searchTerms: ["benchmark"],
+          icon: null,
+          run: async () => {},
+        },
+      ],
+    });
+    const mirrorGroup = groups.find((group) => group.value === "cluster-mirror");
+    expect(mirrorGroup?.items.map((item) => item.value)).toEqual([
+      `cluster-mirror:macbook:${asleepThreadId}`,
+    ]);
+  });
+});

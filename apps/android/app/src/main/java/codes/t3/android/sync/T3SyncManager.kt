@@ -32,14 +32,34 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.net.URLEncoder
 import okhttp3.OkHttpClient
 import okhttp3.Request
+
+data class ClusterMirrorSearchHit(
+    val nodeId: String,
+    val nodeLabel: String,
+    val threadId: String,
+    val title: String,
+    val snippet: String,
+    val updatedUnixMs: Long,
+)
+
+data class MirrorResumeResult(
+    val threadId: String,
+    val projectId: String,
+    val created: Boolean,
+    val branch: String?,
+    val bundleApplied: Boolean,
+)
 
 data class ProjectFileEntry(
     val path: String,
@@ -602,6 +622,107 @@ class T3SyncManager(private val appContext: Context) {
             headRef = headRef,
             baseRef = baseRef,
             checks = checks,
+        )
+    }
+
+    suspend fun searchClusterMirror(
+        query: String,
+        limit: Int = 15,
+    ): List<ClusterMirrorSearchHit> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return@withContext emptyList()
+        val envLabels = db.environments().getEnabled().associate { env ->
+            env.id.removePrefix("t3link:") to env.label
+        }
+
+        val baseUrl = _t3LinkBaseUrl.value
+        if (baseUrl != null) {
+            val encodedQ = URLEncoder.encode(trimmed, "UTF-8")
+            val request = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/_cluster/mirror/search?q=$encodedQ&limit=$limit")
+                .get()
+                .header("Accept", "application/json")
+                .build()
+            val direct = runCatching {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use emptyList<ClusterMirrorSearchHit>()
+                    val body = response.body?.string().orEmpty()
+                    parseClusterMirrorHits(body, envLabels)
+                }
+            }.getOrNull()
+            if (direct != null) return@withContext direct
+        }
+
+        val connectedEnvId = sessions.entries.firstOrNull { it.value.isConnected() }?.key
+            ?: return@withContext emptyList()
+        runCatching {
+            val payload = buildJsonObject {
+                put("query", trimmed)
+                put("limit", limit)
+            }
+            val result = callRpc(connectedEnvId, T3RpcMethods.CLUSTER_MIRROR_SEARCH, payload)
+            parseClusterMirrorHits(result.toString(), envLabels)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parseClusterMirrorHits(
+        rawJson: String,
+        envLabels: Map<String, String>,
+    ): List<ClusterMirrorSearchHit> {
+        val root = runCatching {
+            T3AuthClient.DefaultJson.parseToJsonElement(rawJson).jsonObject
+        }.getOrNull() ?: return emptyList()
+        val hits = root["hits"] as? JsonArray ?: return emptyList()
+        return hits.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val nodeId = obj["nodeId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val threadId = obj["threadId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (nodeId.isEmpty() || threadId.isEmpty()) return@mapNotNull null
+            val nodeLabel = obj["nodeLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: envLabels[nodeId]
+                ?: nodeId
+            ClusterMirrorSearchHit(
+                nodeId = nodeId,
+                nodeLabel = nodeLabel,
+                threadId = threadId,
+                title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { "Untitled thread" }
+                    ?: "Untitled thread",
+                snippet = obj["snippet"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                updatedUnixMs = obj["updatedUnixMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+            )
+        }
+    }
+
+    suspend fun resumeThreadFromMirror(
+        targetEnvId: String,
+        sourceEnvId: String,
+        sourceThreadId: String,
+        projectId: String? = null,
+    ): MirrorResumeResult {
+        val sourceIdentifier = sourceEnvId.removePrefix("t3link:")
+        val payload = buildJsonObject {
+            put("sourceEnvironmentId", sourceIdentifier)
+            put("sourceThreadId", sourceThreadId)
+            if (!projectId.isNullOrBlank()) {
+                put("projectId", projectId)
+            }
+        }
+        val result = callRpc(targetEnvId, T3RpcMethods.THREAD_HANDOFF_RESUME_FROM_MIRROR, payload)
+        val obj = result as? JsonObject
+            ?: throw IllegalStateException("Server returned an unexpected resume response")
+        val threadId = obj["threadId"]?.jsonPrimitive?.contentOrNull
+            ?: throw IllegalStateException("Server did not return a resumed threadId")
+        val resolvedProjectId = obj["projectId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val created = obj["created"]?.jsonPrimitive?.booleanOrNull ?: true
+        val branch = obj["branch"]?.jsonPrimitive?.contentOrNull
+        val bundleApplied = obj["bundleApplied"]?.jsonPrimitive?.booleanOrNull ?: false
+        wakeAll()
+        return MirrorResumeResult(
+            threadId = threadId,
+            projectId = resolvedProjectId,
+            created = created,
+            branch = branch,
+            bundleApplied = bundleApplied,
         )
     }
 

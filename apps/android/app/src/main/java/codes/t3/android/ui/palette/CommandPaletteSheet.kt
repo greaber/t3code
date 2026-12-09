@@ -20,6 +20,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,9 +31,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import codes.t3.android.sync.ClusterMirrorSearchHit
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.formatRelativeTime
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,7 +48,22 @@ fun CommandPaletteSheet(
     onDismiss: () -> Unit,
 ) {
     val threads by syncManager.db.threads().observeAll().collectAsState(initial = emptyList())
+    val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
     var query by remember { mutableStateOf("") }
+    var mirrorHits by remember { mutableStateOf<List<ClusterMirrorSearchHit>>(emptyList()) }
+
+    val envById = remember(environments) { environments.associateBy { it.id } }
+
+    LaunchedEffect(query) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            mirrorHits = emptyList()
+            return@LaunchedEffect
+        }
+        delay(200L)
+        mirrorHits = runCatching { syncManager.searchClusterMirror(trimmed, limit = 15) }
+            .getOrDefault(emptyList())
+    }
 
     val matchingThreads = remember(threads, query) {
         val q = query.trim().lowercase()
@@ -56,6 +74,11 @@ fun CommandPaletteSheet(
                 (it.branch?.lowercase()?.contains(q) == true) ||
                 (it.latestVisibleMessageText?.lowercase()?.contains(q) == true)
         }.take(25)
+    }
+
+    val uniqueMirrorHits = remember(mirrorHits, matchingThreads) {
+        val shownThreadIds = matchingThreads.map { it.threadId }.toSet()
+        mirrorHits.filter { it.threadId !in shownThreadIds }
     }
 
     ModalBottomSheet(
@@ -131,6 +154,62 @@ fun CommandPaletteSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = T3Colors.Subtle,
                         )
+                    }
+                }
+
+                if (uniqueMirrorHits.isNotEmpty()) {
+                    item(key = "cluster-mirror-header") {
+                        Text(
+                            text = "Cluster Mirror",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = T3Colors.Accent,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(uniqueMirrorHits, key = { "mirror:${it.nodeId}:${it.threadId}" }) { hit ->
+                        val targetEnvId = "t3link:${hit.nodeId}"
+                        val envState = envById[targetEnvId]?.connectionState
+                        val statusTag = if (envState == "connected") hit.nodeLabel else "${hit.nodeLabel} · asleep"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(T3Colors.SurfaceElevated)
+                                .clickable {
+                                    onDismiss()
+                                    onOpenThread(targetEnvId, hit.threadId)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = hit.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = T3Colors.Foreground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        statusTag,
+                                        hit.snippet.trim().takeIf { it.isNotEmpty() },
+                                    ).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = T3Colors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (hit.updatedUnixMs > 0L) {
+                                Text(
+                                    text = formatRelativeTime(hit.updatedUnixMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = T3Colors.Subtle,
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -25,6 +25,7 @@ export type ThreadActionMenuId =
   | "mark-unread"
   | "share-guest"
   | "continue-elsewhere"
+  | "resume-from-mirror"
   | "copy"
   | "copy-path"
   | "copy-branch"
@@ -128,6 +129,8 @@ export interface ThreadActionMenuState {
   readonly canShareWithGuest?: boolean;
   /** The thread's machine offers links, this client may move threads, and no move is under way. */
   readonly canContinueElsewhere?: boolean;
+  /** Another connected machine can resume this thread from the central cluster mirror. */
+  readonly canResumeFromMirror?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
 }
@@ -140,6 +143,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "project-settings",
     "mark-unread",
     "share-guest",
+    "resume-from-mirror",
     "copy",
     "copy-path",
     "copy-branch",
@@ -260,6 +264,15 @@ export function buildThreadActionMenuItems(
             icon: "monitor-up",
             // A move waits for nothing: the server refuses one while a turn runs.
             disabled: state.isRunning,
+          },
+        ]
+      : []),
+    ...(state.canResumeFromMirror
+      ? [
+          {
+            id: "resume-from-mirror" as const,
+            label: resolve(msg("Resume from mirror…")),
+            icon: "monitor-up",
           },
         ]
       : []),

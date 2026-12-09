@@ -12,10 +12,10 @@ import {
   pickedQuery,
   rankMessageMatches,
 } from "@t3tools/shared/paletteSearch";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
-import { MessageSquareIcon } from "lucide-react";
+import { CloudIcon, MessageSquareIcon } from "lucide-react";
 import { createContext, use, useState } from "react";
 import { useGT, useMessages } from "gt-react";
 
@@ -30,15 +30,21 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../state/environments";
-import { useThreadSearch } from "../state/queries";
+import { useDebouncedValue, useThreadSearch } from "../state/queries";
+import { useEnvironmentQuery } from "../state/query";
 import { primaryServerProvidersAtom } from "../state/server";
+import { openResumeFromMirrorDialog, threadHandoffEnvironment } from "../state/threadHandoff";
 import { threadEnvironment } from "../state/threads";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useAtomCommand } from "../state/use-atom-command";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import type { SidebarThreadSummary } from "../types";
-import { buildThreadActionItems, ITEM_ICON_CLASS } from "./CommandPalette.logic";
+import {
+  buildThreadActionItems,
+  ITEM_ICON_CLASS,
+  type CommandPaletteActionItem,
+} from "./CommandPalette.logic";
 import { useEnvironmentLookups, useProjectLookups } from "./CommandPaletteLookups";
 import { ThreadCommandSubtitle } from "./ThreadCommandSubtitle";
 import {
@@ -182,6 +188,88 @@ function useThreadActionItems(input: {
   );
 }
 
+const CLUSTER_MIRROR_SEARCH_DEBOUNCE_MS = 180;
+const CLUSTER_MIRROR_SEARCH_LIMIT = 15;
+
+function useClusterMirrorPaletteItems(query: string): ReadonlyArray<CommandPaletteActionItem> {
+  const gt = useGT();
+  const messages = useMessages();
+  const navigate = useNavigate();
+  const { environments } = useEnvironments();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const debouncedQuery = useDebouncedValue(query.trim(), CLUSTER_MIRROR_SEARCH_DEBOUNCE_MS);
+  const connectedEnvironments = environments.filter(
+    (environment) => environment.connection.phase === "connected",
+  );
+  const searchEnvironmentId =
+    connectedEnvironments.find((environment) => environment.environmentId === primaryEnvironmentId)
+      ?.environmentId ??
+    connectedEnvironments[0]?.environmentId ??
+    null;
+  const mirrorSearch = useEnvironmentQuery(
+    searchEnvironmentId !== null && debouncedQuery.length >= 2
+      ? threadHandoffEnvironment.searchClusterMirror({
+          environmentId: searchEnvironmentId,
+          input: { query: debouncedQuery, limit: CLUSTER_MIRROR_SEARCH_LIMIT },
+        })
+      : null,
+  );
+  if (debouncedQuery.length < 2 || !mirrorSearch.data || mirrorSearch.data.hits.length === 0) {
+    return [];
+  }
+  const connectedIds = new Set(
+    connectedEnvironments.map((environment) => environment.environmentId),
+  );
+  return mirrorSearch.data.hits.map((hit): CommandPaletteActionItem => {
+    const nodeLabel = hit.nodeLabel ?? hit.nodeId;
+    const hitEnvironmentId = hit.environmentId ?? null;
+    const isConnectedInClient = hitEnvironmentId !== null && connectedIds.has(hitEnvironmentId);
+    const title = hit.title.trim() || gt("Untitled thread");
+    const snippet = hit.snippet.trim();
+    const sourceEnvironmentId = hitEnvironmentId ?? EnvironmentId.make(hit.nodeId);
+    return {
+      kind: "action",
+      value: `cluster-mirror:${hit.nodeId}:${hit.threadId}`,
+      ...(hitEnvironmentId !== null
+        ? { threadRef: { environmentId: hitEnvironmentId, threadId: hit.threadId } }
+        : {}),
+      title,
+      description: snippet || gt("Mirrored from {machine}", { machine: nodeLabel }),
+      searchTerms: [debouncedQuery, title, nodeLabel, hit.nodeId, hit.threadId],
+      icon: <CloudIcon className={ITEM_ICON_CLASS} />,
+      titleTrailingContent: (
+        <span className="shrink-0 truncate text-muted-foreground/70 text-xs">
+          {isConnectedInClient ? nodeLabel : gt("{machine} · Resume", { machine: nodeLabel })}
+        </span>
+      ),
+      ...(hit.updatedUnixMs > 0
+        ? {
+            timestamp: formatRelativeTimeLabel(
+              new Date(hit.updatedUnixMs).toISOString(),
+              undefined,
+              messages,
+            ),
+          }
+        : {}),
+      run: async () => {
+        if (isConnectedInClient && hitEnvironmentId !== null) {
+          await navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(scopeThreadRef(hitEnvironmentId, hit.threadId)),
+          });
+          return;
+        }
+        openResumeFromMirrorDialog({
+          sourceEnvironmentId,
+          sourceLabel: nodeLabel,
+          sourceThreadId: hit.threadId,
+          title,
+        });
+      },
+    };
+  });
+}
+
 /**
  * Every visible thread as a palette item, plus, for a non-empty
  * `threadSearchQuery`, the threads whose messages match, best first.
@@ -194,6 +282,7 @@ export function useCommandPaletteThreadItems(input: {
   const messages = useMessages();
   const navigate = useNavigate();
   const messageSearch = useConnectedThreadSearch(threadSearchQuery);
+  const clusterMirrorItems = useClusterMirrorPaletteItems(threadSearchQuery);
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   // Ranking is relative to when the palette opened, so rows do not reorder as time passes.
   const [now] = useState(() => Date.now());
@@ -284,6 +373,7 @@ export function useCommandPaletteThreadItems(input: {
   return {
     threadItems,
     threadMessageItems,
+    clusterMirrorItems,
     now,
     isSearchPending: messageSearch.isPending,
     isSearchFailed: messageSearch.failed,

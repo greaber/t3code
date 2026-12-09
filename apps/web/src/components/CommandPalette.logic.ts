@@ -601,6 +601,8 @@ export function filterCommandPaletteGroups(
     threadSearchItems: ReadonlyArray<CommandPaletteActionItem>;
     /** Threads whose messages match, best first; threads already listed are skipped. */
     threadMessageItems?: ReadonlyArray<CommandPaletteActionItem>;
+    /** Cross-cluster mirror matches (including asleep machines); already-listed threads are skipped. */
+    clusterMirrorItems?: ReadonlyArray<CommandPaletteActionItem>;
     now?: number;
   },
   resolve: MessageResolver = m,
@@ -706,11 +708,33 @@ export function filterCommandPaletteGroups(
   const listed = new Set(groups.flatMap((group) => group.items.map((item) => item.value)));
   // The items arrive cut to what the palette shows; see `nextShownOrder`.
   const messageItems = (input.threadMessageItems ?? []).filter((item) => !listed.has(item.value));
-  return messageItems.length === 0
-    ? groups
+  const withMessages =
+    messageItems.length === 0
+      ? groups
+      : [
+          ...groups,
+          { value: "threads-messages", label: resolve(msg("In messages")), items: messageItems },
+        ];
+  const listedWithMessages = new Set([...listed, ...messageItems.map((item) => item.value)]);
+  const mirrorItems = (input.clusterMirrorItems ?? []).filter((item) => {
+    if (listedWithMessages.has(item.value)) return false;
+    if (
+      item.threadRef &&
+      listedWithMessages.has(`thread:${item.threadRef.environmentId}:${item.threadRef.threadId}`)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  return mirrorItems.length === 0
+    ? withMessages
     : [
-        ...groups,
-        { value: "threads-messages", label: resolve(msg("In messages")), items: messageItems },
+        ...withMessages,
+        {
+          value: "cluster-mirror",
+          label: resolve(msg("Cluster mirror")),
+          items: mirrorItems,
+        },
       ];
 }
 

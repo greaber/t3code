@@ -32,7 +32,12 @@ import { copyThreadReference } from "../lib/copyThreadReference";
 import { m } from "../i18n/messages";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
-import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHandoff";
+import {
+  openResumeFromMirrorDialog,
+  openThreadHandoffDialog,
+  readCanMoveThreads,
+  readCanResumeThreadFromMirror,
+} from "../state/threadHandoff";
 import { threadEnvironment } from "../state/threads";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readEnvironmentScope } from "../state/session";
@@ -42,7 +47,7 @@ import {
   readThreadShell,
   useProjects,
 } from "../state/entities";
-import { usePrimaryEnvironmentId } from "../state/environments";
+import { readEnvironment, usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import {
@@ -156,6 +161,7 @@ export function useThreadActionMenu(input: {
       canShareWithGuest,
       canContinueElsewhere:
         threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
+      canResumeFromMirror: readCanResumeThreadFromMirror(threadRef.environmentId),
       canTurnIntoProject: canTurnThreadIntoProject(threadRef),
     });
     const run = async (action: ThreadActionMenuId) => {
@@ -277,6 +283,14 @@ export function useThreadActionMenu(input: {
           return;
         case "continue-elsewhere":
           openThreadHandoffDialog(threadRef);
+          return;
+        case "resume-from-mirror":
+          openResumeFromMirrorDialog({
+            sourceEnvironmentId: threadRef.environmentId,
+            sourceLabel: readEnvironment(threadRef.environmentId)?.label ?? threadRef.environmentId,
+            sourceThreadId: threadRef.threadId,
+            title: thread.title,
+          });
           return;
         case "share-guest":
           openGuestShareDialog(threadRef);

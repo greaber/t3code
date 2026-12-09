@@ -1,6 +1,6 @@
 import {
   ClusterMirrorSearchHit,
-  type EnvironmentId,
+  EnvironmentId,
   type ModelSelection,
   OrchestrationV2ShellSnapshotJson,
   OrchestrationV2ThreadProjectionJson,
@@ -150,21 +150,47 @@ const make = Effect.gen(function* () {
     const params = new URLSearchParams({ q: input.query });
     if (input.nodeId !== undefined) params.set("node", input.nodeId);
     if (input.limit !== undefined) params.set("limit", String(input.limit));
-    const response = yield* httpClient
-      .get(`${hubOrigin}/_cluster/mirror/search?${params.toString()}`)
-      .pipe(
-        Effect.timeout(HUB_TIMEOUT),
-        Effect.mapError(() =>
-          failHandoff("Could not reach the central cluster mirror for search."),
+    const [response, nodesResp] = yield* Effect.all(
+      [
+        httpClient.get(`${hubOrigin}/_cluster/mirror/search?${params.toString()}`).pipe(
+          Effect.timeout(HUB_TIMEOUT),
+          Effect.mapError(() =>
+            failHandoff("Could not reach the central cluster mirror for search."),
+          ),
         ),
-      );
+        httpClient
+          .get(`${hubOrigin}/_cluster/mirror/nodes`)
+          .pipe(Effect.timeout(HUB_TIMEOUT), Effect.option),
+      ],
+      { concurrency: 2 },
+    );
     if (response.status !== 200) {
       return yield* failHandoff(`Cluster mirror search failed (HTTP ${response.status}).`);
     }
     const decoded = yield* decodeMirrorSearch(
       yield* response.text.pipe(Effect.orElseSucceed(() => "")),
     ).pipe(Effect.mapError(() => failHandoff("Cluster mirror search returned malformed JSON.")));
-    return { hits: decoded.hits };
+    const nodesDecoded =
+      Option.isSome(nodesResp) && nodesResp.value.status === 200
+        ? yield* decodeMirrorNodes(
+            yield* nodesResp.value.text.pipe(Effect.orElseSucceed(() => "")),
+          ).pipe(Effect.option)
+        : Option.none();
+    const nodeById = new Map(
+      Option.isSome(nodesDecoded)
+        ? nodesDecoded.value.nodes.map((n) => [n.nodeId, n] as const)
+        : [],
+    );
+    const hits = decoded.hits.map((hit) => {
+      const node = nodeById.get(hit.nodeId);
+      if (node === undefined) return hit;
+      return {
+        ...hit,
+        nodeLabel: node.label,
+        environmentId: node.environmentId !== null ? EnvironmentId.make(node.environmentId) : null,
+      };
+    });
+    return { hits };
   });
 
   const resumeFromMirror: ClusterThreadResume["Service"]["resumeFromMirror"] = Effect.fn(
@@ -182,7 +208,8 @@ const make = Effect.gen(function* () {
       yield* nodesResp.text.pipe(Effect.orElseSucceed(() => "")),
     ).pipe(Effect.mapError(() => failHandoff("Malformed node catalog from cluster mirror.")));
     const sourceNode = nodesDecoded.nodes.find(
-      (n) => n.environmentId === input.sourceEnvironmentId,
+      (n) =>
+        n.environmentId === input.sourceEnvironmentId || n.nodeId === input.sourceEnvironmentId,
     );
     if (sourceNode === undefined) {
       return yield* failHandoff(
@@ -190,6 +217,10 @@ const make = Effect.gen(function* () {
         "refused",
       );
     }
+    const resolvedSourceEnvironmentId =
+      sourceNode.environmentId !== null
+        ? EnvironmentId.make(sourceNode.environmentId)
+        : input.sourceEnvironmentId;
 
     const encodedNode = encodeURIComponent(sourceNode.nodeId);
     const encodedThread = encodeURIComponent(input.sourceThreadId);
@@ -387,7 +418,7 @@ const make = Effect.gen(function* () {
     const imported = yield* threadImport
       .importThread({
         source: {
-          environmentId: input.sourceEnvironmentId,
+          environmentId: resolvedSourceEnvironmentId,
           threadId: input.sourceThreadId,
           handoffId,
         },
