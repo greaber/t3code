@@ -128,6 +128,8 @@ pub struct HubConfig {
     pub local_t3_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_t3_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_mcp_token: Option<String>,
     #[serde(default)]
     pub local_tags: Vec<String>,
     #[serde(default)]
@@ -159,6 +161,8 @@ pub struct NodeConfig {
     pub local_t3_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_t3_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_mcp_token: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -307,6 +311,7 @@ pub fn init_hub(params: InitHubParams) -> anyhow::Result<(PathBuf, HubConfig)> {
         hub_trusted_keys,
         local_t3_url: params.local_t3_url,
         local_t3_token: None,
+        local_mcp_token: None,
         local_tags: params.local_tags,
         local_exec_enabled: params.local_exec_enabled,
         peers: Vec::new(),
@@ -399,6 +404,7 @@ pub fn build_node_config(
         local_http_bind,
         local_t3_url,
         local_t3_token: None,
+        local_mcp_token: None,
         tags,
         exec_enabled,
         db_path: None,

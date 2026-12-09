@@ -35,9 +35,13 @@ use crate::exec::{
 use crate::http_proxy::{
     LocalHttpClient, build_axum_response, collect_headers, execute_local_http,
     forward_http_over_mux, handle_inbound_http_stream, new_local_http_client, plain_response,
-    send_http_error, splice_frames,
+    select_local_token, send_http_error, splice_frames,
 };
 use crate::local_t3::LocalT3Bridge;
+use crate::mirror::{
+    MirrorBackend, extract_shell_snapshot, extract_thread_projection, run_node_mirror_loop,
+    spawn_node_mirror,
+};
 use crate::rpc_demux::{
     RpcTarget, extract_thread_id, handle_inbound_rpc_stream, replay_outbox_over_mux,
     serve_client_ws_demux, try_cached_rpc_response,
@@ -211,6 +215,7 @@ impl HubState {
             guard.local_exec_enabled = next.local_exec_enabled;
             guard.local_t3_url = next.local_t3_url;
             guard.local_t3_token = next.local_t3_token;
+            guard.local_mcp_token = next.local_mcp_token;
             guard.hub_signing_key = next.hub_signing_key;
             guard.hub_trusted_keys = next.hub_trusted_keys;
         }
@@ -732,7 +737,7 @@ async fn start_hub_inner(
     });
     state.refresh_self_descriptor().await;
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     spawn_quic_accept_loop(Arc::clone(&state), quic_server, shutdown_rx.clone());
     for srv in extra_quic_servers {
@@ -767,17 +772,28 @@ async fn start_hub_inner(
     // Periodic refresh of hub's own `t3 serve` environment/repo descriptor.
     {
         let state = Arc::clone(&state);
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.tick().await;
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
+                    _ = rx.changed() => break,
                     _ = interval.tick() => {
                         state.refresh_self_descriptor().await;
                     }
                 }
             }
+        });
+    }
+
+    // Proactive continuous mirror of the hub's own local `t3 serve` into hub-state.sqlite.
+    if let Some(bridge) = state.local_t3_bridge() {
+        let hub_id = state.hub_node_id();
+        let store = state.store.clone();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            run_node_mirror_loop(hub_id, MirrorBackend::Local(bridge), store, rx).await;
         });
     }
 
@@ -880,6 +896,7 @@ async fn handle_peer_session(state: Arc<HubState>, session: MuxSession) {
         "peer connected"
     );
 
+    let mut spoke_mirror_stop: Option<tokio::sync::watch::Sender<bool>> = None;
     if is_spoke {
         let mut desc = authed.descriptor.unwrap_or_else(|| NodeDescriptor {
             node_id: node_id.clone(),
@@ -919,6 +936,12 @@ async fn handle_peer_session(state: Arc<HubState>, session: MuxSession) {
         tokio::spawn(async move {
             st_drain.drain_spoke_outbox(&nid_drain, sess_drain).await;
         });
+
+        spoke_mirror_stop = Some(spawn_node_mirror(
+            node_id.clone(),
+            MirrorBackend::Spoke(session.clone()),
+            state.store.clone(),
+        ));
     }
 
     loop {
@@ -998,6 +1021,9 @@ async fn handle_peer_session(state: Arc<HubState>, session: MuxSession) {
         });
     }
 
+    if let Some(stop_tx) = spoke_mirror_stop {
+        let _ = stop_tx.send(true);
+    }
     state.live_sessions.write().await.remove(&generation);
     state.control_txs.write().await.remove(&generation);
     if is_spoke {
@@ -1222,6 +1248,22 @@ async fn route_http_stream(
     recv: MuxRecvStream,
 ) {
     send.set_priority(priority);
+
+    // Serve central mirror reads directly from hub-state.sqlite with per-target ACL enforcement.
+    if method.eq_ignore_ascii_case("GET") && path_and_query.starts_with("/_cluster/mirror/") {
+        let (status, body) = handle_mirror_http_query(&state, Some(caller_peer_id), &path_and_query);
+        let head = t3_link_proto::wire::HttpResponseHead {
+            status: status.as_u16(),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        };
+        if write_json_frame(&mut send, &head, false).await.is_ok() {
+            let _ = t3_link_proto::frame::write_frame(&mut send, &body, true).await;
+            let _ = t3_link_proto::frame::write_frame(&mut send, &[], false).await;
+            let _ = send.finish_stream().await;
+        }
+        return;
+    }
+
     let target = state
         .resolve_target_node_for_peer(Some(caller_peer_id), selector, false)
         .await
@@ -1239,14 +1281,19 @@ async fn route_http_stream(
     }
 
     if target == state.hub_node_id() {
-        let (local_url, local_token) = {
+        let (local_url, local_token, local_mcp_token) = {
             let cfg = state.cfg.read().expect("hub cfg lock poisoned");
-            (cfg.local_t3_url.clone(), cfg.local_t3_token.clone())
+            (
+                cfg.local_t3_url.clone(),
+                cfg.local_t3_token.clone(),
+                cfg.local_mcp_token.clone(),
+            )
         };
         handle_inbound_http_stream(
             &state.http,
             local_url.as_deref(),
             local_token.as_deref(),
+            local_mcp_token.as_deref(),
             priority,
             method,
             path_and_query,
@@ -1372,6 +1419,12 @@ fn build_hub_router(state: Arc<HubState>) -> Router {
         .route("/_cluster/reload", post(api_reload))
         .route("/_cluster/pair-invite", post(api_pair_invite))
         .route("/_cluster/exec", post(api_exec))
+        .route("/_cluster/mirror/nodes", get(api_mirror_nodes))
+        .route("/_cluster/mirror/nodes/{node}/shell", get(api_mirror_node_shell))
+        .route(
+            "/_cluster/mirror/nodes/{node}/threads/{thread_id}",
+            get(api_mirror_node_thread),
+        )
         .route("/nodes/{node}/ws", get(api_node_ws))
         .route("/nodes/{node}/{*path}", any(api_node_http))
         .route("/ws", get(api_default_ws))
@@ -1505,6 +1558,182 @@ async fn api_exec(
     }
 }
 
+fn handle_mirror_http_query(
+    state: &HubState,
+    caller_peer_id: Option<&str>,
+    path_and_query: &str,
+) -> (StatusCode, Vec<u8>) {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    let rest = path.strip_prefix("/_cluster/mirror/").unwrap_or("");
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+
+    if segments == ["nodes"] {
+        let nodes = match caller_peer_id {
+            Some(peer_id) => state.catalog_for_peer(peer_id),
+            None => state.store.list_nodes().unwrap_or_default(),
+        };
+        let summaries: Vec<Value> = nodes
+            .into_iter()
+            .map(|n| {
+                let (shell_updated, cached_threads) = state
+                    .store
+                    .mirror_summary_for_node(&n.node_id)
+                    .unwrap_or((None, 0));
+                serde_json::json!({
+                    "nodeId": n.node_id,
+                    "environmentId": n.environment_id,
+                    "label": n.label,
+                    "status": n.status,
+                    "lastSeenUnixMs": n.last_seen_unix_ms,
+                    "shellUpdatedUnixMs": shell_updated,
+                    "cachedThreads": cached_threads,
+                })
+            })
+            .collect();
+        return (
+            StatusCode::OK,
+            serde_json::to_vec(&serde_json::json!({ "nodes": summaries })).unwrap_or_default(),
+        );
+    }
+
+    if segments.len() == 3 && segments[0] == "nodes" && segments[2] == "shell" {
+        let node_id = segments[1];
+        if let Some(peer_id) = caller_peer_id
+            && !state.peer_allows_proxy(peer_id, node_id)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                serde_json::to_vec(&serde_json::json!({ "error": "forbidden" })).unwrap_or_default(),
+            );
+        }
+        let node_desc = state
+            .store
+            .list_nodes()
+            .ok()
+            .and_then(|ns| ns.into_iter().find(|n| n.node_id == node_id));
+        let Some((stored_json, updated_ms)) = state.store.get_shell_snapshot(node_id).ok().flatten()
+        else {
+            return (
+                StatusCode::NOT_FOUND,
+                serde_json::to_vec(&serde_json::json!({
+                    "error": format!("no mirrored shell snapshot cached for node '{node_id}'")
+                }))
+                .unwrap_or_default(),
+            );
+        };
+        let Some(snapshot) = extract_shell_snapshot(&stored_json) else {
+            return (
+                StatusCode::NOT_FOUND,
+                serde_json::to_vec(&serde_json::json!({ "error": "cached shell snapshot malformed" }))
+                    .unwrap_or_default(),
+            );
+        };
+        return (
+            StatusCode::OK,
+            serde_json::to_vec(&serde_json::json!({
+                "nodeId": node_id,
+                "environmentId": node_desc.as_ref().and_then(|n| n.environment_id.clone()),
+                "label": node_desc.as_ref().map(|n| n.label.clone()).unwrap_or_else(|| node_id.to_owned()),
+                "status": node_desc.as_ref().map(|n| n.status).unwrap_or(NodeStatus::Asleep),
+                "updatedUnixMs": updated_ms,
+                "snapshot": snapshot,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+
+    if segments.len() == 4 && segments[0] == "nodes" && segments[2] == "threads" {
+        let node_id = segments[1];
+        let thread_id = segments[3];
+        if let Some(peer_id) = caller_peer_id
+            && !state.peer_allows_proxy(peer_id, node_id)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                serde_json::to_vec(&serde_json::json!({ "error": "forbidden" })).unwrap_or_default(),
+            );
+        }
+        let node_desc = state
+            .store
+            .list_nodes()
+            .ok()
+            .and_then(|ns| ns.into_iter().find(|n| n.node_id == node_id));
+        let Some((stored_json, updated_ms)) = state
+            .store
+            .get_thread_snapshot(node_id, thread_id)
+            .ok()
+            .flatten()
+        else {
+            return (
+                StatusCode::NOT_FOUND,
+                serde_json::to_vec(&serde_json::json!({
+                    "error": format!("no mirrored thread '{thread_id}' cached for node '{node_id}'")
+                }))
+                .unwrap_or_default(),
+            );
+        };
+        let Some(projection) = extract_thread_projection(&stored_json) else {
+            return (
+                StatusCode::NOT_FOUND,
+                serde_json::to_vec(&serde_json::json!({ "error": "cached thread projection malformed" }))
+                    .unwrap_or_default(),
+            );
+        };
+        return (
+            StatusCode::OK,
+            serde_json::to_vec(&serde_json::json!({
+                "nodeId": node_id,
+                "environmentId": node_desc.as_ref().and_then(|n| n.environment_id.clone()),
+                "label": node_desc.as_ref().map(|n| n.label.clone()).unwrap_or_else(|| node_id.to_owned()),
+                "status": node_desc.as_ref().map(|n| n.status).unwrap_or(NodeStatus::Asleep),
+                "updatedUnixMs": updated_ms,
+                "projection": projection,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        serde_json::to_vec(&serde_json::json!({ "error": "unknown mirror path" })).unwrap_or_default(),
+    )
+}
+
+async fn api_mirror_nodes(State(state): State<Arc<HubState>>) -> Response {
+    let (status, body) = handle_mirror_http_query(&state, None, "/_cluster/mirror/nodes");
+    build_axum_response(
+        status.as_u16(),
+        &[("content-type".to_owned(), "application/json".to_owned())],
+        Bytes::from(body),
+    )
+}
+
+async fn api_mirror_node_shell(
+    State(state): State<Arc<HubState>>,
+    Path(node): Path<String>,
+) -> Response {
+    let path = format!("/_cluster/mirror/nodes/{node}/shell");
+    let (status, body) = handle_mirror_http_query(&state, None, &path);
+    build_axum_response(
+        status.as_u16(),
+        &[("content-type".to_owned(), "application/json".to_owned())],
+        Bytes::from(body),
+    )
+}
+
+async fn api_mirror_node_thread(
+    State(state): State<Arc<HubState>>,
+    Path((node, thread_id)): Path<(String, String)>,
+) -> Response {
+    let path = format!("/_cluster/mirror/nodes/{node}/threads/{thread_id}");
+    let (status, body) = handle_mirror_http_query(&state, None, &path);
+    build_axum_response(
+        status.as_u16(),
+        &[("content-type".to_owned(), "application/json".to_owned())],
+        Bytes::from(body),
+    )
+}
+
 async fn api_default_ws(
     State(state): State<Arc<HubState>>,
     Query(params): Query<Vec<(String, String)>>,
@@ -1621,18 +1850,27 @@ async fn proxy_hub_http(
         .await
         .unwrap_or(selector);
     if target == state.hub_node_id() {
-        let (local_url, local_token) = {
+        let (local_url, local_token, local_mcp_token) = {
             let cfg = state.cfg.read().expect("hub cfg lock poisoned");
-            (cfg.local_t3_url.clone(), cfg.local_t3_token.clone())
+            (
+                cfg.local_t3_url.clone(),
+                cfg.local_t3_token.clone(),
+                cfg.local_mcp_token.clone(),
+            )
         };
         let Some(base_url) = local_url.as_deref() else {
             return plain_response(StatusCode::SERVICE_UNAVAILABLE, "hub has no local t3 serve");
         };
         let hdrs = collect_headers(&headers);
+        let token = select_local_token(
+            &path_and_query,
+            local_token.as_deref(),
+            local_mcp_token.as_deref(),
+        );
         return match execute_local_http(
             &state.http,
             base_url,
-            local_token.as_deref(),
+            token,
             method.as_str(),
             &path_and_query,
             &hdrs,

@@ -25,6 +25,7 @@ use crate::exec::{
 use crate::http_proxy::{
     LocalHttpClient, build_axum_response, collect_headers, execute_local_http,
     forward_http_over_mux, handle_inbound_http_stream, new_local_http_client, plain_response,
+    select_local_token,
 };
 use crate::local_t3::LocalT3Bridge;
 use crate::rpc_demux::{
@@ -502,6 +503,7 @@ async fn run_connected_session(
                                 &st.http,
                                 st.cfg.local_t3_url.as_deref(),
                                 st.cfg.local_t3_token.as_deref(),
+                                st.cfg.local_mcp_token.as_deref(),
                                 priority,
                                 method,
                                 path_and_query,
@@ -543,6 +545,7 @@ fn build_agent_router(state: Arc<AgentState>) -> Router {
         .route("/_cluster/settings", get(api_settings))
         .route("/_cluster/rebind", post(api_rebind))
         .route("/_cluster/exec", post(api_exec))
+        .route("/_cluster/mirror/{*path}", get(api_mirror_proxy))
         .route("/nodes/{node}/ws", get(api_node_ws))
         .route("/nodes/{node}/{*path}", any(api_node_http))
         .route("/ws", get(api_default_ws))
@@ -711,6 +714,33 @@ async fn api_default_http(
     proxy_agent_http(state, node, pq, method, headers, body).await
 }
 
+async fn api_mirror_proxy(
+    State(state): State<Arc<AgentState>>,
+    Path(path): Path<String>,
+    uri: http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let pq = match uri.query() {
+        Some(q) => format!("/_cluster/mirror/{path}?{q}"),
+        None => format!("/_cluster/mirror/{path}"),
+    };
+    let Some(link) = state.hub_link_rx.borrow().clone() else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hub temporarily unreachable; cannot read cluster mirror",
+        );
+    };
+    forward_http_over_mux(
+        &link.session,
+        &state.cfg.default_target_node,
+        &Method::GET,
+        &pq,
+        &headers,
+        Bytes::new(),
+    )
+    .await
+}
+
 async fn api_node_http(
     State(state): State<Arc<AgentState>>,
     Path((node, path)): Path<(String, String)>,
@@ -738,10 +768,15 @@ async fn proxy_agent_http(
         && let Some(base_url) = state.cfg.local_t3_url.as_deref()
     {
         let hdrs = collect_headers(&headers);
+        let token = select_local_token(
+            &path_and_query,
+            state.cfg.local_t3_token.as_deref(),
+            state.cfg.local_mcp_token.as_deref(),
+        );
         return match execute_local_http(
             &state.http,
             base_url,
-            state.cfg.local_t3_token.as_deref(),
+            token,
             method.as_str(),
             &path_and_query,
             &hdrs,

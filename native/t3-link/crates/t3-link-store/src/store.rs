@@ -262,6 +262,32 @@ impl ClusterStore {
         Ok(row)
     }
 
+    pub fn delete_thread_snapshot(&self, node_id: &str, thread_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM thread_cache WHERE node_id = ?1 AND thread_id = ?2",
+            params![node_id, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mirror_summary_for_node(&self, node_id: &str) -> Result<(Option<u64>, usize), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let shell_updated: Option<u64> = conn
+            .query_row(
+                "SELECT updated_unix_ms FROM shell_cache WHERE node_id = ?1",
+                params![node_id],
+                |row| Ok(row.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .optional()?;
+        let cached_threads: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM thread_cache WHERE node_id = ?1",
+            params![node_id],
+            |row| row.get(0),
+        )?;
+        Ok((shell_updated, cached_threads.max(0) as usize))
+    }
+
     /// Idempotently queues an outgoing Effect RPC command by `command_id`.
     /// Returns `true` if newly inserted, `false` if already present (deduplicated).
     pub fn enqueue_outbox(

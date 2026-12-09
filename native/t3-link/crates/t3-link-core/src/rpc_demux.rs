@@ -513,7 +513,15 @@ pub fn maybe_cache_rpc_response(
 ) {
     let tag = envelope.get("_tag").and_then(Value::as_str);
     if rpc_tag == "orchestration.subscribeShell" && tag == Some("Chunk") {
-        if let Ok(json) = serde_json::to_string(envelope) {
+        // Only cache full shell snapshots — never overwrite the snapshot with a single delta chunk.
+        let has_snapshot = envelope
+            .get("values")
+            .and_then(Value::as_array)
+            .is_some_and(|vals| {
+                vals.iter()
+                    .any(|item| item.get("kind").and_then(Value::as_str) == Some("snapshot"))
+            });
+        if has_snapshot && let Ok(json) = serde_json::to_string(envelope) {
             let _ = store.save_shell_snapshot(node_id, &json);
         }
     } else if rpc_tag == "orchestration.getThreadProjection" && tag == Some("Exit") {
@@ -528,6 +536,25 @@ pub fn maybe_cache_rpc_response(
         {
             let _ = store.save_thread_snapshot(node_id, tid, &json);
         }
+    } else if rpc_tag == "orchestration.subscribeThread" && tag == Some("Chunk") {
+        if let Some(tid) = thread_id
+            && let Some(values) = envelope.get("values").and_then(Value::as_array)
+        {
+            for item in values {
+                if item.get("kind").and_then(Value::as_str) == Some("snapshot")
+                    && let Some(proj) = item.get("projection")
+                {
+                    let wrapped = serde_json::json!({
+                        "_tag": "Exit",
+                        "requestId": "0",
+                        "exit": { "_tag": "Success", "value": proj }
+                    });
+                    if let Ok(json) = serde_json::to_string(&wrapped) {
+                        let _ = store.save_thread_snapshot(node_id, tid, &json);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -538,16 +565,46 @@ pub fn try_cached_rpc_response(
     thread_id: Option<&str>,
     req_id: &str,
 ) -> Option<Value> {
-    let cached_json = if rpc_tag == "orchestration.subscribeShell" {
-        store.get_shell_snapshot(node_id).ok().flatten()?.0
-    } else if rpc_tag == "orchestration.getThreadProjection" {
+    if rpc_tag == "orchestration.subscribeShell" {
+        let cached_json = store.get_shell_snapshot(node_id).ok().flatten()?.0;
+        let parsed: Value = serde_json::from_str(&cached_json).ok()?;
+        return Some(rewrite_envelope_id(&parsed, req_id));
+    }
+    if rpc_tag == "orchestration.getThreadProjection" {
         let tid = thread_id?;
-        store.get_thread_snapshot(node_id, tid).ok().flatten()?.0
-    } else {
-        return None;
-    };
-    let parsed: Value = serde_json::from_str(&cached_json).ok()?;
-    Some(rewrite_envelope_id(&parsed, req_id))
+        let cached_json = store.get_thread_snapshot(node_id, tid).ok().flatten()?.0;
+        let parsed: Value = serde_json::from_str(&cached_json).ok()?;
+        return Some(rewrite_envelope_id(&parsed, req_id));
+    }
+    if rpc_tag == "orchestration.subscribeThread" {
+        let tid = thread_id?;
+        let cached_json = store.get_thread_snapshot(node_id, tid).ok().flatten()?.0;
+        let parsed: Value = serde_json::from_str(&cached_json).ok()?;
+        let projection = parsed
+            .get("exit")
+            .and_then(|e| e.get("value"))
+            .cloned()
+            .unwrap_or(parsed);
+        let seq = projection
+            .get("snapshotSequence")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Some(serde_json::json!({
+            "_tag": "Chunk",
+            "requestId": req_id,
+            "values": [
+                {
+                    "kind": "snapshot",
+                    "snapshotSequence": seq,
+                    "projection": projection,
+                },
+                {
+                    "kind": "synchronized"
+                }
+            ]
+        }));
+    }
+    None
 }
 
 /// Replays one persisted outbox command envelope over `session` targeting `target_node`.

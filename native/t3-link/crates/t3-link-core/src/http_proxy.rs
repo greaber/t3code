@@ -51,12 +51,31 @@ pub fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Picks `local_mcp_token` (when set) for `/mcp` requests and `local_t3_token` otherwise.
+pub fn select_local_token<'a>(
+    path_and_query: &str,
+    local_token: Option<&'a str>,
+    local_mcp_token: Option<&'a str>,
+) -> Option<&'a str> {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    let normalized = path.trim_start_matches('/');
+    if (normalized == "mcp" || normalized.starts_with("mcp/"))
+        && let Some(mcp_tok) = local_mcp_token
+        && !mcp_tok.trim().is_empty()
+    {
+        return Some(mcp_tok);
+    }
+    local_token
+}
+
 /// Spoke-side handler: executes a proxied HTTP request against the local `t3 serve` loopback URL
 /// and streams response head + zstd-compressed body chunks back over the QUIC stream.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_inbound_http_stream(
     client: &LocalHttpClient,
     local_base_url: Option<&str>,
     local_token: Option<&str>,
+    local_mcp_token: Option<&str>,
     priority: StreamPriority,
     method: String,
     path_and_query: String,
@@ -89,10 +108,11 @@ pub async fn handle_inbound_http_stream(
         }
     }
 
+    let effective_token = select_local_token(&path_and_query, local_token, local_mcp_token);
     match execute_local_http(
         client,
         base_url,
-        local_token,
+        effective_token,
         &method,
         &path_and_query,
         &headers,

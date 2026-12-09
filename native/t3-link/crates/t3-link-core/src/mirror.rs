@@ -1,0 +1,740 @@
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use t3_link_proto::frame::{read_frame, write_frame, write_json_frame};
+use t3_link_proto::priority::StreamPriority;
+use t3_link_proto::wire::StreamOpen;
+use t3_link_store::ClusterStore;
+use t3_link_transport::mux::MuxSession;
+use tokio::sync::watch;
+
+use crate::local_t3::LocalT3Bridge;
+
+const MAX_INITIAL_MIRROR_THREADS: usize = 50;
+const SYNC_THREADS_BATCH_SIZE: usize = 25;
+
+/// Maintains a canonical, live-merged `OrchestrationV2ShellSnapshot` for one node
+/// so the hub's `shell_cache` always holds a complete snapshot rather than an isolated delta.
+#[derive(Default)]
+pub struct ShellMirrorState {
+    pub schema_version: u64,
+    pub snapshot_sequence: u64,
+    pub projects: BTreeMap<String, Value>,
+    pub threads: BTreeMap<String, Value>,
+    pub archived_threads: BTreeMap<String, Value>,
+}
+
+pub struct ShellDeltaOutcome {
+    pub dirty: bool,
+    pub changed_thread_ids: Vec<String>,
+    pub deleted_thread_ids: Vec<String>,
+}
+
+impl ShellMirrorState {
+    pub fn apply_stream_item(&mut self, item: &Value) -> ShellDeltaOutcome {
+        let mut out = ShellDeltaOutcome {
+            dirty: false,
+            changed_thread_ids: Vec::new(),
+            deleted_thread_ids: Vec::new(),
+        };
+        let Some(kind) = item.get("kind").and_then(Value::as_str) else {
+            return out;
+        };
+        match kind {
+            "snapshot" => {
+                let Some(snap) = item.get("snapshot") else {
+                    return out;
+                };
+                self.schema_version = snap
+                    .get("schemaVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| self.schema_version.max(1));
+                self.snapshot_sequence = snap
+                    .get("snapshotSequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.snapshot_sequence);
+                self.projects.clear();
+                if let Some(arr) = snap.get("projects").and_then(Value::as_array) {
+                    for p in arr {
+                        if let Some(id) = p.get("id").and_then(Value::as_str) {
+                            self.projects.insert(id.to_owned(), p.clone());
+                        }
+                    }
+                }
+                self.threads.clear();
+                if let Some(arr) = snap.get("threads").and_then(Value::as_array) {
+                    for t in arr {
+                        if let Some(id) = t.get("id").and_then(Value::as_str) {
+                            self.threads.insert(id.to_owned(), t.clone());
+                        }
+                    }
+                }
+                self.archived_threads.clear();
+                if let Some(arr) = snap.get("archivedThreads").and_then(Value::as_array) {
+                    for t in arr {
+                        if let Some(id) = t.get("id").and_then(Value::as_str) {
+                            self.archived_threads.insert(id.to_owned(), t.clone());
+                        }
+                    }
+                }
+                out.dirty = true;
+                out.changed_thread_ids = self.top_thread_ids(MAX_INITIAL_MIRROR_THREADS);
+            }
+            "project.updated" => {
+                if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                    self.snapshot_sequence = self.snapshot_sequence.max(seq);
+                }
+                if let Some(proj) = item.get("project")
+                    && let Some(id) = proj.get("id").and_then(Value::as_str)
+                {
+                    self.projects.insert(id.to_owned(), proj.clone());
+                    out.dirty = true;
+                }
+            }
+            "project.removed" => {
+                if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                    self.snapshot_sequence = self.snapshot_sequence.max(seq);
+                }
+                if let Some(id) = item.get("projectId").and_then(Value::as_str) {
+                    self.projects.remove(id);
+                    out.dirty = true;
+                }
+            }
+            "thread.updated" => {
+                if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                    self.snapshot_sequence = self.snapshot_sequence.max(seq);
+                }
+                if let Some(thread) = item.get("thread")
+                    && let Some(id) = thread.get("id").and_then(Value::as_str)
+                {
+                    let is_deleted = thread
+                        .get("deletedAt")
+                        .is_some_and(|v| !v.is_null());
+                    if is_deleted {
+                        self.threads.remove(id);
+                        self.archived_threads.remove(id);
+                        out.deleted_thread_ids.push(id.to_owned());
+                        out.dirty = true;
+                    } else {
+                        let is_archived = item.get("location").and_then(Value::as_str)
+                            == Some("archive")
+                            || thread.get("archivedAt").is_some_and(|v| !v.is_null());
+                        if is_archived {
+                            self.threads.remove(id);
+                            self.archived_threads.insert(id.to_owned(), thread.clone());
+                        } else {
+                            self.archived_threads.remove(id);
+                            self.threads.insert(id.to_owned(), thread.clone());
+                        }
+                        out.changed_thread_ids.push(id.to_owned());
+                        out.dirty = true;
+                    }
+                }
+            }
+            "thread.removed" => {
+                if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                    self.snapshot_sequence = self.snapshot_sequence.max(seq);
+                }
+                if let Some(id) = item.get("threadId").and_then(Value::as_str) {
+                    self.threads.remove(id);
+                    self.archived_threads.remove(id);
+                    out.deleted_thread_ids.push(id.to_owned());
+                    out.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn thread_updated_at(&self, thread_id: &str) -> Option<String> {
+        self.threads
+            .get(thread_id)
+            .or_else(|| self.archived_threads.get(thread_id))
+            .and_then(|t| t.get("updatedAt"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    pub fn top_thread_ids(&self, limit: usize) -> Vec<String> {
+        let mut active: Vec<(&str, &str)> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.get("deletedAt").is_none_or(Value::is_null))
+            .map(|(id, t)| {
+                (
+                    id.as_str(),
+                    t.get("updatedAt").and_then(Value::as_str).unwrap_or(""),
+                )
+            })
+            .collect();
+        active.sort_by(|a, b| b.1.cmp(a.1));
+
+        let mut archived: Vec<(&str, &str)> = self
+            .archived_threads
+            .iter()
+            .filter(|(_, t)| t.get("deletedAt").is_none_or(Value::is_null))
+            .map(|(id, t)| {
+                (
+                    id.as_str(),
+                    t.get("updatedAt").and_then(Value::as_str).unwrap_or(""),
+                )
+            })
+            .collect();
+        archived.sort_by(|a, b| b.1.cmp(a.1));
+
+        active
+            .into_iter()
+            .chain(archived)
+            .take(limit)
+            .map(|(id, _)| id.to_owned())
+            .collect()
+    }
+
+    pub fn to_shell_snapshot_value(&self) -> Value {
+        let projects: Vec<Value> = self.projects.values().cloned().collect();
+        let threads: Vec<Value> = self.threads.values().cloned().collect();
+        let archived_threads: Vec<Value> = self.archived_threads.values().cloned().collect();
+        json!({
+            "schemaVersion": self.schema_version.max(1),
+            "snapshotSequence": self.snapshot_sequence,
+            "projects": projects,
+            "threads": threads,
+            "archivedThreads": archived_threads,
+        })
+    }
+
+    pub fn to_chunk_envelope(&self) -> Value {
+        json!({
+            "_tag": "Chunk",
+            "requestId": "0",
+            "values": [
+                {
+                    "kind": "snapshot",
+                    "snapshot": self.to_shell_snapshot_value(),
+                },
+                {
+                    "kind": "synchronized",
+                }
+            ]
+        })
+    }
+}
+
+/// Extracts the inner `OrchestrationV2ShellSnapshot` JSON from a stored `shell_cache` row
+/// (handling both `Chunk` envelopes and direct snapshot JSON).
+pub fn extract_shell_snapshot(stored_json: &str) -> Option<Value> {
+    let val: Value = serde_json::from_str(stored_json).ok()?;
+    if val.get("_tag").and_then(Value::as_str) == Some("Chunk") {
+        let values = val.get("values").and_then(Value::as_array)?;
+        for item in values {
+            if item.get("kind").and_then(Value::as_str) == Some("snapshot")
+                && let Some(snap) = item.get("snapshot")
+            {
+                return Some(snap.clone());
+            }
+        }
+        return None;
+    }
+    if val.get("projects").is_some() || val.get("threads").is_some() {
+        return Some(val);
+    }
+    None
+}
+
+/// Extracts the inner `OrchestrationV2ThreadProjection` JSON from a stored `thread_cache` row.
+pub fn extract_thread_projection(stored_json: &str) -> Option<Value> {
+    let val: Value = serde_json::from_str(stored_json).ok()?;
+    if val.get("_tag").and_then(Value::as_str) == Some("Exit") {
+        return val.get("exit").and_then(|e| e.get("value")).cloned();
+    }
+    if val.get("thread").is_some() || val.get("projection").is_some() {
+        return val.get("projection").cloned().or(Some(val));
+    }
+    None
+}
+
+pub enum MirrorBackend {
+    Local(LocalT3Bridge),
+    Spoke(MuxSession),
+}
+
+/// Continuously mirrors a single node's shell + recent/changed thread projections into `store`.
+/// Runs until `shutdown_rx` fires or (for a spoke) its `MuxSession` closes.
+pub async fn run_node_mirror_loop(
+    node_id: String,
+    backend: MirrorBackend,
+    store: ClusterStore,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut mirrored_updated_at: HashMap<String, String> = HashMap::new();
+    let mut shell_state = ShellMirrorState::default();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if let MirrorBackend::Spoke(ref sess) = backend
+            && sess.is_closed()
+        {
+            break;
+        }
+
+        let res = mirror_once(
+            &node_id,
+            &backend,
+            &store,
+            &mut shell_state,
+            &mut mirrored_updated_at,
+            &mut shutdown_rx,
+        )
+        .await;
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if let MirrorBackend::Spoke(ref sess) = backend
+            && sess.is_closed()
+        {
+            break;
+        }
+
+        if let Err(err) = res {
+            tracing::debug!(node_id = %node_id, error = %err, "proactive mirror stream interrupted; retrying");
+        }
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+    }
+}
+
+async fn mirror_once(
+    node_id: &str,
+    backend: &MirrorBackend,
+    store: &ClusterStore,
+    shell_state: &mut ShellMirrorState,
+    mirrored_updated_at: &mut HashMap<String, String>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let req_id = "mirror-shell-1";
+    let sub_req = json!({
+        "_tag": "Request",
+        "id": req_id,
+        "tag": "orchestration.subscribeShell",
+        "payload": {
+            "requestCompletionMarker": true,
+            "omitIdleSubagents": false,
+        },
+        "headers": [],
+    });
+
+    match backend {
+        MirrorBackend::Local(bridge) => {
+            let mut sub = bridge.start_request(&sub_req, None).await?;
+            let local_id = sub.local_id.clone();
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        sub.interrupt().await;
+                        return Ok(());
+                    }
+                    maybe_resp = sub.rx.recv() => {
+                        let Some(resp) = maybe_resp else { break; };
+                        let tag = resp.get("_tag").and_then(Value::as_str);
+                        if tag == Some("Chunk") {
+                            let _ = sub.send_control(&json!({ "_tag": "Ack", "requestId": local_id })).await;
+                            handle_shell_chunk(
+                                node_id,
+                                backend,
+                                store,
+                                shell_state,
+                                mirrored_updated_at,
+                                &resp,
+                            ).await;
+                        } else if tag == Some("Exit") || tag == Some("Defect") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        MirrorBackend::Spoke(session) => {
+            let (mut send, mut recv) = session.open_bi(StreamPriority::Bulk).await?;
+            let open = StreamOpen::RpcStream {
+                target_node: node_id.to_owned(),
+                rpc_tag: "orchestration.subscribeShell".to_owned(),
+                priority: StreamPriority::Bulk,
+                command_id: None,
+                ws_query: None,
+            };
+            write_json_frame(&mut send, &open, false).await?;
+            let req_bytes = serde_json::to_vec(&sub_req)?;
+            write_frame(&mut send, &req_bytes, true).await?;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        let interrupt = serde_json::to_vec(&json!({ "_tag": "Interrupt", "requestId": req_id }))?;
+                        let _ = write_frame(&mut send, &interrupt, false).await;
+                        let _ = send.finish_stream().await;
+                        return Ok(());
+                    }
+                    frame = read_frame(&mut recv) => {
+                        let bytes = frame?;
+                        let Ok(resp) = serde_json::from_slice::<Value>(&bytes) else { continue; };
+                        let tag = resp.get("_tag").and_then(Value::as_str);
+                        if tag == Some("Chunk") {
+                            let ack = serde_json::to_vec(&json!({ "_tag": "Ack", "requestId": req_id }))?;
+                            let _ = write_frame(&mut send, &ack, false).await;
+                            handle_shell_chunk(
+                                node_id,
+                                backend,
+                                store,
+                                shell_state,
+                                mirrored_updated_at,
+                                &resp,
+                            ).await;
+                        } else if tag == Some("Exit") || tag == Some("Defect") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_shell_chunk(
+    node_id: &str,
+    backend: &MirrorBackend,
+    store: &ClusterStore,
+    shell_state: &mut ShellMirrorState,
+    mirrored_updated_at: &mut HashMap<String, String>,
+    chunk: &Value,
+) {
+    let Some(values) = chunk.get("values").and_then(Value::as_array) else {
+        return;
+    };
+    let mut dirty = false;
+    let mut to_sync: Vec<String> = Vec::new();
+    for item in values {
+        let delta = shell_state.apply_stream_item(item);
+        if delta.dirty {
+            dirty = true;
+        }
+        for del_id in delta.deleted_thread_ids {
+            mirrored_updated_at.remove(&del_id);
+            let _ = store.delete_thread_snapshot(node_id, &del_id);
+        }
+        for tid in delta.changed_thread_ids {
+            let latest = shell_state.thread_updated_at(&tid).unwrap_or_default();
+            if mirrored_updated_at.get(&tid).map(String::as_str) != Some(latest.as_str())
+                && !to_sync.contains(&tid)
+            {
+                to_sync.push(tid);
+            }
+        }
+    }
+
+    if dirty && let Ok(encoded) = serde_json::to_string(&shell_state.to_chunk_envelope()) {
+        let _ = store.save_shell_snapshot(node_id, &encoded);
+    }
+
+    if !to_sync.is_empty() {
+        sync_threads_batch(node_id, backend, store, shell_state, mirrored_updated_at, &to_sync)
+            .await;
+    }
+}
+
+async fn sync_threads_batch(
+    node_id: &str,
+    backend: &MirrorBackend,
+    store: &ClusterStore,
+    shell_state: &ShellMirrorState,
+    mirrored_updated_at: &mut HashMap<String, String>,
+    thread_ids: &[String],
+) {
+    for chunk in thread_ids.chunks(SYNC_THREADS_BATCH_SIZE) {
+        let ok = try_batch_sync_threads(node_id, backend, store, shell_state, mirrored_updated_at, chunk)
+            .await;
+        if !ok {
+            // Fallback for older servers without `orchestration.syncThreads`: fetch one by one.
+            for tid in chunk {
+                if let Some(proj) = fetch_single_thread_projection(node_id, backend, tid).await {
+                    persist_projection(node_id, tid, &proj, store, shell_state, mirrored_updated_at);
+                }
+            }
+        }
+    }
+}
+
+fn persist_projection(
+    node_id: &str,
+    thread_id: &str,
+    projection: &Value,
+    store: &ClusterStore,
+    shell_state: &ShellMirrorState,
+    mirrored_updated_at: &mut HashMap<String, String>,
+) {
+    let wrapped = json!({
+        "_tag": "Exit",
+        "requestId": "0",
+        "exit": {
+            "_tag": "Success",
+            "value": projection,
+        }
+    });
+    if let Ok(encoded) = serde_json::to_string(&wrapped)
+        && store.save_thread_snapshot(node_id, thread_id, &encoded).is_ok()
+    {
+        let updated_at = shell_state
+            .thread_updated_at(thread_id)
+            .or_else(|| {
+                projection
+                    .get("thread")
+                    .and_then(|t| t.get("updatedAt"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        mirrored_updated_at.insert(thread_id.to_owned(), updated_at);
+    }
+}
+
+async fn try_batch_sync_threads(
+    node_id: &str,
+    backend: &MirrorBackend,
+    store: &ClusterStore,
+    shell_state: &ShellMirrorState,
+    mirrored_updated_at: &mut HashMap<String, String>,
+    thread_ids: &[String],
+) -> bool {
+    let req_id = "mirror-sync-1";
+    let threads_arg: Vec<Value> = thread_ids
+        .iter()
+        .map(|tid| json!({ "threadId": tid }))
+        .collect();
+    let req = json!({
+        "_tag": "Request",
+        "id": req_id,
+        "tag": "orchestration.syncThreads",
+        "payload": {
+            "acceptBoundedSnapshot": true,
+            "threads": threads_arg,
+        },
+        "headers": [],
+    });
+
+    let mut received_any = false;
+    let mut saw_success_exit = false;
+
+    match backend {
+        MirrorBackend::Local(bridge) => {
+            let Ok(mut sub) = bridge.start_request(&req, None).await else {
+                return false;
+            };
+            let local_id = sub.local_id.clone();
+            while let Ok(Some(resp)) = tokio::time::timeout(Duration::from_secs(30), sub.rx.recv()).await {
+                let tag = resp.get("_tag").and_then(Value::as_str);
+                if tag == Some("Chunk") {
+                    let _ = sub.send_control(&json!({ "_tag": "Ack", "requestId": local_id })).await;
+                    if apply_sync_chunk(node_id, &resp, store, shell_state, mirrored_updated_at) {
+                        received_any = true;
+                    }
+                } else if tag == Some("Exit") {
+                    saw_success_exit = resp
+                        .get("exit")
+                        .and_then(|e| e.get("_tag"))
+                        .and_then(Value::as_str)
+                        == Some("Success");
+                    break;
+                } else if tag == Some("Defect") {
+                    break;
+                }
+            }
+        }
+        MirrorBackend::Spoke(session) => {
+            let Ok((mut send, mut recv)) = session.open_bi(StreamPriority::Bulk).await else {
+                return false;
+            };
+            let open = StreamOpen::RpcStream {
+                target_node: node_id.to_owned(),
+                rpc_tag: "orchestration.syncThreads".to_owned(),
+                priority: StreamPriority::Bulk,
+                command_id: None,
+                ws_query: None,
+            };
+            let Ok(req_bytes) = serde_json::to_vec(&req) else {
+                return false;
+            };
+            if write_json_frame(&mut send, &open, false).await.is_err()
+                || write_frame(&mut send, &req_bytes, true).await.is_err()
+            {
+                return false;
+            }
+            while let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut recv)).await {
+                let Ok(resp) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let tag = resp.get("_tag").and_then(Value::as_str);
+                if tag == Some("Chunk") {
+                    if let Ok(ack) = serde_json::to_vec(&json!({ "_tag": "Ack", "requestId": req_id })) {
+                        let _ = write_frame(&mut send, &ack, false).await;
+                    }
+                    if apply_sync_chunk(node_id, &resp, store, shell_state, mirrored_updated_at) {
+                        received_any = true;
+                    }
+                } else if tag == Some("Exit") {
+                    saw_success_exit = resp
+                        .get("exit")
+                        .and_then(|e| e.get("_tag"))
+                        .and_then(Value::as_str)
+                        == Some("Success");
+                    break;
+                } else if tag == Some("Defect") {
+                    break;
+                }
+            }
+            let _ = send.finish_stream().await;
+        }
+    }
+
+    saw_success_exit || received_any
+}
+
+fn apply_sync_chunk(
+    node_id: &str,
+    chunk: &Value,
+    store: &ClusterStore,
+    shell_state: &ShellMirrorState,
+    mirrored_updated_at: &mut HashMap<String, String>,
+) -> bool {
+    let Some(values) = chunk.get("values").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut saved = false;
+    for item in values {
+        if item.get("kind").and_then(Value::as_str) == Some("thread.snapshot")
+            && let Some(tid) = item.get("threadId").and_then(Value::as_str)
+            && let Some(proj) = item.get("projection")
+        {
+            persist_projection(node_id, tid, proj, store, shell_state, mirrored_updated_at);
+            saved = true;
+        }
+    }
+    saved
+}
+
+async fn fetch_single_thread_projection(
+    node_id: &str,
+    backend: &MirrorBackend,
+    thread_id: &str,
+) -> Option<Value> {
+    let req_id = "mirror-proj-1";
+    let req = json!({
+        "_tag": "Request",
+        "id": req_id,
+        "tag": "orchestration.getThreadProjection",
+        "payload": { "threadId": thread_id },
+        "headers": [],
+    });
+
+    match backend {
+        MirrorBackend::Local(bridge) => {
+            let mut sub = bridge.start_request(&req, None).await.ok()?;
+            let resp = tokio::time::timeout(Duration::from_secs(20), sub.rx.recv())
+                .await
+                .ok()??;
+            if resp.get("_tag").and_then(Value::as_str) == Some("Exit")
+                && resp.get("exit").and_then(|e| e.get("_tag")).and_then(Value::as_str)
+                    == Some("Success")
+            {
+                return resp.get("exit").and_then(|e| e.get("value")).cloned();
+            }
+            None
+        }
+        MirrorBackend::Spoke(session) => {
+            let (mut send, mut recv) = session.open_bi(StreamPriority::Bulk).await.ok()?;
+            let open = StreamOpen::RpcStream {
+                target_node: node_id.to_owned(),
+                rpc_tag: "orchestration.getThreadProjection".to_owned(),
+                priority: StreamPriority::Bulk,
+                command_id: None,
+                ws_query: None,
+            };
+            write_json_frame(&mut send, &open, false).await.ok()?;
+            let req_bytes = serde_json::to_vec(&req).ok()?;
+            write_frame(&mut send, &req_bytes, true).await.ok()?;
+            send.finish_stream().await.ok()?;
+            let bytes = tokio::time::timeout(Duration::from_secs(20), read_frame(&mut recv))
+                .await
+                .ok()?
+                .ok()?;
+            let resp: Value = serde_json::from_slice(&bytes).ok()?;
+            if resp.get("_tag").and_then(Value::as_str) == Some("Exit")
+                && resp.get("exit").and_then(|e| e.get("_tag")).and_then(Value::as_str)
+                    == Some("Success")
+            {
+                return resp.get("exit").and_then(|e| e.get("value")).cloned();
+            }
+            None
+        }
+    }
+}
+
+/// Starts a background mirror task bound to a cancellation handle.
+pub fn spawn_node_mirror(
+    node_id: String,
+    backend: MirrorBackend,
+    store: ClusterStore,
+) -> watch::Sender<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        run_node_mirror_loop(node_id, backend, store, rx).await;
+    });
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_shell_snapshot_and_incremental_updates() {
+        let mut state = ShellMirrorState::default();
+        let init = json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "snapshotSequence": 10,
+                "projects": [{ "id": "p1", "title": "t3code" }],
+                "threads": [{ "id": "t1", "title": "First", "updatedAt": "2026-12-09T01:00:00Z" }],
+                "archivedThreads": []
+            }
+        });
+        let out = state.apply_stream_item(&init);
+        assert!(out.dirty);
+        assert_eq!(out.changed_thread_ids, vec!["t1"]);
+
+        let upd = json!({
+            "kind": "thread.updated",
+            "sequence": 12,
+            "location": "active",
+            "thread": { "id": "t2", "title": "Second", "updatedAt": "2026-12-09T02:00:00Z" }
+        });
+        let out2 = state.apply_stream_item(&upd);
+        assert!(out2.dirty);
+        assert_eq!(out2.changed_thread_ids, vec!["t2"]);
+        assert_eq!(state.snapshot_sequence, 12);
+        assert_eq!(state.threads.len(), 2);
+
+        let wrapped = serde_json::to_string(&state.to_chunk_envelope()).unwrap();
+        let extracted = extract_shell_snapshot(&wrapped).unwrap();
+        assert_eq!(extracted["schemaVersion"], 1);
+        assert_eq!(extracted["snapshotSequence"], 12);
+        assert_eq!(extracted["threads"].as_array().unwrap().len(), 2);
+    }
+}
