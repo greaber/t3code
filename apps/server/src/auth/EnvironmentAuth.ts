@@ -42,12 +42,14 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
+import * as ClusterPeerLinks from "../peer/ClusterPeerLinks.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
+import { isLoopbackPeer } from "./utils.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
@@ -1668,18 +1670,32 @@ export const make = Effect.gen(function* () {
       mapSessionVerificationErrors,
       Effect.flatMap(
         Effect.fnUntraced(function* (session) {
-          if (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token") {
+          // Inside an opted-in t3-link cluster, the local loopback daemon authenticates
+          // forwarded peer /mcp calls using its local cli-issued-session bearer token.
+          const isClusterCliSession =
+            session.subject === DEFAULT_SESSION_SUBJECT &&
+            session.method === "bearer-access-token" &&
+            ClusterPeerLinks.resolveClusterHubUrl() !== null &&
+            isLoopbackPeer(request);
+          if (
+            !isClusterCliSession &&
+            (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token")
+          ) {
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: "Only MCP client sessions are accepted here.",
             });
           }
           const client = {
             sessionId: session.sessionId,
-            label: session.client.label ?? "MCP client",
-            access: session.scopes.includes(AuthOrchestrationOperateScope)
-              ? (session.runtimeModeCeiling ?? "approval-required")
-              : "read-only",
-            peerLink: session.peerLink === true,
+            label: session.client.label ?? (isClusterCliSession ? "t3-link cluster" : "MCP client"),
+            access: isClusterCliSession
+              ? session.scopes.includes(AuthOrchestrationOperateScope)
+                ? "full-access"
+                : "read-only"
+              : session.scopes.includes(AuthOrchestrationOperateScope)
+                ? (session.runtimeModeCeiling ?? "approval-required")
+                : "read-only",
+            peerLink: isClusterCliSession || session.peerLink === true,
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
           return {

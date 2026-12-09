@@ -26,12 +26,14 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as EffectScope from "effect/Scope";
 import type * as Tool from "effect/ai/Tool";
+import * as HttpClient from "effect/http/HttpClient";
 
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ClusterMirrorFallback from "./ClusterMirrorFallback.ts";
 import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -127,6 +129,7 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const random = yield* SecureRandom.SecureRandom;
+  const maybeHttpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
   // Reconnect watchers live as long as this service.
   const watchers = yield* EffectScope.Scope;
 
@@ -281,14 +284,52 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    return yield* peers.call({
-      environmentId,
-      tool: toolName,
-      arguments: args,
-      limits,
-      ...(sender === undefined ? {} : { sender }),
-      success: success as Schema.Decoder<A>,
-    });
+    return yield* peers
+      .call({
+        environmentId,
+        tool: toolName,
+        arguments: args,
+        limits,
+        ...(sender === undefined ? {} : { sender }),
+        success: success as Schema.Decoder<A>,
+      })
+      .pipe(
+        Effect.catchIf(
+          (error) =>
+            error.code === "environment_unreachable" &&
+            ClusterMirrorFallback.MIRROR_FALLBACK_TOOLS.has(toolName) &&
+            Option.isSome(maybeHttpClient),
+          (error) =>
+            Effect.gen(function* () {
+              const hubOrigin = ClusterPeerLinks.resolveClusterHubUrl();
+              if (hubOrigin === null || Option.isNone(maybeHttpClient)) {
+                return yield* error;
+              }
+              const clusterPeers = yield* ClusterPeerLinks.listClusterPeers(
+                maybeHttpClient.value,
+                scope.environmentId,
+                hubOrigin,
+              );
+              const peer = clusterPeers.find((p) => p.link.environmentId === environmentId);
+              if (peer === undefined) {
+                return yield* error;
+              }
+              const cached = yield* ClusterMirrorFallback.tryReadFromClusterMirror({
+                httpClient: maybeHttpClient.value,
+                hubOrigin,
+                nodeId: peer.nodeId,
+                environmentId,
+                scope,
+                toolName,
+                params,
+              });
+              if (Option.isSome(cached)) {
+                return cached.value as A;
+              }
+              return yield* error;
+            }),
+        ),
+      );
   });
 
   const readThread: PeerForwarding["Service"]["readThread"] = (scope, environmentId, input) =>

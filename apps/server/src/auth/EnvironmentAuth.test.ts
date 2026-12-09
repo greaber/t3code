@@ -5,7 +5,7 @@ import {
   AuthAdministrativeClientScopes,
   connectDeviceVerificationCode,
 } from "@t3tools/contracts";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -591,6 +591,55 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         yield* TestClock.adjust(lifetime);
         expect(yield* use(used)).toBe("refused");
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
+    it.effect(
+      "accepts a loopback cli-issued-session on /mcp only when T3CODE_CLUSTER_HUB_URL is configured",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const full = yield* serverAuth.issueSession({
+            label: "t3-link-node",
+            scopes: ["orchestration:read", "orchestration:operate"],
+          });
+          const readOnly = yield* serverAuth.issueSession({
+            label: "t3-link-ro",
+            scopes: ["orchestration:read"],
+          });
+          const withPeer = (token: string, remoteAddress: string) =>
+            ({
+              ...makeBearerRequest(token),
+              source: { socket: { remoteAddress } },
+            }) as unknown as ReturnType<typeof makeBearerRequest>;
+          try {
+            vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "");
+            const withoutCluster = yield* serverAuth
+              .authenticateMcpClient(withPeer(full.token, "127.0.0.1"))
+              .pipe(Effect.flip);
+            expect(withoutCluster._tag).toBe("ServerAuthInvalidCredentialError");
+
+            vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
+            const remoteRefused = yield* serverAuth
+              .authenticateMcpClient(withPeer(full.token, "192.168.1.50"))
+              .pipe(Effect.flip);
+            expect(remoteRefused._tag).toBe("ServerAuthInvalidCredentialError");
+
+            const accepted = yield* serverAuth.authenticateMcpClient(
+              withPeer(full.token, "127.0.0.1"),
+            );
+            expect(accepted.peerLink).toBe(true);
+            expect(accepted.access).toBe("full-access");
+            expect(accepted.label).toBe("t3-link-node");
+
+            const acceptedRo = yield* serverAuth.authenticateMcpClient(
+              withPeer(readOnly.token, "::1"),
+            );
+            expect(acceptedRo.peerLink).toBe(true);
+            expect(acceptedRo.access).toBe("read-only");
+          } finally {
+            vi.unstubAllEnvs();
+          }
+        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "127.0.0.1" }))),
     );
 
     it.effect("preserves pairing grants after rejecting scopes they do not grant", () =>
