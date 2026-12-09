@@ -152,16 +152,19 @@ jobs:
             platform: linux
             arch: x64
             rust_target: x86_64-unknown-linux-gnu
+            t3_link_rust_target: x86_64-unknown-linux-musl
             resource_key: linux-x64
           - runner: ubuntu-24.04-arm
             platform: linux
             arch: arm64
             rust_target: aarch64-unknown-linux-gnu
+            t3_link_rust_target: aarch64-unknown-linux-musl
             resource_key: linux-arm64
           - runner: macos-15
             platform: mac
             arch: arm64
             rust_target: aarch64-apple-darwin
+            t3_link_rust_target: aarch64-apple-darwin
             resource_key: darwin-arm64
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
@@ -206,13 +209,20 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-          targets: ${{ matrix.rust_target }}
+          targets: ${{ matrix.rust_target }},${{ matrix.t3_link_rust_target }}
+
+      - name: Install musl-tools for static t3-link Linux builds
+        if: matrix.platform == 'linux'
+        run: command -v musl-gcc || { sudo apt-get update && sudo apt-get install -y musl-tools; }
 
       - name: Build resource monitor
         run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
 
       - name: Build t3-link daemon
-        run: cargo build --locked --release --manifest-path native/t3-link/Cargo.toml -p t3-link-cli --target "${{ matrix.rust_target }}"
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --release --manifest-path native/t3-link/Cargo.toml -p t3-link-cli --target "${{ matrix.t3_link_rust_target }}"
 
       - name: Apply web client branding
         run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
@@ -248,7 +258,7 @@ jobs:
       - name: Stage t3-link binary for release
         run: |
           set -euo pipefail
-          cp "native/t3-link/target/${{ matrix.rust_target }}/release/t3-link" \
+          cp "native/t3-link/target/${{ matrix.t3_link_rust_target }}/release/t3-link" \
             "release-cli/t3-link-${VERSION}-${{ matrix.resource_key }}"
 
       - name: Upload CLI archive
