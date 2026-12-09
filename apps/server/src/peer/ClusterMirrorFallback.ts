@@ -1,6 +1,7 @@
 import {
   type EnvironmentId,
   NonNegativeInt,
+  OrchestrationThreadSearchMatch,
   OrchestrationV2ShellSnapshotJson,
   OrchestrationV2ThreadProjectionJson,
   type OrchestrationV2ThreadProjection,
@@ -13,7 +14,8 @@ import {
   OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadTimelineItem,
   Project,
-  type ThreadId,
+  ProjectId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -50,16 +52,46 @@ const MirrorProjectListResult = Schema.Struct({
   nextCursor: Schema.NullOr(NonNegativeInt),
 });
 
+const MirrorSearchResponse = Schema.Struct({
+  hits: Schema.Array(
+    Schema.Struct({
+      nodeId: Schema.String,
+      threadId: ThreadId,
+      title: Schema.String,
+      snippet: Schema.String,
+      updatedUnixMs: NonNegativeInt,
+    }),
+  ),
+});
+
+const MirrorThreadSearchResult = Schema.Struct({
+  currentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  matches: Schema.Array(
+    Schema.Struct({
+      threadId: OrchestrationThreadSearchMatch.fields.threadId,
+      projectId: OrchestrationThreadSearchMatch.fields.projectId,
+      title: Schema.String,
+      link: Schema.optional(Schema.String),
+      source: Schema.Literals(["title", "user", "assistant"]),
+      snippet: Schema.optional(OrchestrationThreadSearchMatch.fields.snippet),
+      messageCreatedAt: Schema.optional(OrchestrationThreadSearchMatch.fields.messageCreatedAt),
+    }),
+  ),
+});
+
 const decodeMirrorShell = Schema.decodeUnknownEffect(Schema.fromJsonString(MirrorShellEnvelope));
 const decodeMirrorThread = Schema.decodeUnknownEffect(Schema.fromJsonString(MirrorThreadEnvelope));
+const decodeMirrorSearch = Schema.decodeUnknownEffect(Schema.fromJsonString(MirrorSearchResponse));
 const decodeProjectListResult = Schema.decodeEffect(MirrorProjectListResult);
 const decodeThreadListResult = Schema.decodeEffect(OrchestratorMcpThreadListResult);
 const decodeThreadReadResult = Schema.decodeEffect(OrchestratorMcpThreadReadResult);
+const decodeThreadSearchResult = Schema.decodeEffect(MirrorThreadSearchResult);
 
 export const MIRROR_FALLBACK_TOOLS = new Set([
   "t3_project_list",
   "t3_thread_list",
   "t3_thread_read",
+  "t3_thread_search",
 ]);
 
 function jsonText(value: unknown): string {
@@ -466,6 +498,67 @@ export const tryReadFromClusterMirror = Effect.fn("ClusterMirrorFallback.tryRead
         nowMs,
       );
       const validated = yield* decodeThreadReadResult(result);
+      return Option.some<unknown>(validated);
+    }
+
+    if (input.toolName === "t3_thread_search") {
+      const args = (input.params ?? {}) as {
+        readonly query?: string;
+        readonly limit?: number;
+        readonly projectId?: ProjectId;
+      };
+      const query = args.query?.trim() ?? "";
+      if (query.length === 0) return Option.none<unknown>();
+      const limit = Math.min(Math.max(args.limit ?? 20, 1), 100);
+      const searchResponse = yield* input.httpClient
+        .get(
+          `${input.hubOrigin}/_cluster/mirror/search?q=${encodeURIComponent(query)}&node=${encodedNode}&limit=${limit}`,
+        )
+        .pipe(Effect.timeout(MIRROR_TIMEOUT));
+      if (searchResponse.status !== 200) return Option.none<unknown>();
+      const searchDecoded = yield* decodeMirrorSearch(yield* searchResponse.text);
+      const shellResponse = yield* input.httpClient
+        .get(`${input.hubOrigin}/_cluster/mirror/nodes/${encodedNode}/shell`)
+        .pipe(Effect.timeout(MIRROR_TIMEOUT));
+      const shellByThreadId = new Map<ThreadId, OrchestrationV2ThreadShell>();
+      if (shellResponse.status === 200) {
+        const shellDecoded = yield* decodeMirrorShell(yield* shellResponse.text).pipe(
+          Effect.option,
+        );
+        if (Option.isSome(shellDecoded)) {
+          for (const thread of [
+            ...shellDecoded.value.snapshot.threads,
+            ...shellDecoded.value.snapshot.archivedThreads,
+          ]) {
+            shellByThreadId.set(thread.id, thread);
+          }
+        }
+      }
+      const matches = searchDecoded.hits
+        .flatMap((hit) => {
+          const shell = shellByThreadId.get(hit.threadId);
+          if (shell === undefined || shell.deletedAt !== null) return [];
+          if (args.projectId !== undefined && shell.projectId !== args.projectId) return [];
+          return [
+            {
+              threadId: hit.threadId,
+              projectId: shell.projectId,
+              title: hit.title || shell.title,
+              link: McpInvocationContext.threadLinkFor(
+                { environmentId: input.environmentId, client: input.scope.client },
+                hit.threadId,
+                hit.title || shell.title,
+              ),
+              source: hit.snippet.length > 0 ? ("assistant" as const) : ("title" as const),
+              ...(hit.snippet.length > 0 ? { snippet: hit.snippet } : {}),
+            },
+          ];
+        })
+        .slice(0, limit);
+      const validated = yield* decodeThreadSearchResult({
+        currentThreadId: null,
+        matches,
+      });
       return Option.some<unknown>(validated);
     }
 

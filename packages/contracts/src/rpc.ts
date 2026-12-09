@@ -51,11 +51,15 @@ import {
   EnvironmentId,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { ModelSelection } from "./modelSelection.ts";
+import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -627,6 +631,8 @@ export const WS_METHODS = {
   threadHandoffStart: "threadHandoff.start",
   threadHandoffCancel: "threadHandoff.cancel",
   threadHandoffAdopt: "threadHandoff.adopt",
+  threadHandoffResumeFromMirror: "threadHandoff.resumeFromMirror",
+  clusterMirrorSearch: "clusterMirror.search",
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
@@ -1047,6 +1053,53 @@ const WsThreadHandoffCancelRpc = Rpc.make(WS_METHODS.threadHandoffCancel, {
 const WsThreadHandoffAdoptRpc = Rpc.make(WS_METHODS.threadHandoffAdopt, {
   payload: Schema.Struct({ threadId: ThreadId }),
   success: Schema.Struct({}),
+  error: Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError]),
+});
+
+export const ThreadHandoffResumeFromMirrorResult = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  created: Schema.Boolean,
+  runId: Schema.NullOr(RunId),
+  branch: Schema.NullOr(Schema.String),
+  worktreePath: Schema.NullOr(Schema.String),
+  bundleApplied: Schema.Boolean,
+});
+export type ThreadHandoffResumeFromMirrorResult = typeof ThreadHandoffResumeFromMirrorResult.Type;
+
+/** Resumes a thread from another (possibly asleep/offline) cluster node using Hetzner's central mirror. */
+const WsThreadHandoffResumeFromMirrorRpc = Rpc.make(WS_METHODS.threadHandoffResumeFromMirror, {
+  payload: Schema.Struct({
+    sourceEnvironmentId: EnvironmentId,
+    sourceThreadId: ThreadId,
+    projectId: Schema.optional(ProjectId),
+    continuationPrompt: Schema.optional(TrimmedNonEmptyString),
+    modelSelection: Schema.optional(ModelSelection),
+    runtimeMode: Schema.optional(RuntimeMode),
+    interactionMode: Schema.optional(ProviderInteractionMode),
+  }),
+  success: ThreadHandoffResumeFromMirrorResult,
+  error: Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError]),
+});
+
+export const ClusterMirrorSearchHit = Schema.Struct({
+  nodeId: Schema.String,
+  threadId: ThreadId,
+  title: Schema.String,
+  snippet: Schema.String,
+  updatedUnixMs: NonNegativeInt,
+});
+export type ClusterMirrorSearchHit = typeof ClusterMirrorSearchHit.Type;
+
+const WsClusterMirrorSearchRpc = Rpc.make(WS_METHODS.clusterMirrorSearch, {
+  payload: Schema.Struct({
+    query: TrimmedNonEmptyString,
+    nodeId: Schema.optional(TrimmedNonEmptyString),
+    limit: Schema.optional(PositiveInt),
+  }),
+  success: Schema.Struct({
+    hits: Schema.Array(ClusterMirrorSearchHit),
+  }),
   error: Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError]),
 });
 
@@ -2656,6 +2709,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsThreadHandoffStartRpc,
   WsThreadHandoffCancelRpc,
   WsThreadHandoffAdoptRpc,
+  WsThreadHandoffResumeFromMirrorRpc,
+  WsClusterMirrorSearchRpc,
   WsPeerLinksLinkRpc,
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,

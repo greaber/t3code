@@ -247,6 +247,27 @@ const makeMirrorHttpClient = () =>
         ),
       );
     }
+    if (request.url.includes("/_cluster/mirror/search?")) {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            JSON.stringify({
+              hits: [
+                {
+                  nodeId: "macbook",
+                  threadId,
+                  title: "Offline laptop thread",
+                  snippet: "Check the [GPU] run on j5",
+                  updatedUnixMs: 1_796_800_000_000,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        ),
+      );
+    }
     return Effect.succeed(
       HttpClientResponse.fromWeb(request, new Response("not found", { status: 404 })),
     );
@@ -306,6 +327,25 @@ describe("ClusterMirrorFallback", () => {
           expect(value.thread.title).toBe("Offline laptop thread");
           expect(value.items).toHaveLength(1);
           expect(value.items[0]?.text).toBe("Check the GPU run on j5");
+        }
+
+        const searched = yield* tryReadFromClusterMirror({
+          httpClient,
+          hubOrigin: "http://127.0.0.1:4480",
+          nodeId: "macbook",
+          environmentId: targetEnvId,
+          scope: { client: undefined },
+          toolName: "t3_thread_search",
+          params: { query: "GPU" },
+        });
+        expect(Option.isSome(searched)).toBe(true);
+        if (Option.isSome(searched)) {
+          const value = searched.value as {
+            matches: ReadonlyArray<{ threadId: string; title: string; snippet?: string }>;
+          };
+          expect(value.matches).toHaveLength(1);
+          expect(value.matches[0]?.threadId).toBe(threadId);
+          expect(value.matches[0]?.snippet).toContain("GPU");
         }
       }),
   );
