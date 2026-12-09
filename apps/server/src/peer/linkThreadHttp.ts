@@ -23,6 +23,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
+import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
 
 /** How soon an open stream ends after its link is revoked here or the beta is turned off. */
 const ACCESS_RECHECK_INTERVAL = Duration.seconds(30);
@@ -47,10 +48,13 @@ const admitLink = Effect.gen(function* () {
   if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
   const settings = yield* ServerSettings.ServerSettingsService;
-  const linksEnabled = settings.getSettings.pipe(
-    Effect.map((current) => current.linkedEnvironmentsEnabled),
-    Effect.orElseSucceed(() => false),
-  );
+  const linksEnabled = Effect.suspend(() => {
+    if (ClusterPeerLinks.resolveClusterHubUrl() !== null) return Effect.succeed(true);
+    return settings.getSettings.pipe(
+      Effect.map((current) => current.linkedEnvironmentsEnabled),
+      Effect.orElseSucceed(() => false),
+    );
+  });
   // Verifying renews the link's session, as each `/mcp` call does.
   const verify = auth.authenticateMcpClient(request).pipe(Effect.option);
   const client = yield* verify;

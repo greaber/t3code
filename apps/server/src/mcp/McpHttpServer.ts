@@ -42,6 +42,7 @@ import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ClusterPeerLinks from "../peer/ClusterPeerLinks.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -308,12 +309,13 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
   const settingsFlags = serverSettings.getSettings.pipe(
     Effect.map((settings) => ({
-      linkedEnvironments: settings.linkedEnvironmentsEnabled,
+      linkedEnvironments:
+        ClusterPeerLinks.resolveClusterHubUrl() !== null || settings.linkedEnvironmentsEnabled,
       agentFeedback: settings.agentFeedback.mode,
       workflows: settings.workflowsEnabled,
     })),
     Effect.orElseSucceed(() => ({
-      linkedEnvironments: false,
+      linkedEnvironments: ClusterPeerLinks.resolveClusterHubUrl() !== null,
       agentFeedback: "off" as const,
       workflows: false,
     })),
