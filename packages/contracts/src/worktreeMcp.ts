@@ -31,7 +31,7 @@ export type WorktreeMcpHandoffInput = typeof WorktreeMcpHandoffInput.Type;
 
 export const WorktreeMcpSetupScriptStatus = Schema.Union([
   Schema.Struct({
-    status: Schema.Literal("started"),
+    status: Schema.Literals(["pending", "started"]),
     scriptName: TrimmedNonEmptyString,
     terminalId: TrimmedNonEmptyString,
   }),

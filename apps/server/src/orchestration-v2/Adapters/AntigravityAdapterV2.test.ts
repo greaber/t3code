@@ -2972,77 +2972,90 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
 
   // agy answers a steered prompt only when the next one arrives, so a steered turn can stay open
   // for hours; a child that reported meanwhile must not keep showing as running.
-  it.effect("idles a detached subagent that reports while a steered prompt is still open", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const profile = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-kids-" });
-      const records = (conversationId: string, kind: string) =>
-        path.join(profile, "antigravity-acp", "brain", conversationId, ".system_generated", kind);
-      const write = (directory: string, name: string, value: unknown) =>
-        fileSystem
-          .makeDirectory(directory, { recursive: true })
-          .pipe(
-            Effect.andThen(
-              fileSystem.writeFileString(path.join(directory, name), JSON.stringify(value)),
-            ),
-          );
-      yield* write(records("mock-session-1", "subagents"), "child-1.json", {});
-      yield* write(records("child-1", "messages"), "launch.json", {
-        sender: "mock-session-1",
-        sourceMetadata: { tool: { toolCall: { id: "call_research", name: "invoke_subagent" } } },
-      });
-      const opened = yield* openSessionWithRunningCommand({}, profile, {
-        agentVersion: "1.5.11",
-        holdsFirstPrompt: false,
-      });
-      const { session, providerThread, usage, send, startTurn, until, throughPromptSettled } =
-        opened;
-      yield* startTurn(1, false);
-      const prompt = yield* throughPromptSettled;
-      const providerTurnId = prompt.flatMap((event) =>
-        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
-      )[0]!;
-      const launched = prompt.findLast((event) => event.type === "subagent.updated");
-      assert.equal(launched?.type === "subagent.updated" && launched.subagent.status, "running");
-      yield* TestClock.adjust("10 minutes");
+  it.effect.each(["child report", "incomplete inbox scan"] as const)(
+    "idles a detached subagent after %s while a steered prompt is still open",
+    (outcome) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-kids-",
+        });
+        const records = (conversationId: string, kind: string) =>
+          path.join(profile, "antigravity-acp", "brain", conversationId, ".system_generated", kind);
+        const write = (directory: string, name: string, value: unknown) =>
+          fileSystem
+            .makeDirectory(directory, { recursive: true })
+            .pipe(
+              Effect.andThen(
+                fileSystem.writeFileString(path.join(directory, name), JSON.stringify(value)),
+              ),
+            );
+        yield* write(records("mock-session-1", "subagents"), "child-1.json", {});
+        yield* write(records("child-1", "messages"), "launch.json", {
+          sender: "mock-session-1",
+          sourceMetadata: { tool: { toolCall: { id: "call_research", name: "invoke_subagent" } } },
+        });
+        const opened = yield* openSessionWithRunningCommand({}, profile, {
+          agentVersion: "1.5.11",
+          holdsFirstPrompt: false,
+        });
+        const { session, providerThread, usage, send, startTurn, until, throughPromptSettled } =
+          opened;
+        yield* startTurn(1, false);
+        const prompt = yield* throughPromptSettled;
+        const providerTurnId = prompt.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+        )[0]!;
+        const launched = prompt.findLast((event) => event.type === "subagent.updated");
+        assert.equal(launched?.type === "subagent.updated" && launched.subagent.status, "running");
+        yield* TestClock.adjust("10 minutes");
 
-      yield* session.steerTurn({
-        threadId: ThreadId.make("thread-antigravity-wake"),
-        runId: RunId.make("run-antigravity-wake-1"),
-        providerThread,
-        providerTurnId,
-        message: {
-          messageId: MessageId.make("message-antigravity-steer"),
-          text: "Also check the footnotes",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-      });
-      assert.lengthOf(opened.prompts, 2);
-      yield* write(records("mock-session-1", "messages"), "report.json", { sender: "child-1" });
-      yield* write(records("mock-session-1", "subagents"), "child-1.json", {
-        state: "SUBAGENT_STATE_KILLED",
-      });
-      yield* send(usage);
-      // Events stay ordered, so an idle the usage update caused arrives before this reply.
-      yield* send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "Checking the footnotes now." },
-      });
-      const midTurn = yield* until((event) =>
-        JSON.stringify(event).includes("Checking the footnotes now."),
-      );
-      assert.include(
-        midTurn.flatMap((event) =>
-          event.type === "subagent.updated" ? [event.subagent.status] : [],
-        ),
-        "idle",
-        "a reported, killed subagent must leave running before the steered prompt settles",
-      );
-      yield* opened.releaseSteer;
-    }).pipe(Effect.provide(layerSession)),
+        yield* session.steerTurn({
+          threadId: ThreadId.make("thread-antigravity-wake"),
+          runId: RunId.make("run-antigravity-wake-1"),
+          providerThread,
+          providerTurnId,
+          message: {
+            messageId: MessageId.make("message-antigravity-steer"),
+            text: "Also check the footnotes",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        assert.lengthOf(opened.prompts, 2);
+        if (outcome === "child report") {
+          yield* write(records("mock-session-1", "messages"), "report.json", { sender: "child-1" });
+          yield* write(records("mock-session-1", "subagents"), "child-1.json", {
+            state: "SUBAGENT_STATE_KILLED",
+          });
+        } else {
+          const body = { sender: "system", content: "x".repeat(1_000_000) };
+          yield* Effect.forEach(
+            Array.from({ length: 17 }, (_, index) => `notice-${index}.json`),
+            (name) => write(records("mock-session-1", "messages"), name, body),
+            { concurrency: 8, discard: true },
+          );
+        }
+        yield* send(usage);
+        // Events stay ordered, so an idle the usage update caused arrives before this reply.
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Checking the footnotes now." },
+        });
+        const midTurn = yield* until((event) =>
+          JSON.stringify(event).includes("Checking the footnotes now."),
+        );
+        assert.include(
+          midTurn.flatMap((event) =>
+            event.type === "subagent.updated" ? [event.subagent.status] : [],
+          ),
+          "idle",
+          "an unconfirmed subagent must not hold the steered prompt open indefinitely",
+        );
+        yield* opened.releaseSteer;
+      }).pipe(Effect.provide(layerSession)),
   );
 
   // Files as agy 1.5.12 wrote them: the launch sits in the child's inbox, and the child's report
@@ -5057,6 +5070,111 @@ describe("AntigravityAdapterV2 runtime mode ceiling", () => {
         Stream.runHead,
       );
       assert.equal((yield* runtime!.getModeState)?.currentModeId, "default");
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+});
+
+describe("AntigravityAdapterV2 runtime recovery", () => {
+  const afterRuntimeExit = (env: Record<string, string>) =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      let terminate: AntigravityAdapterV2RuntimeInput["onTermination"];
+      const instanceId = ProviderInstanceId.make("antigravity-recovery-test");
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) => {
+          terminate = input.onTermination;
+          return makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1", ...env },
+            },
+          }).pipe(Effect.provideService(SecureRandom.SecureRandom, crypto));
+        },
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      const threadId = ThreadId.make("thread-antigravity-recovery");
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-recovery"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const send = (ordinal: number) =>
+        Effect.gen(function* () {
+          yield* session.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              modelSelection,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
+          for (;;) {
+            const event = yield* Queue.take(events);
+            observed.push(event);
+            if (event.type === "turn.terminal") return { status: event.status, observed };
+          }
+        });
+      assert.equal((yield* send(1)).status, "completed");
+      yield* terminate!(
+        new EffectAcpErrors.AcpTransportError({ detail: "agent exited", cause: "exit" }),
+      );
+      return send;
+    });
+
+  it.live("does not project a delayed history replay into the first reply after recovery", () =>
+    Effect.gen(function* () {
+      const oldReply = "old reply replayed by session/load";
+      const send = yield* afterRuntimeExit({ T3_ACP_LOAD_REPLAY_TAIL: oldReply });
+      const { status, observed } = yield* send(2);
+      assert.equal(status, "completed");
+      const replies = observed.flatMap((event) =>
+        event.type === "message.updated" && event.message.role === "assistant"
+          ? [event.message.text]
+          : [],
+      );
+      assert.include(replies, "hello from mock");
+      assert.notInclude(replies.join("\n"), oldReply);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.live("reactivates a recovered session if the first model configuration failed", () =>
+    Effect.gen(function* () {
+      const send = yield* afterRuntimeExit({ T3_ACP_RESUMES_WITHOUT_CONFIGURATION: "1" });
+      assert.instanceOf(yield* Effect.flip(send(2)), ProviderAdapter.ProviderAdapterTurnStartError);
+      assert.equal((yield* send(3)).status, "completed");
     }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });

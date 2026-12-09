@@ -82,6 +82,10 @@ const failLoadSession = process.env.T3_ACP_FAIL_LOAD_SESSION === "1";
 const failLoadSessionAfterConfigReplay =
   process.env.T3_ACP_FAIL_LOAD_SESSION_AFTER_CONFIG_REPLAY === "1";
 const emitLoadReplay = process.env.T3_ACP_EMIT_LOAD_REPLAY === "1";
+const loadReplayTail = process.env.T3_ACP_LOAD_REPLAY_TAIL;
+const resumeResponse = process.env.T3_ACP_RESUME_RESPONSE;
+const pendingLoadReplayTails = new Set<string>();
+let resumesWithoutConfiguration = Number(process.env.T3_ACP_RESUMES_WITHOUT_CONFIGURATION ?? 0);
 const delayLoadSessionAfterReplay = process.env.T3_ACP_DELAY_LOAD_SESSION_AFTER_REPLAY === "1";
 const loadSessionDelayMs = Number(process.env.T3_ACP_LOAD_SESSION_DELAY_MS ?? "5000");
 const modeNotifiedBeforeDelayedLoadReply = process.env.T3_ACP_NOTIFY_MODE_BEFORE_LOAD_REPLY;
@@ -638,10 +642,32 @@ const program = Effect.gen(function* () {
         }
         yield* publishAntigravityCommands(request.sessionId);
       }
+      if (resumeResponse === "hang") return yield* Effect.never;
+      if (resumeResponse === "config-update" || resumeResponse === "empty-config") {
+        yield* agent.client.sessionUpdate({
+          sessionId: request.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "old reply replayed by session/resume" },
+          },
+        });
+        yield* agent.client.sessionUpdate({
+          sessionId: request.sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { configId: "resumed-only", name: "Resumed", type: "boolean", currentValue: true },
+            ],
+          },
+        });
+        return resumeResponse === "empty-config" ? { configOptions: [] } : {};
+      }
+      const omitConfigOptions = resumesWithoutConfiguration > 0;
+      if (omitConfigOptions) resumesWithoutConfiguration -= 1;
       return {
         modes: modeState(),
         models: modelState(),
-        configOptions: configOptions(),
+        ...(omitConfigOptions ? {} : { configOptions: configOptions() }),
         _meta: { nativeResume: true },
       };
     }),
@@ -758,6 +784,7 @@ const program = Effect.gen(function* () {
         yield* Effect.sleep(`${loadReplyDelayMs} millis`);
       }
       sessionsLoading.delete(requestedSessionId);
+      if (loadReplayTail !== undefined) pendingLoadReplayTails.add(requestedSessionId);
       return {
         configOptions: configOptions(),
       };
@@ -917,6 +944,15 @@ const program = Effect.gen(function* () {
       }
       beginAcpMockPrompt(cancelledSessions, requestedSessionId);
       promptCount += 1;
+      if (loadReplayTail !== undefined && pendingLoadReplayTails.delete(requestedSessionId)) {
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: loadReplayTail },
+          },
+        });
+      }
       if (idleError !== undefined && promptCount === 1) {
         const toolCallId = "tool-call-idle-error-1";
         writeJsonRpcNotification("session/update", {

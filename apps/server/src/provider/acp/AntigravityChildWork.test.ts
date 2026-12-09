@@ -845,6 +845,48 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           }),
         ).toEqual(["call_worker_1", "call_classic"]);
 
+        // Historical notices and killed records must not hide new work.
+        yield* Effect.forEach(
+          Array.from(
+            { length: 65 },
+            (_, index) => `10000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+          ),
+          (id) =>
+            writeFile(
+              [ROOT, ".system_generated", "subagents", `${id}.json`],
+              JSON.stringify({ conversationId: id, state: "SUBAGENT_STATE_KILLED" }),
+            ),
+          { concurrency: 16, discard: true },
+        );
+        const historical = Array.from({ length: 260 }, (_, index) => `notice-${index}`);
+        yield* Effect.forEach(
+          historical,
+          (id) =>
+            writeFile(
+              [ROOT, ".system_generated", "messages", `${id}.json`],
+              JSON.stringify({ id, sender: "system" }),
+            ),
+          { concurrency: 16, discard: true },
+        );
+        yield* writeFile(
+          [ROOT, ".system_generated", "messages", "read.json"],
+          JSON.stringify(Object.fromEntries(historical.map((id) => [id, true]))),
+        );
+        yield* writeFile(
+          [ROOT, ".system_generated", "messages", "wake.json"],
+          JSON.stringify({ id: "wake", sender: "system", priority: "MESSAGE_PRIORITY_HIGH" }),
+        );
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_classic"],
+          }),
+        ).toEqual(["call_classic"]);
+        expect(
+          yield* readAntigravityPendingReply({ profileDirectory: profile, sessionId: ROOT }),
+        ).toBe(true);
+
         // A malformed coordinator inbox message fails closed for classic children only,
         // without discarding already-confirmed working members from members.json.
         yield* writeFile([ROOT, ".system_generated", "messages", "corrupt.json"], "{not valid");
@@ -856,6 +898,55 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             childSessionIds: new Map([["call_worker_1", workingWorker]]),
           }),
         ).toEqual(["call_worker_1"]);
+
+        // The classic scan exhausts its budget without invalidating the working roster entry.
+        const classicSibling = "66666666-6666-4000-8000-666666666666";
+        yield* writeFile(
+          [ROOT, ".system_generated", "subagents", `${classicSibling}.json`],
+          JSON.stringify({ conversationId: classicSibling, state: "SUBAGENT_STATE_ALIVE" }),
+        );
+        const largeMessage = JSON.stringify({ sender: "system", content: "x".repeat(1_000_000) });
+        yield* writeFile([ROOT, ".system_generated", "messages", "corrupt.json"], largeMessage);
+        yield* Effect.forEach(
+          [ROOT, classicChild, classicSibling].flatMap((id) =>
+            Array.from({ length: 9 }, (_, index) => [
+              id,
+              ".system_generated",
+              "messages",
+              `large-${index}.json`,
+            ]),
+          ),
+          (segments) => writeFile(segments, largeMessage),
+          { concurrency: 8, discard: true },
+        );
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_worker_1", "call_classic"],
+            childSessionIds: new Map([["call_worker_1", workingWorker]]),
+          }),
+        ).toEqual(["call_worker_1"]);
+
+        const knownWorking = yield* readAntigravityChildrenAtWork({
+          profileDirectory: profile,
+          rootSessionId: ROOT,
+          toolCallIds: ["call_classic", "call_sibling"],
+          childSessionIds: new Map([
+            ["call_classic", classicChild],
+            ["call_sibling", classicSibling],
+          ]),
+        });
+        expect(new Set(knownWorking)).toEqual(new Set(["call_classic", "call_sibling"]));
+
+        yield* Effect.forEach(
+          Array.from({ length: 8 }, (_, index) => `big-${index}.json`),
+          (name) => writeFile([ROOT, ".system_generated", "messages", name], largeMessage),
+          { concurrency: 8, discard: true },
+        );
+        expect(
+          yield* readAntigravityPendingReply({ profileDirectory: profile, sessionId: ROOT }),
+        ).toBe(false);
       }),
   );
 

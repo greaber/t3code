@@ -43,6 +43,7 @@ const openSnapshot = (history: string): TerminalSessionSnapshot => ({
 });
 
 const makeHarness = Effect.fn(function* (options: {
+  readonly canWriteCommand?: Effect.Effect<boolean>;
   readonly command?: string;
   readonly history?: string;
   readonly opening?: Deferred.Deferred<void>;
@@ -56,6 +57,7 @@ const makeHarness = Effect.fn(function* (options: {
   const openedSessions: TerminalSessionSnapshot[] = [];
   let session = options.previousSession;
   const writes = yield* Queue.unbounded<string>();
+  const idleClosePids = yield* Queue.unbounded<number | undefined>();
   const outputLines = yield* Queue.unbounded<string>();
   const terminals = Layer.mock(TerminalManager.TerminalManager)({
     open: (input) =>
@@ -81,6 +83,12 @@ const makeHarness = Effect.fn(function* (options: {
         return () => listeners.delete(listener);
       }),
     write: (input) => Queue.offer(writes, input.data).pipe(Effect.asVoid),
+    writeAuthorized: (input, canWrite) =>
+      canWrite.pipe(
+        Effect.flatMap((permitted) =>
+          permitted ? Queue.offer(writes, input.data) : Effect.succeed(false),
+        ),
+      ),
     close: (input) =>
       Effect.sync(() => {
         closed.push(input.terminalId);
@@ -93,7 +101,7 @@ const makeHarness = Effect.fn(function* (options: {
         ),
       ),
     // As if a prompt hook were still running: the idle check keeps the shell.
-    closeIdle: () => Effect.succeed(false),
+    closeIdle: ({ expectedPid }) => Queue.offer(idleClosePids, expectedPid).pipe(Effect.as(false)),
     closeOnSettle: () => Effect.void,
   });
   const runner = yield* ProjectSetupScriptRunner.make.pipe(
@@ -113,6 +121,7 @@ const makeHarness = Effect.fn(function* (options: {
     threadId,
     worktreePath: "/repo/.t3/worktrees/feature",
     ...(options.trigger ? { trigger: options.trigger } : {}),
+    ...(options.canWriteCommand ? { canWriteCommand: options.canWriteCommand } : {}),
     observeCompletion: { onOutputLine: (line) => Queue.offer(outputLines, line) },
     project: {
       id: ProjectId.make("project-1"),
@@ -131,7 +140,17 @@ const makeHarness = Effect.fn(function* (options: {
   });
   const emit = (terminalEvent: TerminalEvent) =>
     Effect.forEach([...listeners], (listener) => listener(terminalEvent), { discard: true });
-  return { start, listeners, writes, outputLines, emit, openedSessions, opens, closed };
+  return {
+    start,
+    listeners,
+    writes,
+    idleClosePids,
+    outputLines,
+    emit,
+    openedSessions,
+    opens,
+    closed,
+  };
 });
 
 const setup = Effect.fn(function* (
@@ -217,6 +236,25 @@ describe("ProjectSetupScriptRunner", () => {
       expect(sentinel).toBeDefined();
       yield* emit({ ...event, type: "output", data: `${sentinel}0\r\n% ` });
       expect(yield* completion).toMatchObject({ exitCode: 0 });
+    }),
+  );
+
+  it.effect("skips a command denied during setup and only tries to close its original shell", () =>
+    Effect.gen(function* () {
+      let permitted = true;
+      const { start, idleClosePids, writes, emit } = yield* makeHarness({
+        canWriteCommand: Effect.sync(() => permitted),
+      });
+      const result = yield* start;
+      if (result.status !== "started" || !result.completion) {
+        return yield* Effect.die("setup did not open a shell");
+      }
+      expect(yield* result.commandDispatchStatus).toBe("pending");
+      permitted = false;
+      yield* emit({ ...event, type: "output", data: "% \x1b[?2004h" });
+      expect(yield* result.completion).toMatchObject({ exitCode: null, skipped: true });
+      expect(yield* Queue.take(idleClosePids)).toBe(123);
+      expect(yield* Queue.size(writes)).toBe(0);
     }),
   );
 
@@ -335,10 +373,13 @@ describe("ProjectSetupScriptRunner", () => {
     "does not type into a shell that exits during startup (before shell lookup: %s)",
     (beforeShellLookup) =>
       Effect.gen(function* () {
-        const { completion, writes, emit, listeners } = yield* setup(
+        const { result, completion, writes, emit, listeners } = yield* setup(
           beforeShellLookup ? { shell: null } : {},
         );
-        if (!beforeShellLookup) {
+        if (result.status !== "started") return yield* Effect.die("setup did not open a shell");
+        if (beforeShellLookup) {
+          expect(yield* result.commandDispatchStatus).toBe("failed");
+        } else {
           yield* emit({ ...event, type: "exited", exitCode: 1, exitSignal: null });
         }
         expect(yield* completion).toMatchObject({ exitCode: null });

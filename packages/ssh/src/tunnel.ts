@@ -372,45 +372,44 @@ const probeTimeoutMs = Number.parseInt(process.argv[4] ?? "", 10);
 if (!Number.isInteger(port) || !Number.isInteger(timeoutMs) || !Number.isInteger(probeTimeoutMs)) {
   process.exit(1);
 }
-const deadline = Date.now() + timeoutMs;
+const deadline = performance.now() + timeoutMs;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function probe() {
+function probe(budgetMs) {
   return new Promise((resolve) => {
-    const request = http.get(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: "/",
-        timeout: probeTimeoutMs,
-      },
-      (response) => {
-        response.resume();
-        response.once("end", () => {
-          resolve(response.statusCode >= 200 && response.statusCode < 300 ? "ready" : "not-ready");
-        });
-      },
-    );
-    request.once("timeout", () => {
-      request.destroy();
-      resolve("not-ready");
+    const finish = (result) => {
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const request = http.get({ hostname: "127.0.0.1", port, path: "/" }, (response) => {
+      response.once("end", () => {
+        finish(response.statusCode >= 200 && response.statusCode < 300 ? "ready" : "not-ready");
+      });
+      response.once("close", () => finish("not-ready"));
+      response.resume();
     });
-    request.once("error", (error) => resolve(error?.code === "ECONNREFUSED" ? "refused" : "not-ready"));
+    const timer = setTimeout(() => {
+      request.destroy();
+      finish("not-ready");
+    }, budgetMs);
+    request.once("error", (error) => finish(error?.code === "ECONNREFUSED" ? "refused" : "not-ready"));
   });
 }
 
 (async () => {
   let refusedOnly = true;
-  while (Date.now() < deadline) {
-    const result = await probe();
+  for (let remaining = timeoutMs; remaining > 0; remaining = deadline - performance.now()) {
+    const result = await probe(Math.min(probeTimeoutMs, remaining));
     if (result === "ready") {
       process.exit(0);
     }
     refusedOnly &&= result === "refused";
-    await sleep(100);
+    const retryDelay = Math.min(100, deadline - performance.now());
+    if (retryDelay <= 0) break;
+    await sleep(retryDelay);
   }
   process.exit(refusedOnly ? 2 : 1);
 })().catch(() => process.exit(1));

@@ -1385,6 +1385,62 @@ describe("AcpSessionRuntime", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.effect.each(["hang", "config-update", "empty-config"] as const)(
+    "reactivates an ACP session with a %s resume response",
+    (behavior) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Deferred.make<void>();
+        const services = yield* Layer.build(
+          AcpSessionRuntime.layer({
+            ...mockRuntimeOptions,
+            spawn: { ...mockRuntimeOptions.spawn, env: { T3_ACP_RESUME_RESPONSE: behavior } },
+            requestLogger: (event) =>
+              event.method === "session/resume" && event.status === "started"
+                ? Deferred.succeed(dispatched, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          }),
+        );
+        const runtime = yield* AcpSessionRuntime.AcpSessionRuntime.pipe(Effect.provide(services));
+        const started = yield* runtime.start();
+        if (behavior === "hang") {
+          const pending = yield* runtime.resumeSession("resumed-session").pipe(Effect.forkScoped);
+          yield* Deferred.await(dispatched);
+          yield* TestClock.adjust("90 seconds");
+          expect(pending.pollUnsafe()).toMatchObject({ _tag: "Failure" });
+          expect(yield* Fiber.join(pending).pipe(Effect.flip)).toMatchObject({
+            _tag: "AcpTransportError",
+            method: "session/resume",
+          });
+          expect((yield* runtime.start()).sessionId).toBe(started.sessionId);
+          return;
+        }
+        const rawUpdates: EffectAcpSchema.SessionNotification[] = [];
+        yield* runtime.handleSessionUpdate((notification) =>
+          Effect.sync(() => {
+            rawUpdates.push(notification);
+          }),
+        );
+        const resumed = yield* runtime.resumeSession(started.sessionId);
+        expect(resumed.sessionSetupResult.configOptions?.map((option) => option.id)).toEqual([
+          "resumed-only",
+        ]);
+        expect((yield* runtime.getConfigOptions).map((option) => option.id)).toEqual([
+          "resumed-only",
+        ]);
+        expect(rawUpdates.map(({ update }) => update.sessionUpdate)).not.toContain(
+          "agent_message_chunk",
+        );
+        yield* runtime.prompt({ prompt: [{ type: "text", text: "fresh prompt" }] });
+        const events = yield* Stream.runCollect(Stream.take(runtime.getEvents(), 4));
+        expect(Array.from(events, (event) => event._tag)).toEqual([
+          "PlanUpdated",
+          "AssistantItemStarted",
+          "ContentDelta",
+          "AssistantItemCompleted",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("keeps active configuration after a candidate session load fails", () =>
     Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;

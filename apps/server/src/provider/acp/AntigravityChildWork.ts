@@ -42,8 +42,10 @@ const TRANSCRIPT_BYTE_CAP = 256 * 1024;
 const BATCH_TRANSCRIPT_BYTES = 512 * 1024;
 const STEP_TEXT_CAP = 4_000;
 const TOOL_INPUT_CAP = 1_000;
-const MAX_MESSAGE_FILES = 256;
-const MAX_DETACHED_CHILDREN = 64;
+const MAX_MESSAGE_FILES = 8_192;
+const MAX_INBOX_DIRECTORY_FILES = 16_384;
+const MAX_DETACHED_CHILDREN = 1_024;
+const INBOX_READ_CONCURRENCY = 32;
 
 /** T3's title for a batch whose launch text it never saw. */
 export const ANTIGRAVITY_SUBAGENT_BATCH_TITLE = "Antigravity subagent batch";
@@ -1207,26 +1209,70 @@ const decodeDetachedSubagent = Schema.decodeUnknownOption(
   ),
 );
 
-/** A conversation's inbox. Throws past a bound or on a file it cannot read, so nothing is proven. */
-async function readInbox(profileRoot: string, conversationId: string) {
+type ChildMessage = Option.Option.Value<ReturnType<typeof decodeChildMessage>>;
+
+const inboxScanBudgetExceeded = new Error("Antigravity inbox scan budget exceeded");
+const inboxScanBudget = () => ({ files: 16_384, bytes: 16 * 1024 * 1024 });
+
+async function readBoundedInboxFile(path: string, size: number) {
+  const handle = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY |
+      (NodeFS.constants.O_NOFOLLOW ?? 0) |
+      (NodeFS.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    // Read no more than the bytes charged, even if the native agent rewrites the file.
+    const buffer = Buffer.alloc(size);
+    let read = 0;
+    while (read < size) {
+      const { bytesRead } = await handle.read(buffer, read, size - read, read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    return buffer.toString("utf8", 0, read);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function forEachInboxMessage(
+  profileRoot: string,
+  conversationId: string,
+  budget: ReturnType<typeof inboxScanBudget>,
+  onMessage: (message: ChildMessage) => void,
+): Promise<void> {
   const directory = ["antigravity-acp", "brain", conversationId, ".system_generated", "messages"];
   const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
-  if (inbox === undefined) return [];
+  if (inbox === undefined) return;
   // `read.json` is the runtime's read receipts, not a message.
   const names = (await NodeFSP.readdir(inbox.path)).filter(
     (name) => name.endsWith(".json") && name !== "read.json",
   );
-  if (names.length > MAX_MESSAGE_FILES) throw new Error("Too many messages");
-  return Promise.all(
-    names.map(async (name) => {
-      const file = await antigravityManagedPath(profileRoot, [...directory, name], "file");
-      if (file === undefined || file.info.size > MAX_STEP_BYTES) throw new Error("Unreadable");
-      return Option.getOrThrow(decodeChildMessage(await NodeFSP.readFile(file.path, "utf8")));
-    }),
-  );
+  if (names.length > MAX_MESSAGE_FILES) throw new Error("Too many messages in inbox");
+  if (names.length > budget.files) throw inboxScanBudgetExceeded;
+  budget.files -= names.length;
+  for (let offset = 0; offset < names.length; offset += INBOX_READ_CONCURRENCY) {
+    const files = await Promise.all(
+      names.slice(offset, offset + INBOX_READ_CONCURRENCY).map(async (name) => {
+        const file = await antigravityManagedPath(profileRoot, [...directory, name], "file");
+        if (file === undefined || file.info.size > MAX_STEP_BYTES) throw new Error("Unreadable");
+        return file;
+      }),
+    );
+    const bytes = files.reduce((total, file) => total + file.info.size, 0);
+    if (bytes > budget.bytes) throw inboxScanBudgetExceeded;
+    budget.bytes -= bytes;
+    const batch = await Promise.all(
+      files.map(async (file) =>
+        Option.getOrThrow(
+          decodeChildMessage(await readBoundedInboxFile(file.path, file.info.size)),
+        ),
+      ),
+    );
+    for (const message of batch) onMessage(message);
+  }
 }
-
-type ChildMessage = Awaited<ReturnType<typeof readInbox>>[number];
 
 async function listDetachedChildIds(
   profileRoot: string,
@@ -1320,7 +1366,14 @@ async function readDiskSwarmMembersByConversationId(
   return byConversation;
 }
 
-async function readDetachedSubagent(profileRoot: string, rootSessionId: string, childId: string) {
+async function readDetachedSubagent(
+  profileRoot: string,
+  rootSessionId: string,
+  childId: string,
+  budget: ReturnType<typeof inboxScanBudget>,
+) {
+  if (budget.files === 0) throw inboxScanBudgetExceeded;
+  budget.files--;
   const file = await antigravityManagedPath(
     profileRoot,
     [
@@ -1334,7 +1387,9 @@ async function readDetachedSubagent(profileRoot: string, rootSessionId: string, 
     "file",
   );
   if (file === undefined || file.info.size > MAX_STEP_BYTES) return undefined;
-  const contents = await NodeFSP.readFile(file.path, "utf8").catch(() => undefined);
+  if (file.info.size > budget.bytes) throw inboxScanBudgetExceeded;
+  budget.bytes -= file.info.size;
+  const contents = await readBoundedInboxFile(file.path, file.info.size).catch(() => undefined);
   if (contents === undefined) return undefined;
   const record = Option.getOrUndefined(decodeDetachedSubagent(contents));
   return record !== undefined &&
@@ -1355,15 +1410,27 @@ async function findDetachedInvokeRecord(
   const childIds = await listDetachedChildIds(profileRoot, rootSessionId);
   if (childIds === undefined || childIds.length === 0) return undefined;
   const matches: Array<InvokeRecord & { readonly isSwarm: boolean }> = [];
+  const budget = inboxScanBudget();
   for (const childId of childIds) {
-    const messages = await readInbox(profileRoot, childId).catch(() => undefined);
-    // An unreadable or oversized sibling inbox could also claim this id, so uniqueness is unproven.
-    if (messages === undefined) return undefined;
-    const launchMessage = messages.find(
-      (message) => detachedLaunchCall(message, rootSessionId)?.id === nativeTaskId,
-    );
+    const firstMatch: ChildMessage[] = [];
+    try {
+      await forEachInboxMessage(profileRoot, childId, budget, (message) => {
+        if (
+          firstMatch.length === 0 &&
+          detachedLaunchCall(message, rootSessionId)?.id === nativeTaskId
+        ) {
+          firstMatch.push(message);
+        }
+      });
+    } catch {
+      // An unreadable sibling inbox could also claim this id, so uniqueness is unproven.
+      return undefined;
+    }
+    const [launchMessage] = firstMatch;
     if (launchMessage === undefined) continue;
-    const subagent = await readDetachedSubagent(profileRoot, rootSessionId, childId);
+    const subagent = await readDetachedSubagent(profileRoot, rootSessionId, childId, budget).catch(
+      () => undefined,
+    );
     if (subagent === undefined) return undefined;
     const call = launchMessage.sourceMetadata?.tool?.toolCall;
     const isSwarm = call?.name === "swarm";
@@ -1438,7 +1505,8 @@ async function hasUnreadWakingInboxMessage(
   const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
   if (entries === undefined) return false;
   const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
-  if (messageNames.length === 0 || messageNames.length > MAX_MESSAGE_FILES) return false;
+  if (messageNames.length === 0 || messageNames.length > MAX_INBOX_DIRECTORY_FILES) return false;
+  const budget = inboxScanBudget();
   let readReceipts: Readonly<Record<string, boolean>> = {};
   if (entries.includes("read.json")) {
     const receiptFile = await antigravityManagedPath(
@@ -1447,18 +1515,24 @@ async function hasUnreadWakingInboxMessage(
       "file",
     );
     if (receiptFile === undefined || receiptFile.info.size > MAX_STEP_BYTES) return false;
-    const rawReceipts = await NodeFSP.readFile(receiptFile.path, "utf8").catch(() => undefined);
+    budget.bytes -= receiptFile.info.size;
+    const rawReceipts = await readBoundedInboxFile(receiptFile.path, receiptFile.info.size).catch(
+      () => undefined,
+    );
     if (rawReceipts === undefined) return false;
     const decodedReceipts = decodeReadReceipts(rawReceipts);
     if (Option.isNone(decodedReceipts)) return false;
     readReceipts = decodedReceipts.value;
   }
-  for (const name of messageNames) {
-    const fileId = name.slice(0, -5);
-    if (readReceipts[fileId] === true) continue;
+  const unreadNames = messageNames.filter((name) => readReceipts[name.slice(0, -5)] !== true);
+  if (unreadNames.length > MAX_MESSAGE_FILES) return false;
+  // A budget-limited scan must select the same prefix regardless of directory enumeration order.
+  for (const name of unreadNames.sort()) {
     const file = await antigravityManagedPath(profileRoot, [...directory, name], "file");
     if (file === undefined || file.info.size > MAX_STEP_BYTES) continue;
-    const raw = await NodeFSP.readFile(file.path, "utf8").catch(() => undefined);
+    if (file.info.size > budget.bytes) return false;
+    budget.bytes -= file.info.size;
+    const raw = await readBoundedInboxFile(file.path, file.info.size).catch(() => undefined);
     if (raw === undefined) continue;
     const decoded = decodeInboxPriorityMessage(raw);
     if (Option.isNone(decoded)) continue;
@@ -1602,95 +1676,115 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
     readonly toolCallIds: ReadonlyArray<string>;
     readonly childSessionIds?: ReadonlyMap<string, string>;
   }) {
-    if (!NATIVE_ID.test(input.rootSessionId)) return [];
+    if (!NATIVE_ID.test(input.rootSessionId) || input.toolCallIds.length === 0) return [];
     const read = async (): Promise<ReadonlyArray<string>> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return [];
-      const detachedChildIds = await listDetachedChildIds(profileRoot, input.rootSessionId);
-      const swarmMembers = await readDiskSwarmMembersByConversationId(
-        profileRoot,
-        input.rootSessionId,
-      );
-      if (detachedChildIds === undefined && swarmMembers.size === 0) return [];
+      const rootSessionId = input.rootSessionId;
+      const unresolved = new Set(input.toolCallIds);
+      const budget = inboxScanBudget();
+      const swarmMembers = await readDiskSwarmMembersByConversationId(profileRoot, rootSessionId);
+      const isWorking = (member: DiskSwarmMember) =>
+        !member.killed && !member.parked && !member.stopped;
+      const taskIdsByChild = new Map<string, string[]>();
+      for (const taskId of unresolved) {
+        const childId = taskId.startsWith("swarm:")
+          ? taskId.slice("swarm:".length)
+          : input.childSessionIds?.get(taskId);
+        if (childId === undefined || !NATIVE_ID.test(childId)) continue;
+        const ids = taskIdsByChild.get(childId);
+        if (ids === undefined) taskIdsByChild.set(childId, [taskId]);
+        else ids.push(taskId);
+      }
+      const atWork = new Set<string>();
+      const confirmWorking = (taskId: string) => {
+        if (unresolved.delete(taskId)) atWork.add(taskId);
+      };
+      const isKilled = async (childId: string) =>
+        (await readDetachedSubagent(profileRoot, rootSessionId, childId, budget))?.state ===
+        "SUBAGENT_STATE_KILLED";
+
+      // Resolve roster-backed tasks before any historical inbox can exhaust the scan budget.
+      for (const [childId, taskIds] of taskIdsByChild) {
+        const member = swarmMembers.get(childId);
+        if (member === undefined) continue;
+        try {
+          if (isWorking(member) && !(await isKilled(childId))) {
+            for (const taskId of taskIds) confirmWorking(taskId);
+          } else {
+            for (const taskId of taskIds) unresolved.delete(taskId);
+          }
+        } catch (error) {
+          if (error === inboxScanBudgetExceeded) return [...atWork];
+          throw error;
+        }
+      }
+      if (unresolved.size === 0) return [...atWork];
+
+      const detachedChildIds = await listDetachedChildIds(profileRoot, rootSessionId);
       const childIds = new Set<string>();
-      let swarmCount = 0;
-      for (const [convId, member] of swarmMembers) {
-        if (member.killed || member.parked || member.stopped) continue;
-        if (swarmCount >= MAX_DETACHED_CHILDREN) break;
-        swarmCount += 1;
-        childIds.add(convId);
+      for (const [childId, member] of swarmMembers) {
+        if (isWorking(member) && !taskIdsByChild.has(childId)) childIds.add(childId);
+        if (childIds.size >= MAX_DETACHED_CHILDREN) break;
       }
-      let detachedCount = 0;
-      for (const convId of detachedChildIds ?? []) {
-        if (detachedCount >= MAX_DETACHED_CHILDREN) break;
-        detachedCount += 1;
-        childIds.add(convId);
+      for (const childId of detachedChildIds ?? []) {
+        if (!swarmMembers.has(childId)) childIds.add(childId);
       }
-      let reported: ReadonlySet<string | undefined> | null | undefined;
-      const getReported = async (): Promise<ReadonlySet<string | undefined> | null> => {
+      let reported: ReadonlySet<string> | null | undefined;
+      const getReported = async () => {
         if (reported === undefined) {
           try {
-            reported = new Set(
-              (await readInbox(profileRoot, input.rootSessionId)).map((message) =>
-                // A child that ends its turn without send_message is reported by the runtime's
-                // "has gone idle" notice, which names the child only in its metadata.
+            const ids = new Set<string>();
+            await forEachInboxMessage(profileRoot, rootSessionId, budget, (message) => {
+              // The runtime's "has gone idle" notice names the child only in its metadata.
+              const id =
                 message.sender === "system"
                   ? message.sourceMetadata?.conversationId
-                  : message.sender,
-              ),
-            );
+                  : message.sender;
+              if (id !== undefined && childIds.has(id)) ids.add(id);
+            });
+            reported = ids;
           } catch {
-            // Fail closed for classic children without discarding confirmed roster matches.
             reported = null;
           }
         }
         return reported;
       };
-      const taskIdsByChildSessionId = new Map<string, Array<string>>();
-      if (input.childSessionIds !== undefined) {
-        for (const [taskId, childSessionId] of input.childSessionIds) {
-          if (!input.toolCallIds.includes(taskId)) continue;
-          const list = taskIdsByChildSessionId.get(childSessionId);
-          if (list === undefined) taskIdsByChildSessionId.set(childSessionId, [taskId]);
-          else list.push(taskId);
-        }
-      }
-      const atWork = new Set<string>();
-      for (const childId of childIds) {
-        const swarmMember = swarmMembers.get(childId);
-        if (swarmMember !== undefined) {
-          // Swarm workers report board notices into the coordinator inbox while still active;
-          // live roster state in members.json takes precedence over historical inbox entries.
-          if (swarmMember.killed || swarmMember.parked || swarmMember.stopped) continue;
-        } else {
+      const canBeWorking = async (childId: string) => {
+        if (!swarmMembers.has(childId)) {
           const reportedIds = await getReported();
-          if (reportedIds === null || reportedIds.has(childId)) continue;
+          if (reportedIds === null || reportedIds.has(childId)) return false;
         }
         // `manage_subagents` kill only marks the record; a killed child never reports.
-        const subagent = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
-        if (subagent?.state === "SUBAGENT_STATE_KILLED") continue;
-        let matchedDirectly = false;
-        const directTaskId = `swarm:${childId}`;
-        if (input.toolCallIds.includes(directTaskId)) {
-          atWork.add(directTaskId);
-          matchedDirectly = true;
-        }
-        for (const taskId of taskIdsByChildSessionId.get(childId) ?? []) {
-          atWork.add(taskId);
-          matchedDirectly = true;
-        }
-        if (swarmMember !== undefined && matchedDirectly) continue;
-        let childMessages: ReadonlyArray<ChildMessage>;
+        return !(await isKilled(childId));
+      };
+      const checkedClassic = new Map<string, boolean>();
+      // A sibling's historical launch scan must not hide an already identified classic child.
+      for (const [childId, taskIds] of taskIdsByChild) {
+        if (!childIds.has(childId) || swarmMembers.has(childId)) continue;
         try {
-          childMessages = await readInbox(profileRoot, childId);
-        } catch {
-          continue;
+          const working = await canBeWorking(childId);
+          checkedClassic.set(childId, working);
+          if (working) for (const taskId of taskIds) confirmWorking(taskId);
+        } catch (error) {
+          if (error === inboxScanBudgetExceeded) return [...atWork];
+          throw error;
         }
-        for (const message of childMessages) {
-          const launch = detachedLaunchCall(message, input.rootSessionId);
-          if (launch !== undefined && input.toolCallIds.includes(launch.id)) {
-            atWork.add(launch.id);
-          }
+      }
+      if (unresolved.size === 0) return [...atWork];
+
+      for (const childId of childIds) {
+        try {
+          if (!(checkedClassic.get(childId) ?? (await canBeWorking(childId)))) continue;
+          const inboxMatches = new Set<string>();
+          await forEachInboxMessage(profileRoot, childId, budget, (message) => {
+            const launch = detachedLaunchCall(message, rootSessionId);
+            if (launch !== undefined && unresolved.has(launch.id)) inboxMatches.add(launch.id);
+          });
+          for (const taskId of inboxMatches) confirmWorking(taskId);
+          if (unresolved.size === 0) break;
+        } catch (error) {
+          if (error === inboxScanBudgetExceeded) break;
         }
       }
       return [...atWork];

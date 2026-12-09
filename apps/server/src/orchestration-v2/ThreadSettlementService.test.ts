@@ -2668,6 +2668,7 @@ describe("ThreadSettlementServiceV2 terminals", () => {
             scriptId: "clean",
             scriptName: "Clean",
             scriptCommand: "clean",
+            commandDispatchStatus: Effect.succeed("started" as const),
             terminalId: `settle-${input.threadId}`,
             cwd: input.worktreePath,
             async: true,

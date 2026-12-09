@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Runs the generated runner in a real shell.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -37,6 +38,48 @@ import { SshCommandError, SshPasswordPromptError, SshReadinessError } from "./er
 import * as SshTunnel from "./tunnel.ts";
 
 const isSshCommandError = Schema.is(SshCommandError);
+
+it.each(["truncated", "unfinished"] as const)(
+  "handles a %s SSH launcher readiness response",
+  async (kind) => {
+    const launch = SshTunnel.buildRemoteLaunchScript({ nodeScriptPath: "/test/server.mjs" });
+    const probe = launch.match(
+      /<<'NODE'\n(const http = require\("node:http"\);[\s\S]*?)\nNODE/,
+    )?.[1];
+    assert.isString(probe);
+
+    let requests = 0;
+    await using server = NodeHttp.createServer((_request, response) => {
+      if (++requests === 1) {
+        response.writeHead(200);
+        response.write("partial", () => {
+          if (kind === "truncated") response.socket?.destroy();
+        });
+        return;
+      }
+      response.end("ready");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as NodeNet.AddressInfo;
+    const exitCode = await new Promise<number | string | undefined>((resolve) => {
+      const child = NodeChildProcess.execFile(
+        process.execPath,
+        [
+          "-",
+          String(port),
+          kind === "truncated" ? "2000" : "500",
+          kind === "truncated" ? "300" : "10000",
+        ],
+        { timeout: 3000 },
+        (error) => resolve(error === null ? 0 : (error.code ?? undefined)),
+      );
+      child.stdin!.end(probe);
+    });
+    assert.equal(exitCode, kind === "truncated" ? 0 : 1);
+    if (kind === "truncated") assert.equal(requests, 2);
+    else assert.isAtLeast(requests, 1);
+  },
+);
 
 const makeSuccessfulProcess = (stdout: string) => {
   const stdoutStream = Stream.make(new TextEncoder().encode(stdout));
