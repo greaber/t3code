@@ -8,13 +8,17 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
+import codes.t3.android.protocol.FilesystemBrowseResult
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.protocol.T3LinkStatus
+import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.T3RpcMethods
+import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
 import java.util.UUID
@@ -106,6 +110,13 @@ class T3SyncManager(private val appContext: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = ConcurrentHashMap<String, EnvironmentSyncSession>()
+
+    private data class CachedWorkspaceCatalog(
+        val catalog: WorkspaceCatalog,
+        val fetchedAtMs: Long,
+    )
+
+    private val workspaceCatalogCache = ConcurrentHashMap<String, CachedWorkspaceCatalog>()
 
     @Volatile
     private var focusedEnvId: String? = null
@@ -523,7 +534,7 @@ class T3SyncManager(private val appContext: Context) {
         instanceId: String,
         model: String,
         effort: String? = null,
-        runtimeMode: String = "auto",
+        runtimeMode: String = "full-access",
         interactionMode: String = "default",
         useWorktree: Boolean = false,
         baseRef: String? = null,
@@ -578,6 +589,88 @@ class T3SyncManager(private val appContext: Context) {
         }
         val result = callRpc(envId, T3RpcMethods.PROJECTS_READ_FILE, payload)
         return (result as? JsonObject)?.get("contents")?.jsonPrimitive?.contentOrNull ?: ""
+    }
+
+    suspend fun fetchWorkspaceCatalog(
+        envId: String,
+        instanceId: String?,
+        cwd: String?,
+        forceRefresh: Boolean = false,
+    ): WorkspaceCatalog {
+        val normalizedCwd = cwd?.trim().orEmpty()
+        val normalizedInstanceId = instanceId?.trim().orEmpty()
+        val cacheKey = "$envId|$normalizedInstanceId|$normalizedCwd"
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = workspaceCatalogCache[cacheKey]
+            if (cached != null && !cached.catalog.slashCommandsPending && now - cached.fetchedAtMs < 5 * 60_000L) {
+                return cached.catalog
+            }
+        }
+        val payload = buildJsonObject {
+            if (normalizedInstanceId.isNotEmpty()) put("instanceId", normalizedInstanceId)
+            if (normalizedCwd.isNotEmpty()) put("cwd", normalizedCwd)
+            put("workspaceSnapshotsOnDemand", true)
+        }
+        val result = callRpc(envId, T3RpcMethods.SERVER_REFRESH_PROVIDERS, payload)
+        val obj = result as? JsonObject ?: return WorkspaceCatalog()
+        val catalog = T3ProtocolParser.parseWorkspaceCatalogFromRefresh(
+            resultObj = obj,
+            instanceId = normalizedInstanceId.ifEmpty { null },
+            cwd = normalizedCwd.ifEmpty { null },
+        )
+        workspaceCatalogCache[cacheKey] = CachedWorkspaceCatalog(catalog, now)
+        return catalog
+    }
+
+    suspend fun browseFilesystem(
+        envId: String,
+        partialPath: String,
+        cwd: String? = null,
+    ): FilesystemBrowseResult {
+        val payload = buildJsonObject {
+            put("partialPath", partialPath.trim())
+            if (!cwd.isNullOrBlank()) put("cwd", cwd.trim())
+        }
+        val result = callRpc(envId, T3RpcMethods.FILESYSTEM_BROWSE, payload)
+        val obj = result as? JsonObject ?: return FilesystemBrowseResult("", emptyList())
+        return T3ProtocolParser.parseFilesystemBrowseResult(obj)
+    }
+
+    suspend fun createProject(
+        envId: String,
+        title: String,
+        workspaceRoot: String,
+        createWorkspaceRootIfMissing: Boolean = false,
+    ): ProjectEntity {
+        val cleanRoot = workspaceRoot.trim().let { raw ->
+            if (raw.length > 1) raw.trimEnd('/', '\\') else raw
+        }
+        val cleanTitle = title.trim().ifEmpty {
+            cleanRoot.substringAfterLast('/').substringAfterLast('\\').ifBlank { cleanRoot }
+        }
+        val projectId = T3Commands.newProjectId()
+        val payload = T3Commands.createProject(
+            projectId = projectId,
+            title = cleanTitle,
+            workspaceRoot = cleanRoot,
+            createWorkspaceRootIfMissing = createWorkspaceRootIfMissing,
+        )
+        val result = callRpc(envId, T3RpcMethods.PROJECTS_MUTATE, payload)
+        val parsed = (result as? JsonObject)?.let { T3ProtocolParser.parseProject(it) }
+        val entity = ProjectEntity(
+            environmentId = envId,
+            projectId = parsed?.projectId ?: projectId,
+            title = parsed?.title ?: cleanTitle,
+            workspaceRoot = parsed?.workspaceRoot ?: cleanRoot,
+            defaultModelInstanceId = parsed?.defaultModelInstanceId,
+            defaultModel = parsed?.defaultModel,
+            pinnedAt = parsed?.pinnedAt,
+            archivedAt = parsed?.archivedAt,
+            updatedAt = parsed?.updatedAt?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+        )
+        db.projects().upsert(entity)
+        return entity
     }
 
     suspend fun fetchPullRequestInfo(envId: String, prUrl: String, cwd: String?): PullRequestInfo {

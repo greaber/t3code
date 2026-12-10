@@ -17,6 +17,7 @@ import kotlinx.serialization.json.longOrNull
 object T3RpcMethods {
     const val SUBSCRIBE_SERVER_CONFIG = "subscribeServerConfig"
     const val SERVER_GET_CONFIG = "server.getConfig"
+    const val SERVER_REFRESH_PROVIDERS = "server.refreshProviders"
     const val SUBSCRIBE_SHELL = "orchestration.subscribeShell"
     const val SUBSCRIBE_THREAD = "orchestration.subscribeThread"
     const val SYNC_THREADS = "orchestration.syncThreads"
@@ -24,13 +25,34 @@ object T3RpcMethods {
     const val LAUNCH_THREAD = "orchestration.launchThread"
     const val GET_FULL_THREAD_DIFF = "orchestration.getFullThreadDiff"
     const val GET_ARCHIVED_SHELL_SNAPSHOT = "orchestration.getArchivedShellSnapshot"
+    const val PROJECTS_MUTATE = "projects.mutate"
     const val PROJECTS_LIST_ENTRIES = "projects.listEntries"
     const val PROJECTS_READ_FILE = "projects.readFile"
+    const val FILESYSTEM_BROWSE = "filesystem.browse"
     const val PULL_REQUESTS_DETAIL = "pullRequests.detail"
     const val PULL_REQUESTS_CHECKS = "pullRequests.checks"
     const val THREAD_HANDOFF_RESUME_FROM_MIRROR = "threadHandoff.resumeFromMirror"
     const val CLUSTER_MIRROR_SEARCH = "clusterMirror.search"
 }
+
+@Serializable
+data class ProviderSkillOption(
+    val name: String,
+    val displayName: String? = null,
+    val description: String? = null,
+    val shortDescription: String? = null,
+    val enabled: Boolean = true,
+    val userInvocable: Boolean = true,
+    val scope: String? = null,
+    val path: String? = null,
+)
+
+@Serializable
+data class ProviderSlashCommandOption(
+    val name: String,
+    val description: String? = null,
+    val inputHint: String? = null,
+)
 
 @Serializable
 data class ProviderModelOption(
@@ -48,6 +70,24 @@ data class ProviderOption(
     val label: String,
     val state: String,
     val models: List<ProviderModelOption> = emptyList(),
+    val skills: List<ProviderSkillOption> = emptyList(),
+    val slashCommands: List<ProviderSlashCommandOption> = emptyList(),
+)
+
+data class WorkspaceCatalog(
+    val skills: List<ProviderSkillOption> = emptyList(),
+    val slashCommands: List<ProviderSlashCommandOption> = emptyList(),
+    val slashCommandsPending: Boolean = false,
+)
+
+data class FilesystemBrowseEntry(
+    val name: String,
+    val fullPath: String,
+)
+
+data class FilesystemBrowseResult(
+    val parentPath: String,
+    val entries: List<FilesystemBrowseEntry>,
 )
 
 @Serializable
@@ -197,14 +237,130 @@ object T3ProtocolParser {
                     effortValues = efforts,
                 )
             }
+            val skills = parseSkills(p["skills"] as? JsonArray)
+            val slashCommands = parseSlashCommands(p["slashCommands"] as? JsonArray)
             ProviderOption(
                 instanceId = instanceId,
                 driver = driver,
                 label = label,
                 state = state,
                 models = models,
+                skills = skills,
+                slashCommands = slashCommands,
             )
         }
+    }
+
+    fun parseSkills(skillsArr: JsonArray?): List<ProviderSkillOption> {
+        if (skillsArr == null) return emptyList()
+        return skillsArr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            ProviderSkillOption(
+                name = name,
+                displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                description = obj["description"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                shortDescription = obj["shortDescription"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true,
+                userInvocable = obj["userInvocable"]?.jsonPrimitive?.booleanOrNull ?: true,
+                scope = obj["scope"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                path = obj["path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+
+    fun parseSlashCommands(commandsArr: JsonArray?): List<ProviderSlashCommandOption> {
+        if (commandsArr == null) return emptyList()
+        return commandsArr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val inputHint = (obj["input"] as? JsonObject)?.get("hint")?.jsonPrimitive?.contentOrNull
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            ProviderSlashCommandOption(
+                name = name,
+                description = obj["description"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                inputHint = inputHint,
+            )
+        }
+    }
+
+    fun parseWorkspaceCatalogFromRefresh(
+        resultObj: JsonObject,
+        instanceId: String?,
+        cwd: String?,
+    ): WorkspaceCatalog {
+        val providersArr = resultObj["providers"] as? JsonArray ?: return WorkspaceCatalog()
+        val providerObj = providersArr
+            .mapNotNull { it as? JsonObject }
+            .firstOrNull { obj ->
+                if (instanceId.isNullOrBlank()) true
+                else {
+                    obj["instanceId"]?.jsonPrimitive?.contentOrNull == instanceId ||
+                        obj["provider"]?.jsonPrimitive?.contentOrNull == instanceId
+                }
+            }
+            ?: providersArr.firstOrNull() as? JsonObject
+            ?: return WorkspaceCatalog()
+
+        val machineSkills = parseSkills(providerObj["skills"] as? JsonArray)
+        val machineCommands = parseSlashCommands(providerObj["slashCommands"] as? JsonArray)
+
+        val snapshots = (providerObj["workspaceSnapshots"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+        val snapshot = if (!cwd.isNullOrBlank()) {
+            snapshots.firstOrNull { it["cwd"]?.jsonPrimitive?.contentOrNull == cwd }
+                ?: snapshots.firstOrNull()
+        } else {
+            snapshots.firstOrNull()
+        }
+
+        if (snapshot == null) {
+            return WorkspaceCatalog(
+                skills = machineSkills,
+                slashCommands = machineCommands,
+            )
+        }
+
+        val workspaceSkills = parseSkills(snapshot["skills"] as? JsonArray)
+        val workspaceCommands = parseSlashCommands(snapshot["slashCommands"] as? JsonArray)
+        val pending = snapshot["slashCommandsPending"]?.jsonPrimitive?.booleanOrNull == true
+
+        val mergedSkills = LinkedHashMap<String, ProviderSkillOption>()
+        for (skill in machineSkills) {
+            mergedSkills[skill.name.lowercase()] = skill
+        }
+        for (skill in workspaceSkills) {
+            mergedSkills[skill.name.lowercase()] = skill
+        }
+
+        val mergedCommands = LinkedHashMap<String, ProviderSlashCommandOption>()
+        for (cmd in machineCommands) {
+            mergedCommands[cmd.name.lowercase()] = cmd
+        }
+        for (cmd in workspaceCommands) {
+            mergedCommands[cmd.name.lowercase()] = cmd
+        }
+
+        return WorkspaceCatalog(
+            skills = mergedSkills.values.toList(),
+            slashCommands = mergedCommands.values.toList(),
+            slashCommandsPending = pending,
+        )
+    }
+
+    fun parseFilesystemBrowseResult(obj: JsonObject): FilesystemBrowseResult {
+        val parentPath = obj["parentPath"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val entriesArr = obj["entries"] as? JsonArray ?: JsonArray(emptyList())
+        val entries = entriesArr.mapNotNull { elem ->
+            val entryObj = elem as? JsonObject ?: return@mapNotNull null
+            val name = entryObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val fullPath = entryObj["fullPath"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            FilesystemBrowseEntry(name = name, fullPath = fullPath)
+        }
+        return FilesystemBrowseResult(parentPath = parentPath, entries = entries)
     }
 
     private fun extractEffortValues(capabilities: JsonObject?): List<String> {
@@ -363,10 +519,25 @@ object T3ProtocolParser {
             }
         }
 
+        val requestItemById = buildMap<String, JsonObject> {
+            fun collectFrom(arr: JsonArray?) {
+                if (arr == null) return
+                for (elem in arr) {
+                    val wrapper = elem as? JsonObject ?: continue
+                    val item = (wrapper["item"] as? JsonObject) ?: wrapper
+                    val reqId = item["requestId"]?.jsonPrimitive?.contentOrNull ?: continue
+                    put(reqId, item)
+                }
+            }
+            collectFrom(rawTurnItems)
+            collectFrom(visibleItems)
+        }
+
         val requestsArr = projectionObj["runtimeRequests"] as? JsonArray ?: JsonArray(emptyList())
         val parsedRequests = requestsArr.mapNotNull { elem ->
             val r = elem as? JsonObject ?: return@mapNotNull null
-            parseRuntimeRequest(r)
+            val reqId = r["id"]?.jsonPrimitive?.contentOrNull
+            parseRuntimeRequest(r, reqId?.let { requestItemById[it] })
         }
 
         return ParsedThreadProjection(
@@ -702,27 +873,55 @@ object T3ProtocolParser {
         )
     }
 
-    fun parseRuntimeRequest(obj: JsonObject): ParsedRuntimeRequest? {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
-        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: "approval"
+    fun parseRuntimeRequest(
+        obj: JsonObject,
+        linkedItem: JsonObject? = null,
+    ): ParsedRuntimeRequest? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+            ?: obj["requestId"]?.jsonPrimitive?.contentOrNull
+            ?: return null
+        val rawKind = obj["kind"]?.jsonPrimitive?.contentOrNull
+            ?: when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                "user_input_request" -> "user_input"
+                "approval_request" -> obj["requestKind"]?.jsonPrimitive?.contentOrNull ?: "approval"
+                else -> "approval"
+            }
         val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "pending"
-        val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)
-        val prompt = obj["prompt"]?.jsonPrimitive?.contentOrNull
+        val createdAt = parseIsoToEpochMs(
+            obj["createdAt"]?.jsonPrimitive?.contentOrNull
+                ?: linkedItem?.get("createdAt")?.jsonPrimitive?.contentOrNull,
+        )
+        val prompt = linkedItem?.get("prompt")?.jsonPrimitive?.contentOrNull
+            ?: linkedItem?.get("detail")?.jsonPrimitive?.contentOrNull
+            ?: obj["prompt"]?.jsonPrimitive?.contentOrNull
             ?: obj["detail"]?.jsonPrimitive?.contentOrNull
-        val reason = obj["reason"]?.jsonPrimitive?.contentOrNull
-        val requestKind = obj["requestKind"]?.jsonPrimitive?.contentOrNull
-        val title = when (kind) {
-            "approval" -> requestKind?.let { "Approve $it" } ?: "Approval Required"
+            ?: linkedItem?.get("command")?.jsonPrimitive?.contentOrNull
+            ?: obj["command"]?.jsonPrimitive?.contentOrNull
+        val reason = linkedItem?.get("reason")?.jsonPrimitive?.contentOrNull
+            ?: obj["reason"]?.jsonPrimitive?.contentOrNull
+        val requestKind = linkedItem?.get("requestKind")?.jsonPrimitive?.contentOrNull
+            ?: obj["requestKind"]?.jsonPrimitive?.contentOrNull
+            ?: rawKind.takeIf { it != "approval" && it != "user_input" }
+        val title = when (rawKind) {
             "user_input" -> "Agent Question"
-            else -> kind.replace('_', ' ').replaceFirstChar { it.uppercase() }
+            else -> requestKind
+                ?.replace('-', ' ')
+                ?.replace('_', ' ')
+                ?.let { "Approve $it" }
+                ?: "Approval Required"
+        }
+        val effectivePayload = if (linkedItem != null && (linkedItem["questions"] != null || linkedItem["options"] != null)) {
+            linkedItem.toString()
+        } else {
+            obj.toString()
         }
         return ParsedRuntimeRequest(
             requestId = id,
-            kind = kind,
+            kind = rawKind,
             title = title,
             prompt = prompt,
             reason = reason,
-            payloadJson = obj.toString(),
+            payloadJson = effectivePayload,
             status = status,
             createdAt = createdAt,
         )

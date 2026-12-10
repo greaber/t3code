@@ -2,6 +2,7 @@ package codes.t3.android.ui.newthread
 
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -10,19 +11,26 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,10 +42,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.T3AuthClient
+import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.ComposerCompletionLogic
+import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
@@ -54,13 +66,28 @@ fun NewThreadSheet(
     val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
     val projects by syncManager.db.projects().observeAll().collectAsState(initial = emptyList())
 
-    var selectedEnvId by remember(environments) { mutableStateOf(environments.firstOrNull()?.id.orEmpty()) }
+    var selectedEnvId by remember { mutableStateOf("") }
+    LaunchedEffect(environments) {
+        if (selectedEnvId.isBlank() || environments.none { it.id == selectedEnvId }) {
+            selectedEnvId = environments.firstOrNull()?.id.orEmpty()
+        }
+    }
+
     val envProjects = remember(projects, selectedEnvId) {
         projects.filter { it.environmentId == selectedEnvId && it.archivedAt == null }
     }
-    var selectedProjectId by remember(envProjects) { mutableStateOf(envProjects.firstOrNull()?.projectId.orEmpty()) }
+    var selectedProjectId by remember(selectedEnvId) { mutableStateOf("") }
+    LaunchedEffect(envProjects, selectedEnvId) {
+        if (selectedProjectId.isBlank() || envProjects.none { it.projectId == selectedProjectId }) {
+            selectedProjectId = envProjects.firstOrNull()?.projectId.orEmpty()
+        }
+    }
+
     val selectedEnv = remember(environments, selectedEnvId) {
         environments.firstOrNull { it.id == selectedEnvId }
+    }
+    val selectedProject = remember(envProjects, selectedProjectId) {
+        envProjects.firstOrNull { it.projectId == selectedProjectId }
     }
     val providers = remember(selectedEnv?.providersJson) {
         val raw = selectedEnv?.providersJson ?: return@remember emptyList<ProviderOption>()
@@ -71,7 +98,7 @@ fun NewThreadSheet(
     val defaultProvider = remember(providers) {
         providers.firstOrNull { it.state == "ready" && it.models.isNotEmpty() } ?: providers.firstOrNull()
     }
-    var selectedInstanceId by remember(defaultProvider) {
+    var selectedInstanceId by remember(selectedEnvId, defaultProvider) {
         mutableStateOf(defaultProvider?.instanceId.orEmpty())
     }
     val activeProvider = providers.firstOrNull { it.instanceId == selectedInstanceId } ?: defaultProvider
@@ -82,9 +109,66 @@ fun NewThreadSheet(
         )
     }
 
-    var prompt by remember { mutableStateOf("") }
+    var workspaceCatalog by remember(selectedEnvId, activeProvider?.instanceId, selectedProject?.workspaceRoot) {
+        mutableStateOf<WorkspaceCatalog?>(null)
+    }
+    var catalogLoading by remember(selectedEnvId, activeProvider?.instanceId, selectedProject?.workspaceRoot) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(
+        selectedEnvId,
+        selectedEnv?.connectionState,
+        activeProvider?.instanceId,
+        selectedProject?.workspaceRoot,
+    ) {
+        if (selectedEnvId.isBlank() || selectedEnv?.connectionState != "connected") return@LaunchedEffect
+        val instanceId = activeProvider?.instanceId
+        val cwd = selectedProject?.workspaceRoot
+        if (instanceId == null && cwd.isNullOrBlank()) return@LaunchedEffect
+        catalogLoading = true
+        runCatching {
+            syncManager.fetchWorkspaceCatalog(
+                envId = selectedEnvId,
+                instanceId = instanceId,
+                cwd = cwd,
+            )
+        }.onSuccess { fetched ->
+            workspaceCatalog = fetched
+        }
+        catalogLoading = false
+    }
+    val mergedCatalog = remember(activeProvider, workspaceCatalog) {
+        ComposerCompletionLogic.mergeCatalogs(activeProvider, workspaceCatalog)
+    }
+
+    var promptValue by remember { mutableStateOf(TextFieldValue("")) }
+    var runtimeMode by remember { mutableStateOf("full-access") }
     var useWorktree by remember { mutableStateOf(false) }
     var launching by remember { mutableStateOf(false) }
+    var showAddProjectDialog by remember { mutableStateOf(false) }
+
+    val activeTrigger = remember(promptValue.text, promptValue.selection) {
+        if (promptValue.selection.collapsed) {
+            ComposerCompletionLogic.detectTrigger(promptValue.text, promptValue.selection.start)
+        } else {
+            null
+        }
+    }
+
+    if (showAddProjectDialog && selectedEnvId.isNotBlank()) {
+        AddProjectDialog(
+            envId = selectedEnvId,
+            envLabel = selectedEnv?.label ?: "Server",
+            existingProjects = envProjects,
+            syncManager = syncManager,
+            onProjectCreated = { created ->
+                selectedProjectId = created.projectId
+                showAddProjectDialog = false
+                Toast.makeText(context, "Added ${created.title}", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showAddProjectDialog = false },
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -93,6 +177,8 @@ fun NewThreadSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -113,17 +199,69 @@ fun NewThreadSheet(
                 }
             }
 
-            Text("Project", style = MaterialTheme.typography.labelMedium, color = T3Colors.Muted)
             Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                for (project in envProjects) {
-                    FilterChip(
-                        selected = project.projectId == selectedProjectId,
-                        onClick = { selectedProjectId = project.projectId },
-                        label = { Text(project.title) },
+                Text("Project", style = MaterialTheme.typography.labelMedium, color = T3Colors.Muted)
+                val canAddProject = selectedEnvId.isNotBlank() && selectedEnv?.connectionState == "connected"
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (canAddProject) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
+                        .border(
+                            1.dp,
+                            if (canAddProject) T3Colors.Accent.copy(alpha = 0.4f) else T3Colors.Border,
+                            RoundedCornerShape(8.dp),
+                        )
+                        .clickable(enabled = selectedEnvId.isNotBlank()) {
+                            if (!canAddProject) {
+                                Toast.makeText(
+                                    context,
+                                    "${selectedEnv?.label ?: "Server"} is not connected yet",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                showAddProjectDialog = true
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CreateNewFolder,
+                        contentDescription = "Add project",
+                        tint = if (canAddProject) T3Colors.Accent else T3Colors.Subtle,
+                        modifier = Modifier.size(14.dp),
                     )
+                    Text(
+                        text = "Add project",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (canAddProject) T3Colors.Accent else T3Colors.Subtle,
+                    )
+                }
+            }
+
+            if (envProjects.isEmpty()) {
+                Text(
+                    text = "No projects on ${selectedEnv?.label ?: "this server"} yet. Tap Add project to browse folders.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = T3Colors.Subtle,
+                )
+            } else {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (project in envProjects) {
+                        FilterChip(
+                            selected = project.projectId == selectedProjectId,
+                            onClick = { selectedProjectId = project.projectId },
+                            label = { Text(project.title) },
+                        )
+                    }
                 }
             }
 
@@ -169,6 +307,24 @@ fun NewThreadSheet(
                 }
             }
 
+            Text("Access Mode", style = MaterialTheme.typography.labelMedium, color = T3Colors.Muted)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for ((value, label) in listOf(
+                    "full-access" to "Full access",
+                    "auto" to "Auto",
+                    "approval-required" to "Supervised",
+                )) {
+                    FilterChip(
+                        selected = runtimeMode == value,
+                        onClick = { runtimeMode = value },
+                        label = { Text(label) },
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -178,10 +334,22 @@ fun NewThreadSheet(
                 Switch(checked = useWorktree, onCheckedChange = { useWorktree = it })
             }
 
+            if (activeTrigger != null) {
+                ComposerCompletionPanel(
+                    trigger = activeTrigger,
+                    skills = mergedCatalog.skills,
+                    slashCommands = mergedCatalog.slashCommands,
+                    isLoading = catalogLoading || mergedCatalog.slashCommandsPending,
+                    onSelect = { item ->
+                        promptValue = ComposerCompletionLogic.applyCompletion(promptValue, activeTrigger, item)
+                    },
+                )
+            }
+
             OutlinedTextField(
-                value = prompt,
-                onValueChange = { prompt = it },
-                placeholder = { Text("What should the agent work on?") },
+                value = promptValue,
+                onValueChange = { promptValue = it },
+                placeholder = { Text("What should the agent work on? ($ for skills, / for commands)") },
                 minLines = 3,
                 maxLines = 6,
                 modifier = Modifier.fillMaxWidth(),
@@ -198,16 +366,18 @@ fun NewThreadSheet(
                         return@Button
                     }
                     launching = true
+                    val trimmedPrompt = promptValue.text.trim()
                     scope.launch {
                         runCatching {
                             syncManager.launchThread(
                                 envId = selectedEnvId,
                                 projectId = selectedProjectId,
-                                title = prompt.trim().lines().firstOrNull()?.take(60) ?: "New thread",
+                                title = trimmedPrompt.lines().firstOrNull()?.take(60) ?: "New thread",
                                 instanceId = instId,
                                 model = model,
+                                runtimeMode = runtimeMode,
                                 useWorktree = useWorktree,
-                                initialPrompt = prompt.trim().ifEmpty { null },
+                                initialPrompt = trimmedPrompt.ifEmpty { null },
                             )
                         }.onSuccess { newId ->
                             onDismiss()

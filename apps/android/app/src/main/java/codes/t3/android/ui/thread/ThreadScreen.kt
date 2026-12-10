@@ -78,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,10 +89,15 @@ import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.ProviderOption
+import codes.t3.android.protocol.ProviderSkillOption
+import codes.t3.android.protocol.ProviderSlashCommandOption
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.ComposerCompletionLogic
+import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.review.PullRequestSheet
@@ -144,7 +150,7 @@ fun ThreadScreen(
         }.getOrDefault(emptyList())
     }
 
-    var composerText by remember { mutableStateOf("") }
+    var composerValue by remember { mutableStateOf(TextFieldValue("")) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showResumeMirrorDialog by remember { mutableStateOf(false) }
@@ -176,6 +182,34 @@ fun ThreadScreen(
 
     val isLive = thread?.status in setOf("running", "starting", "preparing", "waiting", "queued")
     val workspaceCwd = thread?.worktreePath ?: project?.workspaceRoot
+    val activeProvider = remember(providers, thread?.providerInstanceId, thread?.model) {
+        ComposerCompletionLogic.resolveProvider(providers, thread?.providerInstanceId, thread?.model)
+    }
+    var workspaceCatalog by remember(envId, activeProvider?.instanceId, workspaceCwd) {
+        mutableStateOf<WorkspaceCatalog?>(null)
+    }
+    var catalogLoading by remember(envId, activeProvider?.instanceId, workspaceCwd) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(envId, env?.connectionState, activeProvider?.instanceId, workspaceCwd) {
+        if (env?.connectionState != "connected") return@LaunchedEffect
+        val instanceId = activeProvider?.instanceId ?: thread?.providerInstanceId?.takeIf { it.isNotBlank() }
+        if (instanceId == null && workspaceCwd.isNullOrBlank()) return@LaunchedEffect
+        catalogLoading = true
+        runCatching {
+            syncManager.fetchWorkspaceCatalog(
+                envId = envId,
+                instanceId = instanceId,
+                cwd = workspaceCwd,
+            )
+        }.onSuccess { fetched ->
+            workspaceCatalog = fetched
+        }
+        catalogLoading = false
+    }
+    val mergedCatalog = remember(activeProvider, workspaceCatalog) {
+        ComposerCompletionLogic.mergeCatalogs(activeProvider, workspaceCatalog)
+    }
 
     Scaffold(
         containerColor = T3Colors.Background,
@@ -359,8 +393,11 @@ fun ThreadScreen(
             ThreadComposerBar(
                 thread = thread,
                 isLive = isLive,
-                text = composerText,
-                onTextChange = { composerText = it },
+                value = composerValue,
+                onValueChange = { composerValue = it },
+                skills = mergedCatalog.skills,
+                slashCommands = mergedCatalog.slashCommands,
+                catalogLoading = catalogLoading || mergedCatalog.slashCommandsPending,
                 activeDispatchMode = activeDispatchMode,
                 onToggleDispatchMode = {
                     activeDispatchMode = if (activeDispatchMode == "steer_active") {
@@ -381,9 +418,9 @@ fun ThreadScreen(
                     }
                 },
                 onSend = {
-                    val textToSend = composerText.trim()
+                    val textToSend = composerValue.text.trim()
                     if (textToSend.isEmpty()) return@ThreadComposerBar
-                    composerText = ""
+                    composerValue = TextFieldValue("")
                     val mode = if (isLive) activeDispatchMode else "start_immediately"
                     val modelSelectionJson = thread?.let { t ->
                         if (t.providerInstanceId.isNotBlank() && t.model.isNotBlank()) {
@@ -929,18 +966,22 @@ private fun PendingRequestCard(
             fontWeight = FontWeight.SemiBold,
         )
         if (!request.prompt.isNullOrBlank()) {
-            Text(
-                text = request.prompt,
-                style = MaterialTheme.typography.bodyMedium,
-                color = T3Colors.Foreground,
-            )
+            SelectionContainer {
+                Text(
+                    text = request.prompt,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = T3Colors.Foreground,
+                )
+            }
         }
         if (!request.reason.isNullOrBlank()) {
-            Text(
-                text = request.reason,
-                style = MaterialTheme.typography.bodySmall,
-                color = T3Colors.Muted,
-            )
+            SelectionContainer {
+                Text(
+                    text = request.reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = T3Colors.Muted,
+                )
+            }
         }
 
         if (request.kind == "user_input") {
@@ -1083,8 +1124,11 @@ private fun OutboxMessageCard(
 private fun ThreadComposerBar(
     thread: ThreadEntity?,
     isLive: Boolean,
-    text: String,
-    onTextChange: (String) -> Unit,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    skills: List<ProviderSkillOption>,
+    slashCommands: List<ProviderSlashCommandOption>,
+    catalogLoading: Boolean,
     activeDispatchMode: String,
     onToggleDispatchMode: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -1092,6 +1136,14 @@ private fun ThreadComposerBar(
     onStop: () -> Unit,
     onSend: () -> Unit,
 ) {
+    val activeTrigger = remember(value.text, value.selection) {
+        if (value.selection.collapsed) {
+            ComposerCompletionLogic.detectTrigger(value.text, value.selection.start)
+        } else {
+            null
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1115,7 +1167,7 @@ private fun ThreadComposerBar(
             val modelLabel = thread?.model?.takeIf { it.isNotBlank() } ?: "Select model"
             PillButton(text = modelLabel, onClick = onOpenModelPicker)
             val modeLabel = buildString {
-                append(thread?.runtimeMode ?: "auto")
+                append(thread?.runtimeMode ?: "full-access")
                 if (thread?.interactionMode == "plan") append(" · plan")
             }
             PillButton(text = modeLabel, onClick = onOpenModePicker)
@@ -1137,20 +1189,32 @@ private fun ThreadComposerBar(
             }
         }
 
+        if (activeTrigger != null) {
+            ComposerCompletionPanel(
+                trigger = activeTrigger,
+                skills = skills,
+                slashCommands = slashCommands,
+                isLoading = catalogLoading,
+                onSelect = { item ->
+                    onValueChange(ComposerCompletionLogic.applyCompletion(value, activeTrigger, item))
+                },
+            )
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedTextField(
-                value = text,
-                onValueChange = onTextChange,
+                value = value,
+                onValueChange = onValueChange,
                 placeholder = {
                     Text(
                         if (isLive) {
                             if (activeDispatchMode == "steer_active") "Steer running agent…" else "Queue follow-up…"
                         } else {
-                            "Message agent…"
+                            "Message agent… ($ for skills, / for commands)"
                         },
                         color = T3Colors.Subtle,
                     )
@@ -1164,18 +1228,19 @@ private fun ThreadComposerBar(
                     unfocusedContainerColor = T3Colors.Background,
                 ),
             )
+            val canSend = value.text.isNotBlank()
             IconButton(
                 onClick = onSend,
-                enabled = text.isNotBlank(),
+                enabled = canSend,
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
-                    .background(if (text.isNotBlank()) T3Colors.Accent else T3Colors.SurfaceElevated),
+                    .background(if (canSend) T3Colors.Accent else T3Colors.SurfaceElevated),
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.Send,
                     contentDescription = "Send",
-                    tint = if (text.isNotBlank()) Color(0xFF042016) else T3Colors.Subtle,
+                    tint = if (canSend) Color(0xFF042016) else T3Colors.Subtle,
                     modifier = Modifier.size(20.dp),
                 )
             }

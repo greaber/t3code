@@ -18,6 +18,24 @@ object T3Commands {
     fun newCommandId(): String = "cmd:${UUID.randomUUID()}"
     fun newMessageId(): String = "msg:${UUID.randomUUID()}"
     fun newThreadId(): String = "thread:${UUID.randomUUID()}"
+    fun newProjectId(): String = "project:${UUID.randomUUID()}"
+
+    fun createProject(
+        projectId: String = newProjectId(),
+        title: String,
+        workspaceRoot: String,
+        createWorkspaceRootIfMissing: Boolean = false,
+    ): JsonObject = buildJsonObject {
+        put("type", "project.create")
+        put("commandId", newCommandId())
+        put("projectId", projectId)
+        put("title", title.trim())
+        put("workspaceRoot", workspaceRoot.trim())
+        if (createWorkspaceRootIfMissing) {
+            put("createWorkspaceRootIfMissing", true)
+        }
+        put("defaultModelSelection", JsonNull)
+    }
 
     fun messageDispatch(
         commandId: String,
@@ -186,7 +204,7 @@ object T3Commands {
         instanceId: String,
         model: String,
         effort: String? = null,
-        runtimeMode: String = "auto",
+        runtimeMode: String = "full-access",
         interactionMode: String = "default",
         useWorktree: Boolean = false,
         baseRef: String? = null,

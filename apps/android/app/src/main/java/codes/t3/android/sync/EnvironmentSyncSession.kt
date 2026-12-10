@@ -256,9 +256,13 @@ class EnvironmentSyncSession(
             socket.subscribe(T3RpcMethods.SUBSCRIBE_SERVER_CONFIG, payload).collect { elem ->
                 val obj = elem as? JsonObject ?: return@collect
                 val type = obj["type"]?.jsonPrimitive?.contentOrNull
-                if (type == "snapshot") {
-                    val config = obj["config"] as? JsonObject ?: return@collect
-                    val providers = T3ProtocolParser.parseProvidersFromConfig(config)
+                val providerContainer = when (type) {
+                    "snapshot" -> obj["config"] as? JsonObject
+                    "providerStatuses" -> (obj["payload"] as? JsonObject) ?: obj
+                    else -> null
+                }
+                if (providerContainer != null) {
+                    val providers = T3ProtocolParser.parseProvidersFromConfig(providerContainer)
                     if (providers.isNotEmpty()) {
                         val encoded = json.encodeToString(
                             ListSerializer(ProviderOption.serializer()),
@@ -655,6 +659,23 @@ class EnvironmentSyncSession(
                     T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
                         db.threadItems().upsert(parsed.toEntity(envId, threadId))
                     }
+                    val itemType = payload["type"]?.jsonPrimitive?.contentOrNull
+                    if (itemType == "approval_request" || itemType == "user_input_request") {
+                        T3ProtocolParser.parseRuntimeRequest(payload, linkedItem = payload)?.let { parsedReq ->
+                            val existing = db.pendingRequests().getById(envId, threadId, parsedReq.requestId)
+                            val merged = if (existing != null) {
+                                existing.copy(
+                                    title = parsedReq.title,
+                                    prompt = parsedReq.prompt ?: existing.prompt,
+                                    reason = parsedReq.reason ?: existing.reason,
+                                    payloadJson = parsedReq.payloadJson,
+                                )
+                            } else {
+                                parsedReq.toEntity(envId, threadId)
+                            }
+                            db.pendingRequests().upsert(merged)
+                        }
+                    }
                 }
             }
             "message.updated" -> {
@@ -672,7 +693,27 @@ class EnvironmentSyncSession(
             "runtime-request.updated" -> {
                 if (payload != null) {
                     T3ProtocolParser.parseRuntimeRequest(payload)?.let { parsed ->
-                        db.pendingRequests().upsert(parsed.toEntity(envId, threadId))
+                        val existing = db.pendingRequests().getById(envId, threadId, parsed.requestId)
+                        val entity = parsed.toEntity(envId, threadId)
+                        val merged = if (existing != null) {
+                            entity.copy(
+                                title = if (entity.title == "Approval Required" && existing.title != "Approval Required") {
+                                    existing.title
+                                } else {
+                                    entity.title
+                                },
+                                prompt = entity.prompt ?: existing.prompt,
+                                reason = entity.reason ?: existing.reason,
+                                payloadJson = if (existing.payloadJson.contains("\"questions\"") && !entity.payloadJson.contains("\"questions\"")) {
+                                    existing.payloadJson
+                                } else {
+                                    entity.payloadJson
+                                },
+                            )
+                        } else {
+                            entity
+                        }
+                        db.pendingRequests().upsert(merged)
                     }
                 }
             }

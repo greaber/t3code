@@ -249,6 +249,15 @@ interface PendingRequestDao {
     )
     fun observePendingForThread(envId: String, threadId: String): Flow<List<PendingRequestEntity>>
 
+    @Query(
+        """
+        SELECT * FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND requestId = :requestId
+        LIMIT 1
+        """,
+    )
+    suspend fun getById(envId: String, threadId: String, requestId: String): PendingRequestEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(requests: List<PendingRequestEntity>)
 

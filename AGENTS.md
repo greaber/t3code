@@ -76,6 +76,7 @@ The most common defect in this repo is a change that works on the path you teste
   ```
 - **Verify ownership and cwd.** Only reuse an existing worktree when you created it for the current task or the user named it explicitly. Confirm `git rev-parse --show-toplevel` points at the task worktree before editing, begin shell commands that touch it with an explicit `cd`, and remove the worktree after landing.
 - **No running uncommitted/unpushed binaries.** Per [fork-release.md](docs/operations/fork-release.md), commit, merge/fast-forward to `origin/grant/main`, and push before installing live binaries or cutting tags.
+- **Native Android (`apps/android/`) releases.** This fork's Android client is the native Kotlin/Compose app in `apps/android/` (not upstream's `apps/mobile/`). When changing `apps/android/`, bump `versionCode` and `versionName` in `apps/android/app/build.gradle.kts`, run `./gradlew :app:testDebugUnitTest`, push to `origin/grant/main`, and push the matching `android-v<versionName>` tag so `.github/workflows/fork-android-apk.yml` builds, signs, and publishes the OTA APK for in-app **Check for updates**.
 
 ## Dev servers and test data
 
