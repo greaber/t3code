@@ -940,4 +940,162 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         yield* h.assertClosed;
       }),
   );
+
+  it.effect.skipIf(windowsHost)(
+    "appends truncated workspace and global rule overflow to conversational session/new systemPrompt.append",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const nodePath = yield* HostProcess.ExecutablePath;
+        const fakeHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-overflow-home-" });
+        const pad = `${"a".repeat(99)}\n`.repeat(240);
+        yield* fs.makeDirectory(path.join(fakeHome, ".gemini"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(fakeHome, ".gemini", "AGENTS.md"),
+          `${pad}GLOBAL_DRIVER_OVERFLOW_TAIL\n`,
+        );
+
+        const h = yield* makeHarness({
+          environment: [{ name: "HOME", value: fakeHome }],
+        });
+
+        const v1AgentDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-v1-agent-" });
+        const v1ScriptPath = path.join(v1AgentDir, "agent.mjs");
+        const v1ExecutablePath = path.join(v1AgentDir, "agy");
+        const v1RequestLog = path.join(v1AgentDir, "requests.jsonl");
+        yield* fs.writeFileString(
+          v1ScriptPath,
+          `
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(v1RequestLog)}, JSON.stringify(msg) + "\\n");
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 2,
+        agentInfo: { name: "antigravity-acp", version: "1.5.12" },
+        agentCapabilities: {
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+        },
+        authMethods: [{ id: "oauth-personal", name: "Google" }],
+      },
+    }) + "\\n");
+  } else if (msg.method === "authenticate") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  } else if (msg.method === "session/new") {
+    const configOptions = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-test-low",
+        options: [{ value: "gemini-test-low", name: "Gemini Test Low" }],
+      },
+    ];
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "v1-session-1",
+        configOptions,
+      },
+    }) + "\\n");
+  } else if (msg.method === "session/set_config_option") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-test-low",
+            options: [{ value: "gemini-test-low", name: "Gemini Test Low" }],
+          },
+        ],
+      },
+    }) + "\\n");
+  } else if (msg.method === "session/set_mode") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  }
+});
+`,
+        );
+        yield* fs.writeFileString(
+          v1ExecutablePath,
+          `#!/bin/sh\nexec ${shellQuote(nodePath)} ${shellQuote(v1ScriptPath)} "$@"\n`,
+        );
+        yield* fs.chmod(v1ExecutablePath, 0o755);
+        h.controls.selected = {
+          executablePath: v1ExecutablePath,
+          source: "managed",
+          version: "1.5.12",
+          managedVersionDirectory: v1AgentDir,
+        };
+
+        const threadId = ThreadId.make("thread-antigravity-rule-overflow");
+        const modelSelection = {
+          instanceId: h.instance.instanceId,
+          model: "gemini-test-low",
+          options: [],
+        };
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-overflow-" });
+            yield* h.fs.makeDirectory(path.join(workspace, ".git"), { recursive: true });
+            yield* h.fs.writeFileString(
+              path.join(workspace, "AGENTS.md"),
+              `${pad}WORKSPACE_DRIVER_OVERFLOW_TAIL\n`,
+            );
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: workspace,
+            });
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-antigravity-overflow"),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+          }),
+        );
+
+        // Non-conversational probe sessions must keep systemPrompt untouched.
+        yield* h.refresh();
+
+        const rawLines = (yield* fs.readFileString(v1RequestLog)).split(/\r?\n/u).filter(Boolean);
+        const requests = yield* Effect.forEach(rawLines, (line) => decodeRequest(line));
+        const newSessionRequests = requests.filter((request) => request.method === "session/new");
+        expect(newSessionRequests.length).toBe(2);
+
+        const chatMeta = newSessionRequests[0]?.params?._meta as
+          | { readonly antigravity?: { readonly systemPrompt?: { readonly append?: string } } }
+          | undefined;
+        const append = chatMeta?.antigravity?.systemPrompt?.append ?? "";
+        expect(append).toContain("link_pull_request");
+        expect(append).toContain("<antigravity_rule_continuation");
+        expect(append).toContain("WORKSPACE_DRIVER_OVERFLOW_TAIL");
+        expect(append).toContain("GLOBAL_DRIVER_OVERFLOW_TAIL");
+
+        expect(newSessionRequests[1]?.params?._meta).toBeUndefined();
+        yield* h.assertClosed;
+      }),
+  );
 });
