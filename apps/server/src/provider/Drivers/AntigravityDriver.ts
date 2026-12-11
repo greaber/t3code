@@ -64,6 +64,7 @@ import {
   removeAntigravitySessionFiles,
   retireAntigravityRuntimeTempDirs,
 } from "../acp/AntigravitySessionFiles.ts";
+import { buildAntigravityRuleOverflow } from "../acp/AntigravityRuleOverflow.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -371,8 +372,22 @@ export const AntigravityDriver: ProviderDriver<
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
       );
+      const ruleOverflow =
+        runtimeInput.sessionSystemPromptAppend === undefined
+          ? undefined
+          : yield* buildAntigravityRuleOverflow({
+              fileSystem,
+              path,
+              cwd: runtimeInput.cwd,
+              profileDirectory,
+            });
+      const sessionSystemPromptAppend =
+        runtimeInput.sessionSystemPromptAppend === undefined || ruleOverflow === undefined
+          ? runtimeInput.sessionSystemPromptAppend
+          : `${runtimeInput.sessionSystemPromptAppend}\n\n${ruleOverflow}`;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
+        ...(sessionSystemPromptAppend === undefined ? {} : { sessionSystemPromptAppend }),
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
