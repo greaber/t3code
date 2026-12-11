@@ -875,7 +875,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     !baseUrl?.trim() &&
     !capabilities.subscriptionType &&
     !capabilities.email &&
-    capabilities.usage === undefined &&
+    capabilities.usage?.rate_limits_available !== true &&
     isClaudeProxyWrapperBinary(claudeSettings.binaryPath) &&
     isAnthropicAuthTokenSource(capabilities.tokenSource);
 

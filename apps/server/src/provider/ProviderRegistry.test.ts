@@ -328,6 +328,7 @@ type TestClaudeCapabilities = {
   readonly apiProvider: string | undefined;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
   readonly models?: ReadonlyArray<ModelInfo>;
+  readonly usage?: { readonly rate_limits_available: boolean; readonly rate_limits: null };
 };
 
 function claudeCapabilities(overrides: Partial<TestClaudeCapabilities> = {}) {
@@ -5307,11 +5308,25 @@ it.layer(
               tokenSource: "ANTHROPIC_AUTH_TOKEN",
               apiKeySource: "none",
               apiProvider: "firstParty",
+              usage: { rate_limits_available: false, rate_limits: null },
             }),
             {},
           );
           assert.strictEqual(proxied.auth.type, "customEndpoint");
           assert.strictEqual(proxied.auth.endpoint, undefined);
+
+          const withNativeUsage = yield* checkClaudeProviderStatus(
+            wrapperSettings,
+            claudeCapabilities({
+              tokenSource: "ANTHROPIC_AUTH_TOKEN",
+              apiKeySource: "none",
+              apiProvider: "firstParty",
+              usage: { rate_limits_available: true, rate_limits: null },
+            }),
+            {},
+          );
+          assert.strictEqual(withNativeUsage.auth.type, "apiKey");
+          assert.strictEqual(withNativeUsage.auth.endpoint, undefined);
 
           const oauth = yield* checkClaudeProviderStatus(
             wrapperSettings,

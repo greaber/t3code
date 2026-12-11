@@ -14531,10 +14531,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.modelSelection.model,
             compiledSelection.apiModelId,
           ).CLAUDE_CODE_PROMPT_CACHE_TTL;
-          // Recreate across 5m/1h launch TTL boundaries when idle, but preserve live background work.
+          // Recreate across 5m/1h launch TTL boundaries when idle, but preserve live background work or scheduled wakes.
           const replaceForPromptCacheTtl =
             existing !== null &&
             existing.promptCacheTtl !== desiredPromptCacheTtl &&
+            !scheduledWakeupsByNativeThread.has(existing.nativeThreadId) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
           if (
             !startsUpdatedProgram &&
