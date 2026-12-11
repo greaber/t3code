@@ -12,6 +12,7 @@ import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
 import codes.t3.android.protocol.FilesystemBrowseResult
+import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3LinkNative
@@ -514,7 +515,7 @@ class T3SyncManager(private val appContext: Context) {
         threadId: String,
         instanceId: String,
         model: String,
-        effort: String? = null,
+        effort: ProviderOptionSelection? = null,
     ) {
         dispatchCommand(envId, T3Commands.setModelSelection(threadId, instanceId, model, effort))
     }
@@ -533,7 +534,7 @@ class T3SyncManager(private val appContext: Context) {
         title: String,
         instanceId: String,
         model: String,
-        effort: String? = null,
+        effort: ProviderOptionSelection? = null,
         runtimeMode: String = "full-access",
         interactionMode: String = "default",
         useWorktree: Boolean = false,

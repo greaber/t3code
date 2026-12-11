@@ -164,7 +164,7 @@ object T3Commands {
         threadId: String,
         instanceId: String,
         model: String,
-        effort: String? = null,
+        effort: ProviderOptionSelection? = null,
     ): JsonObject = buildJsonObject {
         put("type", "thread.model-selection.set")
         put("commandId", newCommandId())
@@ -189,12 +189,17 @@ object T3Commands {
     fun buildModelSelection(
         instanceId: String,
         model: String,
-        effort: String? = null,
+        effort: ProviderOptionSelection? = null,
     ): JsonObject = buildJsonObject {
         put("instanceId", instanceId)
         put("model", model)
-        if (!effort.isNullOrBlank()) {
-            put("options", buildJsonObject { put("effort", effort) })
+        if (effort != null) {
+            put("options", buildJsonArray {
+                add(buildJsonObject {
+                    put("id", effort.id)
+                    put("value", effort.value)
+                })
+            })
         }
     }
 
@@ -203,7 +208,7 @@ object T3Commands {
         title: String,
         instanceId: String,
         model: String,
-        effort: String? = null,
+        effort: ProviderOptionSelection? = null,
         runtimeMode: String = "full-access",
         interactionMode: String = "default",
         useWorktree: Boolean = false,

@@ -79,10 +79,11 @@ import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.launch
 
 enum class ThreadFilter(val label: String) {
-    Active("Active"),
+    All("All"),
+    Active("Unsettled"),
+    Settled("Settled"),
     Attention("Attention"),
     Pinned("Pinned"),
-    All("All"),
     Archived("Archived"),
 }
 
@@ -102,7 +103,7 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    var selectedFilter by remember { mutableStateOf(ThreadFilter.Active) }
+    var selectedFilter by remember { mutableStateOf(ThreadFilter.All) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -124,6 +125,7 @@ fun HomeScreen(
             if (t.isSubagent && q.isEmpty()) return@filter false
             val matchesFilter = when (selectedFilter) {
                 ThreadFilter.Active -> t.archivedAt == null && t.settledOverride != "settled"
+                ThreadFilter.Settled -> t.archivedAt == null && t.settledOverride == "settled"
                 ThreadFilter.Attention -> t.archivedAt == null && (t.hasPendingRequest || t.hasActionablePlan)
                 ThreadFilter.Pinned -> t.archivedAt == null && t.pinnedAt != null
                 ThreadFilter.All -> t.archivedAt == null
@@ -136,6 +138,17 @@ fun HomeScreen(
                 (t.branch?.lowercase()?.contains(q) == true) ||
                 t.threadId.lowercase().contains(q)
         }
+    }
+
+    val threadSections = remember(filteredThreads, selectedFilter) {
+        if (selectedFilter == ThreadFilter.All) {
+            listOf(
+                "Unsettled" to filteredThreads.filter { it.settledOverride != "settled" },
+                "Settled" to filteredThreads.filter { it.settledOverride == "settled" },
+            )
+        } else {
+            listOf(selectedFilter.label to filteredThreads)
+        }.filter { it.second.isNotEmpty() }
     }
 
     val connectedCount = environments.count { it.connectionState == "connected" }
@@ -317,49 +330,59 @@ fun HomeScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(
-                        items = filteredThreads,
-                        key = { "${it.environmentId}:${it.threadId}" },
-                    ) { thread ->
-                        val project = projectByKey["${thread.environmentId}:${thread.projectId}"]
-                        val env = envById[thread.environmentId]
-                        ThreadRowCard(
-                            thread = thread,
-                            project = project,
-                            env = env,
-                            showEnvBadge = environments.size > 1,
-                            onClick = { onOpenThread(thread.environmentId, thread.threadId) },
-                            onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
-                            onTogglePin = {
-                                scope.launch {
-                                    runCatching {
-                                        syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
+                    for ((section, sectionThreads) in threadSections) {
+                        item(key = "section:$section") {
+                            Text(
+                                text = "$section (${sectionThreads.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = T3Colors.Muted,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                            )
+                        }
+                        items(
+                            items = sectionThreads,
+                            key = { "${it.environmentId}:${it.threadId}" },
+                        ) { thread ->
+                            val project = projectByKey["${thread.environmentId}:${thread.projectId}"]
+                            val env = envById[thread.environmentId]
+                            ThreadRowCard(
+                                thread = thread,
+                                project = project,
+                                env = env,
+                                showEnvBadge = environments.size > 1,
+                                onClick = { onOpenThread(thread.environmentId, thread.threadId) },
+                                onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
+                                onTogglePin = {
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
+                                        }
                                     }
-                                }
-                            },
-                            onToggleSettle = {
-                                scope.launch {
-                                    runCatching {
-                                        syncManager.toggleSettle(
-                                            thread.environmentId,
-                                            thread.threadId,
-                                            thread.settledOverride != "settled",
-                                        )
+                                },
+                                onToggleSettle = {
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.toggleSettle(
+                                                thread.environmentId,
+                                                thread.threadId,
+                                                thread.settledOverride != "settled",
+                                            )
+                                        }
                                     }
-                                }
-                            },
-                            onToggleArchive = {
-                                scope.launch {
-                                    runCatching {
-                                        syncManager.toggleArchive(
-                                            thread.environmentId,
-                                            thread.threadId,
-                                            thread.archivedAt == null,
-                                        )
+                                },
+                                onToggleArchive = {
+                                    scope.launch {
+                                        runCatching {
+                                            syncManager.toggleArchive(
+                                                thread.environmentId,
+                                                thread.threadId,
+                                                thread.archivedAt == null,
+                                            )
+                                        }
                                     }
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     }
                 }
             }

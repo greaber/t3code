@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {
@@ -54,6 +54,13 @@ abstract class T3Database : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // A fresh shell reclassifies forks that were cached as subagents.
+                db.execSQL("UPDATE environments SET lastShellSequence = NULL")
+            }
+        }
+
         fun get(context: Context): T3Database =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -62,7 +69,7 @@ abstract class T3Database : RoomDatabase() {
                     "t3_local_mirror.sqlite",
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

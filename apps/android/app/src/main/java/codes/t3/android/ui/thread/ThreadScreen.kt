@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -89,10 +91,10 @@ import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.ProviderOption
+import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.ProviderSkillOption
 import codes.t3.android.protocol.ProviderSlashCommandOption
 import codes.t3.android.protocol.T3AuthClient
-import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.sync.T3SyncManager
@@ -422,11 +424,6 @@ fun ThreadScreen(
                     if (textToSend.isEmpty()) return@ThreadComposerBar
                     composerValue = TextFieldValue("")
                     val mode = if (isLive) activeDispatchMode else "start_immediately"
-                    val modelSelectionJson = thread?.let { t ->
-                        if (t.providerInstanceId.isNotBlank() && t.model.isNotBlank()) {
-                            T3Commands.buildModelSelection(t.providerInstanceId, t.model).toString()
-                        } else null
-                    }
                     scope.launch {
                         syncManager.sendMessage(
                             envId = envId,
@@ -434,7 +431,6 @@ fun ThreadScreen(
                             text = textToSend,
                             dispatchMode = mode,
                             targetRunId = thread?.activeRunId,
-                            modelSelectionJson = modelSelectionJson,
                         )
                     }
                 },
@@ -1276,7 +1272,7 @@ private fun ModelPickerSheet(
     providers: List<ProviderOption>,
     currentInstanceId: String,
     currentModel: String,
-    onSelect: (instanceId: String, model: String, effort: String?) -> Unit,
+    onSelect: (instanceId: String, model: String, effort: ProviderOptionSelection?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -1309,6 +1305,7 @@ private fun ModelPickerSheet(
                         }
                         items(provider.models, key = { "${provider.instanceId}:${it.slug}" }) { model ->
                             val selected = provider.instanceId == currentInstanceId && model.slug == currentModel
+                            val effort = provider.reasoningEffortFor(model)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1323,15 +1320,23 @@ private fun ModelPickerSheet(
                                     color = if (selected) T3Colors.Accent else T3Colors.Foreground,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 )
-                                if (model.effortValues.isNotEmpty()) {
+                                if (effort != null) {
                                     Row(
-                                        modifier = Modifier.padding(top = 6.dp),
+                                        modifier = Modifier
+                                            .padding(top = 6.dp)
+                                            .horizontalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        for (effort in model.effortValues) {
+                                        for (choice in effort.choices) {
                                             PillButton(
-                                                text = "effort: $effort",
-                                                onClick = { onSelect(provider.instanceId, model.slug, effort) },
+                                                text = choice.label,
+                                                onClick = {
+                                                    onSelect(
+                                                        provider.instanceId,
+                                                        model.slug,
+                                                        ProviderOptionSelection(effort.id, choice.id),
+                                                    )
+                                                },
                                             )
                                         }
                                     }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,14 +19,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -42,9 +47,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import codes.t3.android.R
 import codes.t3.android.protocol.ProviderOption
+import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.sync.T3SyncManager
@@ -108,6 +116,23 @@ fun NewThreadSheet(
                 ?: activeProvider?.models?.firstOrNull()?.slug.orEmpty(),
         )
     }
+    val launchInstanceId = if (selectedModel.isNotBlank()) {
+        activeProvider?.instanceId.orEmpty()
+    } else {
+        selectedProject?.defaultModelInstanceId.orEmpty()
+    }
+    val launchModel = selectedModel.ifBlank { selectedProject?.defaultModel.orEmpty() }
+    val launchProvider = providers.firstOrNull { it.instanceId == launchInstanceId }
+    val effort = remember(launchProvider, launchModel) {
+        launchProvider?.let { provider ->
+            provider.models.firstOrNull { it.slug == launchModel }?.let(provider::reasoningEffortFor)
+        }
+    }
+    var effortValue by remember(selectedEnvId, launchInstanceId, launchModel, effort) {
+        mutableStateOf(effort?.initialValue)
+    }
+    val effortChoice = effort?.choices?.firstOrNull { it.id == effortValue }
+    var effortExpanded by remember(selectedEnvId, launchInstanceId, launchModel, effort) { mutableStateOf(false) }
 
     var workspaceCatalog by remember(selectedEnvId, activeProvider?.instanceId, selectedProject?.workspaceRoot) {
         mutableStateOf<WorkspaceCatalog?>(null)
@@ -307,6 +332,53 @@ fun NewThreadSheet(
                 }
             }
 
+            if (launchModel.isNotBlank()) {
+                val providerDefault = stringResource(R.string.new_thread_provider_default_effort)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        stringResource(R.string.new_thread_reasoning_effort),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (effort == null) {
+                        Text(providerDefault, color = T3Colors.Muted)
+                    } else {
+                        Box {
+                            OutlinedButton(onClick = { effortExpanded = true }, enabled = !launching) {
+                                Text(effortChoice?.label ?: providerDefault)
+                                Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
+                            }
+                            DropdownMenu(
+                                expanded = effortExpanded,
+                                onDismissRequest = { effortExpanded = false },
+                            ) {
+                                if (effort.defaultValue == null) {
+                                    DropdownMenuItem(
+                                        text = { Text(providerDefault) },
+                                        onClick = {
+                                            effortValue = null
+                                            effortExpanded = false
+                                        },
+                                    )
+                                }
+                                for (choice in effort.choices) {
+                                    DropdownMenuItem(
+                                        text = { Text(choice.label) },
+                                        onClick = {
+                                            effortValue = choice.id
+                                            effortExpanded = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Text("Access Mode", style = MaterialTheme.typography.labelMedium, color = T3Colors.Muted)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -358,12 +430,14 @@ fun NewThreadSheet(
             Button(
                 onClick = {
                     if (selectedEnvId.isBlank() || selectedProjectId.isBlank()) return@Button
-                    val proj = envProjects.firstOrNull { it.projectId == selectedProjectId }
-                    val instId = selectedInstanceId.ifBlank { proj?.defaultModelInstanceId.orEmpty() }
-                    val model = selectedModel.ifBlank { proj?.defaultModel.orEmpty() }
-                    if (instId.isBlank() || model.isBlank()) {
+                    if (launchInstanceId.isBlank() || launchModel.isBlank()) {
                         Toast.makeText(context, "Select a provider and model first", Toast.LENGTH_SHORT).show()
                         return@Button
+                    }
+                    val effortSelection = if (effort != null && effortChoice != null) {
+                        ProviderOptionSelection(effort.id, effortChoice.id)
+                    } else {
+                        null
                     }
                     launching = true
                     val trimmedPrompt = promptValue.text.trim()
@@ -373,8 +447,9 @@ fun NewThreadSheet(
                                 envId = selectedEnvId,
                                 projectId = selectedProjectId,
                                 title = trimmedPrompt.lines().firstOrNull()?.take(60) ?: "New thread",
-                                instanceId = instId,
-                                model = model,
+                                instanceId = launchInstanceId,
+                                model = launchModel,
+                                effort = effortSelection,
                                 runtimeMode = runtimeMode,
                                 useWorktree = useWorktree,
                                 initialPrompt = trimmedPrompt.ifEmpty { null },

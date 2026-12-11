@@ -55,12 +55,28 @@ data class ProviderSlashCommandOption(
 )
 
 @Serializable
+data class ProviderEffortChoice(val id: String, val label: String)
+
+data class ProviderOptionSelection(val id: String, val value: String)
+
+@Serializable
+data class ProviderReasoningEffort(
+    val id: String,
+    val choices: List<ProviderEffortChoice>,
+    val defaultValue: String? = null,
+) {
+    val initialValue: String?
+        get() = choices.firstOrNull { it.id == "xhigh" }?.id ?: defaultValue
+}
+
+@Serializable
 data class ProviderModelOption(
     val slug: String,
     val name: String,
     val shortName: String? = null,
     val isDefault: Boolean = false,
     val effortValues: List<String> = emptyList(),
+    val reasoningEffort: ProviderReasoningEffort? = null,
 )
 
 @Serializable
@@ -72,7 +88,18 @@ data class ProviderOption(
     val models: List<ProviderModelOption> = emptyList(),
     val skills: List<ProviderSkillOption> = emptyList(),
     val slashCommands: List<ProviderSlashCommandOption> = emptyList(),
-)
+) {
+    fun reasoningEffortFor(model: ProviderModelOption): ProviderReasoningEffort? {
+        model.reasoningEffort?.let { return it }
+        if (model.effortValues.isEmpty()) return null
+        return ProviderReasoningEffort(
+            id = if (driver == "codex") "reasoningEffort" else "effort",
+            choices = model.effortValues.map { value ->
+                ProviderEffortChoice(value, if (value == "xhigh") "Extra High" else value)
+            },
+        )
+    }
+}
 
 data class WorkspaceCatalog(
     val skills: List<ProviderSkillOption> = emptyList(),
@@ -194,6 +221,10 @@ data class ParsedThreadProjection(
 
 object T3ProtocolParser {
     private val json: Json = T3AuthClient.DefaultJson
+    private val reasoningOptionIds = setOf(
+        "reasoningEffort", "effort", "reasoning", "variant", "reasoning_effort",
+        "thinking_level", "thought_level", "thinking",
+    )
 
     fun parseIsoToEpochMs(raw: String?): Long {
         if (raw.isNullOrBlank()) return 0L
@@ -228,13 +259,14 @@ object T3ProtocolParser {
                 val name = m["name"]?.jsonPrimitive?.contentOrNull ?: slug
                 val shortName = m["shortName"]?.jsonPrimitive?.contentOrNull
                 val isDefault = m["isDefault"]?.jsonPrimitive?.booleanOrNull == true
-                val efforts = extractEffortValues(m["capabilities"] as? JsonObject)
+                val capabilities = m["capabilities"] as? JsonObject
                 ProviderModelOption(
                     slug = slug,
                     name = name,
                     shortName = shortName,
                     isDefault = isDefault,
-                    effortValues = efforts,
+                    effortValues = extractEffortValues(capabilities),
+                    reasoningEffort = parseReasoningEffort(capabilities),
                 )
             }
             val skills = parseSkills(p["skills"] as? JsonArray)
@@ -363,6 +395,31 @@ object T3ProtocolParser {
         return FilesystemBrowseResult(parentPath = parentPath, entries = entries)
     }
 
+    private fun parseReasoningEffort(capabilities: JsonObject?): ProviderReasoningEffort? {
+        val descriptors = capabilities?.get("optionDescriptors") as? JsonArray ?: return null
+        for (descriptor in descriptors.filterIsInstance<JsonObject>()) {
+            if (descriptor["type"]?.jsonPrimitive?.contentOrNull != "select") continue
+            val id = descriptor["id"]?.jsonPrimitive?.contentOrNull ?: continue
+            if (id !in reasoningOptionIds && descriptor["role"]?.jsonPrimitive?.contentOrNull != "reasoning") continue
+            val promptInjected = (descriptor["promptInjectedValues"] as? JsonArray)
+                .orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull }.toSet()
+            val options = (descriptor["options"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            val choices = options.mapNotNull { option ->
+                val value = option["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                if (value in promptInjected || value == "t3:default") return@mapNotNull null
+                ProviderEffortChoice(value, option["label"]?.jsonPrimitive?.contentOrNull ?: value)
+            }
+            if (choices.isEmpty()) continue
+            val defaultValue = descriptor["currentValue"]?.jsonPrimitive?.contentOrNull
+                ?: options.firstOrNull { it["isDefault"]?.jsonPrimitive?.booleanOrNull == true }
+                    ?.get("id")?.jsonPrimitive?.contentOrNull
+            return ProviderReasoningEffort(id, choices, defaultValue?.takeIf { value ->
+                choices.any { it.id == value }
+            })
+        }
+        return null
+    }
+
     private fun extractEffortValues(capabilities: JsonObject?): List<String> {
         if (capabilities == null) return emptyList()
         val effortLevels = capabilities["reasoningEffortLevels"] as? JsonArray
@@ -424,9 +481,9 @@ object T3ProtocolParser {
         val updatedAt = parseIsoToEpochMs(obj["updatedAt"]?.jsonPrimitive?.contentOrNull)
         val archivedAtRaw = parseIsoToEpochMsOrNull(obj["archivedAt"]?.jsonPrimitive?.contentOrNull)
         val lineageObj = obj["lineage"] as? JsonObject
-        val lineageKind = lineageObj?.get("kind")?.jsonPrimitive?.contentOrNull
-        val isSubagent = lineageKind == "subagent" || lineageKind == "delegated" ||
-            lineageObj?.get("parentThreadId")?.jsonPrimitive?.contentOrNull != null
+        val isSubagent = lineageObj?.get("relationshipToParent")?.jsonPrimitive?.contentOrNull == "subagent" ||
+            lineageObj?.get("sideChat")?.jsonPrimitive?.booleanOrNull == true ||
+            lineageObj?.get("workflowStep")?.jsonPrimitive?.booleanOrNull == true
 
         return ParsedThreadShell(
             threadId = id,

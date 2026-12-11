@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -21,6 +22,86 @@ import org.junit.Test
 
 class ProtocolTests {
     private val json: Json = T3AuthClient.DefaultJson
+
+    @Test
+    fun threadListsKeepForksAndHideNestedAgentWork() {
+        val cases = listOf(
+            "{}" to false,
+            """{"parentThreadId":"parent","relationshipToParent":"fork"}""" to false,
+            """{"parentThreadId":"parent","relationshipToParent":"subagent"}""" to true,
+            """{"sideChat":true}""" to true,
+            """{"workflowStep":true}""" to true,
+        )
+        for ((lineage, hidden) in cases) {
+            val shell = T3ProtocolParser.parseThreadShell(
+                json.parseToJsonElement("""{"id":"thread","lineage":$lineage}""").jsonObject,
+            )!!
+            assertEquals(lineage, hidden, shell.isSubagent)
+        }
+    }
+
+    @Test
+    fun codexCatalogExposesEffortForAndroidLaunch() {
+        val catalog = json.parseToJsonElement(
+            """
+            {
+              "providers": [{
+                "instanceId": "codex",
+                "driver": "codex",
+                "models": [{
+                  "slug": "gpt-6.2-sol",
+                  "capabilities": {
+                    "optionDescriptors": [{
+                      "id": "reasoningEffort",
+                      "type": "select",
+                      "currentValue": "medium",
+                      "options": [
+                        {"id": "medium", "label": "Medium", "isDefault": true},
+                        {"id": "xhigh", "label": "Extra High"}
+                      ]
+                    }]
+                  }
+                }, {
+                  "slug": "codex-limited",
+                  "capabilities": {
+                    "optionDescriptors": [{
+                      "id": "reasoningEffort",
+                      "type": "select",
+                      "options": [
+                        {"id": "medium", "label": "Medium", "isDefault": true},
+                        {"id": "high", "label": "High"}
+                      ]
+                    }]
+                  }
+                }, {"slug": "no-effort"}]
+              }]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val provider = T3ProtocolParser.parseProvidersFromConfig(catalog).single()
+        val (model, limitedModel, modelWithoutEffort) = provider.models
+        val effort = provider.reasoningEffortFor(model)!!
+        assertEquals(listOf("Medium", "Extra High"), effort.choices.map { it.label })
+        assertEquals("xhigh", effort.initialValue)
+        assertEquals("medium", provider.reasoningEffortFor(limitedModel)?.initialValue)
+        assertEquals(null, provider.reasoningEffortFor(modelWithoutEffort))
+
+        for (value in listOf(effort.initialValue!!, "medium")) {
+            val payload = T3Commands.launchThread(
+                projectId = "project",
+                title = "Start with chosen effort",
+                instanceId = provider.instanceId,
+                model = model.slug,
+                effort = ProviderOptionSelection(effort.id, value),
+                initialPrompt = "Hello agent",
+            )
+            val selection = payload.getValue("modelSelection").jsonObject
+            assertEquals(
+                json.parseToJsonElement("""[{"id":"reasoningEffort","value":"$value"}]""").jsonArray,
+                selection.getValue("options"),
+            )
+        }
+    }
 
     @Test
     fun parseServerInput_handlesPairingLinksAndBareHosts() {

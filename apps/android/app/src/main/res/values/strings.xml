@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">T3 Code</string>
+    <string name="new_thread_reasoning_effort">Reasoning effort</string>
+    <string name="new_thread_provider_default_effort">Provider default</string>
 </resources>
