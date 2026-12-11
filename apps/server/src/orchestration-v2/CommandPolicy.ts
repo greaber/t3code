@@ -149,7 +149,7 @@ export function resolveMessageDispatchIntent(
 
 /** Recheck when promoting a queued message or notification, not only on its initial dispatch. */
 export function steeringBlockedByRequest(
-  projection: OrchestrationV2ThreadProjection,
+  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns" | "runtimeRequests">,
   run: OrchestrationV2Run,
   turns: OrchestrationV2ProviderCapabilities["turns"] | undefined,
 ) {
@@ -217,7 +217,7 @@ export function providerSwitchWaitsForTurn(
 }
 
 export function providerTurnCapabilities(
-  projection: OrchestrationV2ThreadProjection,
+  projection: Pick<OrchestrationV2ThreadProjection, "providerThreads" | "providerSessions">,
   run: OrchestrationV2Run,
 ) {
   const providerThread = projection.providerThreads.find(
