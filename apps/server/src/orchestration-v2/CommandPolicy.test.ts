@@ -229,7 +229,6 @@ it.each([
       CommandPolicy.resolveMessageDispatch(projection, {
         dispatchMode: { type: "start_immediately" },
         deliveryIntent,
-        createdBy: "user",
         text,
         attachments: [],
       }),
@@ -238,45 +237,55 @@ it.each([
   }
 });
 
-// regression: another agent's message steered into a turn waiting on the user's answer stranded it
+// regression: a steer into an Antigravity turn awaiting the user's answer stranded the agent
 it.each([
-  ["agent", "user_input", "pending", "active", { type: "queue_after_active" }],
-  ["agent", "permission", "pending", "active", { type: "queue_after_active" }],
-  ["user", "user_input", "pending", "active", { type: "steer_active", targetRunId: activeRunId }],
-  ["agent", "user_input", "resolved", "active", { type: "steer_active", targetRunId: activeRunId }],
-  [
-    "agent",
-    "dynamic_tool_call",
-    "pending",
-    "active",
-    { type: "steer_active", targetRunId: activeRunId },
-  ],
-  ["agent", "user_input", "pending", "earlier", { type: "steer_active", targetRunId: activeRunId }],
+  ["refuses", "user_input", "pending", "live", "active", true],
+  ["refuses", "permission", "pending", "live", "active", true],
+  ["refuses", "user_input", "pending", "message", "active", false],
+  ["refuses", "user_input", "resolved", "live", "active", false],
+  ["refuses", "dynamic_tool_call", "pending", "live", "active", false],
+  ["refuses", "user_input", "pending", "live", "earlier", false],
+  ["accepts", "user_input", "pending", "live", "active", false],
 ] as const)(
-  "delivers the %s's automatic message while a %s request is %s on the %s turn as %j",
-  (createdBy, kind, status, turn, expected) => {
+  "for a provider that %s steers while awaiting the user, a %s request %s (%s reply) on the %s turn queues: %s",
+  (provider, kind, status, response, turn, queues) => {
     const activeTurnId = ProviderTurnId.make("command-policy-active-turn");
     const earlierTurnId = ProviderTurnId.make("command-policy-earlier-turn");
     const projection = {
-      ...dispatchProjection(baseCapabilities),
+      ...dispatchProjection(
+        capabilities((current) => ({
+          ...current,
+          turns: {
+            ...current.turns,
+            activeSteeringRefusedWhileAwaitingUser: provider === "refuses",
+          },
+        })),
+      ),
       providerTurns: [
         { id: earlierTurnId, runAttemptId: RunAttemptId.make("earlier"), status: "completed" },
         { id: activeTurnId, runAttemptId: activeAttemptId, status: "running" },
       ],
       runtimeRequests: [
-        { kind, status, providerTurnId: turn === "active" ? activeTurnId : earlierTurnId },
+        {
+          kind,
+          status,
+          responseCapability: { type: response },
+          providerTurnId: turn === "active" ? activeTurnId : earlierTurnId,
+        },
       ],
     } as unknown as OrchestrationV2ThreadProjection;
-    assert.deepEqual(
-      CommandPolicy.resolveMessageDispatch(projection, {
-        dispatchMode: { type: "start_immediately" },
-        deliveryIntent: "auto",
-        createdBy,
-        text: "child result",
-        attachments: [],
-      }),
-      expected,
-    );
+    for (const deliveryIntent of ["auto", "steer"] as const) {
+      assert.deepEqual(
+        CommandPolicy.resolveMessageDispatchIntent(
+          projection,
+          { type: "start_immediately" },
+          deliveryIntent,
+        ),
+        queues
+          ? { type: "queue_after_active" }
+          : { type: "steer_active", targetRunId: activeRunId },
+      );
+    }
   },
 );
 

@@ -218,13 +218,21 @@ function mergeAcpAppContext(
 }
 
 function sendPromptWhenIdle<A>(
-  turn: { readonly interrupted: boolean; readonly finalized: boolean },
+  turn: { readonly interrupted: boolean; readonly finalized: boolean; openPrompts: number },
   prompt: () => Effect.Effect<A, EffectAcpErrors.AcpError>,
   superseded: () => boolean = () => false,
 ): Effect.Effect<A, EffectAcpErrors.AcpError> {
   // A Stop or a prompt-steer can land during the wait, so both are rechecked before each resend.
   const stopped = () => turn.interrupted || turn.finalized || superseded();
-  return prompt().pipe(
+  return Effect.suspend(() => {
+    turn.openPrompts += 1;
+    return prompt();
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        turn.openPrompts -= 1;
+      }),
+    ),
     Effect.catchIf(
       (error) => isAgentBusyPromptError(error) && !stopped(),
       (error) =>
@@ -10453,6 +10461,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         /**
+         * Detaches a stuck agent from its turn: its callbacks and responses stop reaching T3, its
+         * pending requests are cancelled so nobody can answer them, and the next turn restarts it.
+         */
+        const abandonRuntime = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          generation: number,
+        ) {
+          openAgentRequests.clear();
+          yield* quarantineNativeTransportAtGeneration(generation);
+          yield* advanceRuntimeCallbackGeneration;
+          yield* requireRuntimeRestart;
+          yield* cancelPendingRuntimeRequests();
+          yield* terminalizeOpenForegroundTools(context, "failed");
+        });
+
+        /**
          * Holds the transition permit from the deadline check through process teardown,
          * so Stop and the next turn see either a running prompt or a replaced runtime.
          */
@@ -10480,12 +10504,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 return "rearm" as const;
               }
               context.inactivityWatchdog = undefined;
-              openAgentRequests.clear();
-              yield* quarantineNativeTransportAtGeneration(generation);
-              yield* advanceRuntimeCallbackGeneration;
-              yield* requireRuntimeRestart;
-              yield* cancelPendingRuntimeRequests();
-              yield* terminalizeOpenForegroundTools(context, "failed");
+              yield* abandonRuntime(context, generation);
               // Bounded: it runs under the transition permit that Stop and the next turn wait on.
               const checkPromptOutcome = context.inactivityOutcomeCheck;
               const recorded =
@@ -10815,15 +10834,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.appContextOffered = settle.appContext.before;
             }
           };
-          return Effect.suspend(() => {
-            context.openPrompts += 1;
-            return prompt(superseded);
-          }).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                context.openPrompts -= 1;
-              }),
-            ),
+          return prompt(superseded).pipe(
             // Settle the wire before the completion callback's permit so a settled-soft
             // Stop sees the native return. Capture usage only before finalize: a late
             // response must not flip a settled turn.
@@ -11028,23 +11039,38 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
                   // A refused prompt-steer leaves the prompt it followed unanswered: the agent
-                  // stays mid-turn and refuses every later prompt until its runtime is replaced.
-                  const strandsPrompt = context.openPrompts > 0;
+                  // stays mid-turn and refuses every later prompt until it is replaced.
+                  if (!interrupted && context.openPrompts > 0) {
+                    const strandedScope = runtimeScope;
+                    yield* abandonRuntime(context, settle.generation);
+                    yield* finalizeTurn(
+                      context,
+                      "failed",
+                      makeProviderFailure({
+                        class: "provider_error",
+                        message: `${flavor.runtimeHarness ?? driver} refused a message sent into its running turn, so T3 Code stopped the turn and restarted the agent. Send the message again to continue.`,
+                      }),
+                    );
+                    yield* Effect.logWarning("orchestration-v2.acp-steer-stranded-prompt", {
+                      driver,
+                      providerSessionId: input.providerSessionId,
+                      providerTurnId: context.providerTurnId,
+                      cause,
+                    });
+                    return strandedScope;
+                  }
                   // A resumed prompt stands in for an outcome failure, which always restarts.
                   if (
                     !interrupted &&
                     (context.outcomeResumed ||
-                      strandsPrompt ||
                       flavor.restartRuntimeAfterPromptError?.(failure) === true)
                   ) {
                     yield* requireRuntimeRestart;
                   }
                   // An agent that answered with an error may still finish tools it started,
-                  // never pending ones; a process that is gone or being replaced finishes none.
+                  // never pending ones; any other failure means its process or pipe is gone.
                   const agentAnswered =
-                    !strandsPrompt &&
-                    Result.isSuccess(error) &&
-                    error.success._tag === "AcpRequestError";
+                    Result.isSuccess(error) && error.success._tag === "AcpRequestError";
                   if (!interrupted) {
                     yield* terminalizeOpenForegroundTools(context, "failed", {
                       unstartedOnly: agentAnswered,
@@ -11069,8 +11095,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       }),
                     ),
                   );
+                  return undefined;
                 }),
-              ).pipe(Effect.asVoid),
+              ).pipe(
+                // Stopping the process takes the transition permit, which the next turn holds
+                // while it replaces the runtime, so it runs apart from this callback.
+                Effect.flatMap((stranded) =>
+                  Option.isSome(stranded) && stranded.value !== undefined
+                    ? runtimeTransitionPermit
+                        .withPermit(Scope.close(stranded.value, Exit.void))
+                        .pipe(Effect.forkIn(sessionScope), Effect.asVoid)
+                    : Effect.void,
+                ),
+              ),
             ),
           );
         };

@@ -8,7 +8,6 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   ProviderInstanceId,
-  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -107,7 +106,7 @@ export function resolveMessageDispatch(
   projection: OrchestrationV2ThreadProjection,
   message: Pick<
     Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
-    "dispatchMode" | "deliveryIntent" | "createdBy" | "text" | "attachments"
+    "dispatchMode" | "deliveryIntent" | "text" | "attachments"
   >,
 ): MessageDispatchMode {
   const mode = resolveMessageDispatchIntent(
@@ -116,39 +115,9 @@ export function resolveMessageDispatch(
     message.deliveryIntent,
   );
   // A provider runs a steered command in place of the turn's task, so commands wait.
-  if (mode.type === "steer_active" && isSlashCommand(message)) {
-    return { type: "queue_after_active" };
-  }
-  // Another agent's message must not cut into a turn blocked on the user's answer;
-  // some agents refuse a steer while their question is open.
-  if (
-    message.deliveryIntent === "auto" &&
-    message.createdBy === "agent" &&
-    (mode.type === "steer_active" || mode.type === "restart_active") &&
-    runAwaitsUser(projection, mode.targetRunId)
-  ) {
-    return { type: "queue_after_active" };
-  }
-  return mode;
-}
-
-/** The run's current attempt waits on the user's answer to an approval or question. */
-function runAwaitsUser(projection: OrchestrationV2ThreadProjection, runId: RunId): boolean {
-  const run = projection.runs.find((candidate) => candidate.id === runId);
-  if (run?.activeAttemptId == null) return false;
-  const turnIds = new Set(
-    projection.providerTurns
-      .filter((turn) => turn.runAttemptId === run.activeAttemptId)
-      .map((turn) => turn.id),
-  );
-  return projection.runtimeRequests.some(
-    (request) =>
-      request.status === "pending" &&
-      request.kind !== "dynamic_tool_call" &&
-      request.kind !== "auth_refresh" &&
-      request.providerTurnId !== null &&
-      turnIds.has(request.providerTurnId),
-  );
+  return mode.type === "steer_active" && isSlashCommand(message)
+    ? { type: "queue_after_active" }
+    : mode;
 }
 
 /** How a message joins active work when it is free to steer. */
@@ -170,9 +139,38 @@ export function resolveMessageDispatchIntent(
     target === undefined || !isActiveRun(target)
       ? undefined
       : providerTurnCapabilities(projection, target);
-  return turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)
-    ? { type: "queue_after_active" }
-    : mode;
+  if (turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)) {
+    return { type: "queue_after_active" };
+  }
+  // So does one that refuses a steer while the turn waits on the user's answer.
+  if (
+    target !== undefined &&
+    turns?.activeSteeringRefusedWhileAwaitingUser === true &&
+    runAwaitsUser(projection, target)
+  ) {
+    return { type: "queue_after_active" };
+  }
+  return mode;
+}
+
+/** The run's current attempt is blocked on the user's answer to an approval or question. */
+function runAwaitsUser(projection: OrchestrationV2ThreadProjection, run: OrchestrationV2Run) {
+  if (run.activeAttemptId === null) return false;
+  const turnIds = new Set(
+    projection.providerTurns
+      .filter((turn) => turn.runAttemptId === run.activeAttemptId)
+      .map((turn) => turn.id),
+  );
+  return projection.runtimeRequests.some(
+    (request) =>
+      request.status === "pending" &&
+      request.kind !== "dynamic_tool_call" &&
+      request.kind !== "auth_refresh" &&
+      // A question the user answers with a later message leaves the turn running.
+      request.responseCapability.type !== "message" &&
+      request.providerTurnId !== null &&
+      turnIds.has(request.providerTurnId),
+  );
 }
 
 /** A run that still owns the thread's provider turn. */
