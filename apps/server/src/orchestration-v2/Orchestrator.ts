@@ -143,6 +143,7 @@ import {
   providerTurnCapabilities,
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
+  steeringBlockedByRequest,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
@@ -8110,10 +8111,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const session = yield* providerSessions
           .get(providerThread.providerSessionId)
           .pipe(Effect.orElseSucceed(() => Option.none()));
+        const turns = Option.isSome(session)
+          ? session.value.providerSession.capabilities.turns
+          : undefined;
         if (
-          Option.isSome(session) &&
-          session.value.providerSession.capabilities.turns.supportsActiveSteering &&
-          session.value.providerSession.capabilities.turns.activeSteeringInterruptsTools !== true &&
+          turns?.supportsActiveSteering &&
+          turns.activeSteeringInterruptsTools !== true &&
+          !steeringBlockedByRequest(projection, active, turns) &&
           !(yield* stopReachedRun(command, command.threadId, active.id))
         ) {
           dispatchMode = { type: "steer_active", targetRunId: active.id };
@@ -12783,6 +12787,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...queuedRun, steerWhenReadyRunId: target.id },
       });
       return;
+    }
+    if (
+      target !== undefined &&
+      steeringBlockedByRequest(projection, target, providerTurnCapabilities(projection, target))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          "The message is still queued. Answer the pending question or approval before steering.",
+      });
     }
     yield* emitEvent({
       type: "run.updated",

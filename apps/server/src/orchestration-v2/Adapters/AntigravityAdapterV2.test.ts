@@ -1643,7 +1643,11 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   /** The prompt launches one agy 1.5 subagent instead; its records live below this profile. */
   detachedChildProfile?: string,
   /** agy 1.5.11 answers a steered prompt once the next one arrives, which runs to `releaseSteer`. */
-  steering?: { readonly agentVersion: string; readonly holdsFirstPrompt: boolean },
+  steering?: {
+    readonly agentVersion: string;
+    readonly holdsFirstPrompt: boolean;
+    readonly refuseFurtherPrompts?: boolean;
+  },
   options?: {
     readonly profileDirectory?: string;
     readonly initialToolCalls?: ReadonlyArray<EffectAcpSchema.SessionUpdate>;
@@ -1705,6 +1709,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     selfInvocation,
     continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
     makeRuntime: (input) => {
+      const firstRuntime = prompts.length === 0;
       terminate = input.onTermination;
       return makeAntigravityAcpRuntime({
         ...input,
@@ -1744,6 +1749,14 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
                 yield* Deferred.succeed(promptOptions.dispatched, undefined);
               }
               if (prompts.length > 1) {
+                if (firstRuntime && steering?.refuseFurtherPrompts) {
+                  return yield* new EffectAcpErrors.AcpRequestError({
+                    method: "session/prompt",
+                    code: -32603,
+                    errorMessage:
+                      "The running prompt is waiting for a permission or question answer",
+                  });
+                }
                 yield* Deferred.succeed(steered, undefined);
                 yield* Deferred.await(releaseSteer);
                 return { stopReason: "end_turn" as const };
@@ -2630,6 +2643,86 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           event.turnItem.nativeItemRef?.nativeId === command.toolCallId &&
           event.turnItem.status === "failed",
       );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("retires an agent that refuses a steer during a question after end_turn", () =>
+    Effect.gen(function* () {
+      const run = yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 }, undefined, {
+        agentVersion: "1.5.11",
+        holdsFirstPrompt: false,
+        refuseFurtherPrompts: true,
+      });
+      const { session, providerThread, threadId } = run;
+      assert.isTrue(
+        session.providerSession.capabilities.turns.activeSteeringRefusedWhileAwaitingUser,
+      );
+      yield* run.startTurn(1, false);
+      yield* run.throughPromptSettled;
+      yield* session.awaitBackgroundTasks!({
+        providerThread,
+        taskIds: ["mock-session-1/task-2"],
+        awaited: false,
+      });
+      yield* TestClock.adjust("5 seconds");
+      yield* run.throughTerminal;
+
+      // A detached question wakes a new turn without an open session/prompt.
+      yield* run
+        .requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: { toolCallId: "interaction_1", kind: "other", title: "Which port?" },
+            options: [
+              { optionId: "3000", name: "3000", kind: "allow_once" },
+              { optionId: "8080", name: "8080", kind: "allow_once" },
+            ],
+          },
+          { requestId: "question-1", method: "session/request_permission" },
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* run.offers[0]!.dispatchIfCurrent!(Effect.void);
+      yield* run.startTurn(2, true);
+      const pending = (yield* run.until(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      )).at(-1);
+      if (pending?.type !== "runtime_request.updated") return assert.fail("missing question");
+      yield* session.steerTurn({
+        threadId,
+        providerThread,
+        providerTurnId: pending.runtimeRequest.providerTurnId!,
+        runId: RunId.make("run-antigravity-wake-2"),
+        message: {
+          messageId: MessageId.make("message-antigravity-steer"),
+          text: "Child result",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "mcp",
+        },
+      });
+      const failed = yield* run.throughTerminal;
+      assert.isTrue(
+        failed.some(
+          (event) =>
+            event.type === "runtime_request.updated" &&
+            event.runtimeRequest.id === pending.runtimeRequest.id &&
+            event.runtimeRequest.status === "cancelled",
+        ),
+      );
+      assert.isTrue(
+        failed.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === run.command.toolCallId &&
+            event.turnItem.status === "failed",
+        ),
+        "retiring the agent ends the released command from the first turn",
+      );
+      yield* run.releaseSteer;
+      yield* run.startTurn(3, false);
+      const terminal = (yield* run.throughTerminal).at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
     }).pipe(Effect.provide(layerSession)),
   );
 

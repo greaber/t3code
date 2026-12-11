@@ -142,20 +142,20 @@ export function resolveMessageDispatchIntent(
   if (turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)) {
     return { type: "queue_after_active" };
   }
-  // So does one that refuses a steer while the turn waits on the user's answer.
-  if (
-    target !== undefined &&
-    turns?.activeSteeringRefusedWhileAwaitingUser === true &&
-    runAwaitsUser(projection, target)
-  ) {
-    return { type: "queue_after_active" };
-  }
-  return mode;
+  return target !== undefined && steeringBlockedByRequest(projection, target, turns)
+    ? { type: "queue_after_active" }
+    : mode;
 }
 
-/** The run's current attempt is blocked on the user's answer to an approval or question. */
-function runAwaitsUser(projection: OrchestrationV2ThreadProjection, run: OrchestrationV2Run) {
-  if (run.activeAttemptId === null) return false;
+/** Recheck when promoting a queued message or notification, not only on its initial dispatch. */
+export function steeringBlockedByRequest(
+  projection: OrchestrationV2ThreadProjection,
+  run: OrchestrationV2Run,
+  turns: OrchestrationV2ProviderCapabilities["turns"] | undefined,
+) {
+  if (turns?.activeSteeringRefusedWhileAwaitingUser !== true || run.activeAttemptId === null) {
+    return false;
+  }
   const turnIds = new Set(
     projection.providerTurns
       .filter((turn) => turn.runAttemptId === run.activeAttemptId)

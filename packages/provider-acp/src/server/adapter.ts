@@ -10473,6 +10473,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* advanceRuntimeCallbackGeneration;
           yield* requireRuntimeRestart;
           yield* cancelPendingRuntimeRequests();
+          yield* failReleasedTools();
           yield* terminalizeOpenForegroundTools(context, "failed");
         });
 
@@ -11038,9 +11039,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
-                  // A refused prompt-steer leaves the prompt it followed unanswered: the agent
-                  // stays mid-turn and refuses every later prompt until it is replaced.
-                  if (!interrupted && context.openPrompts > 0) {
+                  const agentAnswered =
+                    Result.isSuccess(error) && error.success._tag === "AcpRequestError";
+                  // A background reply can ask a question even after the original prompt returned.
+                  // Refusing a steer then leaves the agent blocked just like an open prompt does.
+                  const refusedWhileWaiting =
+                    agentAnswered &&
+                    (yield* Ref.get(pendingRuntimeRequests))
+                      .values()
+                      .some(
+                        (request) =>
+                          request.runtimeRequest.providerTurnId === context.providerTurnId,
+                      );
+                  if (
+                    !interrupted &&
+                    settle.promptParts === null &&
+                    (context.openPrompts > 0 || refusedWhileWaiting)
+                  ) {
                     const strandedScope = runtimeScope;
                     yield* abandonRuntime(context, settle.generation);
                     yield* finalizeTurn(
@@ -11048,7 +11063,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       "failed",
                       makeProviderFailure({
                         class: "provider_error",
-                        message: `${flavor.runtimeHarness ?? driver} refused a message sent into its running turn, so T3 Code stopped the turn and restarted the agent. Send the message again to continue.`,
+                        message: `${flavor.runtimeHarness ?? driver} couldn't accept a message during the turn. T3 Code stopped the turn. Resend the message to restart the agent and continue.`,
                       }),
                     );
                     yield* Effect.logWarning("orchestration-v2.acp-steer-stranded-prompt", {
@@ -11069,8 +11084,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }
                   // An agent that answered with an error may still finish tools it started,
                   // never pending ones; any other failure means its process or pipe is gone.
-                  const agentAnswered =
-                    Result.isSuccess(error) && error.success._tag === "AcpRequestError";
                   if (!interrupted) {
                     yield* terminalizeOpenForegroundTools(context, "failed", {
                       unstartedOnly: agentAnswered,
