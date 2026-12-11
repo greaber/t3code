@@ -73,6 +73,11 @@ const AntigravityProviderCapabilitiesV2 = {
     supportsModelSwitchInSession: true,
     supportsRuntimeModeSwitchInSession: true,
   },
+  turns: {
+    ...AcpProviderCapabilitiesV2.turns,
+    // agy refuses a prompt-steer while its question or permission request is open.
+    activeSteeringRefusedWhileAwaitingUser: true,
+  },
   tools: {
     ...AcpProviderCapabilitiesV2.tools,
     supportsMcpTools: true,

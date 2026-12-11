@@ -7,6 +7,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -235,6 +236,58 @@ it.each([
     );
   }
 });
+
+// regression: a steer into an Antigravity turn awaiting the user's answer stranded the agent
+it.each([
+  ["refuses", "user_input", "pending", "live", "active", true],
+  ["refuses", "permission", "pending", "live", "active", true],
+  ["refuses", "user_input", "pending", "message", "active", false],
+  ["refuses", "user_input", "resolved", "live", "active", false],
+  ["refuses", "dynamic_tool_call", "pending", "live", "active", false],
+  ["refuses", "user_input", "pending", "live", "earlier", false],
+  ["accepts", "user_input", "pending", "live", "active", false],
+] as const)(
+  "for a provider that %s steers while awaiting the user, a %s request %s (%s reply) on the %s turn queues: %s",
+  (provider, kind, status, response, turn, queues) => {
+    const activeTurnId = ProviderTurnId.make("command-policy-active-turn");
+    const earlierTurnId = ProviderTurnId.make("command-policy-earlier-turn");
+    const projection = {
+      ...dispatchProjection(
+        capabilities((current) => ({
+          ...current,
+          turns: {
+            ...current.turns,
+            activeSteeringRefusedWhileAwaitingUser: provider === "refuses",
+          },
+        })),
+      ),
+      providerTurns: [
+        { id: earlierTurnId, runAttemptId: RunAttemptId.make("earlier"), status: "completed" },
+        { id: activeTurnId, runAttemptId: activeAttemptId, status: "running" },
+      ],
+      runtimeRequests: [
+        {
+          kind,
+          status,
+          responseCapability: { type: response },
+          providerTurnId: turn === "active" ? activeTurnId : earlierTurnId,
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    for (const deliveryIntent of ["auto", "steer"] as const) {
+      assert.deepEqual(
+        CommandPolicy.resolveMessageDispatchIntent(
+          projection,
+          { type: "start_immediately" },
+          deliveryIntent,
+        ),
+        queues
+          ? { type: "queue_after_active" }
+          : { type: "steer_active", targetRunId: activeRunId },
+      );
+    }
+  },
+);
 
 it.each(["/compact", " /LOGOUT "])("queues a steer sent while %s runs", (text) => {
   const projection = dispatchProjection(baseCapabilities);

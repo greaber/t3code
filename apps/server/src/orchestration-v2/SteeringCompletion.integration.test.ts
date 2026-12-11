@@ -68,6 +68,9 @@ it.effect.each(
       [true, "without native steering"],
       [true, "with interrupting native steering"],
       [true, "settled only"],
+      [true, "with a pending question"],
+      ["question", "with a pending question"],
+      [false, "with a pending question"],
       [false, "during continuation"],
       ["question", "during delivery"],
     ] as const
@@ -92,6 +95,7 @@ it.effect.each(
         ...CodexProviderCapabilitiesV2.turns,
         supportsActiveSteering: timing !== "without native steering",
         activeSteeringInterruptsTools: timing === "with interrupting native steering",
+        activeSteeringRefusedWhileAwaitingUser: timing === "with a pending question",
       },
     };
     const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
@@ -337,7 +341,53 @@ it.effect.each(
             }
           : {}),
       });
+      if (timing === "with a pending question") {
+        const active = yield* orchestrator.getThreadProjection(threadId);
+        const now = yield* DateTime.now;
+        const requestId = RuntimeRequestId.make("request:parent-question");
+        const waiting = yield* watch(
+          (event) => event.type === "runtime-request.updated" && event.payload.id === requestId,
+        );
+        yield* Queue.offer(events, {
+          type: "runtime_request.updated",
+          driver,
+          threadId,
+          runtimeRequest: {
+            id: requestId,
+            nodeId: first.rootNodeId,
+            providerTurnId: active.providerTurns[0]!.id,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "live", providerSessionId: active.providerSessions[0]!.id },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        yield* Fiber.join(waiting);
+      }
       if (timing !== "before dispatch") yield* dispatchSteer;
+      if (timing === "with a pending question") {
+        const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === messageId && run.status === "queued",
+        );
+        assert.isDefined(queued, "the parent cannot accept a steer until the user answers");
+        if (!mailbox && !question) {
+          const refused = yield* orchestrator
+            .dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: CommandId.make("promote-while-waiting"),
+              threadId,
+              queuedRunId: queued.id,
+              targetRunId: first.runId,
+            })
+            .pipe(Effect.flip);
+          assert.include(userFacingDispatchErrorMessage(refused) ?? "", "queued");
+        }
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runtimeRequests[0]?.status, "pending");
+        assert.equal(after.runs.find((run) => run.id === queued.id)?.status, "queued");
+      }
       if (timing === "during continuation") {
         const projection = yield* orchestrator.getThreadProjection(threadId);
         const turn = projection.providerTurns[0]!;

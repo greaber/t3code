@@ -139,9 +139,38 @@ export function resolveMessageDispatchIntent(
     target === undefined || !isActiveRun(target)
       ? undefined
       : providerTurnCapabilities(projection, target);
-  return turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)
+  if (turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)) {
+    return { type: "queue_after_active" };
+  }
+  return target !== undefined && steeringBlockedByRequest(projection, target, turns)
     ? { type: "queue_after_active" }
     : mode;
+}
+
+/** Recheck when promoting a queued message or notification, not only on its initial dispatch. */
+export function steeringBlockedByRequest(
+  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns" | "runtimeRequests">,
+  run: OrchestrationV2Run,
+  turns: OrchestrationV2ProviderCapabilities["turns"] | undefined,
+) {
+  if (turns?.activeSteeringRefusedWhileAwaitingUser !== true || run.activeAttemptId === null) {
+    return false;
+  }
+  const turnIds = new Set(
+    projection.providerTurns
+      .filter((turn) => turn.runAttemptId === run.activeAttemptId)
+      .map((turn) => turn.id),
+  );
+  return projection.runtimeRequests.some(
+    (request) =>
+      request.status === "pending" &&
+      request.kind !== "dynamic_tool_call" &&
+      request.kind !== "auth_refresh" &&
+      // A question the user answers with a later message leaves the turn running.
+      request.responseCapability.type !== "message" &&
+      request.providerTurnId !== null &&
+      turnIds.has(request.providerTurnId),
+  );
 }
 
 /** A run that still owns the thread's provider turn. */
@@ -188,7 +217,7 @@ export function providerSwitchWaitsForTurn(
 }
 
 export function providerTurnCapabilities(
-  projection: OrchestrationV2ThreadProjection,
+  projection: Pick<OrchestrationV2ThreadProjection, "providerThreads" | "providerSessions">,
   run: OrchestrationV2Run,
 ) {
   const providerThread = projection.providerThreads.find(

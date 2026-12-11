@@ -13533,6 +13533,159 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  // regression: a steer refused while the agent awaited an answer wedged every later turn
+  it.live("retires the agent when a refused steer leaves the turn's prompt open", () =>
+    Effect.gen(function* () {
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const instanceId = ProviderInstanceId.make("acp-test-stranded-prompt");
+      const threadId = ThreadId.make("thread-acp-stranded-prompt");
+      const firstStarted = yield* Deferred.make<void>();
+      // The runtime ordinal of each prompt; a runtime holding an unanswered prompt refuses more.
+      const promptRuntimes: Array<number> = [];
+      const blockedRuntimes = new Set<number>();
+      let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          steersWithPrompt: () => true,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime, runtimeOrdinal) => ({
+              ...runtime,
+              handleRequestPermission: (handler) =>
+                Effect.sync(() => {
+                  requestPermission ??= handler;
+                }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+              prompt: (_payload, promptOptions) =>
+                Effect.gen(function* () {
+                  promptRuntimes.push(runtimeOrdinal);
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  if (blockedRuntimes.has(runtimeOrdinal)) {
+                    return yield* new EffectAcpErrors.AcpRequestError({
+                      code: -32603,
+                      errorMessage: "The running prompt is waiting for a question answer",
+                      method: "session/prompt",
+                    });
+                  }
+                  if (promptRuntimes.length > 1) return { stopReason: "end_turn" as const };
+                  blockedRuntimes.add(runtimeOrdinal);
+                  yield* Deferred.succeed(firstStarted, undefined);
+                  return yield* Effect.never;
+                }),
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-stranded-prompt"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const sessionId = providerThread.nativeThreadRef?.nativeId;
+      if (sessionId == null) return assert.fail("expected native session id");
+      const startTurn = (ordinal: number) =>
+        Effect.gen(function* () {
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+        });
+      const turnEvents = runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.map((events) => Array.from(events)),
+      );
+      const terminalStatus = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
+        const terminal = events.at(-1);
+        return terminal?.type === "turn.terminal" ? terminal.status : null;
+      };
+
+      yield* startTurn(1);
+      yield* Deferred.await(firstStarted);
+      if (requestPermission === undefined) {
+        return yield* Effect.die("ACP runtime must register a permission handler");
+      }
+      yield* requestPermission(
+        {
+          sessionId,
+          toolCall: { toolCallId: "stranded-tool", title: "Run a command" },
+          options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
+        },
+        { requestId: "stranded-permission", method: "session/request_permission" },
+      ).pipe(Effect.forkScoped);
+      const pending = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (pending.type !== "runtime_request.updated") return assert.fail("expected a request");
+      yield* runtime.steerTurn({
+        threadId,
+        runId: RunId.make(`run:${threadId}:1`),
+        providerThread,
+        providerTurnId: idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, `${sessionId}:turn:1`),
+        }),
+        message: {
+          createdBy: "agent",
+          creationSource: "mcp",
+          messageId: MessageId.make("steer-stranded-prompt"),
+          text: "Child result",
+          attachments: [],
+        },
+      });
+      const stranded = yield* turnEvents;
+      assert.equal(terminalStatus(stranded), "failed");
+      // The abandoned agent's approval can no longer be granted.
+      assert.isTrue(
+        stranded.some(
+          (event) =>
+            event.type === "runtime_request.updated" &&
+            event.runtimeRequest.id === pending.runtimeRequest.id &&
+            event.runtimeRequest.status === "cancelled",
+        ),
+      );
+      const approval = yield* runtime
+        .respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision: "accept" })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(approval));
+
+      yield* startTurn(2);
+      assert.equal(terminalStatus(yield* turnEvents), "completed");
+      assert.deepEqual(promptRuntimes, [1, 1, 2], "the next turn runs on a fresh runtime");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live.each(["refused", "stopped"] as const)(
     "marks a prompt steer with the flavor's _meta and resends it plain unless stopped (%s)",
     (outcome) =>
