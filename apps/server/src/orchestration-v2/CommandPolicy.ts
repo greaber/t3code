@@ -8,6 +8,7 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   ProviderInstanceId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -106,7 +107,7 @@ export function resolveMessageDispatch(
   projection: OrchestrationV2ThreadProjection,
   message: Pick<
     Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
-    "dispatchMode" | "deliveryIntent" | "text" | "attachments"
+    "dispatchMode" | "deliveryIntent" | "createdBy" | "text" | "attachments"
   >,
 ): MessageDispatchMode {
   const mode = resolveMessageDispatchIntent(
@@ -115,9 +116,39 @@ export function resolveMessageDispatch(
     message.deliveryIntent,
   );
   // A provider runs a steered command in place of the turn's task, so commands wait.
-  return mode.type === "steer_active" && isSlashCommand(message)
-    ? { type: "queue_after_active" }
-    : mode;
+  if (mode.type === "steer_active" && isSlashCommand(message)) {
+    return { type: "queue_after_active" };
+  }
+  // Another agent's message must not cut into a turn blocked on the user's answer;
+  // some agents refuse a steer while their question is open.
+  if (
+    message.deliveryIntent === "auto" &&
+    message.createdBy === "agent" &&
+    (mode.type === "steer_active" || mode.type === "restart_active") &&
+    runAwaitsUser(projection, mode.targetRunId)
+  ) {
+    return { type: "queue_after_active" };
+  }
+  return mode;
+}
+
+/** The run's current attempt waits on the user's answer to an approval or question. */
+function runAwaitsUser(projection: OrchestrationV2ThreadProjection, runId: RunId): boolean {
+  const run = projection.runs.find((candidate) => candidate.id === runId);
+  if (run?.activeAttemptId == null) return false;
+  const turnIds = new Set(
+    projection.providerTurns
+      .filter((turn) => turn.runAttemptId === run.activeAttemptId)
+      .map((turn) => turn.id),
+  );
+  return projection.runtimeRequests.some(
+    (request) =>
+      request.status === "pending" &&
+      request.kind !== "dynamic_tool_call" &&
+      request.kind !== "auth_refresh" &&
+      request.providerTurnId !== null &&
+      turnIds.has(request.providerTurnId),
+  );
 }
 
 /** How a message joins active work when it is free to steer. */

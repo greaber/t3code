@@ -2029,6 +2029,8 @@ interface ActiveAcpTurn {
   foregroundIdle: Deferred.Deferred<void>;
   /** Counts the turn's prompts; only the latest one settles the turn. */
   promptSequence: number;
+  /** The turn's `session/prompt` requests the agent has not answered yet. */
+  openPrompts: number;
   /** The turn already resent a prompt after a resumable outcome failure. */
   outcomeResumed: boolean;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
@@ -10813,7 +10815,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.appContextOffered = settle.appContext.before;
             }
           };
-          return prompt(superseded).pipe(
+          return Effect.suspend(() => {
+            context.openPrompts += 1;
+            return prompt(superseded);
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                context.openPrompts -= 1;
+              }),
+            ),
             // Settle the wire before the completion callback's permit so a settled-soft
             // Stop sees the native return. Capture usage only before finalize: a late
             // response must not flip a settled turn.
@@ -11017,18 +11027,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
+                  // A refused prompt-steer leaves the prompt it followed unanswered: the agent
+                  // stays mid-turn and refuses every later prompt until its runtime is replaced.
+                  const strandsPrompt = context.openPrompts > 0;
                   // A resumed prompt stands in for an outcome failure, which always restarts.
                   if (
                     !interrupted &&
                     (context.outcomeResumed ||
+                      strandsPrompt ||
                       flavor.restartRuntimeAfterPromptError?.(failure) === true)
                   ) {
                     yield* requireRuntimeRestart;
                   }
                   // An agent that answered with an error may still finish tools it started,
-                  // never pending ones; any other failure means its process or pipe is gone.
+                  // never pending ones; a process that is gone or being replaced finishes none.
                   const agentAnswered =
-                    Result.isSuccess(error) && error.success._tag === "AcpRequestError";
+                    !strandsPrompt &&
+                    Result.isSuccess(error) &&
+                    error.success._tag === "AcpRequestError";
                   if (!interrupted) {
                     yield* terminalizeOpenForegroundTools(context, "failed", {
                       unstartedOnly: agentAnswered,
@@ -11262,6 +11278,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptDispatched,
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
+              openPrompts: 0,
               outcomeResumed: false,
               promptSentAt: null,
               promptStarted,

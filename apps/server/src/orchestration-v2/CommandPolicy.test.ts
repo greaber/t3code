@@ -7,6 +7,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -228,6 +229,7 @@ it.each([
       CommandPolicy.resolveMessageDispatch(projection, {
         dispatchMode: { type: "start_immediately" },
         deliveryIntent,
+        createdBy: "user",
         text,
         attachments: [],
       }),
@@ -235,6 +237,48 @@ it.each([
     );
   }
 });
+
+// regression: another agent's message steered into a turn waiting on the user's answer stranded it
+it.each([
+  ["agent", "user_input", "pending", "active", { type: "queue_after_active" }],
+  ["agent", "permission", "pending", "active", { type: "queue_after_active" }],
+  ["user", "user_input", "pending", "active", { type: "steer_active", targetRunId: activeRunId }],
+  ["agent", "user_input", "resolved", "active", { type: "steer_active", targetRunId: activeRunId }],
+  [
+    "agent",
+    "dynamic_tool_call",
+    "pending",
+    "active",
+    { type: "steer_active", targetRunId: activeRunId },
+  ],
+  ["agent", "user_input", "pending", "earlier", { type: "steer_active", targetRunId: activeRunId }],
+] as const)(
+  "delivers the %s's automatic message while a %s request is %s on the %s turn as %j",
+  (createdBy, kind, status, turn, expected) => {
+    const activeTurnId = ProviderTurnId.make("command-policy-active-turn");
+    const earlierTurnId = ProviderTurnId.make("command-policy-earlier-turn");
+    const projection = {
+      ...dispatchProjection(baseCapabilities),
+      providerTurns: [
+        { id: earlierTurnId, runAttemptId: RunAttemptId.make("earlier"), status: "completed" },
+        { id: activeTurnId, runAttemptId: activeAttemptId, status: "running" },
+      ],
+      runtimeRequests: [
+        { kind, status, providerTurnId: turn === "active" ? activeTurnId : earlierTurnId },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    assert.deepEqual(
+      CommandPolicy.resolveMessageDispatch(projection, {
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "auto",
+        createdBy,
+        text: "child result",
+        attachments: [],
+      }),
+      expected,
+    );
+  },
+);
 
 it.each(["/compact", " /LOGOUT "])("queues a steer sent while %s runs", (text) => {
   const projection = dispatchProjection(baseCapabilities);
