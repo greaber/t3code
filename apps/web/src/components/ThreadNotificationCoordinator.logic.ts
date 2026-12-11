@@ -5,6 +5,20 @@ import {
 
 export type ThreadNotificationKind = "input" | "completion";
 
+export function threadNeedsNotificationAttention(
+  status: string,
+  latestRunUsageLimitContinuation: boolean | undefined,
+): boolean {
+  if (status === "limited" && latestRunUsageLimitContinuation === true) return false;
+  return (
+    status === "input" ||
+    status === "request" ||
+    status === "approval" ||
+    status === "failed" ||
+    status === "limited"
+  );
+}
+
 export interface ThreadNotificationObservation {
   /** Status and request key, or status and run without a request, while the thread needs attention. */
   readonly attention: string | null;

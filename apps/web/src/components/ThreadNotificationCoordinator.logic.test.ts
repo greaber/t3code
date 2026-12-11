@@ -4,6 +4,7 @@ import {
   createThreadNotificationGate,
   isSnoozedForNotification,
   RELEASED_COMPLETION_GRACE_MS,
+  threadNeedsNotificationAttention,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
 
@@ -265,5 +266,17 @@ describe("isSnoozedForNotification", () => {
     ],
   ])("a completion %s is suppressed: %s", (_name, shell, completedAt, now, expected) => {
     expect(isSnoozedForNotification(shell, completedAt, now)).toBe(expected);
+  });
+});
+
+describe("threadNeedsNotificationAttention", () => {
+  it("suppresses only repeated automatic usage-limit continuations", () => {
+    expect(threadNeedsNotificationAttention("limited", false)).toBe(true);
+    expect(threadNeedsNotificationAttention("limited", undefined)).toBe(true);
+    expect(threadNeedsNotificationAttention("limited", true)).toBe(false);
+    expect(threadNeedsNotificationAttention("failed", true)).toBe(true);
+    expect(threadNeedsNotificationAttention("approval", true)).toBe(true);
+    expect(threadNeedsNotificationAttention("input", true)).toBe(true);
+    expect(threadNeedsNotificationAttention("ready", false)).toBe(false);
   });
 });

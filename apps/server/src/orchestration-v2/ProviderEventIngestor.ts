@@ -708,12 +708,20 @@ export const layer: Layer.Layer<
               const shouldCheckHubReset =
                 reported.class === "usage_limit" &&
                 (reported.resetAt == null || reported.code === CLAUDE_CAPACITY_RETRY_CODE);
-              const endpoint = shouldCheckHubReset
-                ? ((yield* Effect.flatMap(
+              const auth = shouldCheckHubReset
+                ? (yield* Effect.flatMap(
                     instances.getInstance(input.providerInstanceId),
                     (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
-                  ))?.auth.endpoint ?? null)
+                  ))?.auth
                 : undefined;
+              const endpoint =
+                auth === undefined
+                  ? undefined
+                  : auth.endpoint !== undefined
+                    ? auth.endpoint
+                    : auth.type === "customEndpoint"
+                      ? null
+                      : undefined;
               const hubResetAt =
                 endpoint === undefined
                   ? null

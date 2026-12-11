@@ -359,13 +359,12 @@ function matchingHubSources(
   if (endpoint !== null) {
     return sources.filter((source) => source.origin === endpoint);
   }
-  // Proxy launcher scripts (e.g. claude-proxy) inject ANTHROPIC_BASE_URL at exec time, so the
-  // provider probe sees no endpoint. Fall back only when one cliproxy hub serves this driver.
-  const cliproxy = sources.filter(
-    (source) =>
-      source.kind === "cliproxy" && source.accounts.some((account) => account.driver === driver),
-  );
-  return cliproxy.length === 1 ? cliproxy : [];
+  // Wrapper scripts (e.g. claude-proxy) inject ANTHROPIC_BASE_URL at exec time. Fall back only
+  // when a single enabled cliproxy hub exists, so a failed second hub cannot look absent.
+  const cliproxy = sources.filter((source) => source.kind === "cliproxy");
+  return cliproxy.length === 1 && cliproxy[0]!.accounts.some((account) => account.driver === driver)
+    ? cliproxy
+    : [];
 }
 
 export const layerResetFallback = Layer.effect(

@@ -479,22 +479,40 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
   });
 
   it("sets 1h prompt cache TTL on top-level and Fable threads, and 5m on non-Fable delegated children", () => {
-    const lineage = (relationshipToParent: "fork" | "subagent" | null) => ({
+    const appThread = (
+      relationshipToParent: "fork" | "subagent" | null,
+      delegatedFrom?: { readonly environmentId: string; readonly threadId: string },
+    ) => ({
       lineage: {
         parentThreadId: null,
         relationshipToParent,
         rootThreadId: ThreadId.make("thread-root"),
       },
+      ...(delegatedFrom === undefined
+        ? {}
+        : {
+            delegatedFrom: {
+              environmentId: EnvironmentId.make(delegatedFrom.environmentId),
+              threadId: ThreadId.make(delegatedFrom.threadId),
+              title: "Parent thread",
+            },
+          }),
     });
     const env = { PATH: "/bin" };
     const ttl = (
       environment: NodeJS.ProcessEnv,
       rel: "fork" | "subagent" | null,
-      subagentTtl: "5m" | "1h" | undefined = "5m",
+      subagentTtl?: "5m" | "1h",
       model?: string,
+      delegatedFrom?: { readonly environmentId: string; readonly threadId: string },
     ) =>
-      ClaudeAdapterV2.claudeQueryEnvironment(environment, lineage(rel), subagentTtl, false, model)
-        .CLAUDE_CODE_PROMPT_CACHE_TTL;
+      ClaudeAdapterV2.claudeQueryEnvironment(
+        environment,
+        appThread(rel, delegatedFrom),
+        subagentTtl,
+        false,
+        model,
+      ).CLAUDE_CODE_PROMPT_CACHE_TTL;
     assert.equal(ttl(env, null), "1h");
     assert.equal(ttl(env, "fork"), "1h");
     assert.equal(ttl(env, "subagent", "5m", "claude-opus-5-5"), "5m");
@@ -503,6 +521,9 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.equal(ttl(env, "subagent", "5m", "claude-fable-5-2"), "1h");
     assert.equal(ttl(env, "subagent", undefined, "claude-fable-5-2"), "1h");
     assert.equal(ttl(env, "subagent", "5m", "claude-fable-5-dd-artsa-3.6-tpg"), "5m");
+    const remote = { environmentId: "env-remote", threadId: "thread-parent" };
+    assert.equal(ttl(env, null, undefined, "claude-opus-5-5", remote), "5m");
+    assert.equal(ttl(env, null, undefined, "claude-fable-5-2", remote), "1h");
     assert.equal(ttl({ ...env, CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, "subagent", "5m"), "1h");
     assert.equal(ttl({ ...env, CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }, null), "5m");
   });

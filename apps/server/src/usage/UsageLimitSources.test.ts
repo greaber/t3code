@@ -558,5 +558,8 @@ it.effect(
       // Multiple cliproxy hubs are ambiguous when no endpoint is known.
       current = [soleHub, secondHub];
       expect(yield* lookup).toBeNull();
+      // A failed second hub returning no accounts must not make the first hub look unique.
+      current = [soleHub, { ...secondHub, accounts: [], error: "Hub unreachable." }];
+      expect(yield* lookup).toBeNull();
     }),
 );

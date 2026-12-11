@@ -157,7 +157,7 @@ describe("CodexAdapterV2 assistant message streaming", () => {
 });
 
 describe("CodexAdapterV2 runtime policy", () => {
-  it.effect("routes subscription-sharing subagents through T3 delegation", () =>
+  it.effect("routes both local and subscription-sharing subagents through T3 delegation", () =>
     Effect.gen(function* () {
       const build = (subscriptionSharing: boolean) =>
         CodexAdapterV2.buildCodexTurnStartParams({
@@ -169,13 +169,12 @@ describe("CodexAdapterV2 runtime policy", () => {
           subscriptionSharing,
         });
 
-      const sharing = yield* build(true);
-      const sharingInstructions = sharing.additionalContext?.["t3_code_orchestration_01"]?.value;
-      assert.include(sharingInstructions, "Use `delegate_task` for subagents");
-      assert.notInclude(sharingInstructions, "spawn_agent");
-
-      const local = yield* build(false);
-      assert.include(local.additionalContext?.["t3_code_orchestration_01"]?.value, "spawn_agent");
+      for (const subscriptionSharing of [true, false]) {
+        const turn = yield* build(subscriptionSharing);
+        const instructions = turn.additionalContext?.["t3_code_orchestration_01"]?.value;
+        assert.include(instructions, "Use `delegate_task` for subagents");
+        assert.notInclude(instructions, "spawn_agent");
+      }
     }),
   );
 

@@ -9328,7 +9328,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const awareness = (yield* store.getAgentAwarenessSnapshot(threadId)).threads[0];
       assert.isTrue(awareness?.latestRunUsageLimitContinuation);
       assert.equal(awareness?.lastErrorClass, "usage_limit");
-      yield* applyRun("failed");
       const queuedRunId = RunId.make("run:limit-shell:queued");
       yield* store.apply({
         id: EventId.make("event:limit-shell:queued"),
@@ -9358,8 +9357,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       )!;
       assert.equal(queuedMemoryShell.status, "failed");
       assert.equal(queuedMemoryShell.latestRunId, original.id);
+      assert.isTrue(queuedMemoryShell.latestRunUsageLimitContinuation);
       assert.equal(queuedSqlShell.status, "failed");
       assert.equal(queuedSqlShell.latestRunId, original.id);
+      assert.isTrue(queuedSqlShell.latestRunUsageLimitContinuation);
+      assert.isTrue(
+        (yield* store.getAgentAwarenessSnapshot(threadId)).threads[0]
+          ?.latestRunUsageLimitContinuation,
+      );
       assert.equal(queuedProjection.runs.find((run) => run.id === queuedRunId)?.status, "queued");
       const cancelledRunId = RunId.make("run:limit-shell:cancelled-queued");
       yield* store.apply({

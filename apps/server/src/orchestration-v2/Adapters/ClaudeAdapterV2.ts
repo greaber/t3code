@@ -2478,7 +2478,7 @@ function isFableClaudeModel(model: string | undefined): boolean {
 // sessions also block on MCP connect so the first request does not see disconnected servers.
 export function claudeQueryEnvironment(
   environment: NodeJS.ProcessEnv,
-  appThread: Pick<OrchestrationV2AppThread, "lineage">,
+  appThread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom">,
   subagentPromptCacheTtl: "5m" | "1h" | undefined,
   resume = false,
   model?: string,
@@ -2486,7 +2486,7 @@ export function claudeQueryEnvironment(
   const promptCacheTtl =
     environment.CLAUDE_CODE_PROMPT_CACHE_TTL !== undefined
       ? undefined
-      : appThread.lineage.relationshipToParent === "subagent"
+      : isDelegatedAppThread(appThread)
         ? isFableClaudeModel(model)
           ? "1h"
           : (subagentPromptCacheTtl ?? "5m")
@@ -14511,6 +14511,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, yield* readProgram) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
+          const promptCacheTtlChanged =
+            existing !== null &&
+            adapterOptions.environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined &&
+            isDelegatedAppThread(turnInput.appThread) &&
+            isFableClaudeModel(existing.selection.apiModelId) !==
+              isFableClaudeModel(compiledSelection.apiModelId);
+          // Recreate across delegated 5m/1h TTL boundaries when idle, but preserve live background work.
+          const replaceForPromptCacheTtl =
+            promptCacheTtlChanged && !(yield* liveProcessRunsBackgroundWork(existing));
           if (
             !startsUpdatedProgram &&
             !turnInput.resume &&
@@ -14519,6 +14528,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping &&
             !replaceStaleProcess &&
+            !replaceForPromptCacheTtl &&
             existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
             canApplyClaudeSelectionLive(existing.selection, compiledSelection) &&
             (existing.selection.apiModelId === compiledSelection.apiModelId ||
@@ -14639,11 +14649,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             environment: claudeQueryEnvironment(
               adapterOptions.environment,
               turnInput.appThread,
-              turnInput.appThread.lineage.relationshipToParent === "subagent"
+              isDelegatedAppThread(turnInput.appThread)
                 ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
                 : undefined,
               shouldResume,
-              turnInput.modelSelection.model,
+              compiledSelection.apiModelId,
             ),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined

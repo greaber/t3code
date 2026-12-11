@@ -5293,6 +5293,49 @@ it.layer(
       ),
     );
 
+    it.effect(
+      "marks a custom proxy wrapper using ANTHROPIC_AUTH_TOKEN as customEndpoint without touching OAuth",
+      () =>
+        Effect.gen(function* () {
+          const wrapperSettings = {
+            ...defaultClaudeSettings,
+            binaryPath: "/home/u/.local/bin/claude-proxy",
+          };
+          const proxied = yield* checkClaudeProviderStatus(
+            wrapperSettings,
+            claudeCapabilities({
+              tokenSource: "ANTHROPIC_AUTH_TOKEN",
+              apiKeySource: "none",
+              apiProvider: "firstParty",
+            }),
+            {},
+          );
+          assert.strictEqual(proxied.auth.type, "customEndpoint");
+          assert.strictEqual(proxied.auth.endpoint, undefined);
+
+          const oauth = yield* checkClaudeProviderStatus(
+            wrapperSettings,
+            claudeCapabilities({
+              subscriptionType: "max",
+              tokenSource: "oauth",
+              apiKeySource: "none",
+              apiProvider: "firstParty",
+            }),
+            {},
+          );
+          assert.strictEqual(oauth.auth.type, "max");
+          assert.strictEqual(oauth.auth.endpoint, undefined);
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+    );
+
     it.effect("keeps a CLI that says nothing about its account authenticated", () =>
       Effect.gen(function* () {
         const status = yield* checkClaudeProviderStatus(

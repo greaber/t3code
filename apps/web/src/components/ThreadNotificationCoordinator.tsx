@@ -38,6 +38,7 @@ import { resolveSidebarThreadStatus, type SidebarThreadStatus } from "./Sidebar.
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
+  threadNeedsNotificationAttention,
   type ThreadNotificationKind,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
@@ -284,15 +285,10 @@ export function startThreadNotifications(
       const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
       let status = resolveSidebarThreadStatus(thread);
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
-      const repeatedUsageLimit =
-        status === "limited" && rawThread.latestRunUsageLimitContinuation === true;
-      const needsAttention =
-        !repeatedUsageLimit &&
-        (status === "input" ||
-          status === "request" ||
-          status === "approval" ||
-          status === "failed" ||
-          status === "limited");
+      const needsAttention = threadNeedsNotificationAttention(
+        status,
+        rawThread.latestRunUsageLimitContinuation,
+      );
       const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.
