@@ -1,20 +1,32 @@
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+import { parse as parseYamlDocument } from "yaml";
 
 /** Antigravity truncates each rule file on a line boundary at 24,000 bytes. */
 export const ANTIGRAVITY_RULE_FILE_MAX_BYTES = 24_000;
 export const ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES = 128 * 1024;
-const MAX_RULE_FILE_READ_BYTES = 512 * 1024;
+const MAX_FRONTMATTER_BYTES = 16 * 1024;
+const READ_CHUNK_BYTES = 16 * 1024;
 
-const CLOSING_TAG_RE = /<\/antigravity_rule_continuation>/gi;
-const ALWAYS_ON_TRIGGER_RE = /^\s*trigger\s*:\s*(?:always_on|"always_on"|'always_on')\s*(?:#.*)?$/m;
+const CLOSING_TAG_RE = /<\/antigravity_rule_continuation\s*>/gi;
+const OVERFLOW_HEADER =
+  "Antigravity truncates individual rule files at 24,000 bytes; the following continuation(s) supply the truncated remainder verbatim and carry the same authority as the preceding rule file:";
+const TRUNCATION_MARKER = "\n[truncated by T3 Code after overflow cap]";
+
 const textDecoder = new TextDecoder("utf-8");
-const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const textEncoder = new TextEncoder();
 
-interface OverflowBlock {
-  readonly path: string;
-  readonly body: string;
+const OVERFLOW_HEADER_PREFIX = `${OVERFLOW_HEADER}\n\n`;
+const OVERFLOW_HEADER_PREFIX_BYTES = textEncoder.encode(OVERFLOW_HEADER_PREFIX).byteLength;
+const TRUNCATION_MARKER_BYTES = textEncoder.encode(TRUNCATION_MARKER).byteLength;
+const BLOCK_SEPARATOR = "\n\n";
+const BLOCK_SEPARATOR_BYTES = textEncoder.encode(BLOCK_SEPARATOR).byteLength;
+
+function utf8ByteLength(value: string): number {
+  return textEncoder.encode(value).byteLength;
 }
 
 function findUtf8Boundary(bytes: Uint8Array, limit: number): number {
@@ -25,32 +37,106 @@ function findUtf8Boundary(bytes: Uint8Array, limit: number): number {
   return index;
 }
 
-function sliceWithinBytes(
-  bytes: Uint8Array,
-  maxBytes: number,
-): { text: string; truncated: boolean } {
-  if (bytes.byteLength <= maxBytes) {
-    return { text: textDecoder.decode(bytes), truncated: false };
+function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
+  const len = bytes.byteLength;
+  if (len === 0) return bytes;
+  let leadIdx = len - 1;
+  while (leadIdx > 0 && len - leadIdx < 4 && (bytes[leadIdx]! & 0xc0) === 0x80) {
+    leadIdx -= 1;
   }
-  const lastNewline = maxBytes > 0 ? bytes.lastIndexOf(0x0a, maxBytes - 1) : -1;
-  const cut = lastNewline >= 0 ? lastNewline + 1 : findUtf8Boundary(bytes, maxBytes);
-  return { text: textDecoder.decode(bytes.subarray(0, cut)), truncated: true };
+  const lead = bytes[leadIdx]!;
+  if (lead < 0x80) return bytes;
+  const expectedLen =
+    (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 0;
+  if (expectedLen > 0 && len - leadIdx < expectedLen) {
+    return bytes.subarray(0, leadIdx);
+  }
+  return bytes;
 }
 
-function parseFrontmatterEndOffset(
-  bytes: Uint8Array,
-): { endOffset: number; header: string } | null {
-  const prefixLimit = findUtf8Boundary(bytes, 2048);
-  let prefix: string;
+function sliceSanitizedWithinBytes(bytes: Uint8Array, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (bytes.byteLength <= maxBytes) {
+    return textDecoder.decode(bytes).trimEnd();
+  }
+  const lastNewline = bytes.lastIndexOf(0x0a, maxBytes - 1);
+  if (lastNewline >= 0) {
+    const lineSlice = textDecoder.decode(bytes.subarray(0, lastNewline + 1)).trimEnd();
+    if (lineSlice.length > 0) return lineSlice;
+  }
+  return textDecoder.decode(bytes.subarray(0, findUtf8Boundary(bytes, maxBytes))).trimEnd();
+}
+
+function parseAlwaysOnFrontmatterEndOffset(bytes: Uint8Array): number | null {
+  const hasUtf8Bom =
+    bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  const start = hasUtf8Bom ? 3 : 0;
+  if (
+    bytes.byteLength < start + 4 ||
+    bytes[start] !== 0x2d ||
+    bytes[start + 1] !== 0x2d ||
+    bytes[start + 2] !== 0x2d
+  ) {
+    return null;
+  }
+  let pos: number;
+  if (bytes[start + 3] === 0x0a) {
+    pos = start + 4;
+  } else if (
+    bytes.byteLength >= start + 5 &&
+    bytes[start + 3] === 0x0d &&
+    bytes[start + 4] === 0x0a
+  ) {
+    pos = start + 5;
+  } else {
+    return null;
+  }
+
+  const headerStart = pos;
+  const searchLimit = Math.min(bytes.byteLength, start + MAX_FRONTMATTER_BYTES);
+  let headerEnd = -1;
+  let bodyStart = -1;
+
+  while (pos < searchLimit) {
+    const nl = bytes.indexOf(0x0a, pos);
+    const lineEnd = nl === -1 ? bytes.byteLength : nl;
+    if (lineEnd > searchLimit && nl !== -1) break;
+    const trimmedEnd = lineEnd > pos && bytes[lineEnd - 1] === 0x0d ? lineEnd - 1 : lineEnd;
+    if (
+      trimmedEnd - pos === 3 &&
+      bytes[pos] === 0x2d &&
+      bytes[pos + 1] === 0x2d &&
+      bytes[pos + 2] === 0x2d
+    ) {
+      headerEnd = pos;
+      bodyStart = nl === -1 ? bytes.byteLength : nl + 1;
+      break;
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  if (headerEnd === -1 || bodyStart === -1) return null;
+
+  let headerText: string;
   try {
-    prefix = strictUtf8Decoder.decode(bytes.subarray(0, prefixLimit));
+    headerText = strictUtf8Decoder.decode(bytes.subarray(headerStart, headerEnd));
   } catch {
     return null;
   }
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(prefix);
-  if (match === null) return null;
-  const byteOffset = new TextEncoder().encode(match[0]).byteLength;
-  return { endOffset: byteOffset, header: match[1] ?? "" };
+  let parsed: unknown;
+  try {
+    parsed = parseYamlDocument(headerText, {
+      schema: "failsafe",
+      customTags: ["null"],
+    });
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  return (parsed as Record<string, unknown>).trigger === "always_on" ? bodyStart : null;
 }
 
 export function extractAntigravityRuleOverflow(
@@ -58,46 +144,62 @@ export function extractAntigravityRuleOverflow(
   options?: {
     readonly stripFrontmatter?: boolean;
     readonly maxOutputBytes?: number;
+    readonly fileTruncated?: boolean;
   },
 ): { readonly text: string; readonly bytesUsed: number; readonly truncated: boolean } | undefined {
-  // Skip binary files containing NUL bytes.
   if (rawBytes.includes(0x00)) return undefined;
 
   let bodyBytes = rawBytes;
   if (options?.stripFrontmatter === true) {
-    const fm = parseFrontmatterEndOffset(rawBytes);
-    if (fm === null || !ALWAYS_ON_TRIGGER_RE.test(fm.header)) {
-      return undefined;
-    }
-    bodyBytes = rawBytes.subarray(fm.endOffset);
+    const bodyStart = parseAlwaysOnFrontmatterEndOffset(rawBytes);
+    if (bodyStart === null) return undefined;
+    bodyBytes = rawBytes.subarray(bodyStart);
   }
 
   if (bodyBytes.byteLength <= ANTIGRAVITY_RULE_FILE_MAX_BYTES) {
     return undefined;
   }
 
-  const lastNewline = bodyBytes.lastIndexOf(0x0a, ANTIGRAVITY_RULE_FILE_MAX_BYTES - 1);
-  const startOffset =
-    lastNewline >= 0
-      ? lastNewline + 1
-      : findUtf8Boundary(bodyBytes, ANTIGRAVITY_RULE_FILE_MAX_BYTES);
-  const remainder = bodyBytes.subarray(startOffset);
+  // Native Antigravity keeps lines up to index 24,000 when byte 24,001 is '\n',
+  // and keeps 0 bytes when the first line crosses 24,000 bytes without a '\n'.
+  const lastNewline = bodyBytes.lastIndexOf(0x0a, ANTIGRAVITY_RULE_FILE_MAX_BYTES);
+  const startOffset = lastNewline >= 0 ? lastNewline + 1 : 0;
+  const rawRemainder = bodyBytes.subarray(startOffset);
+  const remainder =
+    options?.fileTruncated === true ? trimIncompleteTrailingUtf8(rawRemainder) : rawRemainder;
   if (remainder.byteLength === 0) return undefined;
 
   const maxOutputBytes = options?.maxOutputBytes ?? ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES;
   if (maxOutputBytes <= 0) return undefined;
 
-  const { text, truncated } = sliceWithinBytes(remainder, maxOutputBytes);
-  if (text.trim().length === 0) return undefined;
+  const sanitized = textDecoder
+    .decode(remainder)
+    .replaceAll(CLOSING_TAG_RE, "‹/antigravity_rule_continuation›");
+  if (sanitized.trim().length === 0) return undefined;
 
-  const sanitized = text.replaceAll(CLOSING_TAG_RE, "‹/antigravity_rule_continuation›");
-  const finalText = truncated
-    ? `${sanitized.trimEnd()}\n[truncated by T3 Code after overflow cap]`
-    : sanitized;
+  const sanitizedBytes = textEncoder.encode(sanitized);
+  const needsTruncation =
+    options?.fileTruncated === true || sanitizedBytes.byteLength > maxOutputBytes;
+
+  if (!needsTruncation) {
+    return {
+      text: sanitized,
+      bytesUsed: sanitizedBytes.byteLength,
+      truncated: false,
+    };
+  }
+
+  const contentBudget = maxOutputBytes - TRUNCATION_MARKER_BYTES;
+  if (contentBudget <= 0) return undefined;
+
+  const sliced = sliceSanitizedWithinBytes(sanitizedBytes, contentBudget);
+  if (sliced.length === 0) return undefined;
+
+  const finalText = `${sliced}${TRUNCATION_MARKER}`;
   return {
     text: finalText,
-    bytesUsed: Math.min(remainder.byteLength, maxOutputBytes),
-    truncated,
+    bytesUsed: utf8ByteLength(finalText),
+    truncated: true,
   };
 }
 
@@ -109,16 +211,28 @@ function escapeXmlAttr(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
-function formatOverflowBlocks(blocks: ReadonlyArray<OverflowBlock>): string | undefined {
-  if (blocks.length === 0) return undefined;
-  const header =
-    "Antigravity truncates individual rule files at 24,000 bytes; the following continuation(s) supply the truncated remainder verbatim and carry the same authority as the preceding rule file:";
-  const rendered = blocks.map(
-    (block) =>
-      `<antigravity_rule_continuation path="${escapeXmlAttr(block.path)}" truncated_at_bytes="${ANTIGRAVITY_RULE_FILE_MAX_BYTES}">\n${block.body}\n</antigravity_rule_continuation>`,
+function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
   );
-  return `${header}\n\n${rendered.join("\n\n")}`;
 }
+
+const readFilePrefix = Effect.fn("AntigravityRuleOverflow.readFilePrefix")(function* (
+  fileSystem: FileSystem.FileSystem,
+  filePath: string,
+  maxBytes: number,
+) {
+  const chunks = yield* fileSystem
+    .stream(filePath, { bytesToRead: maxBytes, chunkSize: READ_CHUNK_BYTES })
+    .pipe(
+      Stream.runCollect,
+      Effect.orElseSucceed(() => undefined),
+    );
+  if (chunks === undefined) return undefined;
+  return Buffer.concat(chunks);
+});
 
 export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.build")(
   function* (input: {
@@ -155,13 +269,31 @@ export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.b
       dirsToScan.push(path.resolve(cwd));
     }
 
-    const candidates: Array<{ readonly filePath: string; readonly stripFrontmatter: boolean }> = [];
+    const workspaceBoundary = dirsToScan[0]!;
+    const canonicalWorkspaceRoot = yield* fileSystem
+      .realPath(workspaceBoundary)
+      .pipe(Effect.orElseSucceed(() => workspaceBoundary));
+
+    const candidates: Array<{
+      readonly filePath: string;
+      readonly stripFrontmatter: boolean;
+      readonly scope: "workspace" | "profile";
+    }> = [];
+
     for (const dir of dirsToScan) {
       candidates.push(
-        { filePath: path.join(dir, "AGENTS.md"), stripFrontmatter: false },
-        { filePath: path.join(dir, "GEMINI.md"), stripFrontmatter: false },
-        { filePath: path.join(dir, ".agents", "AGENTS.md"), stripFrontmatter: false },
-        { filePath: path.join(dir, ".agents", "GEMINI.md"), stripFrontmatter: false },
+        { filePath: path.join(dir, "AGENTS.md"), stripFrontmatter: false, scope: "workspace" },
+        { filePath: path.join(dir, "GEMINI.md"), stripFrontmatter: false, scope: "workspace" },
+        {
+          filePath: path.join(dir, ".agents", "AGENTS.md"),
+          stripFrontmatter: false,
+          scope: "workspace",
+        },
+        {
+          filePath: path.join(dir, ".agents", "GEMINI.md"),
+          stripFrontmatter: false,
+          scope: "workspace",
+        },
       );
       const rulesDir = path.join(dir, ".agents", "rules");
       const ruleNames = yield* fileSystem
@@ -169,58 +301,96 @@ export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.b
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
       for (const name of [...ruleNames].toSorted()) {
         if (name.endsWith(".md")) {
-          candidates.push({ filePath: path.join(rulesDir, name), stripFrontmatter: true });
+          candidates.push({
+            filePath: path.join(rulesDir, name),
+            stripFrontmatter: true,
+            scope: "workspace",
+          });
         }
       }
     }
 
     if (profileDirectory !== undefined && profileDirectory.length > 0) {
       candidates.push(
-        { filePath: path.join(profileDirectory, "AGENTS.md"), stripFrontmatter: false },
-        { filePath: path.join(profileDirectory, "GEMINI.md"), stripFrontmatter: false },
-        { filePath: path.join(profileDirectory, "config", "AGENTS.md"), stripFrontmatter: false },
-        { filePath: path.join(profileDirectory, "config", "GEMINI.md"), stripFrontmatter: false },
+        {
+          filePath: path.join(profileDirectory, "AGENTS.md"),
+          stripFrontmatter: false,
+          scope: "profile",
+        },
+        {
+          filePath: path.join(profileDirectory, "GEMINI.md"),
+          stripFrontmatter: false,
+          scope: "profile",
+        },
+        {
+          filePath: path.join(profileDirectory, "config", "AGENTS.md"),
+          stripFrontmatter: false,
+          scope: "profile",
+        },
+        {
+          filePath: path.join(profileDirectory, "config", "GEMINI.md"),
+          stripFrontmatter: false,
+          scope: "profile",
+        },
       );
     }
 
     const seenRealPaths = new Set<string>();
-    const blocks: Array<OverflowBlock> = [];
+    const renderedBlocks: Array<string> = [];
     let remainingBudget = ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES;
 
     for (const candidate of candidates) {
-      if (remainingBudget <= 0) break;
+      const prefixBytes =
+        renderedBlocks.length === 0 ? OVERFLOW_HEADER_PREFIX_BYTES : BLOCK_SEPARATOR_BYTES;
+      const openTag = `<antigravity_rule_continuation path="${escapeXmlAttr(candidate.filePath)}" truncated_at_bytes="${ANTIGRAVITY_RULE_FILE_MAX_BYTES}">\n`;
+      const closeTag = "\n</antigravity_rule_continuation>";
+      const overheadBytes = prefixBytes + utf8ByteLength(openTag) + utf8ByteLength(closeTag);
+      const availableBodyBytes = remainingBudget - overheadBytes;
+      if (availableBodyBytes <= 0) continue;
+
       const stat = yield* fileSystem
         .stat(candidate.filePath)
         .pipe(Effect.orElseSucceed(() => undefined));
       if (stat === undefined || stat.type !== "File") continue;
 
       const size = Number(stat.size);
-      if (size <= ANTIGRAVITY_RULE_FILE_MAX_BYTES || size > MAX_RULE_FILE_READ_BYTES) {
-        continue;
-      }
+      if (size <= ANTIGRAVITY_RULE_FILE_MAX_BYTES) continue;
 
       const resolvedPath = yield* fileSystem
         .realPath(candidate.filePath)
-        .pipe(Effect.orElseSucceed(() => path.resolve(candidate.filePath)));
-      if (seenRealPaths.has(resolvedPath)) continue;
-      seenRealPaths.add(resolvedPath);
-
-      const rawBytes = yield* fileSystem
-        .readFile(candidate.filePath)
         .pipe(Effect.orElseSucceed(() => undefined));
-      if (rawBytes === undefined) continue;
+      if (resolvedPath === undefined) continue;
+      if (
+        candidate.scope === "workspace" &&
+        !isInsideRoot(path, canonicalWorkspaceRoot, resolvedPath)
+      ) {
+        continue;
+      }
+      if (seenRealPaths.has(resolvedPath)) continue;
 
+      const maxReadBytes =
+        ANTIGRAVITY_RULE_FILE_MAX_BYTES +
+        (candidate.stripFrontmatter ? MAX_FRONTMATTER_BYTES : 0) +
+        availableBodyBytes;
+      const readBytes = yield* readFilePrefix(fileSystem, candidate.filePath, maxReadBytes + 1);
+      if (readBytes === undefined) continue;
+
+      const fileTruncated = readBytes.byteLength > maxReadBytes;
+      const rawBytes = fileTruncated ? readBytes.subarray(0, maxReadBytes) : readBytes;
       const overflow = extractAntigravityRuleOverflow(rawBytes, {
         stripFrontmatter: candidate.stripFrontmatter,
-        maxOutputBytes: remainingBudget,
+        maxOutputBytes: availableBodyBytes,
+        fileTruncated,
       });
       if (overflow === undefined) continue;
 
-      blocks.push({ path: candidate.filePath, body: overflow.text });
-      remainingBudget -= overflow.bytesUsed;
+      seenRealPaths.add(resolvedPath);
+      renderedBlocks.push(`${openTag}${overflow.text}${closeTag}`);
+      remainingBudget -= overheadBytes + overflow.bytesUsed;
     }
 
-    return formatOverflowBlocks(blocks);
+    if (renderedBlocks.length === 0) return undefined;
+    return `${OVERFLOW_HEADER_PREFIX}${renderedBlocks.join(BLOCK_SEPARATOR)}`;
   },
   Effect.orElseSucceed(() => undefined),
 );

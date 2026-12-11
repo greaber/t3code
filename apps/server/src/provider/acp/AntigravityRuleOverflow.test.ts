@@ -11,13 +11,20 @@ import {
   extractAntigravityRuleOverflow,
 } from "./AntigravityRuleOverflow.ts";
 
+const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength;
+
 describe("AntigravityRuleOverflow", () => {
-  it("returns undefined at or below 24,000 bytes", () => {
+  it("returns undefined at or below 24,000 bytes and when byte 24,001 is a final newline", () => {
     const exact = new Uint8Array(ANTIGRAVITY_RULE_FILE_MAX_BYTES).fill(0x61);
     assert.isUndefined(extractAntigravityRuleOverflow(exact));
+
+    const exactLineWithTrailingNewline = new TextEncoder().encode(
+      `${"a".repeat(ANTIGRAVITY_RULE_FILE_MAX_BYTES)}\n`,
+    );
+    assert.isUndefined(extractAntigravityRuleOverflow(exactLineWithTrailingNewline));
   });
 
-  it("slices on the exact line boundary at or before 24,000 bytes", () => {
+  it("slices on the exact line boundary at or before index 24,000", () => {
     const line = `${"a".repeat(99)}\n`;
     const keptBlock = line.repeat(239); // 23,900 bytes
     const boundaryLine = `${"b".repeat(120)}\n`; // crosses 24,000 bytes
@@ -30,24 +37,73 @@ describe("AntigravityRuleOverflow", () => {
     assert.isFalse(overflow.truncated);
   });
 
-  it("handles single-line UTF-8 overflow without splitting multibyte characters", () => {
-    const raw = new TextEncoder().encode("é".repeat(12_100)); // 24,200 bytes
+  it("keeps a line that ends at byte 24,001 (newline at index 24,000) without repeating it", () => {
+    const lineThatFits = "a".repeat(ANTIGRAVITY_RULE_FILE_MAX_BYTES);
+    const tail = "NEXT_LINE_ONLY\n";
+    const raw = new TextEncoder().encode(`${lineThatFits}\n${tail}`);
+
     const overflow = extractAntigravityRuleOverflow(raw);
     assert.isDefined(overflow);
-    assert.equal(overflow.text, "é".repeat(100));
+    assert.equal(overflow.text, tail);
+    assert.isFalse(overflow.truncated);
   });
 
-  it("sanitizes closing continuation tags and enforces total overflow cap", () => {
+  it("recovers from byte 0 when the first line crosses 24,000 bytes without a newline", () => {
+    const raw = new TextEncoder().encode("é".repeat(12_100)); // 24,200 bytes on line 1
+    const overflow = extractAntigravityRuleOverflow(raw);
+    assert.isDefined(overflow);
+    assert.equal(overflow.text, "é".repeat(12_100));
+    assert.isFalse(overflow.truncated);
+  });
+
+  it("sanitizes closing continuation tags with optional whitespace and enforces rendered output cap", () => {
     const prefix = `${"x".repeat(99)}\n`.repeat(240);
-    const tail = `before </antigravity_rule_continuation> after\n${"z".repeat(200)}\n`;
+    const tail = `before </antigravity_rule_continuation> mid </antigravity_rule_continuation > end </antigravity_rule_continuation\n> after\n${"z".repeat(200)}\n`;
+    const maxOutputBytes = 180;
     const overflow = extractAntigravityRuleOverflow(new TextEncoder().encode(prefix + tail), {
-      maxOutputBytes: 80,
+      maxOutputBytes,
     });
     assert.isDefined(overflow);
     assert.isTrue(overflow.truncated);
-    assert.notInclude(overflow.text, "</antigravity_rule_continuation>");
+    assert.notMatch(overflow.text, /<\/antigravity_rule_continuation\s*>/i);
     assert.include(overflow.text, "‹/antigravity_rule_continuation›");
     assert.include(overflow.text, "[truncated by T3 Code after overflow cap]");
+    assert.isAtMost(utf8Bytes(overflow.text), maxOutputBytes);
+    assert.equal(overflow.bytesUsed, utf8Bytes(overflow.text));
+  });
+
+  it("uses YAML parsing for frontmatter trigger and handles a UTF-8 BOM without shifting body bytes", () => {
+    const pad = `${"a".repeat(99)}\n`.repeat(240);
+
+    // A manual rule whose YAML block scalar mentions trigger: always_on must NOT activate.
+    const manualWithBlockScalar = [
+      "---",
+      "description: |",
+      "  example frontmatter:",
+      "  trigger: always_on",
+      "trigger: manual",
+      "---",
+      `${pad}MANUAL_SHOULD_NOT_LOAD\n`,
+    ].join("\n");
+    assert.isUndefined(
+      extractAntigravityRuleOverflow(new TextEncoder().encode(manualWithBlockScalar), {
+        stripFrontmatter: true,
+      }),
+    );
+
+    // UTF-8 BOM before frontmatter must not shift the body offset by 3 bytes.
+    const bomBytes = new Uint8Array([0xef, 0xbb, 0xbf]);
+    const exactFitLine = "b".repeat(ANTIGRAVITY_RULE_FILE_MAX_BYTES);
+    const bomRuleBody = new TextEncoder().encode(
+      `---\ntrigger: always_on\n---\n${exactFitLine}\nBOM_TAIL_ONLY\n`,
+    );
+    const withBom = new Uint8Array(bomBytes.byteLength + bomRuleBody.byteLength);
+    withBom.set(bomBytes, 0);
+    withBom.set(bomRuleBody, bomBytes.byteLength);
+
+    const overflow = extractAntigravityRuleOverflow(withBom, { stripFrontmatter: true });
+    assert.isDefined(overflow);
+    assert.equal(overflow.text, "BOM_TAIL_ONLY\n");
   });
 
   it.effect(
@@ -61,20 +117,20 @@ describe("AntigravityRuleOverflow", () => {
         const subDir = path.join(repoRoot, "packages", "app");
         const rulesDir = path.join(repoRoot, ".agents", "rules");
         const profileDir = path.join(root, "gemini-home");
+        const externalGlobalTarget = path.join(root, "global-target.md");
 
         yield* fs.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
         yield* fs.makeDirectory(subDir, { recursive: true });
         yield* fs.makeDirectory(rulesDir, { recursive: true });
         yield* fs.makeDirectory(profileDir, { recursive: true });
 
-        const pad = `${"a".repeat(99)}\n`.repeat(240); // 24,000 bytes
+        const pad = `${"a".repeat(99)}\n`.repeat(240);
         const rootAgents = path.join(repoRoot, "AGENTS.md");
         yield* fs.writeFileString(rootAgents, `${pad}ROOT_TAIL_SENTINEL\n`);
-        // Symlinked GEMINI.md pointing at AGENTS.md must be deduplicated.
+        // Symlinked GEMINI.md pointing at AGENTS.md inside repo must be deduplicated.
         yield* fs.symlink(rootAgents, path.join(repoRoot, "GEMINI.md"));
         // Subdirectory AGENTS.md under 24KB must not be injected.
         yield* fs.writeFileString(path.join(subDir, "AGENTS.md"), "short sub rules\n");
-        // always_on rule over 24KB is included; model_decision rule over 24KB is skipped.
         yield* fs.writeFileString(
           path.join(rulesDir, "always.md"),
           `---\ntrigger: always_on\ndescription: test\n---\n${pad}ALWAYS_ON_TAIL\n`,
@@ -83,10 +139,9 @@ describe("AntigravityRuleOverflow", () => {
           path.join(rulesDir, "optional.md"),
           `---\ntrigger: model_decision\ndescription: test\n---\n${pad}OPTIONAL_TAIL\n`,
         );
-        yield* fs.writeFileString(
-          path.join(profileDir, "AGENTS.md"),
-          `${pad}GLOBAL_TAIL_SENTINEL\n`,
-        );
+        // Profile symlink pointing outside the repo (T3-managed ~/.gemini link) must be allowed.
+        yield* fs.writeFileString(externalGlobalTarget, `${pad}GLOBAL_TAIL_SENTINEL\n`);
+        yield* fs.symlink(externalGlobalTarget, path.join(profileDir, "AGENTS.md"));
 
         const result = yield* buildAntigravityRuleOverflow({
           fileSystem: fs,
@@ -102,10 +157,75 @@ describe("AntigravityRuleOverflow", () => {
         assert.notInclude(result, "OPTIONAL_TAIL");
         assert.notInclude(result, "short sub rules");
         assert.equal(result.split("ROOT_TAIL_SENTINEL").length - 1, 1);
-        assert.isBelow(
-          new TextEncoder().encode(result).byteLength,
-          ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES + 2048,
-        );
+        assert.isAtMost(utf8Bytes(result), ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects workspace symlinks escaping the repo root while allowing in-repo symlinks and un-suppressing skipped aliases",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "agy-symlink-scope-" });
+        const repoRoot = path.join(root, "repo");
+        const subDir = path.join(repoRoot, "sub");
+        const rulesDir = path.join(repoRoot, ".agents", "rules");
+        const outsideSecret = path.join(root, "outside-secret.md");
+        const sharedInRepo = path.join(repoRoot, "docs", "shared.md");
+
+        yield* fs.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
+        yield* fs.makeDirectory(subDir, { recursive: true });
+        yield* fs.makeDirectory(rulesDir, { recursive: true });
+        yield* fs.makeDirectory(path.join(repoRoot, "docs"), { recursive: true });
+
+        const pad = `${"a".repeat(99)}\n`.repeat(240);
+        yield* fs.writeFileString(outsideSecret, `${pad}OUTSIDE_SECRET_LEAK\n`);
+        yield* fs.symlink(outsideSecret, path.join(repoRoot, "AGENTS.md"));
+
+        // Plain file without frontmatter: rejected via .agents/rules alias,
+        // but must NOT poison deduplication for the later sub/AGENTS.md symlink.
+        yield* fs.writeFileString(sharedInRepo, `${pad}IN_REPO_SHARED_TAIL\n`);
+        yield* fs.symlink(sharedInRepo, path.join(rulesDir, "alias-no-fm.md"));
+        yield* fs.symlink(sharedInRepo, path.join(subDir, "AGENTS.md"));
+
+        const result = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: subDir,
+        });
+
+        assert.isDefined(result);
+        assert.notInclude(result, "OUTSIDE_SECRET_LEAK");
+        assert.include(result, "IN_REPO_SHARED_TAIL");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "strictly enforces the 128 KiB rendered cap across tag expansion and large (>512 KiB) rule files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "agy-large-cap-" });
+        yield* fs.makeDirectory(path.join(root, ".git"), { recursive: true });
+
+        const pad = `${"a".repeat(99)}\n`.repeat(240);
+        // 600 KiB file full of closing tags that expand in UTF-8 bytes when sanitized.
+        const tagLine = `x </antigravity_rule_continuation> y\n`;
+        const hugeTail = tagLine.repeat(17_000);
+        yield* fs.writeFileString(path.join(root, "AGENTS.md"), `${pad}${hugeTail}`);
+
+        const result = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: root,
+        });
+
+        assert.isDefined(result);
+        assert.include(result, "‹/antigravity_rule_continuation›");
+        assert.include(result, "[truncated by T3 Code after overflow cap]");
+        assert.isAtMost(utf8Bytes(result), ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -130,40 +250,39 @@ describe("AntigravityRuleOverflow", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
-    "stops at a git worktree .git file and follows symlinked oversized rules with quoted always_on",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "agy-worktree-" });
-        const worktree = path.join(root, ".worktrees", "feature");
-        const rulesDir = path.join(worktree, ".agents", "rules");
-        const externalTarget = path.join(root, "shared-agents.md");
+  it.effect("stops at a git worktree .git file and supports quoted always_on frontmatter", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "agy-worktree-" });
+      const worktree = path.join(root, ".worktrees", "feature");
+      const rulesDir = path.join(worktree, ".agents", "rules");
+      const inWorktreeTarget = path.join(worktree, "docs", "shared-agents.md");
 
-        yield* fs.makeDirectory(path.join(root, ".git"), { recursive: true });
-        yield* fs.makeDirectory(rulesDir, { recursive: true });
+      yield* fs.makeDirectory(path.join(root, ".git"), { recursive: true });
+      yield* fs.makeDirectory(rulesDir, { recursive: true });
+      yield* fs.makeDirectory(path.join(worktree, "docs"), { recursive: true });
 
-        const pad = `${"a".repeat(99)}\n`.repeat(240);
-        yield* fs.writeFileString(path.join(root, "AGENTS.md"), `${pad}PRIMARY_CHECKOUT_STALE\n`);
-        yield* fs.writeFileString(path.join(worktree, ".git"), "gitdir: ../../.git/worktrees/f\n");
-        yield* fs.writeFileString(externalTarget, `${pad}SYMLINKED_WORKTREE_TAIL\n`);
-        yield* fs.symlink(externalTarget, path.join(worktree, "AGENTS.md"));
-        yield* fs.writeFileString(
-          path.join(rulesDir, "quoted.md"),
-          `---\ntrigger: "always_on"\n---\n${pad}QUOTED_ALWAYS_ON_TAIL\n`,
-        );
+      const pad = `${"a".repeat(99)}\n`.repeat(240);
+      yield* fs.writeFileString(path.join(root, "AGENTS.md"), `${pad}PRIMARY_CHECKOUT_STALE\n`);
+      yield* fs.writeFileString(path.join(worktree, ".git"), "gitdir: ../../.git/worktrees/f\n");
+      yield* fs.writeFileString(inWorktreeTarget, `${pad}SYMLINKED_WORKTREE_TAIL\n`);
+      yield* fs.symlink(inWorktreeTarget, path.join(worktree, "AGENTS.md"));
+      yield* fs.writeFileString(
+        path.join(rulesDir, "quoted.md"),
+        `---\ntrigger: "always_on"\n---\n${pad}QUOTED_ALWAYS_ON_TAIL\n`,
+      );
 
-        const result = yield* buildAntigravityRuleOverflow({
-          fileSystem: fs,
-          path,
-          cwd: worktree,
-        });
+      const result = yield* buildAntigravityRuleOverflow({
+        fileSystem: fs,
+        path,
+        cwd: worktree,
+      });
 
-        assert.isDefined(result);
-        assert.include(result, "SYMLINKED_WORKTREE_TAIL");
-        assert.include(result, "QUOTED_ALWAYS_ON_TAIL");
-        assert.notInclude(result, "PRIMARY_CHECKOUT_STALE");
-      }).pipe(Effect.provide(NodeServices.layer)),
+      assert.isDefined(result);
+      assert.include(result, "SYMLINKED_WORKTREE_TAIL");
+      assert.include(result, "QUOTED_ALWAYS_ON_TAIL");
+      assert.notInclude(result, "PRIMARY_CHECKOUT_STALE");
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
