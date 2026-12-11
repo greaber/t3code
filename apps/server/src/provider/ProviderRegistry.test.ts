@@ -5294,7 +5294,7 @@ it.layer(
     );
 
     it.effect(
-      "marks a custom proxy wrapper using ANTHROPIC_AUTH_TOKEN as customEndpoint without touching OAuth",
+      "marks a custom proxy wrapper using ANTHROPIC_AUTH_TOKEN as customEndpoint without touching direct accounts",
       () =>
         Effect.gen(function* () {
           const wrapperSettings = {
@@ -5325,6 +5325,25 @@ it.layer(
           );
           assert.strictEqual(oauth.auth.type, "max");
           assert.strictEqual(oauth.auth.endpoint, undefined);
+
+          // Explicit first-party ANTHROPIC_BASE_URL or non-proxy binaries must stay apiKey, not customEndpoint.
+          for (const [binaryPath, env] of [
+            [wrapperSettings.binaryPath, { ANTHROPIC_BASE_URL: "https://api.anthropic.com" }],
+            ["/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js", {}],
+            ["/home/u/.local/bin/claude-personal", {}],
+          ] as const) {
+            const direct = yield* checkClaudeProviderStatus(
+              { ...defaultClaudeSettings, binaryPath },
+              claudeCapabilities({
+                tokenSource: "ANTHROPIC_AUTH_TOKEN",
+                apiKeySource: "none",
+                apiProvider: "firstParty",
+              }),
+              env,
+            );
+            assert.strictEqual(direct.auth.type, "apiKey", binaryPath);
+            assert.strictEqual(direct.auth.endpoint, undefined, binaryPath);
+          }
         }).pipe(
           Effect.provide(
             layerMockSpawner((args) => {

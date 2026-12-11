@@ -149,11 +149,12 @@ function isAnthropicAuthTokenSource(authMethod: string | undefined): boolean {
   return authMethod?.toLowerCase().replace(/[\s_-]+/g, "") === "anthropicauthtoken";
 }
 
-function isCustomClaudeBinaryWrapper(binaryPath: string | undefined): boolean {
+function isClaudeProxyWrapperBinary(binaryPath: string | undefined): boolean {
   const trimmed = binaryPath?.trim();
   if (!trimmed) return false;
   const base = trimmed.split(/[\\/]/).at(-1)?.toLowerCase() ?? "";
-  return base !== "" && base.replace(/\.(exe|cmd|bat|ps1|js|mjs|cjs)$/, "") !== "claude";
+  const stem = base.replace(/\.(exe|cmd|bat|ps1|sh|py|js|mjs|cjs)$/, "");
+  return /(?:^|[-_.])proxy(?:$|[-_.])/.test(stem);
 }
 
 function normalizeClaudeAuthMethod(authMethod: string | undefined): string | undefined {
@@ -868,11 +869,14 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
-  // A wrapper binary (e.g. claude-proxy) injects ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN at exec time.
+  // A proxy wrapper binary (e.g. claude-proxy) injects ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN at exec time.
   const proxyWrapperAuth =
     !customApiEndpoint &&
+    !baseUrl?.trim() &&
     !capabilities.subscriptionType &&
-    isCustomClaudeBinaryWrapper(claudeSettings.binaryPath) &&
+    !capabilities.email &&
+    capabilities.usage === undefined &&
+    isClaudeProxyWrapperBinary(claudeSettings.binaryPath) &&
     isAnthropicAuthTokenSource(capabilities.tokenSource);
 
   // A proxy's ANTHROPIC_AUTH_TOKEN reads as an API key; the endpoint is what the token is for.

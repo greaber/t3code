@@ -505,6 +505,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       subagentTtl?: "5m" | "1h",
       model?: string,
       delegatedFrom?: { readonly environmentId: string; readonly threadId: string },
+      apiModelId?: string,
     ) =>
       ClaudeAdapterV2.claudeQueryEnvironment(
         environment,
@@ -512,6 +513,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
         subagentTtl,
         false,
         model,
+        apiModelId,
       ).CLAUDE_CODE_PROMPT_CACHE_TTL;
     assert.equal(ttl(env, null), "1h");
     assert.equal(ttl(env, "fork"), "1h");
@@ -520,6 +522,9 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.equal(ttl(env, "subagent", "1h", "claude-opus-5-5"), "1h");
     assert.equal(ttl(env, "subagent", "5m", "claude-fable-5-2"), "1h");
     assert.equal(ttl(env, "subagent", undefined, "claude-fable-5-2"), "1h");
+    assert.equal(ttl(env, "subagent", undefined, "fable"), "1h");
+    assert.equal(ttl(env, "subagent", undefined, "global.anthropic.claude-fable-5-2"), "1h");
+    assert.equal(ttl(env, "subagent", undefined, "claude-fable-5-2", undefined, "fable"), "1h");
     assert.equal(ttl(env, "subagent", "5m", "claude-fable-5-dd-artsa-3.6-tpg"), "5m");
     const remote = { environmentId: "env-remote", threadId: "thread-parent" };
     assert.equal(ttl(env, null, undefined, "claude-opus-5-5", remote), "5m");
@@ -20758,6 +20763,79 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "recreates an idle delegated process on the next turn after a live model switch crosses the 5m/1h TTL boundary",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({ freshQueueOnReopen: true });
+        const now = yield* DateTime.now;
+        const turn = (ordinal: number, model: string) => {
+          const base = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(`attempt-claude-ttl-switch:${ordinal}`),
+            text: `Request ${ordinal}`,
+            attachments: [],
+            providerTurnOrdinal: ordinal,
+            modelSelection: { instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID, model },
+          });
+          return {
+            ...base,
+            appThread: {
+              ...base.appThread,
+              lineage: {
+                parentThreadId: ThreadId.make("thread-parent"),
+                relationshipToParent: "subagent" as const,
+                rootThreadId: ThreadId.make("thread-parent"),
+              },
+            },
+          };
+        };
+
+        yield* harness.runtime.startTurn(turn(1, "claude-opus-5-5"));
+        assert.equal(harness.processQueues.length, 1);
+        assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, "5m");
+
+        // Mid-turn model switch updates live.selection on settle without recreating the 5m process.
+        yield* harness.runtime.applyModelSelection!({
+          providerThread: harness.providerThread,
+          modelSelection: {
+            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            model: "claude-fable-5-2",
+          },
+        });
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        yield* harness.until(() =>
+          harness.liveSelectionChanges.some(
+            (change) =>
+              typeof change === "object" &&
+              change !== null &&
+              "model" in change &&
+              change.model === "claude-fable-5-2",
+          ),
+        );
+        assert.equal(harness.processQueues.length, 1);
+
+        // Next idle turn must recreate so Fable runs with 1h caching despite matching live.selection.
+        yield* harness.runtime.startTurn(turn(2, "claude-fable-5-2"));
+        assert.equal(harness.processQueues.length, 2);
+        assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h");
+        yield* Queue.offer(harness.processQueues[1]!, turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect(
