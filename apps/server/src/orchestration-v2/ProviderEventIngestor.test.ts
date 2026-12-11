@@ -277,7 +277,7 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       },
     };
     const lookups: ProviderInstanceId[] = [];
-    const hubLookups: Array<[string, string, string | null]> = [];
+    const hubLookups: Array<[string, string | null, string | null]> = [];
     const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) =>
         Effect.sync(() => {
@@ -350,6 +350,118 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       }),
     );
   }),
+);
+
+it.effect(
+  "queries the endpoint-less hub fallback only for confirmed custom-endpoint wrappers, not direct or missing instances",
+  () =>
+    Effect.gen(function* () {
+      const directId = ProviderInstanceId.make("claude-direct");
+      const wrapperId = ProviderInstanceId.make("claude-wrapper");
+      const missingId = ProviderInstanceId.make("claude-missing");
+      const makeClaudeInstance = (
+        instanceId: ProviderInstanceId,
+        auth: ServerProvider["auth"],
+      ): ProviderInstance => ({
+        instanceId,
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        continuationIdentity: {
+          driverKind: ProviderDriverKind.make("claudeAgent"),
+          continuationKey: `claudeAgent:${instanceId}`,
+        },
+        displayName: instanceId,
+        enabled: true,
+        orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+        textGeneration: {} as ProviderInstance["textGeneration"],
+        snapshot: {
+          getSnapshot: Effect.succeed({ auth } as ServerProvider),
+          refresh: Effect.die("unused"),
+          resolveMaintenance: () => Effect.die("unused"),
+          applyUsageLimits: () => Effect.die("unused"),
+          streamChanges: Stream.empty,
+        },
+      });
+      const registryMap = new Map<ProviderInstanceId, ProviderInstance>([
+        [directId, makeClaudeInstance(directId, { status: "authenticated", type: "max" })],
+        [
+          wrapperId,
+          makeClaudeInstance(wrapperId, { status: "authenticated", type: "customEndpoint" }),
+        ],
+      ]);
+      const hubLookups: Array<[string, string | null, string | null]> = [];
+      const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+        getInstance: (id) => Effect.succeed(registryMap.get(id)),
+      });
+      yield* Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        yield* eventSink.write({ events: [threadEvent] });
+
+        const ingestLimit = (instanceId: ProviderInstanceId, nativeTurnId: string) =>
+          Effect.gen(function* () {
+            const stored = yield* ingestor.ingestNormalized({
+              providerSessionId: yield* idAllocator.allocate.providerSession({
+                providerInstanceId: instanceId,
+                threadId: threadEvent.threadId,
+              }),
+              providerInstanceId: instanceId,
+              threadId: threadEvent.threadId,
+              event: {
+                type: "turn.terminal",
+                driver: ProviderDriverKind.make("claudeAgent"),
+                providerThreadId: idAllocator.derive.providerThread({
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  nativeThreadId: `thread-${nativeTurnId}`,
+                }),
+                providerTurnId: idAllocator.derive.providerTurn({
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  nativeTurnId,
+                }),
+                runOrdinal: 1,
+                failureItemOrdinal: 1,
+                status: "failed",
+                failure: makeProviderFailure({
+                  class: "usage_limit",
+                  code: "claude_capacity_retry",
+                  message: "At capacity.",
+                  resetAt: "2026-11-13T12:05:00.000Z",
+                }),
+                threadDisposition: "reusable",
+              },
+            });
+            const event = stored[0]?.event;
+            return event?.type === "turn-item.updated" && event.payload.type === "error"
+              ? event.payload.failure
+              : undefined;
+          });
+
+        const directFailure = yield* ingestLimit(directId, "direct");
+        assert.equal(directFailure?.code, "claude_capacity_retry");
+        assert.equal(directFailure?.resetAt, "2026-11-13T12:05:00.000Z");
+
+        const missingFailure = yield* ingestLimit(missingId, "missing");
+        assert.equal(missingFailure?.code, "claude_capacity_retry");
+        assert.equal(missingFailure?.resetAt, "2026-11-13T12:05:00.000Z");
+
+        const wrapperFailure = yield* ingestLimit(wrapperId, "wrapper");
+        assert.isNull(wrapperFailure?.code);
+        assert.equal(wrapperFailure?.resetAt, "2026-11-15T18:00:00.000Z");
+
+        assert.deepEqual(hubLookups, [["claudeAgent", null, "gpt-5.4"]]);
+      }).pipe(
+        Effect.provide(makeLayerTest(layerTestEventSink, instances)),
+        Effect.provideService(UsageLimitResetFallback, {
+          resetAt: (driver, endpoint, model) =>
+            Effect.sync(() => {
+              hubLookups.push([driver, endpoint, model]);
+              return "2026-11-15T18:00:00.000Z";
+            }),
+        }),
+      );
+    }),
 );
 
 it.effect("records accepted billed turn usage once without billing the context window", () => {

@@ -9246,13 +9246,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           retryable: null,
         },
       };
-      const applyRun = (status: typeof original.status, rootNodeId = original.rootNodeId) =>
+      const applyRun = (
+        status: typeof original.status,
+        rootNodeId = original.rootNodeId,
+        usageLimitContinuationOfRunId?: RunId,
+      ) =>
         store.apply({
-          id: EventId.make(`event:limit-shell:run:${status}:${rootNodeId}`),
+          id: EventId.make(
+            `event:limit-shell:run:${status}:${rootNodeId}:${usageLimitContinuationOfRunId ?? "root"}`,
+          ),
           type: "run.updated",
           threadId,
           occurredAt: now,
-          payload: { ...original, rootNodeId, status },
+          payload: {
+            ...original,
+            rootNodeId,
+            status,
+            ...(usageLimitContinuationOfRunId === undefined
+              ? {}
+              : { usageLimitContinuationOfRunId }),
+          },
         });
       const assertSummary = Effect.fnUntraced(function* (
         lastError: string | null,
@@ -9304,6 +9317,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       });
       yield* applyRun("failed");
       yield* assertSummary("Plan limit reached.", "usage_limit");
+      assert.isFalse((yield* store.getThreadShell(threadId))?.latestRunUsageLimitContinuation);
+      yield* applyRun("failed", original.rootNodeId, RunId.make("run:limit-shell:prior"));
+      const continuationProjection = yield* store.getThreadProjection(threadId);
+      assert.isTrue(
+        ProjectionStore.threadShellFromProjection(continuationProjection)
+          .latestRunUsageLimitContinuation,
+      );
+      assert.isTrue((yield* store.getThreadShell(threadId))?.latestRunUsageLimitContinuation);
+      const awareness = (yield* store.getAgentAwarenessSnapshot(threadId)).threads[0];
+      assert.isTrue(awareness?.latestRunUsageLimitContinuation);
+      assert.equal(awareness?.lastErrorClass, "usage_limit");
       const queuedRunId = RunId.make("run:limit-shell:queued");
       yield* store.apply({
         id: EventId.make("event:limit-shell:queued"),
@@ -9333,8 +9357,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       )!;
       assert.equal(queuedMemoryShell.status, "failed");
       assert.equal(queuedMemoryShell.latestRunId, original.id);
+      assert.isTrue(queuedMemoryShell.latestRunUsageLimitContinuation);
       assert.equal(queuedSqlShell.status, "failed");
       assert.equal(queuedSqlShell.latestRunId, original.id);
+      assert.isTrue(queuedSqlShell.latestRunUsageLimitContinuation);
+      assert.isTrue(
+        (yield* store.getAgentAwarenessSnapshot(threadId)).threads[0]
+          ?.latestRunUsageLimitContinuation,
+      );
       assert.equal(queuedProjection.runs.find((run) => run.id === queuedRunId)?.status, "queued");
       const cancelledRunId = RunId.make("run:limit-shell:cancelled-queued");
       yield* store.apply({

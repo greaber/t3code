@@ -199,6 +199,8 @@ describe("resolveBackgroundThreadRunStatus", () => {
     }>;
     readonly latestRunBackgroundWake?: boolean;
     readonly latestRunStopRequested?: boolean;
+    readonly latestRunUsageLimitContinuation?: boolean;
+    readonly lastErrorClass?: "usage_limit" | "provider_error" | null;
   }) => {
     const pendingBackgroundTasks = overrides?.pendingBackgroundTasks ?? [];
     return resolveBackgroundThreadRunStatus({
@@ -206,8 +208,10 @@ describe("resolveBackgroundThreadRunStatus", () => {
       pendingBackgroundTasks,
       source: {
         pendingBackgroundTasks,
+        lastErrorClass: overrides?.lastErrorClass ?? null,
         latestRunBackgroundWake: overrides?.latestRunBackgroundWake ?? false,
         latestRunStopRequested: overrides?.latestRunStopRequested ?? false,
+        latestRunUsageLimitContinuation: overrides?.latestRunUsageLimitContinuation ?? false,
       },
     });
   };
@@ -255,5 +259,26 @@ describe("resolveBackgroundThreadRunStatus", () => {
         latestRunStopRequested: true,
       }),
     ).toBe("interrupted");
+    expect(
+      threadStatus({
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        latestRunUsageLimitContinuation: true,
+      }),
+    ).toBeNull();
+    expect(
+      threadStatus({
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        latestRunUsageLimitContinuation: false,
+      }),
+    ).toBe("failed");
+    expect(
+      threadStatus({
+        status: "failed",
+        lastErrorClass: "provider_error",
+        latestRunUsageLimitContinuation: true,
+      }),
+    ).toBe("failed");
   });
 });

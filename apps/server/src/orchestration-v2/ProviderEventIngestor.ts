@@ -705,14 +705,23 @@ export const layer: Layer.Layer<
                 ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
                 : input.event.failure;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
-              const endpoint =
+              const shouldCheckHubReset =
                 reported.class === "usage_limit" &&
-                (reported.resetAt == null || reported.code === CLAUDE_CAPACITY_RETRY_CODE)
-                  ? (yield* Effect.flatMap(
-                      instances.getInstance(input.providerInstanceId),
-                      (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
-                    ))?.auth.endpoint
-                  : undefined;
+                (reported.resetAt == null || reported.code === CLAUDE_CAPACITY_RETRY_CODE);
+              const auth = shouldCheckHubReset
+                ? (yield* Effect.flatMap(
+                    instances.getInstance(input.providerInstanceId),
+                    (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
+                  ))?.auth
+                : undefined;
+              const endpoint =
+                auth === undefined
+                  ? undefined
+                  : auth.endpoint !== undefined
+                    ? auth.endpoint
+                    : auth.type === "customEndpoint"
+                      ? null
+                      : undefined;
               const hubResetAt =
                 endpoint === undefined
                   ? null

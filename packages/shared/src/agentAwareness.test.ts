@@ -24,8 +24,10 @@ describe("projectThreadAwarenessV2", () => {
       Pick<
         OrchestrationV2ThreadShell,
         | "activityRunStatus"
+        | "lastErrorClass"
         | "latestRunBackgroundWake"
         | "latestRunStopRequested"
+        | "latestRunUsageLimitContinuation"
         | "status"
         | "pendingBackgroundTasks"
         | "pendingRuntimeRequest"
@@ -62,6 +64,46 @@ describe("projectThreadAwarenessV2", () => {
         thread: { ...input.thread, latestRunStopRequested: true },
       }),
     ).toBeNull();
+  });
+
+  it("suppresses repeat failure alerts when a usage-limit auto-resume hits the limit again", () => {
+    const base = {
+      environmentId: "env-1" as EnvironmentId,
+      project,
+    };
+    // Initial usage-limit failure still alerts.
+    expect(
+      projectThreadAwarenessV2({
+        ...base,
+        thread: v2Thread({
+          status: "failed",
+          lastErrorClass: "usage_limit",
+          latestRunUsageLimitContinuation: false,
+        }),
+      })?.phase,
+    ).toBe("failed");
+    // Repeat usage-limit failure from an automatic continuation is suppressed.
+    expect(
+      projectThreadAwarenessV2({
+        ...base,
+        thread: v2Thread({
+          status: "failed",
+          lastErrorClass: "usage_limit",
+          latestRunUsageLimitContinuation: true,
+        }),
+      }),
+    ).toBeNull();
+    // A different error on a continuation run still alerts.
+    expect(
+      projectThreadAwarenessV2({
+        ...base,
+        thread: v2Thread({
+          status: "failed",
+          lastErrorClass: "provider_error",
+          latestRunUsageLimitContinuation: true,
+        }),
+      })?.phase,
+    ).toBe("failed");
   });
 
   it.each([

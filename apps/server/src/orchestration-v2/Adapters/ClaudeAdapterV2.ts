@@ -2468,22 +2468,32 @@ function claudeLiveSelectionFlagSettings(
   };
 }
 
-// A delegated child is its own SDK session, so Claude Code gives it the main-conversation cache
-// TTL. When the user sets Claude's subagentPromptCacheTtl, the child follows it like a native
-// subagent would. A resumed session's first request otherwise goes out before its MCP servers
-// connect, and Claude Code tells the agent they disconnected. Explicit instance values still win.
+// Matches canonical/routed Fable ids (fable, claude-fable-*, global.anthropic.claude-fable-*)
+// while excluding gateway cross-provider aliases (claude-fable-*-dd-*).
+function isFableClaudeModel(model: string | undefined): boolean {
+  if (model === undefined || /-dd-/i.test(model)) return false;
+  return /^(?:fable|(?:[^.]+\.)*claude-fable-)/i.test(model.trim());
+}
+
+// Top-level and Fable sessions keep 1h caching across pauses (custom endpoints otherwise fall back
+// to 5m); non-Fable delegated children stay on 5m to avoid the 2x 1h write surcharge. Resumed
+// sessions also block on MCP connect so the first request does not see disconnected servers.
 export function claudeQueryEnvironment(
   environment: NodeJS.ProcessEnv,
-  appThread: Pick<OrchestrationV2AppThread, "lineage">,
+  appThread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom">,
   subagentPromptCacheTtl: "5m" | "1h" | undefined,
   resume = false,
+  model?: string,
+  apiModelId?: string,
 ): NodeJS.ProcessEnv {
   const promptCacheTtl =
-    appThread.lineage.relationshipToParent === "subagent" &&
-    subagentPromptCacheTtl !== undefined &&
-    environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
-      ? subagentPromptCacheTtl
-      : undefined;
+    environment.CLAUDE_CODE_PROMPT_CACHE_TTL !== undefined
+      ? undefined
+      : isDelegatedAppThread(appThread)
+        ? isFableClaudeModel(model) || isFableClaudeModel(apiModelId)
+          ? "1h"
+          : (subagentPromptCacheTtl ?? "5m")
+        : "1h";
   const blockingMcpConnect = resume && environment.MCP_CONNECTION_NONBLOCKING === undefined;
   if (promptCacheTtl === undefined && !blockingMcpConnect) {
     return environment;
@@ -5914,6 +5924,7 @@ interface ClaudeLiveQueryContext {
   pendingSelection: CompiledClaudeModelSelection | undefined;
   readonly program: string | undefined;
   readonly startedWithApiModelId: string;
+  readonly promptCacheTtl: string | undefined;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
   // "early" echoes on the first frame; "acknowledged" confirms uuid acceptance, but resume turns can still precede the prompt.
@@ -14504,6 +14515,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, yield* readProgram) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
+          const isDelegated = isDelegatedAppThread(turnInput.appThread);
+          const subagentPromptCacheTtl =
+            adapterOptions.environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined &&
+            isDelegated &&
+            !isFableClaudeModel(turnInput.modelSelection.model) &&
+            !isFableClaudeModel(compiledSelection.apiModelId)
+              ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
+              : undefined;
+          const desiredPromptCacheTtl = claudeQueryEnvironment(
+            adapterOptions.environment,
+            turnInput.appThread,
+            subagentPromptCacheTtl,
+            false,
+            turnInput.modelSelection.model,
+            compiledSelection.apiModelId,
+          ).CLAUDE_CODE_PROMPT_CACHE_TTL;
+          // Recreate across 5m/1h launch TTL boundaries when idle, but preserve live background work or scheduled wakes.
+          const replaceForPromptCacheTtl =
+            existing !== null &&
+            existing.promptCacheTtl !== desiredPromptCacheTtl &&
+            !scheduledWakeupsByNativeThread.has(existing.nativeThreadId) &&
+            !(yield* liveProcessRunsBackgroundWork(existing));
           if (
             !startsUpdatedProgram &&
             !turnInput.resume &&
@@ -14512,6 +14545,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping &&
             !replaceStaleProcess &&
+            !replaceForPromptCacheTtl &&
             existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
             canApplyClaudeSelectionLive(existing.selection, compiledSelection) &&
             (existing.selection.apiModelId === compiledSelection.apiModelId ||
@@ -14527,6 +14561,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping &&
             !replaceStaleProcess &&
+            !replaceForPromptCacheTtl &&
             existing.selection.queryIdentity === compiledSelection.queryIdentity
           ) {
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
@@ -14632,10 +14667,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             environment: claudeQueryEnvironment(
               adapterOptions.environment,
               turnInput.appThread,
-              turnInput.appThread.lineage.relationshipToParent === "subagent"
-                ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
-                : undefined,
+              subagentPromptCacheTtl,
               shouldResume,
+              turnInput.modelSelection.model,
+              compiledSelection.apiModelId,
             ),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined
@@ -14726,6 +14761,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             pendingSelection: undefined,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,
+            promptCacheTtl: queryOptions.env?.CLAUDE_CODE_PROMPT_CACHE_TTL,
             closed,
             lastTurn: null,
             promptEchoMode: "unknown",

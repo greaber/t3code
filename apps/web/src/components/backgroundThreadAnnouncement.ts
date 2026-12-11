@@ -44,13 +44,17 @@ export function resolveBackgroundThreadRequest(
   return { request: null, requestId: null };
 }
 
-/** Suppresses Done announcements for stopped runs, awaited background work, and monitor wakes. */
+/** Suppresses Done announcements for stopped runs, awaited background work, and monitor wakes, and repeat limit failures on auto-resume retries. */
 export function resolveBackgroundThreadRunStatus(thread: {
   readonly latestRun: { readonly status: OrchestrationV2RunStatus } | null;
   readonly pendingBackgroundTasks: SidebarThreadSummary["pendingBackgroundTasks"];
   readonly source: Pick<
     SidebarThreadSummary["source"],
-    "latestRunBackgroundWake" | "latestRunStopRequested" | "pendingBackgroundTasks"
+    | "lastErrorClass"
+    | "latestRunBackgroundWake"
+    | "latestRunStopRequested"
+    | "latestRunUsageLimitContinuation"
+    | "pendingBackgroundTasks"
   >;
 }): OrchestrationV2RunStatus | null {
   const status = thread.latestRun?.status ?? null;
@@ -59,6 +63,13 @@ export function resolveBackgroundThreadRunStatus(thread: {
     (thread.source.latestRunStopRequested === true ||
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks) ||
       monitorHoldsWakeCompletion(thread.source))
+  ) {
+    return null;
+  }
+  if (
+    status === "failed" &&
+    thread.source.lastErrorClass === "usage_limit" &&
+    thread.source.latestRunUsageLimitContinuation === true
   ) {
     return null;
   }
