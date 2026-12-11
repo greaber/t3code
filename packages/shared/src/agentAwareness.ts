@@ -95,6 +95,8 @@ export interface ProjectThreadAwarenessV2Input {
     | "lineage"
     | "latestRunBackgroundWake"
     | "latestRunStopRequested"
+    | "latestRunUsageLimitContinuation"
+    | "lastErrorClass"
     | "modelSelection"
     | "pendingBackgroundTasks"
     | "pendingRuntimeRequest"
@@ -118,6 +120,13 @@ export function projectThreadAwarenessV2(
     return null;
   }
   if (phase === "completed" && thread.latestRunStopRequested === true) return null;
+  if (
+    phase === "failed" &&
+    thread.lastErrorClass === "usage_limit" &&
+    thread.latestRunUsageLimitContinuation === true
+  ) {
+    return null;
+  }
   // Like a local subagent's, a linked environment's task outcome reaches the user through its parent.
   if (thread.delegatedFrom != null && (phase === "completed" || phase === "failed")) {
     return null;

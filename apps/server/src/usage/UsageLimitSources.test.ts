@@ -523,3 +523,40 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
     expect(yield* Fiber.join(stalled)).toBeNull();
   }),
 );
+
+it.effect(
+  "the reset fallback matches a sole cliproxy hub when the provider endpoint is hidden behind a launcher",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const soleHub = {
+        ...hub([{ windows: [spent("seven_day_fable", 2)] }]),
+        origin: "http://127.0.0.1:8317",
+      };
+      const secondHub = {
+        ...soleHub,
+        id: "hub-2" as UsageLimitSourceSnapshot["id"],
+        origin: "http://127.0.0.1:8318",
+      };
+      let current: ReadonlyArray<UsageLimitSourceSnapshot> = [soleHub];
+      const lookup = UsageLimitSources.UsageLimitResetFallback.pipe(
+        Effect.flatMap((fallback) =>
+          fallback.resetAt(ProviderDriverKind.make("claudeAgent"), null, "claude-fable-5-2"),
+        ),
+        Effect.provide(
+          UsageLimitSources.layerResetFallback.pipe(
+            Layer.provide(
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.sync(() => current),
+                refresh: Effect.void,
+              }),
+            ),
+          ),
+        ),
+      );
+      expect(yield* lookup).toBe(at(2));
+      // Multiple cliproxy hubs are ambiguous when no endpoint is known.
+      current = [soleHub, secondHub];
+      expect(yield* lookup).toBeNull();
+    }),
+);

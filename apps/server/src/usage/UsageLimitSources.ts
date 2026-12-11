@@ -344,12 +344,29 @@ export function hubPoolResetAt(
 export class UsageLimitResetFallback extends Context.Reference<{
   readonly resetAt: (
     driver: ProviderDriverKind,
-    endpoint: string,
+    endpoint: string | null,
     model: string | null,
   ) => Effect.Effect<string | null>;
 }>("t3/usage/UsageLimitResetFallback", {
   defaultValue: () => ({ resetAt: () => Effect.succeed(null) }),
 }) {}
+
+function matchingHubSources(
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  driver: ProviderDriverKind,
+  endpoint: string | null,
+): ReadonlyArray<UsageLimitSourceSnapshot> {
+  if (endpoint !== null) {
+    return sources.filter((source) => source.origin === endpoint);
+  }
+  // Proxy launcher scripts (e.g. claude-proxy) inject ANTHROPIC_BASE_URL at exec time, so the
+  // provider probe sees no endpoint. Fall back only when one cliproxy hub serves this driver.
+  const cliproxy = sources.filter(
+    (source) =>
+      source.kind === "cliproxy" && source.accounts.some((account) => account.driver === driver),
+  );
+  return cliproxy.length === 1 ? cliproxy : [];
+}
 
 export const layerResetFallback = Layer.effect(
   UsageLimitResetFallback,
@@ -357,15 +374,15 @@ export const layerResetFallback = Layer.effect(
     const sources = yield* UsageLimitSources;
     return {
       resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (driver, endpoint, model) {
-        // Only the hub at the instance's endpoint serves its turns.
-        const atEndpoint = Effect.map(sources.current, (current) =>
-          current.filter((source) => source.origin === endpoint),
+        // Only the hub serving this instance counts; hubPoolResetAt still requires every routed account spent.
+        const matched = Effect.map(sources.current, (current) =>
+          matchingHubSources(current, driver, endpoint),
         );
-        if ((yield* atEndpoint).length === 0) return null;
+        if ((yield* matched).length === 0) return null;
         // The pool usually ran out after the last poll, so the cached accounts still show room.
         yield* sources.refresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
         return hubPoolResetAt(
-          yield* atEndpoint,
+          yield* matched,
           driver,
           model,
           DateTime.toEpochMillis(yield* DateTime.now),

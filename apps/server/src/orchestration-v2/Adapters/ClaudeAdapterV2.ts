@@ -2468,22 +2468,29 @@ function claudeLiveSelectionFlagSettings(
   };
 }
 
-// A delegated child is its own SDK session, so Claude Code gives it the main-conversation cache
-// TTL. When the user sets Claude's subagentPromptCacheTtl, the child follows it like a native
-// subagent would. A resumed session's first request otherwise goes out before its MCP servers
-// connect, and Claude Code tells the agent they disconnected. Explicit instance values still win.
+// Excludes gateway cross-provider aliases (claude-fable-*-dd-*) which route to non-Claude models.
+function isFableClaudeModel(model: string | undefined): boolean {
+  return model !== undefined && /^claude-fable-(?!.*-dd-)/i.test(model);
+}
+
+// Top-level and Fable sessions keep 1h caching across pauses (custom endpoints otherwise fall back
+// to 5m); non-Fable delegated children stay on 5m to avoid the 2x 1h write surcharge. Resumed
+// sessions also block on MCP connect so the first request does not see disconnected servers.
 export function claudeQueryEnvironment(
   environment: NodeJS.ProcessEnv,
   appThread: Pick<OrchestrationV2AppThread, "lineage">,
   subagentPromptCacheTtl: "5m" | "1h" | undefined,
   resume = false,
+  model?: string,
 ): NodeJS.ProcessEnv {
   const promptCacheTtl =
-    appThread.lineage.relationshipToParent === "subagent" &&
-    subagentPromptCacheTtl !== undefined &&
-    environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
-      ? subagentPromptCacheTtl
-      : undefined;
+    environment.CLAUDE_CODE_PROMPT_CACHE_TTL !== undefined
+      ? undefined
+      : appThread.lineage.relationshipToParent === "subagent"
+        ? isFableClaudeModel(model)
+          ? "1h"
+          : (subagentPromptCacheTtl ?? "5m")
+        : "1h";
   const blockingMcpConnect = resume && environment.MCP_CONNECTION_NONBLOCKING === undefined;
   if (promptCacheTtl === undefined && !blockingMcpConnect) {
     return environment;
@@ -14636,6 +14643,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
                 : undefined,
               shouldResume,
+              turnInput.modelSelection.model,
             ),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined

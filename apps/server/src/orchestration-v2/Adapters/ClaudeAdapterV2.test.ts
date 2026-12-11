@@ -478,7 +478,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.isNull(bare.extraArgs?.["plugin-dir"]);
   });
 
-  it("gives delegated children Claude's subagent prompt cache TTL", () => {
+  it("sets 1h prompt cache TTL on top-level and Fable threads, and 5m on non-Fable delegated children", () => {
     const lineage = (relationshipToParent: "fork" | "subagent" | null) => ({
       lineage: {
         parentThreadId: null,
@@ -487,17 +487,24 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       },
     });
     const env = { PATH: "/bin" };
-    const ttl = (environment: NodeJS.ProcessEnv, ...args: Parameters<typeof lineage>) =>
-      ClaudeAdapterV2.claudeQueryEnvironment(environment, lineage(...args), "5m")
+    const ttl = (
+      environment: NodeJS.ProcessEnv,
+      rel: "fork" | "subagent" | null,
+      subagentTtl: "5m" | "1h" | undefined = "5m",
+      model?: string,
+    ) =>
+      ClaudeAdapterV2.claudeQueryEnvironment(environment, lineage(rel), subagentTtl, false, model)
         .CLAUDE_CODE_PROMPT_CACHE_TTL;
-    assert.equal(ttl(env, "subagent"), "5m");
-    assert.isUndefined(ttl(env, null));
-    assert.isUndefined(ttl(env, "fork"));
-    assert.equal(ttl({ ...env, CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, "subagent"), "1h");
-    assert.strictEqual(
-      ClaudeAdapterV2.claudeQueryEnvironment(env, lineage("subagent"), undefined),
-      env,
-    );
+    assert.equal(ttl(env, null), "1h");
+    assert.equal(ttl(env, "fork"), "1h");
+    assert.equal(ttl(env, "subagent", "5m", "claude-opus-5-5"), "5m");
+    assert.equal(ttl(env, "subagent", undefined, "claude-opus-5-5"), "5m");
+    assert.equal(ttl(env, "subagent", "1h", "claude-opus-5-5"), "1h");
+    assert.equal(ttl(env, "subagent", "5m", "claude-fable-5-2"), "1h");
+    assert.equal(ttl(env, "subagent", undefined, "claude-fable-5-2"), "1h");
+    assert.equal(ttl(env, "subagent", "5m", "claude-fable-5-dd-artsa-3.6-tpg"), "5m");
+    assert.equal(ttl({ ...env, CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, "subagent", "5m"), "1h");
+    assert.equal(ttl({ ...env, CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }, null), "5m");
   });
 
   it("makes a resumed Claude session wait for its MCP servers before the first request", () => {
