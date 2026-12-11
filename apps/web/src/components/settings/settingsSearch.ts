@@ -982,6 +982,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("generated thread titles source control content default provider")],
   },
   {
+    id: "agent-instructions",
+    title: msg("Agent instructions"),
+    to: "/settings/threads",
+    scope: "project-defaults",
+    searchTerms: [
+      msg("global user instructions rules prompt guidance claude codex antigravity agents.md"),
+    ],
+  },
+  {
     id: "thread-title-instructions",
     title: msg("Thread title instructions"),
     to: "/settings/threads",

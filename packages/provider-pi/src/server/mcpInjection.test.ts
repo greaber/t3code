@@ -4,6 +4,7 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 import {
   T3_MCP_BEARER_ENV,
   T3_MCP_URL_ENV,
+  T3_PI_AGENT_INSTRUCTIONS_PATH_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
 } from "./mcpExtensionSource.ts";
@@ -80,6 +81,7 @@ describe("pi T3 MCP injection", () => {
       },
       mcpSession: undefined,
       extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      agentInstructionsPath: "/tmp/cache/pi-agent-instructions-sess.txt",
       runtimeMode: "auto-accept-edits",
     });
     assert.deepEqual(permissionOnly.args, [
@@ -95,6 +97,12 @@ describe("pi T3 MCP injection", () => {
       permissionOnly.env[T3_PI_MCP_EXTENSION_PATH_ENV],
       "/tmp/cache/pi-t3-mcp-extension.ts",
     );
+    assert.equal(
+      permissionOnly.env[T3_PI_AGENT_INSTRUCTIONS_PATH_ENV],
+      "/tmp/cache/pi-agent-instructions-sess.txt",
+    );
+    assert.include(PI_T3_MCP_EXTENSION_SOURCE, "MACOS_TCC_INSTRUCTIONS");
+    assert.include(PI_T3_MCP_EXTENSION_SOURCE, T3_PI_AGENT_INSTRUCTIONS_PATH_ENV);
   });
 
   it("forces tools and user extensions off for unattended text generation", () => {

@@ -150,6 +150,25 @@ describe("applying server setting preferences on connect", () => {
     );
   });
 
+  it("records and applies global agentInstructions to newly connected environments", () => {
+    const recorded = recordServerSettingPreferences(
+      {},
+      { kind: "all" },
+      { agentInstructions: "Always run focused checks first." },
+    );
+    expect(recorded).toEqual({ agentInstructions: "Always run focused checks first." });
+    expect(planServerSettingPreferencesPatch(recorded!, settings(), undefined)).toEqual({
+      agentInstructions: "Always run focused checks first.",
+    });
+    expect(
+      planServerSettingPreferencesPatch(
+        recorded!,
+        settings({ agentInstructions: "Always run focused checks first." }),
+        undefined,
+      ),
+    ).toEqual({});
+  });
+
   it("leaves keys the server's policy locks", () => {
     expect(
       planServerSettingPreferencesPatch(

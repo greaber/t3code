@@ -567,13 +567,30 @@ export const layerWithOptions = (
             Effect.map((settings) => settings.promptSuggestionsEnabled),
             Effect.orElseSucceed(() => false),
           );
-      // Read per turn, so the feedback instruction follows the setting without a restart.
-      const agentFeedbackMode = Option.isNone(serverSettings)
-        ? Effect.succeed("off" as const)
-        : serverSettings.value.getSettings.pipe(
-            Effect.map((settings) => settings.agentFeedback.mode),
-            Effect.orElseSucceed(() => "off" as const),
-          );
+      // Read per turn, so feedback and global/project instructions follow edits without a restart.
+      const turnSettings = (threadId: ThreadId) =>
+        Option.isNone(serverSettings)
+          ? Effect.succeed({ agentFeedback: "off" as const, agentInstructions: "" })
+          : Effect.gen(function* () {
+              const settings = yield* serverSettings.value.getSettings;
+              const projectId = yield* projectionStore.getThread(threadId).pipe(
+                Effect.map((thread) => thread.projectId),
+                Effect.orElseSucceed(() => undefined),
+              );
+              const effective =
+                projectId === undefined
+                  ? settings
+                  : resolveProjectSettings(settings, projectId).settings;
+              return {
+                agentFeedback: settings.agentFeedback.mode,
+                agentInstructions: effective.agentInstructions,
+              };
+            }).pipe(
+              Effect.orElseSucceed(() => ({
+                agentFeedback: "off" as const,
+                agentInstructions: "",
+              })),
+            );
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings))
@@ -2926,8 +2943,14 @@ export const layerWithOptions = (
             ),
           startTurn: (input) =>
             busyTurn(input, () =>
-              agentFeedbackMode.pipe(
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+              turnSettings(input.threadId).pipe(
+                Effect.flatMap(({ agentFeedback, agentInstructions }) =>
+                  runtime.startTurn({
+                    ...input,
+                    agentFeedback,
+                    ...(agentInstructions.length === 0 ? {} : { agentInstructions }),
+                  }),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),

@@ -1,10 +1,13 @@
 import * as NodeAssert from "node:assert/strict";
 
 import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { MACOS_TCC_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { describe, it } from "vite-plus/test";
 
 import {
   buildCodexAdditionalContext,
+  buildCodexPlatformContext,
+  buildCodexUserInstructionsContext,
   CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
 } from "./CodexDeveloperInstructions.ts";
 
@@ -76,6 +79,46 @@ describe("Codex device context", () => {
     NodeAssert.ok(tools(true).includes(T3_CODE_DEVICE_TOOL_INSTRUCTIONS));
     NodeAssert.ok(!tools(true).includes("ToolSearch"));
     NodeAssert.ok(!tools(false).includes("## T3 Code devices"));
+  });
+});
+
+describe("Codex platform and user instructions context", () => {
+  it("includes macOS TCC guidance within the per-entry byte cap on darwin", () => {
+    const darwinRuntime = runtimeInstructions({ model: "gpt-6.1-sol", platform: "darwin" });
+    NodeAssert.ok(darwinRuntime.includes(MACOS_TCC_INSTRUCTIONS));
+    NodeAssert.ok(
+      Buffer.byteLength(darwinRuntime, "utf8") <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+    );
+
+    const linuxRuntime = runtimeInstructions({ model: "gpt-6.1-sol", platform: "linux" });
+    NodeAssert.ok(!linuxRuntime.includes(MACOS_TCC_INSTRUCTIONS));
+
+    NodeAssert.deepEqual(buildCodexPlatformContext("linux"), {});
+    NodeAssert.equal(
+      buildCodexPlatformContext("darwin").t3_code_platform?.value,
+      MACOS_TCC_INSTRUCTIONS,
+    );
+  });
+
+  it("splits long user instructions into numbered entries within Codex's 4,000-byte cap", () => {
+    NodeAssert.deepEqual(buildCodexUserInstructionsContext(""), {});
+    NodeAssert.deepEqual(buildCodexUserInstructionsContext("   "), {});
+
+    const longText = Array.from({ length: 150 }, (_, i) => `Line ${i}: ${"é".repeat(30)}`).join(
+      "\n",
+    );
+    const entries = buildCodexUserInstructionsContext(longText);
+    const keys = Object.keys(entries);
+    NodeAssert.ok(keys.length >= 2);
+    NodeAssert.equal(keys[0], "t3_code_user_instructions_01");
+    NodeAssert.equal(keys[1], "t3_code_user_instructions_02");
+    for (const [key, entry] of Object.entries(entries)) {
+      const bytes = Buffer.byteLength(entry.value, "utf8");
+      NodeAssert.ok(
+        bytes <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+        `${key} exceeded Codex cap (${bytes} > ${CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES})`,
+      );
+    }
   });
 });
 

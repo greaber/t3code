@@ -69,6 +69,7 @@ import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
+import { AgentInstructionsSettings } from "./AgentInstructionsSettings";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
 import { SnoozePresetsRow } from "./SnoozePresetsSettings";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
@@ -647,6 +648,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       : []),
     ...(settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? [gt("Quit shortcut")] : []),
     ...(isTextGenerationModelDirty ? [gt("Text generation model")] : []),
+    ...(settings.agentInstructions !== DEFAULT_UNIFIED_SETTINGS.agentInstructions
+      ? [gt("Agent instructions")]
+      : []),
     ...(settings.threadTitleInstructions !== DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions
       ? [gt("Thread title instructions")]
       : []),
@@ -765,6 +769,7 @@ export function useSettingsRestore(onRestored?: () => void) {
         confirmThreadUnpin: DEFAULT_UNIFIED_SETTINGS.confirmThreadUnpin,
         confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
         textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
+        agentInstructions: DEFAULT_UNIFIED_SETTINGS.agentInstructions,
         threadTitleInstructions: DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions,
         fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
         fontFamilyComposer: DEFAULT_UNIFIED_SETTINGS.fontFamilyComposer,
@@ -2323,6 +2328,7 @@ export function ThreadsSettingsPanel() {
             )
           }
         />
+        <AgentInstructionsSettings />
         <AdvancedSettings
           targetIds={[setting("thread-title-instructions").id, setting("response-streaming").id]}
         >

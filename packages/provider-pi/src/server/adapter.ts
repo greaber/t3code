@@ -47,6 +47,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import { buildUserAgentInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
@@ -515,6 +516,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const extensionPath = yield* provideCacheFs(
         materializePiT3McpExtension(host.paths.providerStatusCacheDir),
       );
+      const agentInstructionsPath = `${host.paths.providerStatusCacheDir.replace(/\\/g, "/")}/pi-agent-instructions-${input.providerSessionId.replace(/[^a-zA-Z0-9._-]/g, "_")}.txt`;
+      yield* Effect.addFinalizer(() =>
+        fileSystem.remove(agentInstructionsPath, { force: true }).pipe(Effect.ignore),
+      );
       const resolvedLaunchArgs = resolvePiLaunchArgs(options.settings.launchArgs);
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
@@ -549,6 +554,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
             mcpSession,
             extensionPath,
+            agentInstructionsPath,
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
           });
@@ -3541,6 +3547,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             // Resolve attachments before turn installation so failures cannot strand activeTurn.
             // Inject instructions through before_agent_start; wrapping user text breaks slash-command expansion.
+            const formattedAgentInstructions = buildUserAgentInstructions(
+              turnInput.agentInstructions,
+            );
+            yield* (
+              formattedAgentInstructions.length > 0
+                ? fileSystem.writeFileString(agentInstructionsPath, formattedAgentInstructions)
+                : fileSystem.remove(agentInstructionsPath, { force: true })
+            ).pipe(Effect.ignore);
             const compactCommand = continuation
               ? null
               : parsePiCompactCommand(turnInput.message.text);

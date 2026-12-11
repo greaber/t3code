@@ -1,4 +1,5 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import type { ProviderAdapterV2RuntimePolicy } from "./ProviderAdapter.ts";
 
@@ -15,10 +16,91 @@ Link each PR you create, take over, or push to: link_pull_request, or link_pull_
 If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.
 </pull_request_linking>`;
 
+/** Included automatically on macOS so agents avoid triggering TCC permission popups. */
+export const MACOS_TCC_INSTRUCTIONS =
+  "On macOS, never search or list the home directory broadly (`find ~`, `grep -r ~`, `du ~`) or touch protected folders (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Movies`) unless the user explicitly asks about files there: each one triggers a macOS permission popup. Look in targeted locations (`command -v`, package manager listings, `~/.local`, `~/.config`, `~/repos`) instead.";
+
+export function buildMacosTccInstructions(
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): string {
+  return platform === "darwin" ? MACOS_TCC_INSTRUCTIONS : "";
+}
+
+const USER_INSTRUCTIONS_CLOSING_TAG = /<\/user_instructions>/gi;
+
+function sanitizeUserAgentInstructions(instructions: string): string {
+  return instructions.trim().replaceAll(USER_INSTRUCTIONS_CLOSING_TAG, "‹/user_instructions›");
+}
+
+export function buildUserAgentInstructions(instructions: string | undefined): string {
+  const sanitized = instructions ? sanitizeUserAgentInstructions(instructions) : "";
+  return sanitized.length === 0 ? "" : `<user_instructions>\n${sanitized}\n</user_instructions>`;
+}
+
+/** Splits user instructions into wrapped blocks each strictly within `maxBytes` UTF-8 bytes. */
+export function splitUserAgentInstructions(
+  instructions: string | undefined,
+  maxBytes: number,
+): ReadonlyArray<string> {
+  const sanitized = instructions ? sanitizeUserAgentInstructions(instructions) : "";
+  if (sanitized.length === 0) return [];
+  const single = `<user_instructions>\n${sanitized}\n</user_instructions>`;
+  if (byteLength(single) <= maxBytes) return [single];
+
+  // Reserve room for `<user_instructions part="999/999">\n...\n</user_instructions>`.
+  const maxBodyBytes = Math.max(64, maxBytes - 60);
+  const bodyChunks: Array<string> = [];
+  let current = "";
+  let currentBytes = 0;
+
+  const pushPiece = (piece: string, separator: string) => {
+    const pieceBytes = byteLength(piece);
+    const sepBytes = current.length === 0 ? 0 : byteLength(separator);
+    if (current.length > 0 && currentBytes + sepBytes + pieceBytes <= maxBodyBytes) {
+      current += separator + piece;
+      currentBytes += sepBytes + pieceBytes;
+      return;
+    }
+    if (current.length > 0) {
+      bodyChunks.push(current);
+      current = "";
+      currentBytes = 0;
+    }
+    if (pieceBytes <= maxBodyBytes) {
+      current = piece;
+      currentBytes = pieceBytes;
+      return;
+    }
+    // Single line exceeds budget: split cleanly on Unicode codepoint boundaries.
+    for (const char of piece) {
+      const charBytes = byteLength(char);
+      if (current.length > 0 && currentBytes + charBytes > maxBodyBytes) {
+        bodyChunks.push(current);
+        current = char;
+        currentBytes = charBytes;
+      } else {
+        current += char;
+        currentBytes += charBytes;
+      }
+    }
+  };
+
+  for (const line of sanitized.split("\n")) {
+    pushPiece(line, "\n");
+  }
+  if (current.length > 0) bodyChunks.push(current);
+
+  return bodyChunks.map(
+    (chunk, index) =>
+      `<user_instructions part="${index + 1}/${bodyChunks.length}">\n${chunk}\n</user_instructions>`,
+  );
+}
+
 /** Omit model and effort when the harness manages them dynamically. */
 export function buildRuntimeInstructions(runtime: {
   readonly harness: string;
   readonly agentFeedback?: AgentFeedbackMode;
+  readonly agentInstructions?: string | undefined;
   readonly model?: string | undefined;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
@@ -26,6 +108,8 @@ export function buildRuntimeInstructions(runtime: {
   readonly pullRequestLinking?: boolean;
   /** Adds the folder list of a multi-folder thread. */
   readonly runtimePolicy?: Pick<ProviderAdapterV2RuntimePolicy, "cwd" | "workspace"> | undefined;
+  /** Defaults to `HostProcess.Platform.defaultValue()`; explicit in tests. */
+  readonly platform?: NodeJS.Platform | undefined;
 }): string {
   const harness = toSingleLine(runtime.harness);
   const model = toSingleLine(runtime.model ?? "");
@@ -35,16 +119,22 @@ export function buildRuntimeInstructions(runtime: {
     modelName && modelName !== model ? `${modelName} (model slug: ${model})` : model;
   const modelInfo = model && model !== "auto" && model !== "default" ? `, as ${modelLabel}` : "";
   const effortInfo = effort ? ` with ${effort} reasoning effort` : "";
-  const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>`;
+  const macosTcc = buildMacosTccInstructions(runtime.platform);
+  const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.${macosTcc ? ` ${macosTcc}` : ""}</runtime_info>`;
   const feedbackLine = AGENT_FEEDBACK_INSTRUCTIONS[runtime.agentFeedback ?? "off"];
   const feedback = feedbackLine ? `\n${feedbackLine}` : "";
   const workspace =
     runtime.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(runtime.runtimePolicy);
+  const userInstructions = buildUserAgentInstructions(runtime.agentInstructions);
   const linked =
     runtime.pullRequestLinking === false
       ? runtimeInfo
       : `${runtimeInfo}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
-  return [linked + feedback, ...(workspace === "" ? [] : [workspace])].join("\n\n");
+  return [
+    linked + feedback,
+    ...(workspace === "" ? [] : [workspace]),
+    ...(userInstructions === "" ? [] : [userInstructions]),
+  ].join("\n\n");
 }
 
 function toSingleLine(value: string): string {

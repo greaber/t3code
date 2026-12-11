@@ -569,3 +569,14 @@ describe("server model preferences", () => {
     expect(decodeServerSettingsPatch(input)).toEqual(input);
   });
 });
+
+describe("ServerSettings.agentInstructions", () => {
+  it("defaults to empty, trims patches, supports project overrides, and enforces max length", () => {
+    expect(decodeServerSettings({}).agentInstructions).toBe("");
+    expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).toContain("agentInstructions");
+    expect(decodeServerSettingsPatch({ agentInstructions: "  Be concise.  " })).toEqual({
+      agentInstructions: "Be concise.",
+    });
+    expect(() => decodeServerSettingsPatch({ agentInstructions: "x".repeat(24_001) })).toThrow();
+  });
+});

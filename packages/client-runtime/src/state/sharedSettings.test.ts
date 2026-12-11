@@ -5,7 +5,21 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
-import { filterSharedServerPatch } from "./sharedSettings.ts";
+import { filterSharedServerPatch, splitSharedServerPatch } from "./sharedSettings.ts";
+
+describe("splitSharedServerPatch", () => {
+  it("routes agentInstructions into the shared cross-environment patch", () => {
+    expect(
+      splitSharedServerPatch({
+        agentInstructions: "Follow my global rules.",
+        worktreesDirectory: "/tmp/wt",
+      }),
+    ).toEqual({
+      sharedPatch: { agentInstructions: "Follow my global rules." },
+      localPatch: { worktreesDirectory: "/tmp/wt" },
+    });
+  });
+});
 
 describe("filterSharedServerPatch", () => {
   it("holds the restart preference until the target's config loads", () => {
