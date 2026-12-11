@@ -229,6 +229,87 @@ describe("AntigravityRuleOverflow", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "does not falsely truncate a tail that fits the exact 128 KiB budget after a byte-24,001 newline or max frontmatter",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "agy-exact-fit-" });
+        yield* fs.makeDirectory(path.join(root, ".git"), { recursive: true });
+
+        const agentsPath = path.join(root, "AGENTS.md");
+        const exactLinePrefix = `${"a".repeat(ANTIGRAVITY_RULE_FILE_MAX_BYTES)}\n`;
+        yield* fs.writeFileString(agentsPath, `${exactLinePrefix}PROBE_TAIL`);
+        const probe = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: root,
+        });
+        assert.isDefined(probe);
+        const overhead = utf8Bytes(probe) - utf8Bytes("PROBE_TAIL");
+        const exactBodyBudget = ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES - overhead;
+        const sentinel = "EXACT_END!";
+        const exactTail = `${"b".repeat(exactBodyBudget - sentinel.length)}${sentinel}`;
+
+        yield* fs.writeFileString(agentsPath, `${exactLinePrefix}${exactTail}`);
+        const exactFit = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: root,
+        });
+        assert.isDefined(exactFit);
+        assert.include(exactFit, sentinel);
+        assert.notInclude(exactFit, "[truncated by T3 Code after overflow cap]");
+        assert.equal(utf8Bytes(exactFit), ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES);
+
+        // One extra byte must trigger truncation while staying within the 128 KiB rendered cap.
+        yield* fs.writeFileString(agentsPath, `${exactLinePrefix}${exactTail}X`);
+        const oneOver = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: root,
+        });
+        assert.isDefined(oneOver);
+        assert.include(oneOver, "[truncated by T3 Code after overflow cap]");
+        assert.isAtMost(utf8Bytes(oneOver), ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES);
+
+        // Also verify exact-fit with UTF-8 BOM + near-maximum frontmatter in .agents/rules/.
+        yield* fs.remove(agentsPath);
+        const rulesDir = path.join(root, ".agents", "rules");
+        yield* fs.makeDirectory(rulesDir, { recursive: true });
+        const fmPath = path.join(rulesDir, "max-fm.md");
+        const fmHeaderStart = "---\ntrigger: always_on\n";
+        const fmClosing = "\n---\n";
+        // Fill frontmatter right up to MAX_FRONTMATTER_BYTES (16 KiB) with a YAML comment.
+        const commentPadLen = 16 * 1024 - fmHeaderStart.length - fmClosing.length + 1 - 2;
+        const maxFmPrefix = `\uFEFF${fmHeaderStart}# ${"c".repeat(commentPadLen)}${fmClosing}`;
+
+        yield* fs.writeFileString(fmPath, `${maxFmPrefix}${exactLinePrefix}PROBE_FM`);
+        const fmProbe = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: root,
+        });
+        assert.isDefined(fmProbe);
+        const fmOverhead = utf8Bytes(fmProbe) - utf8Bytes("PROBE_FM");
+        const fmExactBudget = ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES - fmOverhead;
+        const fmSentinel = "FM_EXACT!!";
+        const fmExactTail = `${"d".repeat(fmExactBudget - fmSentinel.length)}${fmSentinel}`;
+
+        yield* fs.writeFileString(fmPath, `${maxFmPrefix}${exactLinePrefix}${fmExactTail}`);
+        const fmExactFit = yield* buildAntigravityRuleOverflow({
+          fileSystem: fs,
+          path,
+          cwd: root,
+        });
+        assert.isDefined(fmExactFit);
+        assert.include(fmExactFit, fmSentinel);
+        assert.notInclude(fmExactFit, "[truncated by T3 Code after overflow cap]");
+        assert.equal(utf8Bytes(fmExactFit), ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("does not walk above cwd when no .git ancestor exists", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

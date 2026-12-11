@@ -1,14 +1,20 @@
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
-import * as Stream from "effect/Stream";
 import { parse as parseYamlDocument } from "yaml";
+
+import {
+  openMediaFile,
+  realPathWithoutNativeResolver,
+  type OpenMediaFile,
+} from "../../assets/MediaFile.ts";
 
 /** Antigravity truncates each rule file on a line boundary at 24,000 bytes. */
 export const ANTIGRAVITY_RULE_FILE_MAX_BYTES = 24_000;
 export const ANTIGRAVITY_OVERFLOW_MAX_TOTAL_BYTES = 128 * 1024;
 const MAX_FRONTMATTER_BYTES = 16 * 1024;
-const READ_CHUNK_BYTES = 16 * 1024;
+// UTF-8 BOM (3 bytes) + MAX_FRONTMATTER_BYTES + closing LF (1 byte).
+const MAX_FRONTMATTER_OFFSET_BYTES = MAX_FRONTMATTER_BYTES + 4;
 
 const CLOSING_TAG_RE = /<\/antigravity_rule_continuation\s*>/gi;
 const OVERFLOW_HEADER =
@@ -219,19 +225,28 @@ function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean
   );
 }
 
-const readFilePrefix = Effect.fn("AntigravityRuleOverflow.readFilePrefix")(function* (
-  fileSystem: FileSystem.FileSystem,
-  filePath: string,
+const readHandlePrefix = Effect.fn("AntigravityRuleOverflow.readHandlePrefix")(function* (
+  open: OpenMediaFile,
   maxBytes: number,
 ) {
-  const chunks = yield* fileSystem
-    .stream(filePath, { bytesToRead: maxBytes, chunkSize: READ_CHUNK_BYTES })
-    .pipe(
-      Stream.runCollect,
-      Effect.orElseSucceed(() => undefined),
-    );
-  if (chunks === undefined) return undefined;
-  return Buffer.concat(chunks);
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const buffer = new Uint8Array(maxBytes);
+      let totalRead = 0;
+      while (totalRead < maxBytes) {
+        const { bytesRead } = await open.handle.read(
+          buffer,
+          totalRead,
+          maxBytes - totalRead,
+          totalRead,
+        );
+        if (bytesRead === 0) break;
+        totalRead += bytesRead;
+      }
+      return buffer.subarray(0, totalRead);
+    },
+    catch: () => undefined,
+  }).pipe(Effect.orElseSucceed(() => undefined));
 });
 
 export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.build")(
@@ -270,9 +285,8 @@ export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.b
     }
 
     const workspaceBoundary = dirsToScan[0]!;
-    const canonicalWorkspaceRoot = yield* fileSystem
-      .realPath(workspaceBoundary)
-      .pipe(Effect.orElseSucceed(() => workspaceBoundary));
+    const canonicalWorkspaceRoot =
+      (yield* realPathWithoutNativeResolver(workspaceBoundary)) ?? workspaceBoundary;
 
     const candidates: Array<{
       readonly filePath: string;
@@ -356,10 +370,8 @@ export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.b
       const size = Number(stat.size);
       if (size <= ANTIGRAVITY_RULE_FILE_MAX_BYTES) continue;
 
-      const resolvedPath = yield* fileSystem
-        .realPath(candidate.filePath)
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (resolvedPath === undefined) continue;
+      const resolvedPath = yield* realPathWithoutNativeResolver(candidate.filePath);
+      if (resolvedPath === null) continue;
       if (
         candidate.scope === "workspace" &&
         !isInsideRoot(path, canonicalWorkspaceRoot, resolvedPath)
@@ -368,11 +380,22 @@ export const buildAntigravityRuleOverflow = Effect.fn("AntigravityRuleOverflow.b
       }
       if (seenRealPaths.has(resolvedPath)) continue;
 
-      const maxReadBytes =
+      // Reserve the maximum possible prefix (frontmatter + BOM + 24,000-byte line + '\n')
+      // plus the full available body budget, then probe 1 extra byte for EOF.
+      const maxPrefixBytes =
+        (candidate.stripFrontmatter ? MAX_FRONTMATTER_OFFSET_BYTES : 0) +
         ANTIGRAVITY_RULE_FILE_MAX_BYTES +
-        (candidate.stripFrontmatter ? MAX_FRONTMATTER_BYTES : 0) +
-        availableBodyBytes;
-      const readBytes = yield* readFilePrefix(fileSystem, candidate.filePath, maxReadBytes + 1);
+        1;
+      const maxReadBytes = maxPrefixBytes + availableBodyBytes;
+      const readBytes = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const open = yield* openMediaFile(resolvedPath).pipe(Effect.orElseSucceed(() => null));
+          if (open === null || Number(open.info.size) <= ANTIGRAVITY_RULE_FILE_MAX_BYTES) {
+            return undefined;
+          }
+          return yield* readHandlePrefix(open, maxReadBytes + 1);
+        }),
+      );
       if (readBytes === undefined) continue;
 
       const fileTruncated = readBytes.byteLength > maxReadBytes;
