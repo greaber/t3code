@@ -1,7 +1,9 @@
-import type {
-  OrchestrationV2Command,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ThreadProjection,
+import {
+  CommandId,
+  type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadProjection,
+  type ThreadId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -9,13 +11,59 @@ import * as Effect from "effect/Effect";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
+/** Follow only nested threads, not independent forks that happen to share the same root. */
+export function deletionCascadeIds(
+  threadId: ThreadId,
+  nested: ReadonlyArray<{ readonly threadId: ThreadId; readonly parentThreadId: ThreadId }>,
+  sideChatIds: ReadonlyArray<ThreadId> = [],
+) {
+  const visited = new Set([threadId, ...sideChatIds]);
+  const queue = [threadId, ...sideChatIds];
+  for (let index = 0; index < queue.length; index += 1) {
+    for (const child of nested) {
+      if (child.parentThreadId !== queue[index] || visited.has(child.threadId)) continue;
+      visited.add(child.threadId);
+      queue.push(child.threadId);
+    }
+  }
+  return queue.slice(1);
+}
+
 export interface ThreadDeletionPlan {
   readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
 }
 
+type DeleteCommand = Extract<OrchestrationV2Command, { readonly type: "thread.delete" }>;
+
+export const planDeletionCascade = Effect.fn("ThreadDeletion.planDeletionCascade")(function* <E, R>(
+  command: DeleteCommand,
+  cascadeIds: ReadonlyArray<ThreadId>,
+  plan: (deletion: DeleteCommand) => Effect.Effect<ThreadDeletionPlan, E, R>,
+) {
+  const plans = [
+    yield* plan(command),
+    ...(yield* Effect.forEach(cascadeIds, (threadId) =>
+      plan({
+        ...command,
+        commandId: CommandId.make(`${command.commandId}:cascade:${threadId}`),
+        threadId,
+      }),
+    )),
+  ];
+  return {
+    events: plans.flatMap((entry) => entry.events),
+    effects: plans.flatMap((entry) => entry.effects),
+    // A continuation would hold off the purge, and a late title would bring text back.
+    cancelUnsettledEffects: {
+      effectTypes: ["provider-runtime.continue", "thread-title.generate"] as const,
+      reason: "Thread deleted.",
+    },
+  };
+});
+
 export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")(function* (input: {
-  readonly command: Extract<OrchestrationV2Command, { readonly type: "thread.delete" }>;
+  readonly command: DeleteCommand;
   readonly projection: Pick<
     OrchestrationV2ThreadProjection,
     "thread" | "runs" | "attempts" | "nodes" | "runtimeRequests" | "subagents" | "providerSessions"

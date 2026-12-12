@@ -233,7 +233,7 @@ import {
   isForkableSourceRunStatus,
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
-import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { deletionCascadeIds, planDeletionCascade, planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -2069,16 +2069,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const nested = yield* projectionStore
       .listLiveNestedThreads(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-    const visited = new Set([threadId, ...sideChatIds]);
-    const queue = [threadId, ...sideChatIds];
-    for (let index = 0; index < queue.length; index += 1) {
-      for (const child of nested) {
-        if (child.parentThreadId !== queue[index] || visited.has(child.threadId)) continue;
-        visited.add(child.threadId);
-        queue.push(child.threadId);
-      }
-    }
-    return queue.slice(1);
+    return deletionCascadeIds(threadId, nested, sideChatIds);
   });
 
   const getProjectionWithPendingEvents =
@@ -16732,25 +16723,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         // The dispatch wrapper holds each cascaded thread's lock, so none can commit after this plan.
-        const plans = [
-          yield* planDeletion(command),
-          ...(yield* Effect.forEach(cascadeIds, (threadId) =>
-            planDeletion({
-              ...command,
-              commandId: CommandId.make(`${command.commandId}:cascade:${threadId}`),
-              threadId,
-            }),
-          )),
-        ];
-        return {
-          events: plans.flatMap((plan) => plan.events),
-          effects: plans.flatMap((plan) => plan.effects),
-          // A continuation would hold off the purge, and a late title would bring text back.
-          cancelUnsettledEffects: {
-            effectTypes: ["provider-runtime.continue", "thread-title.generate"],
-            reason: "Thread deleted.",
-          },
-        };
+        return yield* planDeletionCascade(command, cascadeIds, planDeletion);
       }
       case "thread.archive":
       case "thread.unarchive": {

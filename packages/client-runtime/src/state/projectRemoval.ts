@@ -5,7 +5,7 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 export function planProjectRemoval<
-  Thread extends Pick<EnvironmentThreadShell, "environmentId" | "projectId" | "lineage">,
+  Thread extends Pick<EnvironmentThreadShell, "id" | "environmentId" | "projectId" | "lineage">,
 >(
   options: {
     readonly members: ReadonlyArray<
@@ -27,10 +27,18 @@ export function planProjectRemoval<
   const projectThreads = threads.filter((thread) =>
     memberKeys.has(`${thread.environmentId}:${thread.projectId}`),
   );
-  // Side chats and subagents go with their parent but never show in thread lists.
+  const removedIds = new Set(
+    projectThreads.map((thread) => `${thread.environmentId}:${thread.id}`),
+  );
+  // Count a subagent separately when its parent is staying in another project.
   const threadCount =
-    projectThreads.filter((thread) => isListedThreadLineage(thread.lineage)).length +
-    (options.unloadedThreadCount ?? 0);
+    projectThreads.filter(
+      ({ environmentId, lineage }) =>
+        isListedThreadLineage(lineage) ||
+        (lineage.relationshipToParent === "subagent" &&
+          lineage.parentThreadId !== null &&
+          !removedIds.has(`${environmentId}:${lineage.parentThreadId}`)),
+    ).length + (options.unloadedThreadCount ?? 0);
   const isWholeGroup = members.length === groupMemberCount;
   const targetKind = hasOtherMembers || !isWholeGroup ? "checkout" : "project";
   const singleMember = members.length === 1 ? members[0]! : null;

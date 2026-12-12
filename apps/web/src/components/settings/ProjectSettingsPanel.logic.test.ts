@@ -120,24 +120,62 @@ describe("project removal confirmation", () => {
       hasOtherMembers: false,
       displayName: "Repo",
       threads: [
-        { environmentId: local.environmentId, projectId: local.id, lineage: listed },
+        { id: parentId, environmentId: local.environmentId, projectId: local.id, lineage: listed },
         {
+          id: ThreadId.make("subagent"),
           environmentId: local.environmentId,
           projectId: local.id,
           lineage: { ...child, relationshipToParent: "subagent" },
         },
         {
+          id: ThreadId.make("side-chat"),
           environmentId: local.environmentId,
           projectId: local.id,
           lineage: { ...child, relationshipToParent: "fork", sideChat: true },
         },
-        { environmentId: remote.environmentId, projectId: remote.id, lineage: listed },
+        {
+          id: parentId,
+          environmentId: remote.environmentId,
+          projectId: remote.id,
+          lineage: listed,
+        },
       ],
     });
     expect(plan.projectThreads).toHaveLength(3);
     expect(plan.confirmationMessage).toBe(
       'Remove checkout "Repo" and delete its 1 thread?\nPath: /work/repo\nEnvironment: Local\nThose threads and any archived threads are deleted from T3 Code. Provider sessions are kept.\nOther entries in this grouped project are unaffected.\nThis action cannot be undone.',
     );
+  });
+
+  it("counts a subagent whose parent is outside the removed project", () => {
+    const subagentId = ThreadId.make("subagent");
+    const plan = planProjectRemoval({
+      members: [local],
+      groupMemberCount: 1,
+      hasOtherMembers: false,
+      displayName: "Repo",
+      threads: [
+        {
+          id: parentId,
+          environmentId: local.environmentId,
+          projectId: ProjectId.make("other"),
+          lineage: listed,
+        },
+        {
+          id: subagentId,
+          environmentId: local.environmentId,
+          projectId: local.id,
+          lineage: { ...child, relationshipToParent: "subagent" },
+        },
+        {
+          id: ThreadId.make("nested"),
+          environmentId: local.environmentId,
+          projectId: local.id,
+          lineage: { ...child, parentThreadId: subagentId, relationshipToParent: "subagent" },
+        },
+      ],
+    });
+    expect(plan.confirmationMessage).toContain('Remove project "Repo" and delete its 1 thread?');
   });
 
   it("keeps an environment-filtered group scoped to its selected checkout", () => {
