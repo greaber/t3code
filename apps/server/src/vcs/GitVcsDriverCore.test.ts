@@ -11705,6 +11705,22 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("binds approval of the same configured command to its worktree", () =>
+      Effect.gen(function* () {
+        const repo = yield* repoToPush();
+        const checkout = NodePath.join(yield* makeTmpDir("git-other-worktree-"), "other");
+        yield* git(repo.cwd, ["worktree", "add", "-b", "other", checkout]);
+        yield* git(repo.cwd, ["config", "hook.checks.command", "true"]);
+        yield* git(repo.cwd, ["config", "hook.checks.event", "pre-push"]);
+        const approved = yield* repo.driver.pushHooks(checkout);
+        const current = yield* repo.driver.pushHooks(repo.cwd);
+        assert.deepEqual(current?.commands, approved?.commands);
+        assert.notEqual(current?.digest, approved?.digest);
+        const refused = yield* repo.push(approved!.digest).pipe(Effect.flip);
+        assert.instanceOf(refused.cause, GitVcsDriver.PushHooksUnapprovedError);
+      }),
+    );
+
     it.effect("a configured hook moved to another point of the push is asked about again", () =>
       Effect.gen(function* () {
         const repo = yield* repoToPush();

@@ -307,7 +307,7 @@ const pushHooksRequestOf = (state: string, scope: string) => {
 
 /**
  * What one approval is given for, and so what a client that remembers approvals remembers it by:
- * the contents of the named files. The request's state carries these whole and its text the
+ * the checkout and its hooks. The request's state carries the full digest and its text the
  * start of each, so edited files read differently and are asked about again.
  */
 const pushHooksApprovalKey = (hooks: GitManager.GitPushHooksUnapprovedError) => [hooks.digest];
@@ -1246,8 +1246,8 @@ const make = Effect.gen(function* () {
               return yield* new PullRequestForgeError({ detail: PUSH_HOOKS_KEPT_CHANGING });
             }
             const pushHooks = {
-              ...pushHooksNamed(cwd, outcome),
-              ...(changesProject ? { workspaceRoot: cwd } : {}),
+              ...pushHooksNamed(outcome.cwd, outcome),
+              ...(changesProject || cwd !== outcome.cwd ? { workspaceRoot: outcome.cwd } : {}),
             };
             const answer = yield* McpClientInput.askApproval({
               key: "push-hooks",

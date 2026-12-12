@@ -141,6 +141,7 @@ interface SourceControlTextGenerationSettings {
 export class GitPushHooksUnapprovedError extends Schema.TaggedError<GitPushHooksUnapprovedError>()(
   "GitPushHooksUnapprovedError",
   {
+    cwd: Schema.String,
     branch: Schema.String,
     files: Schema.Array(Schema.String),
     commands: Schema.Array(Schema.Struct({ name: Schema.String, command: Schema.String })),
@@ -1047,13 +1048,14 @@ export const make = Effect.gen(function* () {
       ),
     );
     if (hooks !== null && hooks.digest !== policy.digest) {
-      return yield* new GitPushHooksUnapprovedError({ branch, ...hooks });
+      return yield* new GitPushHooksUnapprovedError({ cwd, branch, ...hooks });
     }
   });
   /** The driver's refusal to start a push whose hooks changed, as the caller's cue to ask again. */
   const pushHooksUnapproved = (branch: string, cause: GitCommandError) =>
     isPushHooksUnapproved(cause.cause)
       ? new GitPushHooksUnapprovedError({
+          cwd: cause.cwd,
           branch,
           files: cause.cause.files,
           commands: cause.cause.commands,

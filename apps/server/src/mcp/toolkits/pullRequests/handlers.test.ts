@@ -1512,7 +1512,9 @@ describe("source control tools", () => {
       digest: string,
       files = ["/workspace/worktree/.husky/pre-push"],
       commands: ReadonlyArray<{ readonly name: string; readonly command: string }> = [],
-    ) => new GitManager.GitPushHooksUnapprovedError({ branch: "tools", files, commands, digest });
+      cwd = "/workspace/worktree",
+    ) =>
+      new GitManager.GitPushHooksUnapprovedError({ cwd, branch: "tools", files, commands, digest });
     /** A checkout whose push would run one hook holding `digest()`; records each attempt. */
     const hooked = (digest: () => string) => {
       const attempts: Array<PushHooks> = [];
@@ -1520,9 +1522,11 @@ describe("source control tools", () => {
         Effect.suspend(() => {
           attempts.push(input.pushHooks);
           const hooks = input.pushHooks;
+          const checkout =
+            input.headBranch === undefined ? input.cwd : `${input.cwd}-${input.headBranch}`;
           return hooks === undefined || hooks === "off" || hooks.approvedDigest === digest()
             ? Effect.succeed(opened(input.title))
-            : Effect.fail(unapproved(digest()));
+            : Effect.fail(unapproved(digest(), [`${checkout}/.husky/pre-push`], [], checkout));
         });
       return { attempts, createPullRequest };
     };
@@ -1579,13 +1583,13 @@ describe("source control tools", () => {
           const asking = asClient(true);
           yield* harness.call("pull_request_create", request).pipe(asking.provide, Effect.flip);
           const asked = Ref.getUnsafe(asking.request)!;
-          expect(JSON.stringify(asked.inputRequests)).toContain("/workspace/docs");
+          expect(JSON.stringify(asked.inputRequests)).toContain("/workspace/docs-tools");
           const accepted = asClient(true, { action: "accept", state: asked.requestState! });
           yield* harness
             .call("pull_request_create", { ...request, projectId: ProjectId.make("app") })
             .pipe(accepted.provide, Effect.flip);
           expect(JSON.stringify(Ref.getUnsafe(accepted.request)?.inputRequests)).toContain(
-            "/workspace/app",
+            "/workspace/app-tools",
           );
           const decline = asClient(true, { action: "decline", state: asked.requestState! });
           const refused = yield* harness
@@ -1771,6 +1775,7 @@ describe("source control tools", () => {
                 ? Effect.succeed(opened(input.title))
                 : Effect.fail(
                     new GitManager.GitPushHooksUnapprovedError({
+                      cwd: input.cwd,
                       branch,
                       files: ["/workspace/worktree/.husky/pre-push"],
                       commands: [],
@@ -2196,6 +2201,7 @@ describe("source control tools", () => {
                   return hooks !== undefined && hooks !== "off" && hooks.approvedDigest === null
                     ? Effect.fail(
                         new GitManager.GitPushHooksUnapprovedError({
+                          cwd: input.cwd,
                           branch,
                           files: ["/workspace/worktree/.husky/pre-push"],
                           commands: [],
