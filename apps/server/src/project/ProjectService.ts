@@ -38,7 +38,11 @@ import {
 } from "../orchestration-v2/ProjectCommands.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
-import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
+import {
+  deletionCascadeIds,
+  planDeletionCascade,
+  planThreadDeletion,
+} from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
@@ -719,39 +723,42 @@ export const make = Effect.gen(function* () {
   const deleteChildThread = Effect.fn("ProjectService.deleteChildThread")(function* (
     input: ProjectDeleteInput,
     threadId: ThreadId,
+    cascadeIds: ReadonlyArray<ThreadId>,
   ) {
-    yield* legacyImporter.ensureTranscript(threadId);
-    const projection = yield* threadProjections.getThreadRecords(threadId, [
-      "runs",
-      "attempts",
-      "nodes",
-      "runtimeRequests",
-      "subagents",
-      "providerSessions",
-    ]);
-    if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
-      return;
-    }
+    const root = yield* threadProjections.getThread(threadId);
+    if (root.deletedAt !== null || root.projectId !== input.projectId) return;
     const command = {
       type: "thread.delete" as const,
       commandId: CommandId.make(`${input.commandId}:delete-thread:${threadId}`),
       threadId,
     };
     const now = yield* DateTime.now;
-    const plan = yield* planThreadDeletion({
-      command,
-      projection,
-      attachmentIds: yield* threadProjections.getThreadAttachmentIds(threadId),
-      now,
-      idAllocator,
-    });
+    const plan = yield* planDeletionCascade(command, cascadeIds, (deletion) =>
+      Effect.gen(function* () {
+        yield* legacyImporter.ensureTranscript(deletion.threadId);
+        const projection = yield* threadProjections.getThreadRecords(deletion.threadId, [
+          "runs",
+          "attempts",
+          "nodes",
+          "runtimeRequests",
+          "subagents",
+          "providerSessions",
+        ]);
+        return yield* planThreadDeletion({
+          command: deletion,
+          projection,
+          attachmentIds: yield* threadProjections.getThreadAttachmentIds(deletion.threadId),
+          now,
+          idAllocator,
+        });
+      }),
+    );
     const committed = yield* eventSink.commitCommand({
       commandId: command.commandId,
       commandType: command.type,
       threadId,
       acceptedAt: now,
-      events: plan.events,
-      effects: plan.effects,
+      ...plan,
     });
     if (
       committed.receipt.threadId !== command.threadId ||
@@ -789,7 +796,19 @@ export const make = Effect.gen(function* () {
       projectThreads,
       (thread) =>
         threadCommands
-          .withDeletionLock(threadCommands.withLock(thread.id, deleteChildThread(input, thread.id)))
+          .withDeletionLock(
+            threadCommands.withLock(
+              thread.id,
+              Effect.gen(function* () {
+                const nested = yield* threadProjections.listLiveNestedThreads(thread.id);
+                const ids = deletionCascadeIds(thread.id, nested);
+                yield* ids.reduceRight(
+                  (locked, id) => threadCommands.withLock(id, locked),
+                  deleteChildThread(input, thread.id, ids),
+                );
+              }),
+            ),
+          )
           .pipe(
             Effect.mapError(
               (cause) =>

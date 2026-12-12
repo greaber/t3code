@@ -1259,7 +1259,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         hooks,
         files: [...covered.keys()],
         commands,
-        digest: yield* sha256Hex(parts.join("\n")),
+        digest: yield* sha256Hex(`${cwd}\0${parts.join("\n")}`),
       },
     };
   });

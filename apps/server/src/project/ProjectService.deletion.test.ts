@@ -3,9 +3,14 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
+  MessageId,
+  NodeId,
   type OrchestrationV2AppThread,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -18,6 +23,7 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { OrchestrationEffectRequestV2 } from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
@@ -130,6 +136,117 @@ function nativeThreadCreated(projectId: ProjectId, threadId: ThreadId) {
     payload,
   };
 }
+
+it.effect.each(["parent", "target"])(
+  "removing the %s project stops a running cross-project subagent and its nested work",
+  (removing) =>
+    Effect.gen(function* () {
+      const owner = ProjectId.make("project:owner");
+      const target = ProjectId.make("project:target");
+      const other = ProjectId.make("project:other");
+      for (const projectId of [owner, target, other]) yield* seedProject(projectId);
+      const parent = nativeThreadCreated(owner, ThreadId.make("parent"));
+      const child = nativeThreadCreated(target, ThreadId.make("child"));
+      const nested = nativeThreadCreated(other, ThreadId.make("nested"));
+      const fork = nativeThreadCreated(other, ThreadId.make("fork"));
+      const runId = RunId.make("run:child");
+      const nodeId = NodeId.make("node:child");
+      const driver = ProviderDriverKind.make("codex");
+      const { providerInstanceId, occurredAt, threadId } = child;
+      const related = (
+        event: typeof child,
+        parentThreadId: ThreadId,
+        relationshipToParent: "subagent" | "fork",
+      ) => ({
+        ...event,
+        payload: {
+          ...event.payload,
+          lineage: { parentThreadId, relationshipToParent, rootThreadId: parent.threadId },
+        },
+      });
+      const sink = yield* EventSink.EventSinkV2;
+      yield* sink.write({
+        events: [
+          parent,
+          related(child, parent.threadId, "subagent"),
+          related(nested, child.threadId, "subagent"),
+          related(fork, parent.threadId, "fork"),
+          {
+            id: EventId.make("attached:child"),
+            type: "provider-session.attached",
+            threadId,
+            driver,
+            occurredAt,
+            payload: {
+              id: ProviderSessionId.make("session:child"),
+              driver,
+              providerInstanceId,
+              status: "running",
+              cwd: `/work/${target}`,
+              model: child.payload.modelSelection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: occurredAt,
+              updatedAt: occurredAt,
+              lastError: null,
+            },
+          },
+          {
+            id: EventId.make("started:child"),
+            type: "run.created",
+            threadId,
+            runId,
+            nodeId,
+            providerInstanceId,
+            occurredAt,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection: child.payload.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("message:child"),
+              rootNodeId: nodeId,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: occurredAt,
+              startedAt: occurredAt,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+      const service = yield* ProjectService.make;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = removing === "parent" ? owner : target;
+      assert.equal(
+        (yield* projections.getThreadProjection(threadId)).providerSessions[0]?.status,
+        "running",
+      );
+      const input = { commandId: CommandId.make("delete:project"), projectId, force: true };
+      yield* service.delete(input);
+      yield* service.delete(input);
+      const stopped = yield* projections.getThreadProjection(child.threadId);
+      assert.equal(stopped.runs[0]?.status, "cancelled");
+      assert.isEmpty(stopped.providerSessions);
+      const sql = yield* SqlClient.SqlClient;
+      const detaches = yield* sql`
+        SELECT effect_id FROM orchestration_v2_effect_outbox
+        WHERE thread_id = ${threadId} AND effect_type = 'provider-session.detach'
+      `;
+      assert.lengthOf(detaches, 1);
+      assert.isNotNull(stopped.thread.deletedAt);
+      assert.isNotNull((yield* projections.getThread(nested.threadId)).deletedAt);
+      assert.isNull((yield* projections.getThread(fork.threadId)).deletedAt);
+      assert.equal(
+        (yield* projections.getThread(parent.threadId)).deletedAt === null,
+        removing === "target",
+      );
+      assert.isTrue(Option.isSome(yield* service.getById(other)));
+    }).pipe(Effect.provide(layerServices.pipe(Layer.provideMerge(layerDatabase)))),
+);
 
 it.effect("retries a partial project deletion without repeating child events or cleanup", () =>
   Effect.gen(function* () {

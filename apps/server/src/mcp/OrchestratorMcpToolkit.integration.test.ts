@@ -73,6 +73,8 @@ const localChild = (childThreadId: ThreadId | null): ThreadId => {
 
 const parentThreadId = ThreadId.make("thread:mcp-orchestrator-parent");
 const projectId = ProjectId.make("project:mcp-orchestrator");
+const otherProjectId = ProjectId.make("project:mcp-other");
+const disabledProjectId = ProjectId.make("project:mcp-disabled");
 const codexInstanceId = ProviderInstanceId.make("codex");
 const codexModel = "gpt-5.4";
 const parentPrompt = "Keep this parent turn active while orchestration tools are tested.";
@@ -211,7 +213,13 @@ describe("orchestrator MCP toolkit", () => {
     { label: "identical", result: delegatedResult, latestSummary: null },
     { label: "emoji", result: "😀", latestSummary: "😀" },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-  ])("reports $label child results", ({ result, latestSummary }) =>
+    {
+      label: "cross-project",
+      result: queuedFollowupResult,
+      latestSummary: queuedFollowupResult,
+      targetProject: otherProjectId,
+    },
+  ])("reports $label child results", ({ result, latestSummary, targetProject }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-task-status");
       const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
@@ -250,7 +258,15 @@ describe("orchestrator MCP toolkit", () => {
           Layer.provide(
             ThreadManagementService.layer.pipe(
               Layer.provide(layerOrchestrator),
-              Layer.provide(ServerSettings.layerTest()),
+              Layer.provide(
+                ServerSettings.layerTest({
+                  projectSettingsOverrides: {
+                    [disabledProjectId]: {
+                      providerInstances: { [codexInstanceId]: { enabled: false } },
+                    },
+                  },
+                }),
+              ),
               Layer.provide(
                 CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
               ),
@@ -280,7 +296,22 @@ describe("orchestrator MCP toolkit", () => {
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
         Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({ workspaceScanDirectory: Effect.succeed }),
+          Layer.mock(ProjectService.ProjectService)({
+            workspaceScanDirectory: Effect.succeed,
+            getById: (id) =>
+              id === otherProjectId || id === disabledProjectId
+                ? Effect.succeedSome({
+                    id,
+                    title: "Other project",
+                    workspaceRoot: "/workspace/other",
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: "2026-06-17T00:00:00.000Z",
+                    updatedAt: "2026-06-17T00:00:00.000Z",
+                    deletedAt: null,
+                  })
+                : Effect.succeedNone,
+          }),
         ),
         Layer.provideMerge(
           SecretRequests.layer.pipe(
@@ -309,6 +340,7 @@ describe("orchestrator MCP toolkit", () => {
           threadId: parentThreadId,
           projectId,
           title: "MCP replay parent",
+          toolOverrides: { mcpServers: { disabled: false }, skills: { disabled: false } },
           modelSelection: codexSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -368,15 +400,33 @@ describe("orchestrator MCP toolkit", () => {
             );
 
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
+        if (targetProject !== undefined) {
+          for (const id of ["project:unknown", disabledProjectId]) {
+            const refused = yield* invoke("delegate_task", {
+              task: delegatedPrompt,
+              target: { projectId: id },
+              clientRequestId: `refused-${id}`,
+            });
+            expect(refused.isError).toBe(true);
+            expect(JSON.stringify(refused.content)).toContain(
+              id === disabledProjectId ? "disabled" : "not found",
+            );
+          }
+          expect(yield* orchestrator.getThreadEventSequence(parentThreadId)).toBe(
+            delegationStartSequence,
+          );
+        }
         const delegatedCall = yield* invoke("delegate_task", {
           task: delegatedPrompt,
           target: {
+            ...(targetProject === undefined ? {} : { projectId: targetProject }),
             providerInstanceId: codexInstanceId,
             model: codexModel,
           },
           mode: "async",
           clientRequestId: "delegate-codex-replay-1",
         });
+        expect(delegatedCall.isError).not.toBe(true);
         const delegatedStart = yield* decodeDelegateTaskResult(
           delegatedCall.structuredContent,
         ).pipe(Effect.orDie);
@@ -423,7 +473,12 @@ describe("orchestrator MCP toolkit", () => {
         const delegatedChild = yield* orchestrator.getThreadProjection(
           localChild(delegated.childThreadId),
         );
-        expect(delegatedChild.thread.lineage.relationshipToParent).toBe("subagent");
+        expect(delegatedChild.thread).toMatchObject({
+          projectId: targetProject ?? projectId,
+          worktreePath: targetProject === undefined ? cwd : null,
+          toolOverrides: { mcpServers: { disabled: false }, skills: { disabled: false } },
+          lineage: { relationshipToParent: "subagent", parentThreadId },
+        });
         expect(isProviderNativeSubagentThread(delegatedChild.thread)).toBe(false);
         const followupStartSequence = yield* orchestrator.getThreadEventSequence(
           localChild(delegated.childThreadId),

@@ -148,6 +148,7 @@ function makeLink(
 }
 
 interface HarnessOptions {
+  readonly forge?: boolean;
   readonly thread?: PullRequestTestThread | null;
   readonly project?: OrchestrationProjectShell | null;
   readonly reject?: (command: OrchestrationCommand) => string | null;
@@ -245,7 +246,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        ...invocation(capabilities),
+        ...(options.forge === undefined ? {} : { forge: options.forge }),
+      }),
       Effect.provide(layerDependencies),
     );
   return { commands, guideRequests, call };
@@ -1129,6 +1133,36 @@ describe("source control tools", () => {
     }),
   );
 
+  it.effect("never defaults to a different repository's PR on the same branch", () =>
+    Effect.gen(function* () {
+      for (const snapshot of [null, makeLink(42, { headBranch: "tools" }).snapshot]) {
+        const other = makeLink(42, {
+          source: "created",
+          repository: "acme/docs",
+          url: "https://github.com/acme/docs/pull/42",
+          snapshot,
+        });
+        const harness = yield* makeHarness({
+          thread: { ...makeThread([other]), branch: "tools" },
+          pullRequests: {
+            summary: () => Effect.succeed({ state: "open", headBranch: "tools" } as never),
+            update: () => Effect.void,
+          },
+        });
+        const error = yield* harness
+          .call("pull_request_update", { title: "Only update this repository" })
+          .pipe(Effect.flip);
+        expect(error._tag).toBe("PullRequestBranchHasNoneError");
+        const explicit = yield* harness.call("pull_request_update", {
+          title: "Update the other PR",
+          repository: other.repository,
+          number: other.number,
+        });
+        expect(explicit.url).toBe(other.url);
+      }
+    }),
+  );
+
   it.effect("merges pinned to the head the agent checked", () =>
     Effect.gen(function* () {
       const actions: Array<PullRequestActionInput> = [];
@@ -1299,6 +1333,77 @@ describe("source control tools", () => {
     }),
   );
 
+  it.effect("opens another project's checked-out branch and links it to the caller", () =>
+    Effect.gen(function* () {
+      const other = {
+        ...makeProject(),
+        id: ProjectId.make("project-docs"),
+        workspaceRoot: "/workspace/docs",
+      };
+      const opened: Array<Parameters<GitManager.GitManager["Service"]["createPullRequest"]>[0]> =
+        [];
+      const harness = yield* makeHarness({
+        forge: false,
+        thread: { ...makeThread([]), worktreePath: "/workspace/worktree" },
+        pullRequests: {
+          addressedProject: (id) =>
+            Effect.succeed([makeProject(), other].find((project) => project.id === id)),
+          servesProject: (id) => Effect.succeed(id === other.id),
+        },
+        git: {
+          createPullRequest: (input) =>
+            Effect.sync(() => {
+              opened.push(input);
+              return {
+                status: "created" as const,
+                url: "https://github.com/acme/docs/pull/42",
+                number: 42,
+                baseBranch: "main",
+                headBranch: "docs/setup",
+                title: input.title,
+              };
+            }),
+        },
+      });
+      const args = { projectId: other.id, title: "Setup", body: "Explain setup." };
+      const request = { ...args, head: "docs/setup" };
+      const noForge = yield* harness
+        .call("pull_request_create", { title: "Setup", body: "Explain setup." })
+        .pipe(Effect.flip);
+      expect(noForge.message).toContain("no supported Git remote");
+      const noHead = yield* harness.call("pull_request_create", args).pipe(Effect.flip);
+      expect(noHead.message).toContain("head");
+      const unknown = yield* harness
+        .call("pull_request_create", { ...request, projectId: ProjectId.make("missing") })
+        .pipe(Effect.flip);
+      expect(unknown.message).toContain("missing");
+      const denied = yield* harness
+        .call("pull_request_create", request, ["preview"])
+        .pipe(Effect.flip);
+      expect(denied._tag).toBe("McpCapabilityUnavailableError");
+      expect(opened).toEqual([]);
+      expect(yield* Ref.get(harness.commands)).toEqual([]);
+      const result = yield* harness.call("pull_request_create", request);
+      expect(opened).toMatchObject([
+        { cwd: other.workspaceRoot, projectId: other.id, headBranch: request.head },
+      ]);
+      expect(result).toMatchObject({
+        repository: "acme/docs",
+        number: 42,
+        created: true,
+        note: expect.stringContaining("pass both repository and number"),
+      });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        {
+          type: "thread.pull-request.link",
+          threadId: THREAD_ID,
+          repository: "acme/docs",
+          number: 42,
+        },
+      ]);
+    }),
+  );
+
   it.effect("links the PR it opened and says when its labels were not added", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
@@ -1412,7 +1517,9 @@ describe("source control tools", () => {
       digest: string,
       files = ["/workspace/worktree/.husky/pre-push"],
       commands: ReadonlyArray<{ readonly name: string; readonly command: string }> = [],
-    ) => new GitManager.GitPushHooksUnapprovedError({ branch: "tools", files, commands, digest });
+      cwd = "/workspace/worktree",
+    ) =>
+      new GitManager.GitPushHooksUnapprovedError({ cwd, branch: "tools", files, commands, digest });
     /** A checkout whose push would run one hook holding `digest()`; records each attempt. */
     const hooked = (digest: () => string) => {
       const attempts: Array<PushHooks> = [];
@@ -1420,9 +1527,11 @@ describe("source control tools", () => {
         Effect.suspend(() => {
           attempts.push(input.pushHooks);
           const hooks = input.pushHooks;
+          const checkout =
+            input.headBranch === undefined ? input.cwd : `${input.cwd}-${input.headBranch}`;
           return hooks === undefined || hooks === "off" || hooks.approvedDigest === digest()
             ? Effect.succeed(opened(input.title))
-            : Effect.fail(unapproved(digest()));
+            : Effect.fail(unapproved(digest(), [`${checkout}/.husky/pre-push`], [], checkout));
         });
       return { attempts, createPullRequest };
     };
@@ -1460,6 +1569,45 @@ describe("source control tools", () => {
         );
       return { request, provide };
     };
+
+    it.effect(
+      "names the other checkout and never applies its push approval to another project",
+      () =>
+        Effect.gen(function* () {
+          const git = hooked(() => "digest-1");
+          const harness = yield* makeHarness({
+            thread: lowerThread("approval-required"),
+            pullRequests: {
+              addressedProject: (id) =>
+                Effect.succeed({ ...makeProject(), id, workspaceRoot: `/workspace/${id}` }),
+              servesProject: () => Effect.succeed(true),
+            },
+            git,
+          });
+          const request = { ...args, head: "tools", projectId: ProjectId.make("docs") };
+          const asking = asClient(true);
+          yield* harness.call("pull_request_create", request).pipe(asking.provide, Effect.flip);
+          const asked = Ref.getUnsafe(asking.request)!;
+          expect(JSON.stringify(asked.inputRequests)).toContain("/workspace/docs-tools");
+          const accepted = asClient(true, { action: "accept", state: asked.requestState! });
+          yield* harness
+            .call("pull_request_create", { ...request, projectId: ProjectId.make("app") })
+            .pipe(accepted.provide, Effect.flip);
+          expect(JSON.stringify(Ref.getUnsafe(accepted.request)?.inputRequests)).toContain(
+            "/workspace/app-tools",
+          );
+          const decline = asClient(true, { action: "decline", state: asked.requestState! });
+          const refused = yield* harness
+            .call("pull_request_create", request)
+            .pipe(decline.provide, Effect.flip);
+          expect(refused.message).toContain("declined");
+          expect(git.attempts).toEqual([{ approvedDigest: null }, { approvedDigest: null }]);
+          expect(yield* Ref.get(harness.commands)).toEqual([]);
+          const approved = asClient(true, { action: "accept", state: asked.requestState! });
+          yield* harness.call("pull_request_create", request).pipe(approved.provide);
+          expect(git.attempts.at(-1)).toEqual({ approvedDigest: "digest-1" });
+        }),
+    );
 
     it.effect("a Full access thread pushes as it always has", () =>
       Effect.gen(function* () {
@@ -1632,6 +1780,7 @@ describe("source control tools", () => {
                 ? Effect.succeed(opened(input.title))
                 : Effect.fail(
                     new GitManager.GitPushHooksUnapprovedError({
+                      cwd: input.cwd,
                       branch,
                       files: ["/workspace/worktree/.husky/pre-push"],
                       commands: [],
@@ -2057,6 +2206,7 @@ describe("source control tools", () => {
                   return hooks !== undefined && hooks !== "off" && hooks.approvedDigest === null
                     ? Effect.fail(
                         new GitManager.GitPushHooksUnapprovedError({
+                          cwd: input.cwd,
                           branch,
                           files: ["/workspace/worktree/.husky/pre-push"],
                           commands: [],

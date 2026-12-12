@@ -5883,6 +5883,24 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         const linkedDir = NodePath.join(yield* makeTempDir("t3code-git-manager-link-"), "app");
         NodeFS.symlinkSync(NodePath.join(repoDir, "packages", "app"), linkedDir);
         const sibling = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+        yield* runGit(siblingDir, ["config", "hook.checks.command", "true"]);
+        yield* runGit(siblingDir, ["config", "hook.checks.event", "pre-push"]);
+        const approval = yield* sibling.manager
+          .createPullRequest({
+            cwd: linkedDir,
+            headBranch: "feature/sibling",
+            projectId: ProjectId.make("project-1"),
+            title: "Feature",
+            body: "Body",
+            pushHooks: { approvedDigest: null },
+          })
+          .pipe(Effect.flip);
+        expect(approval).toMatchObject({
+          _tag: "GitPushHooksUnapprovedError",
+          cwd: NodeFS.realpathSync(siblingDir),
+          branch: "feature/sibling",
+        });
+        expect(yield* remoteHead("feature/sibling")).toBe("");
         yield* open(sibling, "feature/sibling", linkedDir);
         expect(yield* remoteHead("feature/sibling")).toBe(
           (yield* runGit(siblingDir, ["rev-parse", "HEAD"])).stdout.trim(),

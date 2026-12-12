@@ -957,6 +957,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
         instanceId,
         selfInvocation: yield* resolveSelfInvocation(),
         makeRuntime: (input) => {
+          assert.include(input.sessionSystemPromptAppend, "projectId and head");
           capturedMcpServers = {
             stdio: input.mcpServers ?? [],
             http: input.httpMcpServers ?? [],
@@ -981,8 +982,9 @@ describe("AntigravityAdapterV2 html_render pages", () => {
               // agy_acp_server 1.3/1.4 without a permission prompt: the call is
               // titled "Running <tool>" and completes with the step's summary
               // in place of the MCP result.
-              prompt: () =>
+              prompt: (request) =>
                 Effect.gen(function* () {
+                  assert.include(JSON.stringify(request.prompt), "target.projectId");
                   const send = (update: EffectAcpSchema.SessionUpdate) =>
                     sessionUpdate === undefined
                       ? Effect.die("the adapter must handle session updates")

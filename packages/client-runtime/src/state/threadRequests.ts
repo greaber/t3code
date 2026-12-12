@@ -301,6 +301,14 @@ export function pushHooksApprovalRows(
   resolve: MFunctionType = mFallback,
 ): ReadonlyArray<ApprovalDetailRow> {
   return [
+    ...(pushHooks.workspaceRoot === undefined
+      ? []
+      : [
+          {
+            label: resolve(msg("Project", { $context: "field label" })),
+            code: pushHooks.workspaceRoot,
+          },
+        ]),
     { label: resolve(msg("Branch", { $context: "field label" })), code: pushHooks.branch },
     ...pushHooks.files.map((file) => ({ label: resolve(msg("Hook file")), code: file })),
     ...pushHooks.commands.map(({ name, command }) => ({

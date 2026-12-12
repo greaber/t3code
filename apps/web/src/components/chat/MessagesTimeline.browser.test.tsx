@@ -3488,6 +3488,7 @@ it("shows T3 Code's push hooks approval as its own question and another server's
       createdAt: fixture.time(6),
       detail: sentence,
       pushHooks: {
+        workspaceRoot: "/workspace/docs",
         branch: "feature/greeting",
         files: [".husky/pre-push"],
         commands: [{ name: "checks", command: "pnpm run checks" }],
@@ -3530,11 +3531,13 @@ it("shows T3 Code's push hooks approval as its own question and another server's
       details.querySelectorAll("dd")[index]!.textContent,
     ]),
   ).toEqual([
+    ["Project", "/workspace/docs"],
     ["Branch", "feature/greeting"],
     ["Hook file", ".husky/pre-push"],
     ["Configured hook", "checkspnpm run checks"],
   ]);
   expect([...details.querySelectorAll("code")].map((code) => code.textContent)).toEqual([
+    "/workspace/docs",
     "feature/greeting",
     ".husky/pre-push",
     "pnpm run checks",
