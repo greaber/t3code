@@ -1387,7 +1387,12 @@ describe("source control tools", () => {
       expect(opened).toMatchObject([
         { cwd: other.workspaceRoot, projectId: other.id, headBranch: request.head },
       ]);
-      expect(result).toMatchObject({ repository: "acme/docs", number: 42, created: true });
+      expect(result).toMatchObject({
+        repository: "acme/docs",
+        number: 42,
+        created: true,
+        note: expect.stringContaining("pass both repository and number"),
+      });
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         {
           type: "thread.pull-request.link",

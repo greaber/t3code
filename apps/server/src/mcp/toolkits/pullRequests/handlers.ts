@@ -1290,6 +1290,11 @@ const make = Effect.gen(function* () {
         const target = yield* resolveTarget({ url: created.url }, project);
         yield* linkToThread(thread, target);
         const notes = [
+          ...(changesProject
+            ? [
+                "For follow-up PR tools, pass both repository and number. A number alone uses the calling project's repository.",
+              ]
+            : []),
           ...(hooksSkipped ? [PUSH_HOOKS_SKIPPED] : []),
           ...(created.labelsAdded === false ? [LABELS_NOT_ADDED] : []),
           ...(created.notDrafted === undefined
