@@ -13,6 +13,7 @@ T3 Code supports running parallel agents—either spawned natively by a provider
 
 ## Follow and manage subagents
 
+- **Another local project**: Ask for a subagent in a project you've added to T3 Code. It stays under the current thread and works in that project's folder. Ask for an isolated worktree to start from that project's current commit without its uncommitted edits.
 - **Inspect**: Click a subagent card in the conversation or open **Agents** in the thread to view its timeline.
 - **Side panel vs. main view**: On web and desktop, subagents open as a tab in the right panel by default (`Cmd`/`Ctrl`-click or middle-click opens in the main view). Change the default in **Settings → Chat → Open subagents and side chats in**.
 - **Stopping & archiving**: Pressing **Stop** on a parent thread also stops its delegated subagents. Wait for or cancel active delegated tasks before archiving the parent thread.

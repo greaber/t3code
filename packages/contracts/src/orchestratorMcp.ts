@@ -123,8 +123,7 @@ export const OrchestratorMcpTarget = Schema.Struct({
   ),
   projectId: Schema.optional(
     ProjectId.annotate({
-      description:
-        "With `environmentId`: its project to run in. Default: the one with this project's repository.",
+      description: "For `delegate_task`: local or linked project. Defaults to this repo.",
     }),
   ),
 });
@@ -181,7 +180,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
-        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
+        "'shared' (default): parent checkout or other project's root. 'worktree': separate checkout from that HEAD, without uncommitted edits.",
     }),
   ),
   mode: Schema.optional(
@@ -645,6 +644,7 @@ export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadI
 
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
+  projectId: Schema.optional(ProjectId),
   search: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(200)).annotate({
       description: "Match model ids and labels. Replaces the short list.",

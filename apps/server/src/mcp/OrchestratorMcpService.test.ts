@@ -2650,9 +2650,11 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect("delegates to a model only the parent project's folder config advertises", () =>
+  it.effect.each(["parent", "other"])("delegates to a model in the %s project only", (target) =>
     Effect.gen(function* () {
       const opencodeInstanceId = ProviderInstanceId.make("opencode");
+      const targetId = target === "parent" ? projectId : ProjectId.make("project:other");
+      const project = target === "parent" ? {} : { projectId: targetId };
       const workspaceRoot = "/work/uni";
       const model = "uni/medium-local";
       const machineModels = [
@@ -2716,7 +2718,10 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
         adapterRegistryLayer([opencodeInstanceId]),
         Layer.mock(ProjectService.ProjectService)({
-          getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
+          getById: (id) =>
+            id === targetId
+              ? Effect.succeedSome({ id, workspaceRoot } as never)
+              : Effect.succeedNone,
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -2724,7 +2729,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       );
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const capabilities = yield* service.capabilities(scope, { search: "local" });
+        const capabilities = yield* service.capabilities(scope, { ...project, search: "local" });
         assert.deepEqual(
           capabilities.providers
             .find((provider) => provider.providerInstanceId === opencodeInstanceId)
@@ -2733,7 +2738,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         );
         const result = yield* service.delegateTask(scope, {
           task: "Review the change.",
-          target: { providerInstanceId: opencodeInstanceId, model },
+          target: { ...project, providerInstanceId: opencodeInstanceId, model },
           mode: "async",
           clientRequestId: "folder-scoped-model",
         });
@@ -2966,6 +2971,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         const workspaceRoot = yield* fileSystem.realPath(
           yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-delegate-base-" }),
         );
+        const otherProjectId = ProjectId.make("project:other-checkout");
+        const otherRoot = `${workspaceRoot}/other`;
         for (const args of [
           ["init", "-b", "main"],
           ["config", "user.email", "delegate@example.test"],
@@ -2973,6 +2980,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           ["commit", "--allow-empty", "-m", "main"],
           ["checkout", "-b", "release"],
           ["commit", "--allow-empty", "-m", "release"],
+          ["worktree", "add", otherRoot, "main"],
         ]) {
           yield* git.execute({ operation: "delegate-base-test", cwd: workspaceRoot, args });
         }
@@ -3021,8 +3029,12 @@ describe("OrchestratorMcpService provider resolution", () => {
           ]),
           adapterRegistryLayer([codexInstanceId]),
           Layer.mock(ProjectService.ProjectService)({
-            getById: () =>
-              Effect.succeedSome({ id: projectId, title: "parent", workspaceRoot } as never),
+            getById: (id) =>
+              Effect.succeedSome({
+                id,
+                title: id,
+                workspaceRoot: id === otherProjectId ? otherRoot : workspaceRoot,
+              } as never),
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -3047,6 +3059,22 @@ describe("OrchestratorMcpService provider resolution", () => {
             "release",
             "the child's workspace names only the parent's commit, so other repositories fall back to their default branch",
           );
+          yield* service.delegateTask(scope, {
+            task: "Prepare the other project in isolation.",
+            target: { projectId: otherProjectId },
+            isolation: "worktree",
+            mode: "async",
+            clientRequestId: "worktree-other-project",
+          });
+          const otherHead = yield* git.resolveCommit({ cwd: otherRoot, revision: "HEAD" });
+          assert.deepInclude(commands[1], {
+            targetProjectId: otherProjectId,
+            workspaceStrategy: {
+              type: "worktree",
+              baseRef: otherHead.commitSha,
+              startFromOrigin: false,
+            },
+          });
         }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))));
       }).pipe(
         Effect.provide(

@@ -1,6 +1,7 @@
 import {
   CommandId,
   NonNegativeInt,
+  type ProjectId,
   type ProviderApprovalPushHooks,
   type PullRequestActivity,
   PullRequestListCursors,
@@ -72,6 +73,7 @@ import {
   alreadyEndedWatchNext,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
   CHILD_PULL_REQUEST_REPORT_NEXT,
+  NO_PULL_REQUEST_FORGE,
 } from "./tools.ts";
 
 const ReadCursor = Schema.Union([
@@ -389,14 +391,14 @@ const make = Effect.gen(function* () {
   });
 
   const projectOf = (
-    thread: OrchestrationV2ThreadShell,
+    projectId: ProjectId,
     Failure:
       | typeof PullRequestLinkFailedError
       | typeof PullRequestUnlinkFailedError
       | typeof PullRequestForgeError,
   ) =>
     pullRequests
-      .addressedProject(thread.projectId)
+      .addressedProject(projectId)
       .pipe(Effect.mapError((cause) => new Failure({ cause })));
 
   const dispatchFailure =
@@ -606,7 +608,7 @@ const make = Effect.gen(function* () {
   /** The thread's checkout, its project, and the PR the input names (default: the branch's). */
   const locate = Effect.fn("PullRequestsToolkit.locate")(function* (input: ThreadPullRequestInput) {
     const thread = yield* requireThread(PullRequestForgeError, undefined);
-    const project = yield* projectOf(thread, PullRequestForgeError);
+    const project = yield* projectOf(thread.projectId, PullRequestForgeError);
     if (project === undefined) {
       return yield* new PullRequestProjectNotFoundError({ repository: input.repository ?? "" });
     }
@@ -824,7 +826,7 @@ const make = Effect.gen(function* () {
           thread.lineage.relationshipToParent === "subagent"
             ? { next: CHILD_PULL_REQUEST_REPORT_NEXT }
             : {};
-        const project = yield* projectOf(thread, PullRequestLinkFailedError);
+        const project = yield* projectOf(thread.projectId, PullRequestLinkFailedError);
         const target = yield* resolveTarget(input, project);
         const existing = threadPullRequestsOf(thread).find((link) =>
           threadPullRequestKeysEqual(link, target),
@@ -902,7 +904,7 @@ const make = Effect.gen(function* () {
     unlink_pull_request: writesThread((input) =>
       Effect.gen(function* () {
         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
-        const project = yield* projectOf(thread, PullRequestUnlinkFailedError);
+        const project = yield* projectOf(thread.projectId, PullRequestUnlinkFailedError);
         const target = yield* resolveTarget(input, project);
         if (
           !threadPullRequestsOf(thread).some(
@@ -1150,11 +1152,29 @@ const make = Effect.gen(function* () {
     pull_request_create: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const thread = yield* requireThread(PullRequestForgeError, undefined);
-        const project = yield* projectOf(thread, PullRequestForgeError);
-        if (project === undefined) {
-          return yield* new PullRequestProjectNotFoundError({ repository: "" });
+        const projectId = input.projectId ?? thread.projectId;
+        const changesProject = projectId !== thread.projectId;
+        if (changesProject && input.head === undefined) {
+          return yield* new PullRequestForgeError({
+            detail:
+              "Pass head to select a checked-out branch in another project. Nothing was pushed.",
+          });
         }
-        const cwd = thread.worktreePath ?? project.workspaceRoot;
+        const project = yield* projectOf(projectId, PullRequestForgeError);
+        if (project === undefined) {
+          return yield* new PullRequestForgeError({
+            detail: `Project ${projectId} was not found. Nothing was pushed.`,
+          });
+        }
+        const hasForge = changesProject
+          ? yield* pullRequests.servesProject(projectId)
+          : (yield* McpInvocationContext.McpInvocationContext).forge;
+        if (hasForge === false) {
+          return yield* new PullRequestForgeError({ detail: NO_PULL_REQUEST_FORGE });
+        }
+        const cwd = changesProject
+          ? project.workspaceRoot
+          : (thread.worktreePath ?? project.workspaceRoot);
         const create = (
           pushHooks?: Parameters<
             GitManager.GitManager["Service"]["createPullRequest"]

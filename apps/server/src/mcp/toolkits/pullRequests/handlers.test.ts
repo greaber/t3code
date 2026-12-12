@@ -148,6 +148,7 @@ function makeLink(
 }
 
 interface HarnessOptions {
+  readonly forge?: boolean;
   readonly thread?: PullRequestTestThread | null;
   readonly project?: OrchestrationProjectShell | null;
   readonly reject?: (command: OrchestrationCommand) => string | null;
@@ -245,7 +246,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        ...invocation(capabilities),
+        ...(options.forge === undefined ? {} : { forge: options.forge }),
+      }),
       Effect.provide(layerDependencies),
     );
   return { commands, guideRequests, call };
@@ -1295,6 +1299,72 @@ describe("source control tools", () => {
       expect(opened).toEqual([{ cwd: "/workspace/worktree", draft: true, private: true }]);
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         { type: "thread.pull-request.link", number: 43, source: "created" },
+      ]);
+    }),
+  );
+
+  it.effect("opens another project's checked-out branch and links it to the caller", () =>
+    Effect.gen(function* () {
+      const other = {
+        ...makeProject(),
+        id: ProjectId.make("project-docs"),
+        workspaceRoot: "/workspace/docs",
+      };
+      const opened: Array<Parameters<GitManager.GitManager["Service"]["createPullRequest"]>[0]> =
+        [];
+      const harness = yield* makeHarness({
+        forge: false,
+        thread: { ...makeThread([]), worktreePath: "/workspace/worktree" },
+        pullRequests: {
+          addressedProject: (id) =>
+            Effect.succeed([makeProject(), other].find((project) => project.id === id)),
+          servesProject: (id) => Effect.succeed(id === other.id),
+        },
+        git: {
+          createPullRequest: (input) =>
+            Effect.sync(() => {
+              opened.push(input);
+              return {
+                status: "created" as const,
+                url: "https://github.com/acme/docs/pull/42",
+                number: 42,
+                baseBranch: "main",
+                headBranch: "docs/setup",
+                title: input.title,
+              };
+            }),
+        },
+      });
+      const args = { projectId: other.id, title: "Setup", body: "Explain setup." };
+      const request = { ...args, head: "docs/setup" };
+      const noForge = yield* harness
+        .call("pull_request_create", { title: "Setup", body: "Explain setup." })
+        .pipe(Effect.flip);
+      expect(noForge.message).toContain("no supported Git remote");
+      const noHead = yield* harness.call("pull_request_create", args).pipe(Effect.flip);
+      expect(noHead.message).toContain("head");
+      const unknown = yield* harness
+        .call("pull_request_create", { ...request, projectId: ProjectId.make("missing") })
+        .pipe(Effect.flip);
+      expect(unknown.message).toContain("missing");
+      const denied = yield* harness
+        .call("pull_request_create", request, ["preview"])
+        .pipe(Effect.flip);
+      expect(denied._tag).toBe("McpCapabilityUnavailableError");
+      expect(opened).toEqual([]);
+      expect(yield* Ref.get(harness.commands)).toEqual([]);
+      const result = yield* harness.call("pull_request_create", request);
+      expect(opened).toMatchObject([
+        { cwd: other.workspaceRoot, projectId: other.id, headBranch: request.head },
+      ]);
+      expect(result).toMatchObject({ repository: "acme/docs", number: 42, created: true });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        {
+          type: "thread.pull-request.link",
+          threadId: THREAD_ID,
+          repository: "acme/docs",
+          number: 42,
+        },
       ]);
     }),
   );
