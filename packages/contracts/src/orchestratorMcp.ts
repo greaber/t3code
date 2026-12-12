@@ -123,7 +123,8 @@ export const OrchestratorMcpTarget = Schema.Struct({
   ),
   projectId: Schema.optional(
     ProjectId.annotate({
-      description: "For `delegate_task`: local or linked project. Defaults to this repo.",
+      description:
+        "For `delegate_task`: local or linked project from `t3_project_list`. Default: this repo.",
     }),
   ),
 });
@@ -180,7 +181,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
-        "'shared' (default): parent checkout or other project's root. 'worktree': separate checkout from that HEAD, without uncommitted edits.",
+        "'shared' (default): parent checkout or other project's root. 'worktree': isolated from parent HEAD or the other project's worktree base. No uncommitted edits.",
     }),
   ),
   mode: Schema.optional(

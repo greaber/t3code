@@ -775,6 +775,38 @@ it("lists link tools only while a case turns the beta on, and sends chips as T3 
   assert.include(prompt?.text, "environmentId: environment-vps");
 });
 
+it("replays failed external MCP and shell calls without accepting unknown T3 tools", () => {
+  const base = buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false });
+  const replay = (tool: string) => {
+    const sample = makeSample(
+      {
+        ...childCase,
+        setup: {
+          role: "top",
+          priorTurns: [
+            {
+              role: "assistant",
+              toolCalls: [
+                { tool, input: { id: "ENG-142" }, result: { error: "502 Bad Gateway" } },
+                { tool: "Bash", input: { command: "false" }, result: "Exit code 1" },
+                { tool: "Bash", input: { command: "true" }, result: "Exit code 0" },
+              ],
+            },
+          ],
+        },
+      },
+      base,
+    );
+    const blocks = buildMessages(sample).flatMap((message) => message.content);
+    assert.isDefined(sample.tools.find((entry) => entry.name === tool)?.input_schema);
+    return blocks
+      .filter((block) => block.type === "tool_result" && typeof block.content === "string")
+      .map((block) => block.is_error === true);
+  };
+  assert.deepEqual(replay("mcp__linear__get_issue"), [true, true, false]);
+  assert.throws(() => replay("mcp__t3-code__typo"), /unknown prior tool/);
+});
+
 it("replays earlier capability results with the model under test as the caller", () => {
   const base = buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false });
   const capabilities = {

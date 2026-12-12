@@ -2698,7 +2698,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
-                ? parentProjection(commands.length > 0 ? [task] : [])
+                ? parentProjection(commands.length > 0 ? [task] : [], {
+                    instanceId: opencodeInstanceId,
+                    model: "parent/private",
+                  })
                 : childProjection,
             ),
           dispatch: (command) =>
@@ -2722,6 +2725,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             id === targetId
               ? Effect.succeedSome({ id, workspaceRoot } as never)
               : Effect.succeedNone,
+          workspaceScanDirectory: Effect.succeed,
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -2736,6 +2740,16 @@ describe("OrchestratorMcpService provider resolution", () => {
             ?.models.map((listed) => listed.id),
           [model],
         );
+        if (target === "other") {
+          const error = yield* service
+            .delegateTask(scope, {
+              task: "Review the change with the parent's folder-specific model.",
+              target: project,
+            })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "model_unavailable");
+          assert.isEmpty(commands);
+        }
         const result = yield* service.delegateTask(scope, {
           task: "Review the change.",
           target: { ...project, providerInstanceId: opencodeInstanceId, model },
@@ -3066,13 +3080,34 @@ describe("OrchestratorMcpService provider resolution", () => {
             mode: "async",
             clientRequestId: "worktree-other-project",
           });
-          const otherHead = yield* git.resolveCommit({ cwd: otherRoot, revision: "HEAD" });
           assert.deepInclude(commands[1], {
             targetProjectId: otherProjectId,
             workspaceStrategy: {
               type: "worktree",
-              baseRef: otherHead.commitSha,
+              baseRef: "HEAD",
               startFromOrigin: false,
+            },
+          });
+          for (const args of [
+            ["remote", "add", "origin", workspaceRoot],
+            ["update-ref", "refs/remotes/origin/stable", "release"],
+            ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/stable"],
+          ]) {
+            yield* git.execute({ operation: "delegate-base-test", cwd: otherRoot, args });
+          }
+          yield* service.delegateTask(scope, {
+            task: "Start from the other project's remote default.",
+            target: { projectId: otherProjectId },
+            isolation: "worktree",
+            mode: "async",
+            clientRequestId: "worktree-other-project-remote",
+          });
+          assert.deepInclude(commands[2], {
+            targetProjectId: otherProjectId,
+            workspaceStrategy: {
+              type: "worktree",
+              baseRef: "origin/stable",
+              startFromOrigin: true,
             },
           });
         }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))));

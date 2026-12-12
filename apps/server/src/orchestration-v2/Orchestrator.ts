@@ -10384,9 +10384,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         projectId,
-        ...(changesProject
-          ? { branchPullRequest: null, issues: [], toolOverrides: undefined }
-          : {}),
+        ...(changesProject ? { branchPullRequest: null, issues: [] } : {}),
         ...(changesProject || command.workspaceStrategy !== undefined
           ? { branch: null, worktreePath: null }
           : {}),

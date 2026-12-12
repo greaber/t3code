@@ -690,7 +690,7 @@ const UpdateNames = Schema.Array(TrimmedNonEmptyString).check(
 
 const CreatePullRequestTool = Tool.make("pull_request_create", {
   description:
-    "Push, open or reuse a PR, and link it here. `head` picks a checked-out branch; required for another `projectId`.",
+    "Push, open or reuse a PR, and link it here. `head` selects a checked-out branch; required for another local `projectId`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),

@@ -1133,6 +1133,36 @@ describe("source control tools", () => {
     }),
   );
 
+  it.effect("never defaults to a different repository's PR on the same branch", () =>
+    Effect.gen(function* () {
+      for (const snapshot of [null, makeLink(42, { headBranch: "tools" }).snapshot]) {
+        const other = makeLink(42, {
+          source: "created",
+          repository: "acme/docs",
+          url: "https://github.com/acme/docs/pull/42",
+          snapshot,
+        });
+        const harness = yield* makeHarness({
+          thread: { ...makeThread([other]), branch: "tools" },
+          pullRequests: {
+            summary: () => Effect.succeed({ state: "open", headBranch: "tools" } as never),
+            update: () => Effect.void,
+          },
+        });
+        const error = yield* harness
+          .call("pull_request_update", { title: "Only update this repository" })
+          .pipe(Effect.flip);
+        expect(error._tag).toBe("PullRequestBranchHasNoneError");
+        const explicit = yield* harness.call("pull_request_update", {
+          title: "Update the other PR",
+          repository: other.repository,
+          number: other.number,
+        });
+        expect(explicit.url).toBe(other.url);
+      }
+    }),
+  );
+
   it.effect("merges pinned to the head the agent checked", () =>
     Effect.gen(function* () {
       const actions: Array<PullRequestActionInput> = [];
@@ -1530,6 +1560,45 @@ describe("source control tools", () => {
         );
       return { request, provide };
     };
+
+    it.effect(
+      "names the other checkout and never applies its push approval to another project",
+      () =>
+        Effect.gen(function* () {
+          const git = hooked(() => "digest-1");
+          const harness = yield* makeHarness({
+            thread: lowerThread("approval-required"),
+            pullRequests: {
+              addressedProject: (id) =>
+                Effect.succeed({ ...makeProject(), id, workspaceRoot: `/workspace/${id}` }),
+              servesProject: () => Effect.succeed(true),
+            },
+            git,
+          });
+          const request = { ...args, head: "tools", projectId: ProjectId.make("docs") };
+          const asking = asClient(true);
+          yield* harness.call("pull_request_create", request).pipe(asking.provide, Effect.flip);
+          const asked = Ref.getUnsafe(asking.request)!;
+          expect(JSON.stringify(asked.inputRequests)).toContain("/workspace/docs");
+          const accepted = asClient(true, { action: "accept", state: asked.requestState! });
+          yield* harness
+            .call("pull_request_create", { ...request, projectId: ProjectId.make("app") })
+            .pipe(accepted.provide, Effect.flip);
+          expect(JSON.stringify(Ref.getUnsafe(accepted.request)?.inputRequests)).toContain(
+            "/workspace/app",
+          );
+          const decline = asClient(true, { action: "decline", state: asked.requestState! });
+          const refused = yield* harness
+            .call("pull_request_create", request)
+            .pipe(decline.provide, Effect.flip);
+          expect(refused.message).toContain("declined");
+          expect(git.attempts).toEqual([{ approvedDigest: null }, { approvedDigest: null }]);
+          expect(yield* Ref.get(harness.commands)).toEqual([]);
+          const approved = asClient(true, { action: "accept", state: asked.requestState! });
+          yield* harness.call("pull_request_create", request).pipe(approved.provide);
+          expect(git.attempts.at(-1)).toEqual({ approvedDigest: "digest-1" });
+        }),
+    );
 
     it.effect("a Full access thread pushes as it always has", () =>
       Effect.gen(function* () {

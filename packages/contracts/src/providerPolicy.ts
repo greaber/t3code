@@ -81,6 +81,7 @@ export type ProviderApprovalOption = typeof ProviderApprovalOption.Type;
  * details; the item's `prompt` stays the whole question in one sentence.
  */
 export const ProviderApprovalPushHooks = Schema.Struct({
+  workspaceRoot: Schema.optional(Schema.String),
   branch: Schema.String,
   /** Hook files, relative to the checkout when they are in it. */
   files: Schema.Array(Schema.String),

@@ -340,6 +340,7 @@ describe("orchestrator MCP toolkit", () => {
           threadId: parentThreadId,
           projectId,
           title: "MCP replay parent",
+          toolOverrides: { mcpServers: { disabled: false }, skills: { disabled: false } },
           modelSelection: codexSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -407,6 +408,9 @@ describe("orchestrator MCP toolkit", () => {
               clientRequestId: `refused-${id}`,
             });
             expect(refused.isError).toBe(true);
+            expect(JSON.stringify(refused.content)).toContain(
+              id === disabledProjectId ? "disabled" : "not found",
+            );
           }
           expect(yield* orchestrator.getThreadEventSequence(parentThreadId)).toBe(
             delegationStartSequence,
@@ -472,6 +476,7 @@ describe("orchestrator MCP toolkit", () => {
         expect(delegatedChild.thread).toMatchObject({
           projectId: targetProject ?? projectId,
           worktreePath: targetProject === undefined ? cwd : null,
+          toolOverrides: { mcpServers: { disabled: false }, skills: { disabled: false } },
           lineage: { relationshipToParent: "subagent", parentThreadId },
         });
         expect(isProviderNativeSubagentThread(delegatedChild.thread)).toBe(false);

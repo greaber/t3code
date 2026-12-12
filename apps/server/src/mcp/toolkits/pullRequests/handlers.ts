@@ -290,6 +290,7 @@ const PUSH_HOOKS_SKIPPED =
 
 // Each request is followed by one push, so the last approval is tried too.
 const PUSH_HOOKS_MAX_REQUESTS = 3;
+const encodePushScope = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 /**
  * A request's state: the digest it asks about and which request of its call this is. A client
@@ -298,8 +299,9 @@ const PUSH_HOOKS_MAX_REQUESTS = 3;
  */
 const pushHooksRequestState = (hooks: GitManager.GitPushHooksUnapprovedError, request: number) =>
   `${pushHooksApprovalKey(hooks).join(" ")} ${request}`;
-const pushHooksRequestOf = (state: string) => {
-  const match = /^(.+) ([1-9]\d*)$/.exec(state);
+const pushHooksRequestOf = (state: string, scope: string) => {
+  if (!state.startsWith(scope)) return undefined;
+  const match = /^(\S+) ([1-9]\d*)$/.exec(state.slice(scope.length));
   return match === null ? undefined : { digest: match[1]!, request: Number(match[2]) };
 };
 
@@ -327,7 +329,7 @@ const pushHooksNamed = (
 
 /** What the person approves: the push, the hooks named, and the start of the approval's key. */
 const pushHooksQuestion = (
-  { branch, files, commands: configured }: ProviderApprovalPushHooks,
+  { branch, files, commands: configured, workspaceRoot }: ProviderApprovalPushHooks,
   hooks: GitManager.GitPushHooksUnapprovedError,
 ) => {
   const list = (one: string, many: string, items: ReadonlyArray<string>) =>
@@ -345,7 +347,8 @@ const pushHooksQuestion = (
   const key = pushHooksApprovalKey(hooks)
     .map((part) => part.slice(0, 8))
     .join(" ");
-  return `Push ${branch} and run this repository's ${named} (contents ${key})?`;
+  const location = workspaceRoot === undefined ? "" : ` in ${JSON.stringify(workspaceRoot)}`;
+  return `Push ${branch}${location} and run this repository's ${named} (contents ${key})?`;
 };
 
 const make = Effect.gen(function* () {
@@ -619,7 +622,8 @@ const make = Effect.gen(function* () {
         ? threadPullRequestsOf(thread).findLast(
             (link) =>
               link.source === "created" &&
-              (link.snapshot === null || link.snapshot.headBranch === thread.branch),
+              (link.snapshot === null || link.snapshot.headBranch === thread.branch) &&
+              projectForPullRequest([project], link, undefined) !== undefined,
           )
         : undefined;
     const branchPullRequest = thread.branchPullRequest ?? opened ?? null;
@@ -1220,7 +1224,12 @@ const make = Effect.gen(function* () {
               detail: reply.answer === "declined" ? PUSH_HOOKS_DECLINED : PUSH_HOOKS_UNCONFIRMED,
             });
           }
-          const approved = reply === undefined ? undefined : pushHooksRequestOf(reply.state);
+          const approvalScope =
+            changesProject && input.head !== undefined
+              ? `${encodePushScope([projectId, cwd, input.head])} `
+              : "";
+          const approved =
+            reply === undefined ? undefined : pushHooksRequestOf(reply.state, approvalScope);
           let approvedDigest: string | null = approved?.digest ?? null;
           // A hook edited while the person reads the question is asked about again; the limit
           // bounds one that keeps changing.
@@ -1236,10 +1245,13 @@ const make = Effect.gen(function* () {
             if (requests >= PUSH_HOOKS_MAX_REQUESTS) {
               return yield* new PullRequestForgeError({ detail: PUSH_HOOKS_KEPT_CHANGING });
             }
-            const pushHooks = pushHooksNamed(cwd, outcome);
+            const pushHooks = {
+              ...pushHooksNamed(cwd, outcome),
+              ...(changesProject ? { workspaceRoot: cwd } : {}),
+            };
             const answer = yield* McpClientInput.askApproval({
               key: "push-hooks",
-              state: pushHooksRequestState(outcome, requests + 1),
+              state: approvalScope + pushHooksRequestState(outcome, requests + 1),
               message: pushHooksQuestion(pushHooks, outcome),
               pushHooks,
             });
@@ -1268,8 +1280,11 @@ const make = Effect.gen(function* () {
           ? create().pipe(Effect.catchTags({ GitPushHooksUnapprovedError: forgeFailure }))
           : createOnceApproved;
         if (created.url === undefined) {
+          const recovery = changesProject
+            ? `Check ${created.headBranch} in ${project.workspaceRoot} on the host before retrying.`
+            : "Find it with pull_request_list.";
           return yield* new PullRequestForgeError({
-            detail: `The host accepted the PR but does not list it yet. Find it with pull_request_list.${created.notDrafted === undefined ? "" : " It was not made a draft."}`,
+            detail: `The host accepted the PR but does not list it yet. ${recovery}${created.notDrafted === undefined ? "" : " It was not made a draft."}`,
           });
         }
         const target = yield* resolveTarget({ url: created.url }, project);

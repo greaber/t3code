@@ -1865,7 +1865,12 @@ const make = Effect.gen(function* () {
         `Provider ${instanceId} has no model available for inheritance.`,
       );
     }
-    if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, model);
+    if (
+      requestedModel !== undefined ||
+      (input.projectId !== input.parent.thread.projectId && !input.skipProjectEnablementFilter)
+    ) {
+      yield* requireAdvertisedModel(provider, model);
+    }
     const advertised = advertisedModel(provider, model);
     const descriptors = advertised?.capabilities?.optionDescriptors;
     const requestedOptions = yield* validateModelOptions(provider, model, input.target?.options);
@@ -2385,13 +2390,13 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
 
-  const resolveScheduledTaskBaseRef = Effect.fn(
-    "OrchestratorMcpService.resolveScheduledTaskBaseRef",
-  )(function* (cwd: string) {
+  const conventional = ["main", "master"];
+  const remoteWorktreeBase = Effect.fn("OrchestratorMcpService.remoteWorktreeBase")(function* (
+    cwd: string,
+  ) {
     const remoteName = yield* gitDriver
       .resolvePrimaryRemoteName(cwd)
       .pipe(Effect.orElseSucceed(() => null));
-    const conventional = ["main", "master"];
     if (remoteName !== null) {
       const remoteDefault = yield* gitDriver
         .resolveDefaultBranchName(cwd, remoteName)
@@ -2406,6 +2411,14 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    return null;
+  });
+
+  const resolveScheduledTaskBaseRef = Effect.fn(
+    "OrchestratorMcpService.resolveScheduledTaskBaseRef",
+  )(function* (cwd: string) {
+    const remote = yield* remoteWorktreeBase(cwd);
+    if (remote !== null) return remote;
     // Local-only repositories, or a remote with neither a usable HEAD nor a conventional branch.
     for (const branch of conventional) {
       if (yield* refExists(cwd, `refs/heads/${branch}`)) return branch;
@@ -3082,8 +3095,25 @@ const make = Effect.gen(function* () {
           baseRef: branch ?? "HEAD",
           ...(repositories === undefined ? {} : { repositories }),
         };
+      } else if (input.isolation === "worktree" && otherProject !== undefined) {
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+        );
+        const { newWorktreesStartFromOrigin } = resolveProjectSettings(
+          settings,
+          projectId,
+          otherProject,
+        ).settings;
+        const remote = newWorktreesStartFromOrigin
+          ? yield* remoteWorktreeBase(otherProject.workspaceRoot)
+          : null;
+        workspaceStrategy = {
+          type: "worktree",
+          baseRef: remote ?? "HEAD",
+          startFromOrigin: remote !== null,
+        };
       } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
-        const project = otherProject ?? (yield* requireProject(projectId));
+        const project = yield* requireProject(projectId);
         const base = yield* gitDriver
           .resolveCommit({
             cwd: worktreePath ?? project.workspaceRoot,

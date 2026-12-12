@@ -184,6 +184,10 @@ describe("a push hooks approval", () => {
   });
 
   it("lists the branch, then each hook file and configured hook", () => {
+    expect(pushHooksApprovalRows({ ...pushHooks, workspaceRoot: "/workspace/docs" })[0]).toEqual({
+      label: "Project",
+      code: "/workspace/docs",
+    });
     expect(pushHooksApprovalRows(pushHooks)).toEqual([
       { label: "Branch", code: "feature/greeting" },
       { label: "Hook file", code: ".husky/pre-push" },
