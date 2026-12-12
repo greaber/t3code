@@ -51,7 +51,6 @@ const state = vi.hoisted(() => ({
   confirm: vi.fn<() => Promise<boolean>>(),
   releaseUploads: vi.fn(),
   clearDraft: vi.fn(),
-  toast: vi.fn(),
 }));
 
 // Session grants come from the server; each test drives them through these atoms.
@@ -112,11 +111,6 @@ vi.mock(import("~/lib/composerDraftUploads"), async (original) => ({
   ...(await original()),
   releaseProjectDraftUploads: state.releaseUploads,
 }));
-// No toaster is mounted in these tests; the guard's error toast is read at this seam.
-vi.mock(import("../ui/toast"), async (original) => {
-  const actual = await original();
-  return { ...actual, toastManager: { ...actual.toastManager, add: state.toast } };
-});
 // These sections have separate data sources and their own tests.
 vi.mock(import("./ProjectDefaultsSettings"), async (original) => ({
   ...(await original()),
@@ -137,6 +131,7 @@ import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
+import { toastManager } from "../ui/toast";
 import { ProjectSettingsPanel } from "./ProjectSettingsPanel";
 import { ProjectsSettings } from "./ProjectsSettings";
 import { SettingsScopeProvider } from "./SettingsScopeContext";
@@ -176,6 +171,11 @@ function deferred<T>() {
     resolve = complete;
   });
   return { promise, resolve };
+}
+
+// Mocking the entire toast module creates an import cycle with the draft store.
+function spyOnToast() {
+  return vi.spyOn(toastManager, "add").mockReturnValue("test");
 }
 
 function setup() {
@@ -322,9 +322,9 @@ async function rename(screen: Screen, title: string) {
 }
 
 // The recheck reports the denial by toast; seeing it proves the recheck ran.
-async function expectProjectAccessDeniedToast(title: string) {
+async function expectProjectAccessDeniedToast(toast: typeof toastManager.add, title: string) {
   await vi.waitFor(() =>
-    expect(state.toast).toHaveBeenCalledWith(
+    expect(toast).toHaveBeenCalledWith(
       expect.objectContaining({
         type: "error",
         title,
@@ -332,7 +332,7 @@ async function expectProjectAccessDeniedToast(title: string) {
       }),
     ),
   );
-  expect(state.toast).toHaveBeenCalledOnce();
+  expect(toast).toHaveBeenCalledOnce();
 }
 
 describe("project organization", () => {
@@ -377,6 +377,7 @@ describe("project settings permissions", () => {
 
   it("stops before the next member if its grant is revoked during an earlier update", async () => {
     setup();
+    using toast = spyOnToast();
     const firstUpdate = deferred<AsyncResult.Success<void>>();
     state.update.mockReturnValueOnce(firstUpdate.promise);
     await using screen = await mountPanel();
@@ -388,7 +389,7 @@ describe("project settings permissions", () => {
       firstUpdate.resolve(AsyncResult.success(undefined));
       await firstUpdate.promise;
     });
-    await expectProjectAccessDeniedToast("Failed to rename project");
+    await expectProjectAccessDeniedToast(toast, "Failed to rename project");
     expect(state.update).toHaveBeenCalledOnce();
     expect(state.update.mock.calls[0]![0].environmentId).toBe(primaryId);
   });
@@ -452,6 +453,7 @@ describe("project settings permissions", () => {
 
   it("rechecks every removal target after confirmation before deleting or clearing drafts", async () => {
     setup();
+    using toast = spyOnToast();
     const confirmed = deferred<boolean>();
     state.confirm.mockReturnValueOnce(confirmed.promise);
     await using screen = await mountPanel();
@@ -463,7 +465,7 @@ describe("project settings permissions", () => {
       confirmed.resolve(true);
       await confirmed.promise;
     });
-    await expectProjectAccessDeniedToast("Failed to remove project");
+    await expectProjectAccessDeniedToast(toast, "Failed to remove project");
     expect(state.delete).not.toHaveBeenCalled();
     expect(state.releaseUploads).not.toHaveBeenCalled();
     expect(state.clearDraft).not.toHaveBeenCalled();
@@ -471,6 +473,7 @@ describe("project settings permissions", () => {
 
   it("does not save an edit whose grant was revoked mid-edit, and recovers when restored", async () => {
     setup();
+    using toast = spyOnToast();
     await using screen = await mountPanel();
     await userEvent.fill(nameInput(screen), "Renamed");
     await grant(remoteId, AsyncResult.success(session([])));
@@ -479,7 +482,7 @@ describe("project settings permissions", () => {
     await act(async () => {
       nameInput(screen).dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
-    await expectProjectAccessDeniedToast("Failed to rename project");
+    await expectProjectAccessDeniedToast(toast, "Failed to rename project");
     expect(state.update).not.toHaveBeenCalled();
     expect(nameInput(screen).disabled).toBe(true);
 
@@ -571,6 +574,7 @@ describe("project identity reset", () => {
 
   it("refreshes a saved checkout's icon when a later checkout update fails", async () => {
     setup();
+    using toast = spyOnToast();
     state.projects = state.projects.map((project) => ({ ...project, faviconPath: "logo.png" }));
     let iconExists = false;
     const iconUrl = Atom.make(() =>
@@ -598,7 +602,7 @@ describe("project identity reset", () => {
     await vi.waitFor(() =>
       expect(appAtomRegistry.get(iconUrl).value.relativeUrl).toBe("/restored-icon.svg"),
     );
-    expect(state.toast).toHaveBeenCalledWith(
+    expect(toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Failed to update project icon on remote" }),
     );
   });
@@ -841,6 +845,7 @@ describe("project name composition", () => {
 
 it("shows the saved project name again after an empty name is rejected", async () => {
   setup();
+  using toast = spyOnToast();
   await using screen = await mountPanel();
   const input = nameInput(screen);
 
@@ -848,13 +853,13 @@ it("shows the saved project name again after an empty name is rejected", async (
   await userEvent.keyboard("{Enter}");
 
   await expect.element(input).toHaveValue("Shared repo");
-  expect(state.toast).toHaveBeenCalledWith({
+  expect(toast).toHaveBeenCalledWith({
     type: "warning",
     title: "Project title cannot be empty",
   });
 
   await userEvent.click(input);
   await userEvent.keyboard("{Tab}");
-  expect(state.toast).toHaveBeenCalledOnce();
+  expect(toast).toHaveBeenCalledOnce();
   expect(state.update).not.toHaveBeenCalled();
 });
