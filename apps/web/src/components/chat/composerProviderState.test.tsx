@@ -270,12 +270,13 @@ describe("getComposerReasoningStep", () => {
         { id: "200k", label: "200k", isDefault: true },
         { id: "1m", label: "1M" },
       ]),
-      selectDescriptor("reasoningEffort", LEVELS),
+      selectDescriptor("reasoningEffort", [...LEVELS, { id: "persistent", label: "Persistent" }]),
     ]);
     for (const [from, direction, to] of [
-      ["low", -1, "high"],
+      ["low", -1, "persistent"],
       ["low", 1, "medium"],
-      ["high", 1, "low"],
+      ["high", 1, "persistent"],
+      ["persistent", 1, "low"],
       ["high", -1, "medium"],
     ] as const) {
       expect(
