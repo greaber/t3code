@@ -36,6 +36,7 @@ import type {
   EnvironmentId,
   ModelSelection,
   ProjectId,
+  ProviderOptionSelection,
   PreviewAnnotationPayload,
   ThreadContextRecord,
   EnvironmentContextRecord,
@@ -552,7 +553,10 @@ export interface ChatComposerProps {
   onProviderModelSelect: (
     instanceId: ProviderInstanceId,
     model: string,
-    options?: { focusComposer?: boolean },
+    options?: {
+      focusComposer?: boolean;
+      modelOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
+    },
   ) => void;
   onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;
   getModelDisabledReason: (instanceId: ProviderInstanceId, model: string) => string | null;

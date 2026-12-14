@@ -3,8 +3,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ModelSelection,
+  type ProviderOptionSelection,
+  type ServerProviderModel,
 } from "@t3tools/contracts";
 import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
+import { createModelCapabilities } from "@t3tools/shared/model";
 import { useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -14,7 +17,10 @@ import "~/index.css";
 import { act, fakeTimers, render } from "../../../test/render";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { ComposerEffortColumn } from "./ComposerModelEffort";
+import { type ModelPickerPreviewTarget } from "./ModelPickerContent";
 import { ProviderModelPicker } from "./ProviderModelPicker";
+import type { TraitsSelectionInput } from "./TraitsPicker";
 
 it("keeps each registry image when adding a model from another ACP agent", async () => {
   const icons = [
@@ -386,4 +392,273 @@ it("opens the next provider's tooltip at once while moving down the picker sideb
   await userEvent.hover(second);
   await act(() => vi.advanceTimersByTime(1));
   expect(second.element()).toHaveAttribute("data-popup-open");
+});
+
+it("previews effort levels on tab switch, search, and arrow keys without hover hijack, fits all seven levels, and commits on effort click", async () => {
+  await page.viewport(1280, 800);
+  const antigravityId = ProviderInstanceId.make("antigravity");
+  const codexId = ProviderInstanceId.make("codex");
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+
+  const effortModel = (
+    slug: string,
+    name: string,
+    optionId: string,
+    levels: ReadonlyArray<readonly [string, string]>,
+    extra?: ReadonlyArray<{
+      id: string;
+      label: string;
+      options: ReadonlyArray<{ id: string; label: string; isDefault?: boolean }>;
+    }>,
+  ): ServerProviderModel => ({
+    slug,
+    name,
+    isCustom: false,
+    capabilities: createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: optionId,
+          label: "Reasoning",
+          type: "select",
+          options: levels.map(([id, label], index) => ({
+            id,
+            label,
+            ...(index === 1 ? { isDefault: true } : {}),
+          })),
+          currentValue: levels[1]?.[0] ?? levels[0]![0],
+        },
+        ...(extra ?? []).map((descriptor) => ({
+          id: descriptor.id,
+          label: descriptor.label,
+          type: "select" as const,
+          options: descriptor.options,
+          currentValue: descriptor.options[0]!.id,
+        })),
+      ],
+    }),
+  });
+
+  const entries = deriveProviderInstanceEntries([
+    {
+      instanceId: antigravityId,
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        effortModel("gemini-4-neon", "Gemini 4 Neon", "thought_level", [
+          ["low", "Low"],
+          ["medium", "Medium"],
+          ["high", "High"],
+          ["xhigh", "Extra High"],
+        ]),
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      instanceId: codexId,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        effortModel(
+          "gpt-6.3-astra",
+          "GPT 6.3 Astra",
+          "reasoningEffort",
+          [
+            ["low", "Low"],
+            ["medium", "Medium"],
+            ["high", "High"],
+            ["xhigh", "Extra High"],
+            ["max", "Max"],
+            ["ultra", "Ultra"],
+            ["persistent", "Persistent"],
+          ],
+          [
+            {
+              id: "cyberAccessProgram",
+              label: "Cyber Access",
+              options: [{ id: "standard", label: "Standard", isDefault: true }],
+            },
+          ],
+        ),
+        effortModel("gpt-6.2-sol", "GPT 6.2 Sol", "reasoningEffort", [
+          ["low", "Low"],
+          ["medium", "Medium"],
+          ["high", "High"],
+          ["xhigh", "Extra High"],
+          ["max", "Max"],
+          ["ultra", "Ultra"],
+        ]),
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      instanceId: claudeId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        effortModel("claude-astra", "GPT 6.3 Astra", "effort", [
+          ["default", "Default"],
+          ["low", "Low"],
+          ["medium", "Medium"],
+          ["high", "High"],
+          ["xhigh", "Extra High"],
+          ["max", "Max"],
+        ]),
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ]);
+
+  const optionsByInstance = new Map(entries.map((entry) => [entry.instanceId, entry.models]));
+
+  function DockedPicker() {
+    const [active, setActive] = useState<{
+      instanceId: ProviderInstanceId;
+      model: string;
+      options: ReadonlyArray<ProviderOptionSelection>;
+    }>({
+      instanceId: antigravityId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    });
+    const [preview, setPreview] = useState<ModelPickerPreviewTarget | null>(null);
+    const shownTarget =
+      preview && (preview.instanceId !== active.instanceId || preview.model !== active.model)
+        ? preview
+        : active;
+    const shownEntry = entries.find((entry) => entry.instanceId === shownTarget.instanceId)!;
+    const shownModel = shownEntry.models.find((model) => model.slug === shownTarget.model);
+    const isPreview =
+      shownTarget.instanceId !== active.instanceId || shownTarget.model !== active.model;
+    const traits: TraitsSelectionInput = {
+      provider: shownEntry.driverKind,
+      instanceId: shownEntry.instanceId,
+      models: shownEntry.models,
+      model: shownTarget.model,
+      modelOptions: isPreview ? [] : active.options,
+      onModelOptionsChange: (next) => {
+        setActive({
+          instanceId: shownTarget.instanceId,
+          model: shownTarget.model,
+          options: next ?? [],
+        });
+        setPreview(null);
+      },
+    };
+    return (
+      <div>
+        <output aria-label="Committed">{`${active.instanceId}:${active.model}:${active.options.map((o) => `${o.id}=${String(o.value)}`).join(",")}`}</output>
+        <ProviderModelPicker
+          environmentId={null}
+          activeInstanceId={active.instanceId}
+          model={active.model}
+          lockedProvider={null}
+          instanceEntries={entries}
+          modelOptionsByInstance={optionsByInstance}
+          triggerAriaLabel="Choose model"
+          onInstanceModelChange={(instanceId, model) => {
+            setActive({ instanceId, model, options: [] });
+            setPreview(null);
+          }}
+          onPreviewModelChange={setPreview}
+          effortColumn={<ComposerEffortColumn traits={traits} />}
+          effortColumnHeader={
+            isPreview
+              ? {
+                  modelLabel: shownModel?.name ?? shownTarget.model,
+                  entry: shownEntry,
+                  isPreview: true,
+                }
+              : null
+          }
+        />
+      </div>
+    );
+  }
+
+  await using screen = await render(<DockedPicker />);
+  const committed = screen.getByRole("status", { name: "Committed" });
+  await screen.getByRole("button", { name: "Choose model" }).click();
+
+  // Starts on Antigravity (no Ultra or Persistent).
+  await expect.element(page.getByRole("radio", { name: "Extra High" })).toBeVisible();
+  await expect.element(page.getByRole("radio", { name: "Ultra" })).not.toBeInTheDocument();
+
+  // Switching to Codex tab previews GPT 6.3 Astra without committing yet.
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  const ultra = page.getByRole("radio", { name: "Ultra" });
+  const persistent = page.getByRole("radio", { name: "Persistent" });
+  await expect.element(ultra).toBeVisible();
+  await expect.element(persistent).toBeVisible();
+  await expect
+    .element(committed)
+    .toHaveTextContent("antigravity:gemini-4-neon:thought_level=xhigh");
+
+  // All 7 levels + Cyber Access fit inside the effort viewport without clipping Persistent.
+  const effortViewport = document.querySelector<HTMLElement>(
+    '[data-model-picker-effort] [data-slot="scroll-area-viewport"]',
+  )!;
+  expect(persistent.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
+    effortViewport.getBoundingClientRect().bottom + 1,
+  );
+
+  // Keyboard navigation updates the preview across models.
+  const search = page.getByPlaceholder("Search models...");
+  await expect.element(search).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(ultra).toBeVisible();
+  await expect.element(persistent).not.toBeInTheDocument();
+  await userEvent.keyboard("{ArrowUp}");
+  await expect.element(persistent).toBeVisible();
+
+  // Moving the mouse across another row toward the effort column never hijacks the preview.
+  await userEvent.hover(page.getByRole("option", { name: /GPT 6\.2 Sol/ }));
+  await expect.element(persistent).toBeVisible();
+
+  // Switching back to the active provider tab restores the active model's effort column.
+  await page.getByRole("button", { name: "Antigravity", exact: true }).click();
+  await expect.element(page.getByRole("radio", { name: "Extra High" })).toBeVisible();
+  await expect.element(persistent).not.toBeInTheDocument();
+
+  // Switching to Codex and pressing Escape cancels the preview and keeps Antigravity selected.
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  await expect.element(persistent).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect
+    .element(committed)
+    .toHaveTextContent("antigravity:gemini-4-neon:thought_level=xhigh");
+
+  // Reopen, search "astra", verify Claude's copy drops Ultra/Persistent, then commit Codex + Persistent directly.
+  await screen.getByRole("button", { name: "Choose model" }).click();
+  await page.getByPlaceholder("Search models...").fill("astra");
+  await expect.element(page.getByRole("radio", { name: "Persistent" })).toBeVisible();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(page.getByRole("radio", { name: "Max" })).toBeVisible();
+  await expect.element(page.getByRole("radio", { name: "Persistent" })).not.toBeInTheDocument();
+  await userEvent.keyboard("{ArrowUp}");
+  await expect.element(page.getByRole("radio", { name: "Persistent" })).toBeVisible();
+
+  await page.getByRole("radio", { name: "Persistent" }).click();
+  await expect
+    .element(committed)
+    .toHaveTextContent(
+      "codex:gpt-6.3-astra:reasoningEffort=persistent,cyberAccessProgram=standard",
+    );
 });

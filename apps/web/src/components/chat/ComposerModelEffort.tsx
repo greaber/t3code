@@ -22,10 +22,12 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { Switch } from "../ui/switch";
+import { ScrollArea } from "../ui/scroll-area";
 import type { ComposerControlSize } from "./ComposerControl";
 import { ComposerPermissionsSection, type RuntimeModeOption } from "./ComposerFooterControls";
 import { composerFloatingLayerProps, focusCheckedPermission } from "./composerEventScope";
 import { EffortGlyph, FastBolt, resolveEffortGlyph } from "./EffortGlyph";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { DockedPickerContext } from "./ProviderModelPicker";
 import {
   getTraitsSectionVisibility,
@@ -404,6 +406,7 @@ function OptionMenuRow(props: {
   tabStop: boolean;
 }) {
   const gt = useGT();
+  const picker = use(DockedPickerContext);
   const { descriptor, traits } = props;
   const [open, setOpen] = useState(false);
   const popupRef = useRef<HTMLDivElement>(null);
@@ -470,7 +473,7 @@ function OptionMenuRow(props: {
           aria-label={descriptor.label}
           value={value}
           onValueChange={(next: string) => {
-            if (next !== value) traits.changeSelect(descriptor, next);
+            if (next !== value || picker.isPreview) traits.changeSelect(descriptor, next);
           }}
         >
           {choices.map((choice) => (
@@ -552,26 +555,50 @@ export function ComposerEffortColumn(props: { traits: TraitsSelectionInput | nul
     <>
       {/* Matches the search row's box, so one rule runs across the top of the popup. */}
       <div className="shrink-0 px-3 pt-2.5">
-        <div className="flex h-8.25 -translate-y-px items-center gap-2 border-b border-border/70 pb-1.5 text-sm">
-          <span className="text-muted-foreground">
+        <div className="flex h-8.25 -translate-y-px items-center gap-1.5 border-b border-border/70 pb-1.5 text-sm">
+          <span className="shrink-0 text-muted-foreground">
             {controls?.effort?.descriptor.label ??
               (controls?.others.length
                 ? gt("Options", { $context: "heading for model options" })
                 : gt("Effort", { $context: "heading for reasoning effort levels" }))}
           </span>
-          <span className="ms-auto min-w-0 truncate text-muted-foreground text-xs">
-            {picker.modelLabel}
-          </span>
+          {picker.modelLabel ? (
+            <span className="ms-auto flex min-w-0 items-center gap-1 text-muted-foreground text-xs">
+              {picker.entry ? (
+                <ProviderInstanceIcon
+                  driverKind={picker.entry.driverKind}
+                  displayName={picker.entry.displayName}
+                  accentColor={picker.entry.accentColor}
+                  acpRegistryAgentId={picker.entry.acpRegistryAgentId}
+                  acpRegistryIconUrl={picker.entry.acpRegistryIconUrl}
+                  showBadge={picker.showInstanceBadge ?? false}
+                  className="size-3.5 shrink-0"
+                  iconClassName="size-3.5"
+                  indicatorBackground="var(--muted)"
+                  badgeClassName="right-[-0.125rem] bottom-[-0.125rem] h-2.5 min-w-2.5 px-0.5 text-5xs"
+                />
+              ) : null}
+              <span className="min-w-0 truncate">{picker.modelLabel}</span>
+            </span>
+          ) : null}
         </div>
       </div>
-      {/* pt-2.5 puts the first level on the same line as the first model. */}
-      <div
-        className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain px-2 pt-2.5 pb-1.5"
-        // Capture, so Up and Down on an option row move rows instead of opening its menu.
-        onKeyDownCapture={moveBetweenRows}
+      <ScrollArea
+        className="min-h-0 flex-1"
+        scrollFade
+        scrollFadePadding={false}
+        observeContent
+        viewportTabIndex={-1}
       >
-        {props.traits ? <EffortLevels traits={props.traits} /> : <NoEffortRow />}
-      </div>
+        {/* pt-2.5 puts the first level on the same line as the first model. */}
+        <div
+          className="flex flex-col gap-0.5 px-2 pt-2.5 pb-1.5"
+          // Capture, so Up and Down on an option row move rows instead of opening its menu.
+          onKeyDownCapture={moveBetweenRows}
+        >
+          {props.traits ? <EffortLevels traits={props.traits} /> : <NoEffortRow />}
+        </div>
+      </ScrollArea>
     </>
   );
 }

@@ -21,7 +21,11 @@ import { Badge } from "../ui/badge";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { cn } from "~/lib/utils";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
-import { ModelPickerContent, resolveModelPickerSelectedModel } from "./ModelPickerContent";
+import {
+  ModelPickerContent,
+  type ModelPickerPreviewTarget,
+  resolveModelPickerSelectedModel,
+} from "./ModelPickerContent";
 import { retainedModelWhileProviderLocked } from "./ProviderModelPicker.logic";
 import { ChatGptSharingControl } from "./ChatGptSharingControl";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
@@ -85,8 +89,19 @@ function lockBackgroundScroll(popup: HTMLElement | null) {
   };
 }
 
-/** What a docked effort column needs from its picker: the model it serves. */
-export const DockedPickerContext = createContext<{ modelLabel: string }>({ modelLabel: "" });
+/** What a docked effort column needs from its picker: the model and provider it serves. */
+export const DockedPickerContext = createContext<{
+  modelLabel: string;
+  entry?: ProviderInstanceEntry | null | undefined;
+  showInstanceBadge?: boolean | undefined;
+  isPreview?: boolean | undefined;
+}>({ modelLabel: "" });
+
+export interface DockedEffortColumnHeader {
+  readonly modelLabel: string;
+  readonly entry?: ProviderInstanceEntry | null | undefined;
+  readonly isPreview?: boolean | undefined;
+}
 
 export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   environmentId: EnvironmentId | null;
@@ -127,6 +142,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
    * until Escape or an outside press, and picking a model moves focus to its levels.
    */
   effortColumn?: ReactNode;
+  effortColumnHeader?: DockedEffortColumnHeader | null;
+  onPreviewModelChange?: (target: ModelPickerPreviewTarget | null) => void;
   footer?: ReactNode;
 }) {
   const composerFloatingLayerProps = useComposerMenuProps();
@@ -186,6 +203,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
 
   const setIsMenuOpen = (open: boolean) => {
+    if (!open) props.onPreviewModelChange?.(null);
     props.onOpenChange?.(open);
     if (props.open === undefined) {
       setUncontrolledIsMenuOpen(open);
@@ -224,6 +242,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
 
   const handleInstanceModelChange = (instanceId: ProviderInstanceId, model: string) => {
     if (props.disabled) return;
+    props.onPreviewModelChange?.(null);
     props.onInstanceModelChange(instanceId, model);
     if (!docked) {
       setIsMenuOpen(false);
@@ -319,6 +338,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           : (props.getModelDisabledReason?.(instanceId, model) ?? null)
       }
       onInstanceModelChange={handleInstanceModelChange}
+      {...(props.onPreviewModelChange ? { onPreviewModelChange: props.onPreviewModelChange } : {})}
       {...(docked
         ? {
             docked,
@@ -472,15 +492,36 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         touchBackdrop
       >
         {props.effortColumn ? (
-          <DockedPickerContext value={{ modelLabel: triggerTitle }}>
+          <DockedPickerContext
+            value={
+              props.effortColumnHeader
+                ? {
+                    modelLabel: props.effortColumnHeader.modelLabel,
+                    entry: props.effortColumnHeader.entry,
+                    showInstanceBadge:
+                      props.effortColumnHeader.entry != null &&
+                      shouldShowInstanceBadge(
+                        props.effortColumnHeader.entry,
+                        props.instanceEntries,
+                      ),
+                    isPreview: props.effortColumnHeader.isPreview,
+                  }
+                : {
+                    modelLabel: triggerTitle,
+                    entry: activeEntry,
+                    showInstanceBadge,
+                    isPreview: false,
+                  }
+            }
+          >
             <div className="flex max-h-(--available-height) flex-col">
               {/* One fixed height, so a model with more options never resizes the popup. Short
                   windows shrink it and keep the footer. */}
-              <div className="flex h-86.5 min-h-0 max-sm:h-auto max-sm:flex-col">
+              <div className="flex h-92 min-h-0 max-sm:h-auto max-sm:flex-col">
                 {picker}
                 <div
                   data-model-picker-effort
-                  className="flex min-h-0 w-48 flex-col sm:shrink-0 border-l border-border/70 bg-muted/40 max-sm:h-64 max-sm:w-full max-sm:border-t max-sm:border-l-0"
+                  className="flex min-h-0 w-52 flex-col sm:shrink-0 border-l border-border/70 bg-muted/40 max-sm:h-74 max-sm:w-full max-sm:border-t max-sm:border-l-0"
                   onKeyDown={(event) => {
                     if (event.key !== "ArrowLeft" || event.altKey || event.ctrlKey || event.metaKey)
                       return;

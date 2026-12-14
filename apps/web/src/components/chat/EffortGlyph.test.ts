@@ -16,7 +16,7 @@ describe("resolveEffortGlyph", () => {
     ["ultrathink"],
   );
 
-  const codex = descriptor(["low", "medium", "high", "xhigh", "max", "ultra"]);
+  const codex = descriptor(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
   it("fills bars up to the current level and leaves max and workflow levels off the scale", () => {
     for (const model of [claude, codex]) {
@@ -29,12 +29,13 @@ describe("resolveEffortGlyph", () => {
     }
   });
 
-  it("names Max, Default, and Ultra instead of drawing them", () => {
+  it("names Max, Default, Ultra, and Persistent instead of drawing them", () => {
     expect(resolveEffortGlyph(claude, "max")?.special).toBe("Max");
     const reported = descriptor(["default", "low", "medium", "high", "xhigh", "max"]);
     expect(resolveEffortGlyph(reported, "default")?.special).toBe("Default");
     expect(resolveEffortGlyph(reported, "low")).toMatchObject({ count: 4, filled: 1 });
     expect(resolveEffortGlyph(codex, "ultra")?.special).toBe("Ultra");
+    expect(resolveEffortGlyph(codex, "persistent")?.special).toBe("Persistent");
   });
 
   it("names Ultracode and Ultrathink instead of drawing a level", () => {

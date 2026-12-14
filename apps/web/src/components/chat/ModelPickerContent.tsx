@@ -76,6 +76,11 @@ import {
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
 import { hasRuntimeModelCatalog } from "../../providerModels";
 
+export interface ModelPickerPreviewTarget {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+}
+
 type ModelPickerItem = {
   slug: string;
   name: string;
@@ -92,6 +97,144 @@ type ModelPickerItem = {
   isLegacy?: boolean | undefined;
   isUnavailable?: boolean | undefined;
 };
+
+function computeModelPickerView(input: {
+  readonly flatModels: ReadonlyArray<ModelPickerItem>;
+  readonly selectedInstanceId: ProviderInstanceId | "favorites";
+  readonly searchQuery: string;
+  readonly lockedProvider: ProviderDriverKind | null;
+  readonly matchesLockedProvider: (
+    entry: Pick<ProviderInstanceEntry, "driverKind" | "continuationGroupKey">,
+  ) => boolean;
+  readonly favoritesSet: ReadonlySet<string>;
+  readonly instanceOrder: ReadonlyArray<ProviderInstanceId>;
+  readonly expandedLegacyInstances: ReadonlySet<ProviderInstanceId>;
+  readonly subProvidersByInstance: ReadonlyMap<
+    ProviderInstanceId,
+    NonNullable<ProviderInstanceEntry["snapshot"]["subProviders"]>
+  >;
+  readonly expandedSubProviderKeys: ReadonlySet<string>;
+}) {
+  const {
+    flatModels,
+    selectedInstanceId,
+    searchQuery,
+    lockedProvider,
+    matchesLockedProvider,
+    favoritesSet,
+    instanceOrder,
+    expandedLegacyInstances,
+    subProvidersByInstance,
+    expandedSubProviderKeys,
+  } = input;
+  const isSearching = searchQuery.trim().length > 0;
+  const filteredModels = (() => {
+    let result = flatModels;
+
+    if (isSearching) {
+      const candidates =
+        lockedProvider !== null ? result.filter((m) => matchesLockedProvider(m)) : result;
+      return rankModelPickerSearch(candidates, searchQuery, (model) => ({
+        name: model.name,
+        slug: model.slug,
+        ...(model.shortName ? { shortName: model.shortName } : {}),
+        ...(model.subProvider ? { subProvider: model.subProvider } : {}),
+        driverKind: model.driverKind,
+        providerDisplayName: model.instanceDisplayName,
+        isFavorite: favoritesSet.has(providerModelKey(model.instanceId, model.slug)),
+      }));
+    }
+
+    if (lockedProvider !== null) {
+      result = result.filter((m) => matchesLockedProvider(m));
+      if (selectedInstanceId === "favorites") {
+        result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
+      } else {
+        result = result.filter((m) => m.instanceId === selectedInstanceId);
+      }
+    } else if (selectedInstanceId === "favorites") {
+      result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
+    } else {
+      result = result.filter((m) => m.instanceId === selectedInstanceId);
+    }
+
+    return sortProviderModelItems(result, {
+      favoriteModelKeys: favoritesSet,
+      groupFavorites: selectedInstanceId !== "favorites",
+      instanceOrder: selectedInstanceId === "favorites" ? instanceOrder : [],
+    });
+  })();
+
+  const legacySection = (() => {
+    if (isSearching || selectedInstanceId === "favorites") {
+      return null;
+    }
+    const currentModels: ModelPickerItem[] = [];
+    const legacyModels: ModelPickerItem[] = [];
+    for (const model of filteredModels) {
+      const isLegacy =
+        model.isLegacy && !favoritesSet.has(providerModelKey(model.instanceId, model.slug));
+      (isLegacy ? legacyModels : currentModels).push(model);
+    }
+    if (legacyModels.length === 0) {
+      return null;
+    }
+    return {
+      key: modelPickerLegacySectionKey(selectedInstanceId),
+      currentModels,
+      legacyModels,
+      isExpanded: expandedLegacyInstances.has(selectedInstanceId),
+    };
+  })();
+
+  // A provider whose models run on several backends, such as fx, lists each
+  // backend as a collapsible heading. Search and Favorites stay flat.
+  const subProviderSections = (() => {
+    const subProviders =
+      isSearching || selectedInstanceId === "favorites"
+        ? undefined
+        : subProvidersByInstance.get(selectedInstanceId);
+    if (!subProviders || selectedInstanceId === "favorites") return null;
+    const { ungrouped, groups } = groupModelsBySubProvider(
+      filteredModels,
+      subProviders,
+      (model) => model.subProvider,
+    );
+    return {
+      ungrouped,
+      sections: groups.map(({ subProvider, models }) => {
+        const key = modelPickerSubProviderSectionKey(selectedInstanceId, subProvider.name);
+        return {
+          key,
+          name: subProvider.name,
+          unavailableReason: subProvider.unavailableReason,
+          models,
+          isExpanded: expandedSubProviderKeys.has(key),
+        };
+      }),
+    };
+  })();
+
+  const visibleModels = (() => {
+    if (subProviderSections) {
+      return [
+        ...subProviderSections.ungrouped,
+        ...subProviderSections.sections.flatMap((section) =>
+          section.isExpanded ? section.models : [],
+        ),
+      ];
+    }
+    if (!legacySection) {
+      return filteredModels;
+    }
+    return [
+      ...legacySection.currentModels,
+      ...(legacySection.isExpanded ? legacySection.legacyModels : []),
+    ];
+  })();
+
+  return { filteredModels, legacySection, subProviderSections, visibleModels };
+}
 
 export function resolveModelPickerSelectedModel(input: {
   driverKind: ProviderDriverKind | undefined;
@@ -368,6 +511,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   docked?: boolean;
   /** Right at the end of the search text moves into the popup's effort column. */
   onFocusEffort?: () => void;
+  /** Reports a non-active selectable model the user navigated to (tab switch, search, or keyboard). */
+  onPreviewModelChange?: (target: ModelPickerPreviewTarget | null) => void;
   /** Closes the list column, inside the popup's fixed height. */
   listFooter?: ReactNode;
 }) {
@@ -382,6 +527,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     getModelDisabledReason,
     onInstanceModelChange,
     onToggleModel,
+    onPreviewModelChange,
     onRequestClose,
     onOpenProviderSetup,
   } = props;
@@ -496,15 +642,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     searchInputRef.current?.focus({ preventScroll: true });
   };
 
-  const handleSelectInstance = (instanceId: ProviderInstanceId | "favorites") => {
-    setSelectedInstanceId(instanceId);
-    // Focusing the search on touch raises the on-screen keyboard on every provider tap.
-    if (window.matchMedia("(pointer: coarse)").matches) return;
-    window.requestAnimationFrame(() => {
-      focusSearchInput();
-    });
-  };
-
   const toggleLegacySection = (instanceId: ProviderInstanceId) => {
     setExpandedLegacyInstances((expanded) => {
       const next = new Set(expanded);
@@ -543,6 +680,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     }
     const resolvedModel = resolveSelectableModel(entry.driverKind, modelSlug, options);
     if (!resolvedModel) return null;
+    onPreviewModelChange?.(null);
     if (additive && onToggleModel) {
       onToggleModel(instanceId, resolvedModel);
     } else {
@@ -699,113 +837,75 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const showSidebar = !isSearching && sidebarInstanceEntries.length > 0;
   const instanceOrder = instanceEntries.map((entry) => entry.instanceId);
 
-  const filteredModels = (() => {
-    let result = flatModels;
-
-    if (searchQuery.trim()) {
-      const candidates =
-        lockedProvider !== null ? result.filter((m) => matchesLockedProvider(m)) : result;
-      return rankModelPickerSearch(candidates, searchQuery, (model) => ({
-        name: model.name,
-        slug: model.slug,
-        ...(model.shortName ? { shortName: model.shortName } : {}),
-        ...(model.subProvider ? { subProvider: model.subProvider } : {}),
-        driverKind: model.driverKind,
-        providerDisplayName: model.instanceDisplayName,
-        isFavorite: favoritesSet.has(providerModelKey(model.instanceId, model.slug)),
-      }));
-    }
-
-    if (lockedProvider !== null) {
-      result = result.filter((m) => matchesLockedProvider(m));
-      if (selectedInstanceId === "favorites") {
-        result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
-      } else {
-        result = result.filter((m) => m.instanceId === selectedInstanceId);
-      }
-    } else if (selectedInstanceId === "favorites") {
-      result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
-    } else {
-      result = result.filter((m) => m.instanceId === selectedInstanceId);
-    }
-
-    return sortProviderModelItems(result, {
-      favoriteModelKeys: favoritesSet,
-      groupFavorites: selectedInstanceId !== "favorites",
-      instanceOrder: selectedInstanceId === "favorites" ? instanceOrder : [],
+  const viewFor = (targetInstanceId: ProviderInstanceId | "favorites", targetQuery: string) =>
+    computeModelPickerView({
+      flatModels,
+      selectedInstanceId: targetInstanceId,
+      searchQuery: targetQuery,
+      lockedProvider,
+      matchesLockedProvider,
+      favoritesSet,
+      instanceOrder,
+      expandedLegacyInstances,
+      subProvidersByInstance,
+      expandedSubProviderKeys,
     });
-  })();
 
-  const legacySection = (() => {
-    if (isSearching || selectedInstanceId === "favorites") {
+  const toPreviewTarget = (
+    instanceId: ProviderInstanceId,
+    modelSlug: string,
+  ): ModelPickerPreviewTarget | null => {
+    if (getModelDisabledReason?.(instanceId, modelSlug)) return null;
+    const options = modelOptionsByInstance.get(instanceId);
+    const entry = entryByInstanceId.get(instanceId);
+    if (!options || !entry) return null;
+    const resolvedModel = resolveSelectableModel(entry.driverKind, modelSlug, options);
+    if (!resolvedModel) return null;
+    if (modelPickerModelKey(instanceId, resolvedModel) === activeModelKey) return null;
+    return { instanceId, model: resolvedModel };
+  };
+
+  const previewTargetForModels = (
+    models: ReadonlyArray<ModelPickerItem>,
+    preferFirstWhenActivePresent: boolean,
+  ): ModelPickerPreviewTarget | null => {
+    if (
+      !preferFirstWhenActivePresent &&
+      activeModelKey !== null &&
+      models.some((model) => modelPickerModelKey(model.instanceId, model.slug) === activeModelKey)
+    ) {
       return null;
     }
-    const currentModels: ModelPickerItem[] = [];
-    const legacyModels: ModelPickerItem[] = [];
-    for (const model of filteredModels) {
-      const isLegacy =
-        model.isLegacy && !favoritesSet.has(providerModelKey(model.instanceId, model.slug));
-      (isLegacy ? legacyModels : currentModels).push(model);
+    for (const model of models) {
+      if (modelPickerModelKey(model.instanceId, model.slug) === activeModelKey) {
+        return null;
+      }
+      const target = toPreviewTarget(model.instanceId, model.slug);
+      if (target) return target;
     }
-    if (legacyModels.length === 0) {
-      return null;
-    }
-    return {
-      key: modelPickerLegacySectionKey(selectedInstanceId),
-      currentModels,
-      legacyModels,
-      isExpanded: expandedLegacyInstances.has(selectedInstanceId),
-    };
-  })();
+    return null;
+  };
 
-  // A provider whose models run on several backends, such as fx, lists each
-  // backend as a collapsible heading. Search and Favorites stay flat.
-  const subProviderSections = (() => {
-    const subProviders =
-      isSearching || selectedInstanceId === "favorites"
-        ? undefined
-        : subProvidersByInstance.get(selectedInstanceId);
-    if (!subProviders || selectedInstanceId === "favorites") return null;
-    const { ungrouped, groups } = groupModelsBySubProvider(
-      filteredModels,
-      subProviders,
-      (model) => model.subProvider,
-    );
-    return {
-      ungrouped,
-      sections: groups.map(({ subProvider, models }) => {
-        const key = modelPickerSubProviderSectionKey(selectedInstanceId, subProvider.name);
-        return {
-          key,
-          name: subProvider.name,
-          unavailableReason: subProvider.unavailableReason,
-          models,
-          isExpanded: expandedSubProviderKeys.has(key),
-        };
-      }),
-    };
-  })();
+  const handleSelectInstance = (instanceId: ProviderInstanceId | "favorites") => {
+    setSelectedInstanceId(instanceId);
+    if (onPreviewModelChange) {
+      const nextView = viewFor(instanceId, "");
+      onPreviewModelChange(previewTargetForModels(nextView.visibleModels, false));
+    }
+    // Focusing the search on touch raises the on-screen keyboard on every provider tap.
+    if (window.matchMedia("(pointer: coarse)").matches) return;
+    window.requestAnimationFrame(() => {
+      focusSearchInput();
+    });
+  };
+
+  const { filteredModels, legacySection, subProviderSections, visibleModels } = viewFor(
+    selectedInstanceId,
+    searchQuery,
+  );
   const subProviderSectionByKey = new Map(
     subProviderSections?.sections.map((section) => [section.key, section] as const),
   );
-
-  const visibleModels = (() => {
-    if (subProviderSections) {
-      return [
-        ...subProviderSections.ungrouped,
-        ...subProviderSections.sections.flatMap((section) =>
-          section.isExpanded ? section.models : [],
-        ),
-      ];
-    }
-    if (!legacySection) {
-      return filteredModels;
-    }
-    return [
-      ...legacySection.currentModels,
-      ...(legacySection.isExpanded ? legacySection.legacyModels : []),
-    ];
-  })();
 
   const selectedEntry =
     selectedInstanceId === "favorites" ? undefined : entryByInstanceId.get(selectedInstanceId);
@@ -1010,11 +1110,24 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           value={onToggleModel ? [...selectedModelKeySet] : activeModelKey}
           onItemHighlighted={(modelKey, eventDetails) => {
             highlightedModelKeyRef.current = typeof modelKey === "string" ? modelKey : null;
-            if (eventDetails.reason === "keyboard" && eventDetails.index >= 0) {
-              void modelListRef.current?.scrollIndexIntoView?.({
-                index: eventDetails.index,
-                animated: false,
-              });
+            if (eventDetails.reason === "keyboard") {
+              if (eventDetails.index >= 0) {
+                void modelListRef.current?.scrollIndexIntoView?.({
+                  index: eventDetails.index,
+                  animated: false,
+                });
+              }
+              if (onPreviewModelChange && typeof modelKey === "string") {
+                const highlighted = parseModelPickerModelKey(modelKey);
+                if (highlighted) {
+                  if (modelKey === activeModelKey) {
+                    onPreviewModelChange(null);
+                  } else {
+                    const target = toPreviewTarget(highlighted.instanceId, highlighted.slug);
+                    if (target) onPreviewModelChange(target);
+                  }
+                }
+              }
             }
           }}
           onValueChange={(value, details) => {
@@ -1055,8 +1168,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               placeholder={gt("Search models...")}
               value={searchQuery}
               onChange={(e) => {
+                const nextQuery = e.target.value;
                 if (!isSearching) setSearchHeight(pickerContentRef.current?.offsetHeight ?? 0);
-                setSearchQuery(e.target.value);
+                setSearchQuery(nextQuery);
+                if (onPreviewModelChange) {
+                  const nextView = viewFor(selectedInstanceId, nextQuery);
+                  onPreviewModelChange(
+                    previewTargetForModels(nextView.visibleModels, nextQuery.trim().length > 0),
+                  );
+                }
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) {
