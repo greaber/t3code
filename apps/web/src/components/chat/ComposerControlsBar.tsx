@@ -165,30 +165,31 @@ export function ComposerControlsBar(props: {
   const m = useMessages();
   const applyThreadModelPick = useApplyThreadModelPick();
   const applyRouteThreadModelPick = useStableCallback(() => applyThreadModelPick(routeThreadRef));
+  const previewEligible = modelPickerOpen && multipleModelSelections === null;
   const [previewState, setPreviewState] = useState<{
-    readonly open: boolean;
+    readonly eligible: boolean;
     readonly target: ModelPickerPreviewTarget | null;
-  }>({ open: modelPickerOpen, target: null });
+  }>({ eligible: previewEligible, target: null });
   const previewStickyOptions = useComposerDraftStore((store) =>
-    modelPickerOpen && previewState.open && previewState.target !== null
+    previewEligible && previewState.eligible && previewState.target !== null
       ? store.stickyOptionsByModelByProvider[previewState.target.instanceId]?.[
           previewState.target.model
         ]
       : undefined,
   );
-  // Controlled closes (e.g. keyboard toggle) bypass Popover's onOpenChange, so drop any preview
-  // whenever open transitions.
-  if (previewState.open !== modelPickerOpen) {
-    setPreviewState({ open: modelPickerOpen, target: null });
+  // Controlled closes (e.g. keyboard toggle) bypass Popover's onOpenChange, and multi-model
+  // mode disables preview, so drop any preview whenever eligibility transitions.
+  if (previewState.eligible !== previewEligible) {
+    setPreviewState({ eligible: previewEligible, target: null });
   }
-  const previewTarget = previewState.open === modelPickerOpen ? previewState.target : null;
+  const previewTarget = previewState.eligible === previewEligible ? previewState.target : null;
   const setPreviewTarget = (target: ModelPickerPreviewTarget | null) => {
     setPreviewState((current) =>
-      current.open === modelPickerOpen &&
+      current.eligible === previewEligible &&
       current.target?.instanceId === target?.instanceId &&
       current.target?.model === target?.model
         ? current
-        : { open: modelPickerOpen, target },
+        : { eligible: previewEligible, target },
     );
   };
   const handleModelPickerOpenChange = (open: boolean) => {
@@ -343,7 +344,7 @@ export function ComposerControlsBar(props: {
             }
           : null
       }
-      onPreviewModelChange={setPreviewTarget}
+      {...(multipleModelSelections === null ? { onPreviewModelChange: setPreviewTarget } : {})}
       footer={
         <ComposerPickerFooter
           traits={dockedTraitsInput}

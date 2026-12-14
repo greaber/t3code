@@ -716,10 +716,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     return { instanceId, model: resolvedModel };
   };
 
+  const previewEnabled = onPreviewModelChange !== undefined;
+
   const setPreviewFromModelKey = (modelKey: string | null) => {
+    if (!previewEnabled) {
+      previewModelKeyRef.current = null;
+      return;
+    }
     if (modelKey === null || modelKey === activeModelKey) {
       previewModelKeyRef.current = null;
-      onPreviewModelChange?.(null);
+      onPreviewModelChange(null);
       return;
     }
     const parsed = parseModelPickerModelKey(modelKey);
@@ -727,7 +733,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     previewModelKeyRef.current = target
       ? modelPickerModelKey(target.instanceId, target.model)
       : null;
-    onPreviewModelChange?.(target);
+    onPreviewModelChange(target);
   };
 
   const resolveModelsForView = (tabInstanceId: ProviderInstanceId | "favorites", query: string) => {
@@ -840,8 +846,19 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     return { filteredModels, legacySection, subProviderSections, visibleModels };
   };
 
-  const syncTabPreview = (tabInstanceId: ProviderInstanceId | "favorites") => {
-    const { visibleModels: nextVisibleModels } = resolveModelsForView(tabInstanceId, "");
+  const syncViewPreview = (tabInstanceId: ProviderInstanceId | "favorites", query: string) => {
+    if (!previewEnabled) return;
+    const { visibleModels: nextVisibleModels } = resolveModelsForView(tabInstanceId, query);
+    if (nextVisibleModels.length === 0) {
+      setPreviewFromModelKey(null);
+      return;
+    }
+    if (query.trim().length > 0) {
+      const topMatch = nextVisibleModels[0]!;
+      const topKey = modelPickerModelKey(topMatch.instanceId, topMatch.slug);
+      setPreviewFromModelKey(topKey === activeModelKey ? null : topKey);
+      return;
+    }
     if (
       activeModelKey !== null &&
       nextVisibleModels.some(
@@ -864,7 +881,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const handleSelectInstance = (instanceId: ProviderInstanceId | "favorites") => {
     hasNavigatedRef.current = true;
     highlightedModelKeyRef.current = null;
-    syncTabPreview(instanceId);
+    syncViewPreview(instanceId, "");
     setSelectedInstanceId(instanceId);
     // Focusing the search on touch raises the on-screen keyboard on every provider tap.
     if (window.matchMedia("(pointer: coarse)").matches) return;
@@ -952,6 +969,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         (model) => [modelPickerModelKey(model.instanceId, model.slug), model] as const,
       ),
     ))();
+  const visibleItemKeySet = new Set(filteredItemKeys);
 
   const modelJumpLabelByKey = modelJumpLabelsByKey(
     modelJumpModelKeys,
@@ -1078,11 +1096,23 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           filteredItems={filteredItemKeys}
           filter={null}
           autoHighlight
+          highlightItemOnHover={!previewEnabled}
           open
           virtualized
           multiple={onToggleModel !== undefined}
           value={onToggleModel ? [...selectedModelKeySet] : activeModelKey}
           onItemHighlighted={(modelKey, eventDetails) => {
+            if (
+              previewEnabled &&
+              !isSearching &&
+              eventDetails.reason === "none" &&
+              typeof modelKey === "string" &&
+              modelKey !== activeModelKey
+            ) {
+              // Clearing search leaves Base UI's previous activeIndex intact until its microtask
+              // restores selection; ignore that transient highlight on the tab list.
+              return;
+            }
             highlightedModelKeyRef.current = typeof modelKey === "string" ? modelKey : null;
             if (eventDetails.reason === "keyboard" && eventDetails.index >= 0) {
               void modelListRef.current?.scrollIndexIntoView?.({
@@ -1090,7 +1120,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 animated: false,
               });
             }
-            if (eventDetails.reason === "pointer") return;
+            if (!previewEnabled || eventDetails.reason === "pointer") return;
             if (eventDetails.reason === "keyboard") {
               hasNavigatedRef.current = true;
             }
@@ -1103,6 +1133,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               }
               return;
             }
+            if (!isSearching && eventDetails.reason === "none") return;
             if (!parseModelPickerModelKey(modelKey)) return;
             setPreviewFromModelKey(modelKey);
           }}
@@ -1146,11 +1177,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               onChange={(e) => {
                 const nextQuery = e.target.value;
                 hasNavigatedRef.current = true;
+                if (
+                  nextQuery.trim().length === 0 &&
+                  highlightedModelKeyRef.current !== activeModelKey
+                ) {
+                  highlightedModelKeyRef.current = null;
+                }
                 if (!isSearching) setSearchHeight(pickerContentRef.current?.offsetHeight ?? 0);
                 setSearchQuery(nextQuery);
-                if (nextQuery.trim().length === 0) {
-                  syncTabPreview(selectedInstanceId);
-                }
+                syncViewPreview(selectedInstanceId, nextQuery);
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) {
@@ -1186,6 +1221,19 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   onRequestClose?.();
                   return;
                 }
+                const activeHighlightKey =
+                  highlightedModelKeyRef.current !== null &&
+                  visibleItemKeySet.has(highlightedModelKeyRef.current)
+                    ? highlightedModelKeyRef.current
+                    : null;
+                const fallbackPreviewKey =
+                  previewEnabled &&
+                  previewModelKeyRef.current !== null &&
+                  previewModelKeyRef.current !== activeModelKey &&
+                  filteredModelByKey.has(previewModelKeyRef.current)
+                    ? previewModelKeyRef.current
+                    : null;
+                const keyboardTargetKey = activeHighlightKey ?? fallbackPreviewKey;
                 if (
                   props.onFocusEffort &&
                   e.key === "ArrowRight" &&
@@ -1199,38 +1247,30 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   e.stopPropagation();
                   // The column shows the selected model's effort, so a highlighted or previewed
                   // model is picked first; the owning popup then moves focus to that model's levels.
-                  const targetKey =
-                    highlightedModelKeyRef.current ??
-                    (previewModelKeyRef.current !== activeModelKey
-                      ? previewModelKeyRef.current
-                      : null);
-                  const targetModel = targetKey ? parseModelPickerModelKey(targetKey) : null;
+                  const targetModel = keyboardTargetKey
+                    ? parseModelPickerModelKey(keyboardTargetKey)
+                    : null;
                   const pickedNew =
                     targetModel !== null &&
-                    targetKey !== activeModelKey &&
+                    keyboardTargetKey !== activeModelKey &&
                     handleModelSelect(targetModel.slug, targetModel.instanceId) !== null;
                   if (!pickedNew) props.onFocusEffort();
                   return;
                 }
-                const enterTargetKey =
-                  highlightedModelKeyRef.current ??
-                  (previewModelKeyRef.current !== activeModelKey
-                    ? previewModelKeyRef.current
-                    : null);
-                if (e.key === "Enter" && enterTargetKey) {
+                if (e.key === "Enter" && keyboardTargetKey) {
                   (e as typeof e & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
                   e.preventDefault();
                   e.stopPropagation();
-                  const legacyInstanceId = parseModelPickerLegacySectionKey(enterTargetKey);
+                  const legacyInstanceId = parseModelPickerLegacySectionKey(keyboardTargetKey);
                   if (legacyInstanceId) {
                     toggleLegacySection(legacyInstanceId);
                     return;
                   }
-                  if (subProviderSectionByKey.has(enterTargetKey)) {
-                    toggleSubProviderSection(enterTargetKey);
+                  if (subProviderSectionByKey.has(keyboardTargetKey)) {
+                    toggleSubProviderSection(keyboardTargetKey);
                     return;
                   }
-                  const model = parseModelPickerModelKey(enterTargetKey);
+                  const model = parseModelPickerModelKey(keyboardTargetKey);
                   if (model) {
                     handleModelSelect(model.slug, model.instanceId, e.shiftKey);
                   }

@@ -715,18 +715,34 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
     effortViewport.getBoundingClientRect().bottom + 1,
   );
 
-  // Pointer hover over GPT-5.4 never hijacks the effort preview.
+  // Pointer hover over GPT-5.4 never hijacks the effort preview or keyboard highlight.
   await userEvent.hover(page.getByRole("option", { name: /GPT-5\.4/ }));
   await expect.element(persistent).toBeVisible();
+  await expect
+    .element(page.getByRole("option", { name: /GPT-5\.4/ }))
+    .not.toHaveAttribute("data-highlighted");
 
-  // Direct controlled close (bypassing Popover's onOpenChange) must drop any stale preview.
+  // Direct controlled close (bypassing Popover's onOpenChange) must drop any stale preview
+  // and leave the committed model untouched.
   await act(() => {
     forceClosePicker();
   });
   await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+  await expect
+    .element(committed)
+    .toHaveTextContent("antigravity:gemini-4-carbon:thought_level=xhigh");
   await userEvent.click(trigger);
   await expect.element(page.getByRole("radio", { name: "Extra High" })).toBeVisible();
   await expect.element(persistent).not.toBeInTheDocument();
+
+  // Browsing to another tab and pressing Escape preserves the committed model.
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  await expect.element(persistent).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+  await expect
+    .element(committed)
+    .toHaveTextContent("antigravity:gemini-4-carbon:thought_level=xhigh");
 
   const closeAndReset = async () => {
     await userEvent.keyboard("{Escape}");
@@ -737,18 +753,20 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
   };
 
   // 2. From row index 1 (Gemini 4 Carbon), switching to a 1-model tab (Claude) previews it and Enter commits.
+  await userEvent.click(trigger);
   await page.getByRole("button", { name: "Claude", exact: true }).click();
   await expect.element(page.getByRole("radio", { name: "Max" })).toBeVisible();
   await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   await expect.element(committed).toHaveTextContent("claudeAgent:claude-astra:");
 
-  // 3. Reset to Gemini 4 Carbon (index 1), switch to Codex, ArrowRight commits GPT 6.3 Astra (not GPT-5.4).
+  // 3. Reset to Gemini 4 Carbon (index 1), switch to Codex, hover GPT-5.4, ArrowRight still commits GPT 6.3 Astra.
   await closeAndReset();
   await userEvent.click(trigger);
   await page.getByRole("button", { name: "Codex", exact: true }).click();
   await expect.element(persistent).toBeVisible();
   await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
+  await userEvent.hover(page.getByRole("option", { name: /GPT-5\.4/ }));
   await userEvent.keyboard("{ArrowRight}");
   await expect.element(committed).toHaveTextContent("codex:gpt-6.3-astra:");
 
@@ -784,32 +802,86 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
       "codex:gpt-6.3-astra:reasoningEffort=persistent,cyberAccessProgram=standard",
     );
 
-  // 6. Search autoHighlight previews the matched model, clears when no matches, and restores on clear.
+  // 6. Empty search directly from a previewed tab clears preview so Enter and ArrowRight never commit a hidden model.
   await closeAndReset();
   await userEvent.click(trigger);
-  const search = page.getByPlaceholder("Search models...");
-  await userEvent.type(search, "astra");
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
   await expect.element(persistent).toBeVisible();
-  await userEvent.clear(search);
-  await userEvent.type(search, "zzzzz");
+  const emptySearch = page.getByPlaceholder("Search models...");
+  await expect.element(emptySearch).toHaveFocus();
+  await userEvent.type(emptySearch, "z");
   await expect.element(persistent).not.toBeInTheDocument();
   await expect.element(page.getByRole("radio", { name: "Extra High" })).toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(committed)
+    .toHaveTextContent("antigravity:gemini-4-carbon:thought_level=xhigh");
+  await userEvent.keyboard("{ArrowRight}");
+  await expect
+    .element(committed)
+    .toHaveTextContent("antigravity:gemini-4-carbon:thought_level=xhigh");
+  await expect.element(page.getByRole("radio", { name: "Extra High" })).toHaveFocus();
 
-  // 7. Multi-model drafts disable preview and keep Shift-clicked selections when effort is clicked.
+  // 7. Clearing search after arrowing to index 1 restores Codex Astra (not GPT-5.4), and narrowing search
+  //    from GPT-5.4 to Astra updates preview to Astra.
+  await closeAndReset();
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  const search = page.getByPlaceholder("Search models...");
+  await expect.element(search).toHaveFocus();
+  await userEvent.type(search, "astra");
+  await expect.element(persistent).toBeVisible();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(persistent).not.toBeInTheDocument();
+  await expect.element(page.getByRole("radio", { name: "Max" })).toBeVisible();
+  await userEvent.clear(search);
+  await expect.element(persistent).toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(committed).toHaveTextContent("codex:gpt-6.3-astra:");
+
+  await closeAndReset();
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  const narrowSearch = page.getByPlaceholder("Search models...");
+  await expect.element(narrowSearch).toHaveFocus();
+  await userEvent.type(narrowSearch, "gpt");
+  await userEvent.keyboard("{ArrowDown}");
+  await expect
+    .element(page.getByRole("radio", { name: "Fast" }))
+    .toHaveAttribute("aria-checked", "true");
+  await userEvent.type(narrowSearch, " 6.3");
+  await expect.element(persistent).toBeVisible();
+  await page.getByRole("radio", { name: "Persistent" }).click();
+  await expect
+    .element(committed)
+    .toHaveTextContent(
+      "codex:gpt-6.3-astra:reasoningEffort=persistent,cyberAccessProgram=standard",
+    );
+
+  // 8. Multi-model drafts disable preview: ArrowRight on a 1-model tab focuses existing effort and
+  //    effort clicks preserve Shift-clicked selections.
   await closeAndReset();
   await act(() => {
     enableMulti();
   });
   await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Claude", exact: true }).click();
+  await expect.element(page.getByRole("radio", { name: "Max" })).not.toBeInTheDocument();
+  await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect
+    .element(multiStatus)
+    .toHaveTextContent("antigravity:gemini-4-carbon,codex:gpt-6.3-astra");
+  await expect.element(page.getByRole("radio", { name: "Extra High" })).toHaveFocus();
+  await userEvent.click(page.getByPlaceholder("Search models..."));
   await userEvent.type(page.getByPlaceholder("Search models..."), "astra");
   await expect.element(page.getByRole("radio", { name: "Persistent" })).not.toBeInTheDocument();
-  await expect.element(page.getByRole("radio", { name: "High" })).toBeVisible();
   await page.getByRole("radio", { name: "High" }).click();
   await expect
     .element(multiStatus)
     .toHaveTextContent("antigravity:gemini-4-carbon,codex:gpt-6.3-astra");
 
-  // 8. Narrow viewport (max-sm:h-74): switching tabs keeps sidebar reachable, fits Persistent, and scrolls for extra options.
+  // 9. Narrow viewport (max-sm:h-74): switching tabs keeps sidebar reachable, fits Persistent, and scrolls for extra options.
   await closeAndReset();
   await page.viewport(414, 740);
   await userEvent.click(trigger);
@@ -824,4 +896,70 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
   expect(narrowViewport.scrollHeight).toBeGreaterThan(narrowViewport.clientHeight);
   await page.getByRole("button", { name: "Antigravity", exact: true }).click();
   await expect.element(page.getByRole("radio", { name: "Extra High" })).toBeVisible();
+});
+
+it("keeps Enter as a no-op on unhighlighted single-model tabs when preview is disabled (Settings)", async () => {
+  await page.viewport(1280, 800);
+  const antigravityId = ProviderInstanceId.make("antigravity");
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const providerStatuses: ReadonlyArray<ServerProvider> = [
+    {
+      instanceId: antigravityId,
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+        { slug: "gemini-4-carbon", name: "Gemini 4 Carbon", isCustom: false, capabilities: null },
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      instanceId: claudeId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        { slug: "claude-astra", name: "GPT 6.3 Astra", isCustom: false, capabilities: null },
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ];
+  const entries = deriveProviderInstanceEntries(providerStatuses);
+  const optionsByInstance = new Map(entries.map((entry) => [entry.instanceId, entry.models]));
+  const onInstanceModelChange = vi.fn();
+
+  await using screen = await render(
+    <ProviderModelPicker
+      environmentId={null}
+      activeInstanceId={antigravityId}
+      model="gemini-4-carbon"
+      lockedProvider={null}
+      instanceEntries={entries}
+      modelOptionsByInstance={optionsByInstance}
+      onInstanceModelChange={onInstanceModelChange}
+    />,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: /Gemini 4 Carbon/ }));
+  await page.getByRole("button", { name: "Claude", exact: true }).click();
+  const settingsSearch = page.getByPlaceholder("Search models...");
+  await expect.element(settingsSearch).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(onInstanceModelChange).not.toHaveBeenCalled();
+
+  // Typing multiple characters into search in a non-preview picker still commits the auto-highlighted match on Enter.
+  await userEvent.type(settingsSearch, "astra");
+  await userEvent.keyboard("{Enter}");
+  expect(onInstanceModelChange).toHaveBeenCalledWith(claudeId, "claude-astra");
 });
