@@ -732,6 +732,29 @@ function makeCodexReplayTurn(input: {
   };
 }
 
+function recordedPrompt(
+  threadId: string,
+  turnId: string,
+  text: string,
+): CodexReplay.CodexAppServerReplayEntry {
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "item/completed",
+      params: {
+        threadId,
+        turnId,
+        completedAtMs: 1782622440000,
+        item: {
+          type: "userMessage",
+          id: `prompt-${turnId}`,
+          content: [{ type: "text", text, text_elements: [] }],
+        },
+      },
+    },
+  };
+}
+
 function codexReplayPreamble(input: {
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -6238,29 +6261,86 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  const lostWebSocket = {
+    message: encodeUnknownJson({
+      type: "error",
+      status: 400,
+      error: {
+        message: "no active upstream websocket for response.interrupt",
+        type: "invalid_request_error",
+      },
+    }),
+    codexErrorInfo: "other",
+  };
+  const disconnected = {
+    message: "Stream disconnected.",
+    codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+  };
   it.effect.each([
-    "recover",
-    "completion-only",
-    "exhaust",
-    "stop",
-    "stop-continued",
-    "stop-starting",
-    "started-first",
-    "completed-first",
-    "new-run",
-    "steer",
-    "start-fails",
-    "keep-changed-tier",
-  ] as const)("handles terminal Codex capacity failures when retries %s", (outcome) =>
+    ...(
+      [
+        "recover",
+        "completion-only",
+        "exhaust",
+        "stop",
+        "stop-continued",
+        "stop-starting",
+        "started-first",
+        "completed-first",
+        "new-run",
+        "steer",
+        "start-fails",
+        "keep-changed-tier",
+      ] as const
+    ).map((outcome) => ({
+      name: "capacity",
+      outcome,
+      error: {
+        message: "Selected model is at capacity. Please try a different model.",
+        codexErrorInfo: "serverOverloaded",
+      },
+    })),
+    { name: "websocket", outcome: "recover", error: lostWebSocket },
+    { name: "websocket", outcome: "stop", error: lostWebSocket },
+    ...(
+      [
+        ["stream-end", "stream closed before response.completed"],
+        ["request", "error sending request"],
+        ["truncated-stream", "Transport error: network error: error decoding response body"],
+      ] as const
+    ).map(([name, reason]) => ({
+      name,
+      outcome: "completion-only" as const,
+      error: {
+        message: `stream disconnected before completion: ${reason}`,
+        codexErrorInfo: "other",
+      },
+    })),
+    {
+      name: "unavailable",
+      outcome: "completion-only",
+      error: {
+        message: "Service unavailable.",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
+      },
+    },
+    { name: "disconnect", outcome: "exhaust", error: disconnected },
+    { name: "disconnect", outcome: "completion-only", error: disconnected },
+    {
+      name: "connect",
+      outcome: "steer",
+      error: {
+        message: "Connection failed.",
+        codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: null } },
+      },
+    },
+  ] as const)("handles terminal Codex $name failures when retries $outcome", (test) =>
     Effect.gen(function* () {
-      const scenario = `capacity-${outcome}`;
+      const { name, outcome, error } = test;
+      const scenario = `${name}-${outcome}`;
       const nativeThreadId = `native-${scenario}`;
       const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
       const prompt = "Continue the task.";
-      const capacityError = {
-        message: "Selected model is at capacity. Please try a different model.",
-        codexErrorInfo: "serverOverloaded",
-      };
       const failureEntries = (attempt: number): Array<CodexReplay.CodexAppServerReplayEntry> => [
         {
           type: "emit_inbound",
@@ -6270,7 +6350,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               threadId: nativeThreadId,
               turnId: nativeTurnId(attempt),
               willRetry: false,
-              error: capacityError,
+              error,
             },
           },
         },
@@ -6282,7 +6362,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               threadId: nativeThreadId,
               turn: {
                 ...makeCodexReplayTurn({ id: nativeTurnId(attempt), status: "failed" }),
-                error: capacityError,
+                error,
               },
             },
           },
@@ -6293,6 +6373,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         nativeTurnId: nativeTurnId(0),
         prompt,
       });
+      entries.push(recordedPrompt(nativeThreadId, nativeTurnId(0), prompt));
       // A speed picked while the first attempt runs; the retry must not send the old one.
       const changedTier = outcome === "keep-changed-tier" ? "fast" : undefined;
       if (changedTier !== undefined) {
@@ -6535,6 +6616,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const providerTurnId = milestone.turnItem.providerTurnId;
         assert.isNotNull(providerTurnId);
         if (providerTurnId === null) return;
+        assert.equal(
+          milestone.turnItem.failure.class,
+          name === "capacity" || name === "unavailable" ? "provider_error" : "transport_error",
+        );
         assert.deepEqual(milestone.turnItem.retry, {
           attempt,
           maxAttempts: 5,
@@ -10289,6 +10374,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       expectedClass: "provider_error",
     },
     {
+      name: "replacement-after-unavailable",
+      promptRecorded: true,
+      code: "httpConnectionFailed",
+      errorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
+      notification: true,
+      expectedClass: "provider_error",
+    },
+    {
       name: "late-reset",
       code: "usageLimitExceeded",
       notification: false,
@@ -10318,6 +10411,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     },
     {
       name: "exhausted-429",
+      promptRecorded: true,
       code: "responseTooManyFailedAttempts",
       errorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } },
       notification: false,
@@ -10362,6 +10456,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       expectedClass: "provider_error",
     },
     {
+      name: "http-forbidden",
+      promptRecorded: true,
+      code: "httpConnectionFailed",
+      errorInfo: { httpConnectionFailed: { httpStatusCode: 403 } },
+      notification: false,
+      expectedClass: "provider_error",
+    },
+    {
       name: "chatgpt-workspace-limit",
       code: "other",
       details: "subscription_sharing_workplace_individual_usage_limit_exceeded",
@@ -10386,6 +10488,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     },
     {
       name: "chatgpt-sharing-prose",
+      promptRecorded: true,
       code: "responseStreamDisconnected",
       errorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
       message: CHATGPT_SHARING_LIMIT_MESSAGE,
@@ -10394,6 +10497,36 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       expectedClass: "usage_limit",
       expectedCode: "subscription_sharing_usage_limit_exceeded",
       expectedMessage: "Usage settings",
+    },
+    {
+      name: "managed-permission-denied",
+      promptRecorded: true,
+      code: "responseStreamDisconnected",
+      errorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+      message: "chatpass_v2_scope_not_authorized",
+      notification: true,
+      expectedClass: "transport_error",
+      expectedCode: "chatpass_v2_scope_not_authorized",
+      expectedMessage: "does not authorize",
+    },
+    {
+      name: "unrecorded-prompt",
+      code: "other",
+      message: lostWebSocket.message,
+      notification: true,
+      expectedClass: "transport_error",
+    },
+    {
+      name: "unrelated-bad-request",
+      promptRecorded: true,
+      code: "other",
+      message: encodeUnknownJson({
+        type: "error",
+        status: 400,
+        error: { type: "invalid_request_error", message: "Unknown input field." },
+      }),
+      notification: true,
+      expectedClass: "provider_error",
     },
     {
       name: "invalid-encrypted-history",
@@ -10549,6 +10682,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         scenario: `codex-limit-${scenario.name}`,
         entries: [
           ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Continue." }),
+          ...("promptRecorded" in scenario
+            ? [recordedPrompt(nativeThreadId, nativeTurnId, "Continue.")]
+            : []),
           ...("usedBefore" in scenario
             ? [
                 {
@@ -10670,7 +10806,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     message:
                       "terminalMessage" in scenario
                         ? scenario.terminalMessage
-                        : scenario.name === "replacement"
+                        : scenario.name.startsWith("replacement")
                           ? "A different failure."
                           : message,
                     ...("terminalMessage" in scenario
@@ -10787,7 +10923,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           attemptId: RunAttemptId.make(`attempt-limit-${scenario.name}`),
         }),
       );
-      yield* harness.firstTerminal;
+      yield* harness.until(
+        () =>
+          harness.terminalEvents().length > 0 ||
+          harness.events.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "error" &&
+              event.turnItem.retry?.retryDelayMs != null,
+          ),
+      );
       const terminal = harness.terminalEvents()[0];
       assert.equal(terminal?.status, "failed");
       if (terminal?.status !== "failed") return;
