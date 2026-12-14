@@ -36,6 +36,7 @@ import type {
   EnvironmentId,
   ModelSelection,
   ProjectId,
+  ProviderOptionSelection,
   PreviewAnnotationPayload,
   ThreadContextRecord,
   EnvironmentContextRecord,
@@ -552,7 +553,10 @@ export interface ChatComposerProps {
   onProviderModelSelect: (
     instanceId: ProviderInstanceId,
     model: string,
-    options?: { focusComposer?: boolean },
+    options?: {
+      focusComposer?: boolean;
+      modelOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
+    },
   ) => void;
   onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;
   getModelDisabledReason: (instanceId: ProviderInstanceId, model: string) => string | null;
@@ -2820,7 +2824,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         compatibleRuntimeModeOptions={compatibleRuntimeModeOptions}
         handleRuntimeModeChange={handleRuntimeModeChange}
         composerControlsCollapsed={composerControlsCollapsed}
-        effortDisplay={settings.effortDisplay}
+        settings={settings}
+        providerStatuses={providerStatuses}
         permissionsShownInStrip={props.permissionsShownInStrip}
         composerControlsHidden={composerMenusClosed}
         restingHiddenBlockCount={restingHiddenBlockCount}

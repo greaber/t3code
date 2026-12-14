@@ -1493,6 +1493,38 @@ export function isSameModel(
   );
 }
 
+/** Resolves initial options for picking or previewing a model, matching aliased thread models. */
+export function resolveRememberedModelPickOptions(input: {
+  readonly rememberedOptions: ReadonlyArray<ProviderOptionSelection> | undefined;
+  readonly threadSelection: ModelSelection | null | undefined;
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly driverKind: ProviderDriverKind | undefined;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly settings: UnifiedSettings;
+}): ReadonlyArray<ProviderOptionSelection> | undefined {
+  if (input.rememberedOptions !== undefined && input.rememberedOptions.length > 0) {
+    return input.rememberedOptions;
+  }
+  if (
+    input.threadSelection != null &&
+    input.threadSelection.instanceId === input.instanceId &&
+    input.driverKind !== undefined &&
+    isSameModel(
+      {
+        providers: input.providers,
+        selectedProvider: input.driverKind,
+        settings: input.settings,
+      },
+      input.threadSelection,
+      { instanceId: input.instanceId, model: input.model },
+    )
+  ) {
+    return input.threadSelection.options;
+  }
+  return undefined;
+}
+
 function revokeObjectPreviewUrl(previewUrl: string): void {
   if (typeof URL === "undefined") {
     return;

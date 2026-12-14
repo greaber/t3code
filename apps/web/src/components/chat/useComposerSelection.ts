@@ -9,6 +9,7 @@ import {
   type EnvironmentId,
   type ModelSelection,
   ProviderInstanceId,
+  type ProviderOptionSelection,
   type ServerProvider,
   type ThreadId,
   RuntimeMode,
@@ -26,7 +27,7 @@ import {
 import {
   composerTargetKey,
   type DraftThreadEnvMode,
-  isSameModel,
+  resolveRememberedModelPickOptions,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { cancelHeldComposerSend } from "./preparingComposerImages";
@@ -91,6 +92,9 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     (store) => store.setStickyModelSelection,
   );
   const setComposerDraftModelSelection = useComposerDraftStore((store) => store.setModelSelection);
+  const setComposerDraftProviderModelOptions = useComposerDraftStore(
+    (store) => store.setProviderModelOptions,
+  );
   const setComposerDraftRuntimeMode = useComposerDraftStore((store) => store.setRuntimeMode);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const applyThreadModelPick = useApplyThreadModelPick();
@@ -134,7 +138,10 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const onProviderModelSelect = (
     instanceId: ProviderInstanceId,
     model: string,
-    options?: { focusComposer?: boolean },
+    options?: {
+      focusComposer?: boolean;
+      modelOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
+    },
   ) => {
     if (!activeThread) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
@@ -174,6 +181,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       model,
       { preserveUnavailableSelection: true },
     );
+    const hasExplicitModelOptions = options !== undefined && "modelOptions" in options;
     const storedDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
     const draft = draftModelSelectionApplies(storedDraft, threadHasStarted(activeThread))
       ? storedDraft
@@ -186,7 +194,8 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       draft?.modelSelectionByProvider[shownInstanceId] ?? activeThread.modelSelection;
     if (
       !resolvedModel ||
-      (instanceId === shownInstanceId &&
+      (!hasExplicitModelOptions &&
+        instanceId === shownInstanceId &&
         shownSelection.instanceId === instanceId &&
         shownSelection.model === resolvedModel)
     ) {
@@ -197,20 +206,18 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     }
     const rememberedOptions =
       useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
-    const threadSelection = activeThread.modelSelection;
     // This pick replaces the stored options, so the thread's own model carries them over.
-    const pickOptions =
-      rememberedOptions !== undefined && rememberedOptions.length > 0
-        ? rememberedOptions
-        : threadSelection.instanceId === instanceId &&
-            entry !== undefined &&
-            isSameModel(
-              { providers: providerStatuses, selectedProvider: entry.driver, settings },
-              threadSelection,
-              { instanceId, model: resolvedModel },
-            )
-          ? threadSelection.options
-          : undefined;
+    const pickOptions = hasExplicitModelOptions
+      ? options.modelOptions
+      : resolveRememberedModelPickOptions({
+          rememberedOptions,
+          threadSelection: activeThread.modelSelection,
+          instanceId,
+          model: resolvedModel,
+          driverKind: entry?.driver,
+          providers: providerStatuses,
+          settings,
+        });
     const nextModelSelection: ModelSelection =
       pickOptions !== undefined && pickOptions.length > 0
         ? { instanceId, model: resolvedModel, options: [...pickOptions] }
@@ -236,6 +243,18 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       replaceOptions: true,
     });
     setStickyComposerModelSelection(nextModelSelection);
+    if (hasExplicitModelOptions && resolvedDriverKind !== null) {
+      setComposerDraftProviderModelOptions(
+        composerDraftTarget,
+        resolvedDriverKind,
+        options.modelOptions,
+        {
+          instanceId,
+          model: resolvedModel,
+          persistSticky: true,
+        },
+      );
+    }
     if (!isLocalDraftThread) applyThreadModelPick(composerDraftTarget);
     if (options?.focusComposer !== false) scheduleComposerFocus();
   };

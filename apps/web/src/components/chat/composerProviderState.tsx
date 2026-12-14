@@ -197,3 +197,19 @@ export function resolveComposerTraitsInput(
   if (!persistence) return null;
   return { ...rest, ...persistence, modelOptions: selections };
 }
+
+/** Traits input for a model previewed in the docked picker; picking an option commits that model. */
+export function resolveComposerPreviewTraitsInput(
+  input: Omit<ComposerTraitsTarget, "threadRef" | "draftId" | "onDraftModelOptionsChange"> & {
+    onModelOptionsChange: (nextOptions: ReadonlyArray<ProviderOptionSelection> | undefined) => void;
+  },
+): TraitsSelectionInput {
+  const { selections } = resolveComposerOptionSelections(
+    input.models,
+    input.model,
+    input.provider,
+    input.modelOptions,
+    input.includePlanAgent,
+  );
+  return { ...input, modelOptions: selections };
+}

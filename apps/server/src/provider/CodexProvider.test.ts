@@ -174,6 +174,7 @@ it("maps current Codex model capability fields", () => {
         description: "Maximum reasoning",
         reasoningEffort: "super-high",
       },
+      { description: "Keep working on long-running tasks", reasoningEffort: "persistent" },
     ],
   });
 
@@ -182,7 +183,10 @@ it("maps current Codex model capability fields", () => {
       id: "reasoningEffort",
       label: "Reasoning",
       type: "select",
-      options: [{ id: "super-high", label: "super-high", isDefault: true }],
+      options: [
+        { id: "super-high", label: "super-high", isDefault: true },
+        { id: "persistent", label: "Persistent" },
+      ],
       currentValue: "super-high",
     },
     {

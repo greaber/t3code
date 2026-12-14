@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderOptionSelection,
   RunId,
   ThreadId,
   type ServerProvider,
@@ -84,6 +85,10 @@ function Picker(props: {
   runtime: Parameters<typeof useComposerSelection>[0]["activeRuntime"];
   model?: string;
   draftTarget?: Parameters<typeof useComposerSelection>[0]["composerDraftTarget"];
+  selectOptions?: {
+    focusComposer?: boolean;
+    modelOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
+  };
 }) {
   const { onProviderModelSelectStable } = useComposerSelection({
     environmentId,
@@ -107,7 +112,9 @@ function Picker(props: {
   return (
     <button
       type="button"
-      onClick={() => onProviderModelSelectStable(cursor, props.model ?? stored.model)}
+      onClick={() =>
+        onProviderModelSelectStable(cursor, props.model ?? stored.model, props.selectOptions)
+      }
     >
       Pick the model
     </button>
@@ -228,4 +235,67 @@ it("keeps a queued edit's model pick in its own draft", async () => {
   );
   expect(store.getComposerDraft(threadRef)).toBeNull();
   expect(setModelSelection).not.toHaveBeenCalled();
+});
+
+it("commits a previewed model and its explicit options in one save and updates sticky options", async () => {
+  const { setModelSelection } = setup();
+  setModelSelection.mockResolvedValue(AsyncResult.success(undefined));
+  const thread = cursorThread("thread-cursor-preview-options");
+  appAtomRegistry.set(shellAtom(thread.id), thread);
+  const explicitOptions = [{ id: "effort", value: "high" }] as const;
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <Picker
+        thread={thread}
+        runtime={null}
+        model="auto-smart"
+        selectOptions={{ focusComposer: false, modelOptions: explicitOptions }}
+      />
+    </AppAtomRegistryProvider>,
+  );
+  await page.getByRole("button", { name: "Pick the model" }).click();
+
+  await vi.waitFor(() =>
+    expect(setModelSelection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: {
+          threadId: thread.id,
+          modelSelection: {
+            instanceId: cursor,
+            model: "auto-smart",
+            options: [...explicitOptions],
+          },
+        },
+      }),
+    ),
+  );
+  expect(setModelSelection).toHaveBeenCalledTimes(1);
+  expect(
+    useComposerDraftStore.getState().stickyOptionsByModelByProvider[cursor]?.["auto-smart"],
+  ).toEqual(explicitOptions);
+
+  // Picking the model's default clears remembered explicit options instead of preserving the old one.
+  await screen.rerender(
+    <AppAtomRegistryProvider>
+      <Picker
+        thread={thread}
+        runtime={null}
+        model="auto-smart"
+        selectOptions={{ focusComposer: false, modelOptions: undefined }}
+      />
+    </AppAtomRegistryProvider>,
+  );
+  await page.getByRole("button", { name: "Pick the model" }).click();
+  await vi.waitFor(() => expect(setModelSelection).toHaveBeenCalledTimes(2));
+  expect(setModelSelection).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      input: {
+        threadId: thread.id,
+        modelSelection: { instanceId: cursor, model: "auto-smart" },
+      },
+    }),
+  );
+  expect(
+    useComposerDraftStore.getState().stickyOptionsByModelByProvider[cursor]?.["auto-smart"],
+  ).toBeUndefined();
 });

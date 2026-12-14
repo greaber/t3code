@@ -1,7 +1,13 @@
+import { useState } from "react";
 import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
+import {
+  isSameModel,
+  resolveRememberedModelPickOptions,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
 import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
@@ -12,16 +18,24 @@ import {
   type RuntimeModeOption,
 } from "./ComposerFooterControls";
 import {
+  type ModelPickerPreviewTarget,
+  resolveModelPickerSelectedModel,
+} from "./ModelPickerContent";
+import { getTriggerDisplayModelName } from "./providerIconUtils";
+import {
   type EnvironmentId,
   type ModelSelection,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type RuntimeMode,
   type ServerProvider,
+  type UnifiedSettings,
 } from "@t3tools/contracts";
-import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { cn } from "~/lib/utils";
-import { resolveComposerTraitsInput } from "./composerProviderState";
+import {
+  resolveComposerPreviewTraitsInput,
+  resolveComposerTraitsInput,
+} from "./composerProviderState";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
@@ -54,7 +68,8 @@ export function ComposerControlsBar(props: {
   reportedModelSelection: ChatComposerProps["reportedModelSelection"];
   promptUltrathink: PromptUltrathink;
   onPromptEdit: (edit: (prompt: string) => string) => void;
-  effortDisplay: EffortDisplay;
+  settings: UnifiedSettings;
+  providerStatuses: ReadonlyArray<ServerProvider>;
   /** The strip under a new thread names the permissions, so the row does not repeat them. */
   permissionsShownInStrip: boolean;
   compatibleRuntimeMode: RuntimeMode;
@@ -150,6 +165,37 @@ export function ComposerControlsBar(props: {
   const m = useMessages();
   const applyThreadModelPick = useApplyThreadModelPick();
   const applyRouteThreadModelPick = useStableCallback(() => applyThreadModelPick(routeThreadRef));
+  const previewEligible = modelPickerOpen && multipleModelSelections === null;
+  const [previewState, setPreviewState] = useState<{
+    readonly eligible: boolean;
+    readonly target: ModelPickerPreviewTarget | null;
+  }>({ eligible: previewEligible, target: null });
+  const previewStickyOptions = useComposerDraftStore((store) =>
+    previewEligible && previewState.eligible && previewState.target !== null
+      ? store.stickyOptionsByModelByProvider[previewState.target.instanceId]?.[
+          previewState.target.model
+        ]
+      : undefined,
+  );
+  // Controlled closes (e.g. keyboard toggle) bypass Popover's onOpenChange, and multi-model
+  // mode disables preview, so drop any preview whenever eligibility transitions.
+  if (previewState.eligible !== previewEligible) {
+    setPreviewState({ eligible: previewEligible, target: null });
+  }
+  const previewTarget = previewState.eligible === previewEligible ? previewState.target : null;
+  const setPreviewTarget = (target: ModelPickerPreviewTarget | null) => {
+    setPreviewState((current) =>
+      current.eligible === previewEligible &&
+      current.target?.instanceId === target?.instanceId &&
+      current.target?.model === target?.model
+        ? current
+        : { eligible: previewEligible, target },
+    );
+  };
+  const handleModelPickerOpenChange = (open: boolean) => {
+    if (!open) setPreviewTarget(null);
+    onModelPickerOpenChange(open);
+  };
   const traitsInput = resolveComposerTraitsInput({
     provider: selectedProvider,
     instanceId: selectedInstanceId,
@@ -164,7 +210,71 @@ export function ComposerControlsBar(props: {
     promptUltrathink,
     onPromptEdit,
   });
-  const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m);
+  const activePreview = (() => {
+    if (!modelPickerOpen || previewTarget === null || multipleModelSelections !== null) return null;
+    if (
+      previewTarget.instanceId === selectedInstanceId &&
+      isSameModel(
+        {
+          providers: props.providerStatuses,
+          selectedProvider,
+          settings: props.settings,
+        },
+        { instanceId: selectedInstanceId, model: selectedModel },
+        previewTarget,
+      )
+    ) {
+      return null;
+    }
+    const entry = providerInstanceEntries.find(
+      (candidate) => candidate.instanceId === previewTarget.instanceId,
+    );
+    if (!entry) return null;
+    if (getModelDisabledReason(previewTarget.instanceId, previewTarget.model)) return null;
+    const modelOption = resolveModelPickerSelectedModel({
+      driverKind: entry.driverKind,
+      model: previewTarget.model,
+      options: modelOptionsByInstance.get(entry.instanceId) ?? [],
+    });
+    return {
+      entry,
+      model: previewTarget.model,
+      modelLabel: modelOption
+        ? getTriggerDisplayModelName(modelOption, entry.driverKind)
+        : previewTarget.model,
+    };
+  })();
+  const previewInitialOptions = activePreview
+    ? resolveRememberedModelPickOptions({
+        rememberedOptions: previewStickyOptions,
+        threadSelection: activeThreadModelSelection,
+        instanceId: activePreview.entry.instanceId,
+        model: activePreview.model,
+        driverKind: activePreview.entry.driverKind,
+        providers: props.providerStatuses,
+        settings: props.settings,
+      })
+    : undefined;
+  const previewTraitsInput = activePreview
+    ? resolveComposerPreviewTraitsInput({
+        provider: activePreview.entry.driverKind,
+        instanceId: activePreview.entry.instanceId,
+        model: activePreview.model,
+        models: activePreview.entry.models,
+        modelOptions: previewInitialOptions,
+        promptUltrathink,
+        onPromptEdit,
+        onModelOptionsChange: (nextOptions) => {
+          onProviderModelSelect(activePreview.entry.instanceId, activePreview.model, {
+            focusComposer: false,
+            modelOptions: nextOptions,
+          });
+          setPreviewTarget(null);
+        },
+      })
+    : null;
+  const dockedTraitsInput = previewTraitsInput ?? traitsInput;
+  const effort = describeComposerEffort(traitsInput, props.settings.effortDisplay, controlSize, m);
   const restingBlockDefs = showModeBlock
     ? [
         {
@@ -224,10 +334,20 @@ export function ComposerControlsBar(props: {
       triggerShortcuts={
         pickerOwnsModeShortcut ? "composer.effort composer.mode" : "composer.effort"
       }
-      effortColumn={<ComposerEffortColumn traits={traitsInput} />}
+      effortColumn={<ComposerEffortColumn traits={dockedTraitsInput} />}
+      effortColumnHeader={
+        activePreview
+          ? {
+              modelLabel: activePreview.modelLabel,
+              entry: activePreview.entry,
+              isPreview: true,
+            }
+          : null
+      }
+      {...(multipleModelSelections === null ? { onPreviewModelChange: setPreviewTarget } : {})}
       footer={
         <ComposerPickerFooter
-          traits={traitsInput}
+          traits={dockedTraitsInput}
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
           onRuntimeModeChange={handleRuntimeModeChange}
@@ -243,7 +363,7 @@ export function ComposerControlsBar(props: {
       {...(modelPickerIconClassName
         ? { activeProviderIconClassName: modelPickerIconClassName }
         : {})}
-      onOpenChange={onModelPickerOpenChange}
+      onOpenChange={handleModelPickerOpenChange}
       getModelDisabledReason={getModelDisabledReason}
       onOpenProviderSetup={onOpenProviderSetup}
     />
