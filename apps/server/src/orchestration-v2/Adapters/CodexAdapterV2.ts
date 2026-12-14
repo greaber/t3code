@@ -8470,11 +8470,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
-            // The thread already contains its app notes, including any delivered by steer.
-            // Keep the sent-note cache intact so the next steer cannot repeat them.
-            const continuation = retryContinuations.get(threadId);
-            const resumeRecordedInput =
-              continuation !== undefined && !continuation.context.promptPending;
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               models,
@@ -8490,9 +8485,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
-              ...(resumeRecordedInput || turnInput.appContext === undefined
-                ? {}
-                : { appContext: turnInput.appContext }),
+              ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
@@ -8501,7 +8494,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updated.set(threadId, pendingTurn);
               return updated;
             });
-            if (!resumeRecordedInput) {
+            // Codex compares context across starts. Keep the original notes on a retry,
+            // but preserve any newer notes already sent as steer input in our cache.
+            const continuation = retryContinuations.get(threadId);
+            if (continuation === undefined || continuation.context.promptPending) {
               yield* Ref.update(additionalContextByThread, (current) => {
                 const next = new Map(current);
                 if (turnStartParams.additionalContext)

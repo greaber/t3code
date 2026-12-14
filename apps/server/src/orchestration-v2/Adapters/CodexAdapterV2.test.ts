@@ -764,6 +764,7 @@ function codexReplayPreamble(input: {
   readonly sentPrompt?: string;
   readonly effort?: string;
   readonly interactionMode?: "plan" | "default";
+  readonly additionalContext?: (typeof CodexClient.V2TurnStartParams.Type)["additionalContext"];
   readonly turnPolicy?: Pick<
     typeof CodexClient.V2TurnStartParams.Type,
     "approvalPolicy" | "sandboxPolicy"
@@ -862,7 +863,9 @@ function codexReplayPreamble(input: {
           input: [{ type: "text", text: input.sentPrompt ?? input.prompt }],
           cwd: "/workspace",
           model: "gpt-5.4",
-          ...replayContext,
+          ...(input.additionalContext === undefined
+            ? replayContext
+            : { additionalContext: input.additionalContext }),
           approvalPolicy: fullAccessApprovalPolicy,
           approvalsReviewer: "user",
           sandboxPolicy: { type: "dangerFullAccess" },
@@ -6376,7 +6379,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
         },
       ];
+      const initialNote = { key: "mcp_app_item-1", text: "Pressed: red" };
+      const startContext =
+        outcome === "after-steer"
+          ? {
+              additionalContext: {
+                ...platformContext,
+                [initialNote.key]: { kind: "untrusted" as const, value: initialNote.text },
+              },
+            }
+          : replayContext;
       const entries = codexReplayPreamble({
+        ...startContext,
         nativeThreadId,
         nativeTurnId: nativeTurnId(0),
         prompt,
@@ -6510,7 +6524,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   input: [],
                   cwd: "/workspace",
                   model: "gpt-5.4",
-                  ...replayContext,
+                  ...startContext,
                   approvalPolicy: fullAccessApprovalPolicy,
                   approvalsReviewer: "user",
                   sandboxPolicy: { type: "dangerFullAccess" },
@@ -6683,7 +6697,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         attemptId: RunAttemptId.make(scenario),
         text: prompt,
       });
-      yield* harness.runtime.startTurn(turnInput);
+      yield* harness.runtime.startTurn({
+        ...turnInput,
+        ...(outcome === "after-steer" ? { appContext: [initialNote] } : {}),
+      });
       if (outcome === "after-steer") {
         yield* harness.until(() =>
           harness.events.some((event) => event.type === "provider_turn.updated"),
