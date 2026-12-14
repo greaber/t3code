@@ -401,6 +401,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const highlightedModelKeyRef = useRef<string | null>(null);
   const previewModelKeyRef = useRef<string | null>(null);
   const hasNavigatedRef = useRef(false);
+  const suppressTransientSearchClearHighlightRef = useRef(false);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
   const activeEntry = props.instanceEntries.find(
     (entry) => entry.instanceId === props.activeInstanceId,
@@ -504,26 +505,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
 
   const focusSearchInput = () => {
     searchInputRef.current?.focus({ preventScroll: true });
-  };
-
-  const toggleLegacySection = (instanceId: ProviderInstanceId) => {
-    setExpandedLegacyInstances((expanded) => {
-      const next = new Set(expanded);
-      if (next.has(instanceId)) {
-        next.delete(instanceId);
-      } else {
-        next.add(instanceId);
-      }
-      return next;
-    });
-  };
-
-  const toggleSubProviderSection = (key: string) => {
-    setExpandedSubProviderKeys((expanded) => {
-      const next = new Set(expanded);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
   };
 
   const handleModelSelect = (
@@ -736,7 +717,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     onPreviewModelChange(target);
   };
 
-  const resolveModelsForView = (tabInstanceId: ProviderInstanceId | "favorites", query: string) => {
+  const resolveModelsForView = (
+    tabInstanceId: ProviderInstanceId | "favorites",
+    query: string,
+    overrides?: {
+      readonly expandedLegacy?: ReadonlySet<ProviderInstanceId>;
+      readonly expandedSubProviders?: ReadonlySet<string>;
+    },
+  ) => {
+    const activeExpandedLegacy = overrides?.expandedLegacy ?? expandedLegacyInstances;
+    const activeExpandedSubProviders = overrides?.expandedSubProviders ?? expandedSubProviderKeys;
     const searching = query.trim().length > 0;
     const filteredModels = (() => {
       let result = flatModels;
@@ -793,7 +783,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         key: modelPickerLegacySectionKey(tabInstanceId),
         currentModels,
         legacyModels,
-        isExpanded: expandedLegacyInstances.has(tabInstanceId),
+        isExpanded: activeExpandedLegacy.has(tabInstanceId),
       };
     })();
 
@@ -819,7 +809,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             name: subProvider.name,
             unavailableReason: subProvider.unavailableReason,
             models,
-            isExpanded: expandedSubProviderKeys.has(key),
+            isExpanded: activeExpandedSubProviders.has(key),
           };
         }),
       };
@@ -846,9 +836,20 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     return { filteredModels, legacySection, subProviderSections, visibleModels };
   };
 
-  const syncViewPreview = (tabInstanceId: ProviderInstanceId | "favorites", query: string) => {
+  const syncViewPreview = (
+    tabInstanceId: ProviderInstanceId | "favorites",
+    query: string,
+    overrides?: {
+      readonly expandedLegacy?: ReadonlySet<ProviderInstanceId>;
+      readonly expandedSubProviders?: ReadonlySet<string>;
+    },
+  ) => {
     if (!previewEnabled) return;
-    const { visibleModels: nextVisibleModels } = resolveModelsForView(tabInstanceId, query);
+    const { visibleModels: nextVisibleModels } = resolveModelsForView(
+      tabInstanceId,
+      query,
+      overrides,
+    );
     if (nextVisibleModels.length === 0) {
       setPreviewFromModelKey(null);
       return;
@@ -878,10 +879,54 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     );
   };
 
+  const reconcilePreviewAfterSectionToggle = (overrides: {
+    readonly expandedLegacy?: ReadonlySet<ProviderInstanceId>;
+    readonly expandedSubProviders?: ReadonlySet<string>;
+  }) => {
+    if (!previewEnabled || previewModelKeyRef.current === null) return;
+    const { visibleModels: nextVisibleModels } = resolveModelsForView(
+      selectedInstanceId,
+      searchQuery,
+      overrides,
+    );
+    if (
+      !nextVisibleModels.some(
+        (model) => modelPickerModelKey(model.instanceId, model.slug) === previewModelKeyRef.current,
+      )
+    ) {
+      syncViewPreview(selectedInstanceId, searchQuery, overrides);
+    }
+  };
+
+  const toggleLegacySection = (instanceId: ProviderInstanceId) => {
+    suppressTransientSearchClearHighlightRef.current = false;
+    const nextExpanded = new Set(expandedLegacyInstances);
+    if (nextExpanded.has(instanceId)) {
+      nextExpanded.delete(instanceId);
+    } else {
+      nextExpanded.add(instanceId);
+    }
+    setExpandedLegacyInstances(nextExpanded);
+    reconcilePreviewAfterSectionToggle({ expandedLegacy: nextExpanded });
+  };
+
+  const toggleSubProviderSection = (key: string) => {
+    suppressTransientSearchClearHighlightRef.current = false;
+    const nextExpanded = new Set(expandedSubProviderKeys);
+    if (!nextExpanded.delete(key)) nextExpanded.add(key);
+    setExpandedSubProviderKeys(nextExpanded);
+    reconcilePreviewAfterSectionToggle({ expandedSubProviders: nextExpanded });
+  };
+
   const handleSelectInstance = (instanceId: ProviderInstanceId | "favorites") => {
+    suppressTransientSearchClearHighlightRef.current = false;
+    const shouldResetTabTarget =
+      instanceId !== selectedInstanceId || isSearching || !hasNavigatedRef.current;
     hasNavigatedRef.current = true;
-    highlightedModelKeyRef.current = null;
-    syncViewPreview(instanceId, "");
+    if (shouldResetTabTarget) {
+      highlightedModelKeyRef.current = null;
+      syncViewPreview(instanceId, "");
+    }
     setSelectedInstanceId(instanceId);
     // Focusing the search on touch raises the on-screen keyboard on every provider tap.
     if (window.matchMedia("(pointer: coarse)").matches) return;
@@ -1088,13 +1133,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           />
         )}
 
-        {/* Keyed on the tab so switching providers never inherits the previous tab's active index. */}
+        {/* Keyed on the tab when preview is enabled so switching providers resets activeIndex;
+            defaultInputValue="" stops single-select mode from bypassing filteredItems with allItemKeys. */}
         <Combobox<string, boolean>
-          key={selectedInstanceId}
+          key={previewEnabled ? selectedInstanceId : "picker"}
           inline
           items={allItemKeys}
           filteredItems={filteredItemKeys}
           filter={null}
+          defaultInputValue={previewEnabled ? "" : undefined}
           autoHighlight
           highlightItemOnHover={!previewEnabled}
           open
@@ -1102,16 +1149,21 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           multiple={onToggleModel !== undefined}
           value={onToggleModel ? [...selectedModelKeySet] : activeModelKey}
           onItemHighlighted={(modelKey, eventDetails) => {
+            if (eventDetails.reason === "keyboard") {
+              suppressTransientSearchClearHighlightRef.current = false;
+            }
             if (
               previewEnabled &&
-              !isSearching &&
-              eventDetails.reason === "none" &&
-              typeof modelKey === "string" &&
-              modelKey !== activeModelKey
+              suppressTransientSearchClearHighlightRef.current &&
+              eventDetails.reason === "none"
             ) {
-              // Clearing search leaves Base UI's previous activeIndex intact until its microtask
-              // restores selection; ignore that transient highlight on the tab list.
-              return;
+              if (typeof modelKey !== "string" || modelKey === activeModelKey) {
+                suppressTransientSearchClearHighlightRef.current = false;
+              } else {
+                // Clearing search leaves Base UI's previous activeIndex intact until its microtask
+                // restores selection; ignore that one transient highlight on the tab list.
+                return;
+              }
             }
             highlightedModelKeyRef.current = typeof modelKey === "string" ? modelKey : null;
             if (eventDetails.reason === "keyboard" && eventDetails.index >= 0) {
@@ -1133,7 +1185,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               }
               return;
             }
-            if (!isSearching && eventDetails.reason === "none") return;
             if (!parseModelPickerModelKey(modelKey)) return;
             setPreviewFromModelKey(modelKey);
           }}
@@ -1174,8 +1225,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               ref={searchInputRef}
               placeholder={gt("Search models...")}
               value={searchQuery}
+              onBlur={() => {
+                suppressTransientSearchClearHighlightRef.current = false;
+              }}
               onChange={(e) => {
                 const nextQuery = e.target.value;
+                const clearingSearch = isSearching && nextQuery.trim().length === 0;
+                suppressTransientSearchClearHighlightRef.current = clearingSearch;
                 hasNavigatedRef.current = true;
                 if (
                   nextQuery.trim().length === 0 &&

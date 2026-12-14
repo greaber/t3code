@@ -590,7 +590,7 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
 
   let forceClosePicker = () => {};
   let resetToCarbon = () => {};
-  let enableMulti = () => {};
+  let enableMulti = (_secondary?: ModelSelection) => {};
 
   function ControlledBar() {
     const [open, setOpen] = useState(false);
@@ -614,11 +614,8 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
         options: [{ id: "thought_level", value: "xhigh" }],
       });
     };
-    enableMulti = () =>
-      setMulti([
-        { instanceId: antigravityId, model: "gemini-4-carbon" },
-        { instanceId: codexId, model: "gpt-6.3-astra" },
-      ]);
+    enableMulti = (secondary = { instanceId: codexId, model: "gpt-6.3-astra" }) =>
+      setMulti([{ instanceId: antigravityId, model: "gemini-4-carbon" }, secondary]);
     const activeEntry = entries.find((entry) => entry.instanceId === active.instanceId)!;
     return (
       <div className="pt-115">
@@ -858,8 +855,22 @@ it("synchronizes docked effort preview, keyboard highlight, controlled close, al
       "codex:gpt-6.3-astra:reasoningEffort=persistent,cyberAccessProgram=standard",
     );
 
-  // 8. Multi-model drafts disable preview: ArrowRight on a 1-model tab focuses existing effort and
-  //    effort clicks preserve Shift-clicked selections.
+  // 8. Multi-model drafts disable preview: ArrowRight on either an unselected or already-selected
+  //    secondary provider tab focuses existing effort and preserves Shift-clicked selections.
+  await closeAndReset();
+  await act(() => {
+    enableMulti({ instanceId: claudeId, model: "claude-astra" });
+  });
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Claude", exact: true }).click();
+  await expect.element(page.getByRole("radio", { name: "Max" })).not.toBeInTheDocument();
+  await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect
+    .element(multiStatus)
+    .toHaveTextContent("antigravity:gemini-4-carbon,claudeAgent:claude-astra");
+  await expect.element(page.getByRole("radio", { name: "Extra High" })).toHaveFocus();
+
   await closeAndReset();
   await act(() => {
     enableMulti();
@@ -943,7 +954,7 @@ it("keeps Enter as a no-op on unhighlighted single-model tabs when preview is di
     <ProviderModelPicker
       environmentId={null}
       activeInstanceId={antigravityId}
-      model="gemini-4-carbon"
+      model="gemini-4-neon"
       lockedProvider={null}
       instanceEntries={entries}
       modelOptionsByInstance={optionsByInstance}
@@ -951,9 +962,16 @@ it("keeps Enter as a no-op on unhighlighted single-model tabs when preview is di
     />,
   );
 
-  await userEvent.click(screen.getByRole("button", { name: /Gemini 4 Carbon/ }));
-  await page.getByRole("button", { name: "Claude", exact: true }).click();
+  // Starting on Gemini Neon, highlighting Carbon (index 1), then switching to 1-model Claude tab:
+  // Enter must stay a no-op (matching base Settings behavior).
+  await userEvent.click(screen.getByRole("button", { name: /Gemini 4 Neon/ }));
   const settingsSearch = page.getByPlaceholder("Search models...");
+  await expect.element(settingsSearch).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect
+    .element(page.getByRole("option", { name: /Gemini 4 Carbon/ }))
+    .toHaveAttribute("data-highlighted", "");
+  await page.getByRole("button", { name: "Claude", exact: true }).click();
   await expect.element(settingsSearch).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(onInstanceModelChange).not.toHaveBeenCalled();
@@ -962,4 +980,273 @@ it("keeps Enter as a no-op on unhighlighted single-model tabs when preview is di
   await userEvent.type(settingsSearch, "astra");
   await userEvent.keyboard("{Enter}");
   expect(onInstanceModelChange).toHaveBeenCalledWith(claudeId, "claude-astra");
+});
+
+it("syncs server-thread single-select tabs, focus restoration, and legacy section toggles", async () => {
+  await page.viewport(1280, 800);
+  const environmentId = EnvironmentId.make("env-local");
+  const threadRef = scopeThreadRef(environmentId, ThreadId.make("thread-server-preview"));
+  const antigravityId = ProviderInstanceId.make("antigravity");
+  const codexId = ProviderInstanceId.make("codex");
+  const draftId = DraftId.make("draft-server-preview");
+
+  const effortModel = (
+    slug: string,
+    name: string,
+    optionId: string,
+    levels: ReadonlyArray<readonly [string, string]>,
+    isLegacy = false,
+  ): ServerProviderModel => ({
+    slug,
+    name,
+    isCustom: false,
+    ...(isLegacy ? { isLegacy: true } : {}),
+    capabilities: createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: optionId,
+          label: "Reasoning",
+          type: "select",
+          options: levels.map(([id, label], index) => ({
+            id,
+            label,
+            ...(index === 0 ? { isDefault: true } : {}),
+          })),
+          currentValue: levels[0]![0],
+        },
+      ],
+    }),
+  });
+
+  const providerStatuses: ReadonlyArray<ServerProvider> = [
+    {
+      instanceId: antigravityId,
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        effortModel("gemini-4-neon", "Gemini 4 Neon", "thought_level", [
+          ["low", "Low"],
+          ["high", "High"],
+        ]),
+        effortModel("gemini-4-carbon", "Gemini 4 Carbon", "thought_level", [
+          ["low", "Low"],
+          ["xhigh", "Extra High"],
+        ]),
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      instanceId: codexId,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        effortModel("gpt-6.3-astra", "GPT 6.3 Astra", "reasoningEffort", [
+          ["medium", "Medium"],
+          ["persistent", "Persistent"],
+        ]),
+        effortModel("gpt-5.4", "GPT-5.4", "reasoningEffort", [
+          ["medium", "Medium"],
+          ["high", "High"],
+        ]),
+        effortModel(
+          "gpt-5.3-codex",
+          "GPT-5.3 Codex",
+          "reasoningEffort",
+          [
+            ["minimal", "Minimal"],
+            ["high", "High"],
+          ],
+          true,
+        ),
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ];
+  const entries = deriveProviderInstanceEntries(providerStatuses);
+  const optionsByInstance = new Map(
+    entries.map((entry) => [
+      entry.instanceId,
+      entry.models.map((model) => ({
+        slug: model.slug,
+        name: model.name,
+        isCustom: model.isCustom,
+        ...(model.isLegacy ? { isLegacy: true } : {}),
+      })),
+    ]),
+  );
+  const runtimeModeOptions = [
+    { mode: "full-access" as const, ...runtimeModeConfig["full-access"] },
+  ];
+
+  let resetToCarbon = () => {};
+
+  function ServerThreadBar() {
+    const [open, setOpen] = useState(false);
+    const [active, setActive] = useState<{
+      instanceId: ProviderInstanceId;
+      model: string;
+      options: ReadonlyArray<ProviderOptionSelection>;
+    }>({
+      instanceId: antigravityId,
+      model: "gemini-4-carbon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    });
+    resetToCarbon = () =>
+      setActive({
+        instanceId: antigravityId,
+        model: "gemini-4-carbon",
+        options: [{ id: "thought_level", value: "xhigh" }],
+      });
+    const activeEntry = entries.find((entry) => entry.instanceId === active.instanceId)!;
+    return (
+      <div className="pt-115">
+        <output aria-label="Committed">{`${active.instanceId}:${active.model}:${active.options.map((o) => `${o.id}=${String(o.value)}`).join(",")}`}</output>
+        <ComposerControlsBar
+          environmentId={environmentId}
+          workspaceCwd={null}
+          routeKind="draft"
+          routeThreadRef={threadRef}
+          draftId={draftId}
+          selectedProvider={activeEntry.driverKind}
+          selectedInstanceId={active.instanceId}
+          selectedModel={active.model}
+          selectedProviderModels={activeEntry.models}
+          composerModelOptions={{ [active.instanceId]: active.options }}
+          reportedModelSelection={null}
+          promptUltrathink="none"
+          onPromptEdit={() => {}}
+          settings={DEFAULT_UNIFIED_SETTINGS}
+          providerStatuses={providerStatuses}
+          permissionsShownInStrip={false}
+          compatibleRuntimeMode="full-access"
+          defaultRuntimeMode="full-access"
+          compatibleRuntimeModeOptions={runtimeModeOptions}
+          handleRuntimeModeChange={() => {}}
+          composerControlsCollapsed={false}
+          composerControlsHidden={false}
+          restingHiddenBlockCount={0}
+          iconOnlyBlockCount={0}
+          showProviderUnavailable={false}
+          providerSetupInstanceId={undefined}
+          onOpenProviderSetup={() => {}}
+          providerCatalogPending={false}
+          isSendBusy={false}
+          multipleModelsEnabled={false}
+          multipleModelSelections={null}
+          onMultipleModelSelectionsChange={() => {}}
+          selectedModelSelection={{
+            instanceId: active.instanceId,
+            model: active.model,
+            options: active.options,
+          }}
+          onProviderModelSelect={(instanceId, model, opts) =>
+            setActive({
+              instanceId,
+              model,
+              options: opts && "modelOptions" in opts ? (opts.modelOptions ?? []) : [],
+            })
+          }
+          activeThreadModelSelection={null}
+          selectedModelForPickerWithCustomFallback={active.model}
+          lockedProvider={null}
+          lockedContinuationGroupKey={null}
+          providerInstanceEntries={entries}
+          keybindings={[]}
+          modelOptionsByInstance={optionsByInstance}
+          terminalOpen={false}
+          modelPickerOpen={open}
+          onModelPickerOpenChange={setOpen}
+          modelPickerIconClassName={undefined}
+          getModelDisabledReason={() => null}
+        />
+      </div>
+    );
+  }
+
+  await using screen = await render(<ServerThreadBar />);
+  const committed = screen.getByRole("status", { name: "Committed" });
+  const trigger = screen.container.querySelector<HTMLButtonElement>(
+    '[data-chat-provider-model-picker="true"]',
+  )!;
+  const closeAndReset = async () => {
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+    await act(() => {
+      resetToCarbon();
+    });
+  };
+
+  // 1. Server-thread single-select (multipleModelsEnabled={false}): switching from index 1 (Carbon)
+  //    to Codex never highlights GPT-5.4, previews Astra, and commits Astra on ArrowRight.
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  await expect.element(page.getByRole("radio", { name: "Persistent" })).toBeVisible();
+  await expect
+    .element(page.getByRole("option", { name: /GPT-5\.4/ }))
+    .not.toHaveAttribute("data-highlighted");
+  await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(committed).toHaveTextContent("codex:gpt-6.3-astra:");
+
+  // 2. Focus restoration (highlight GPT-5.4 -> ArrowLeft -> Enter on Codex -> Enter):
+  //    visible highlight, effort preview, and Enter all stay on GPT-5.4.
+  await closeAndReset();
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  const search = page.getByPlaceholder("Search models...");
+  await expect.element(search).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+  await expect
+    .element(page.getByRole("option", { name: /GPT-5\.4/ }))
+    .toHaveAttribute("data-highlighted", "");
+  await userEvent.keyboard("{ArrowLeft}");
+  await expect.element(page.getByRole("button", { name: "Codex", exact: true })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(search).toHaveFocus();
+  await expect
+    .element(page.getByRole("option", { name: /GPT-5\.4/ }))
+    .toHaveAttribute("data-highlighted", "");
+  await expect.element(page.getByRole("radio", { name: "Persistent" })).not.toBeInTheDocument();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(committed).toHaveTextContent("codex:gpt-5.4:");
+
+  // 3. Expanding Show more highlights the revealed legacy model and commits it on second Enter;
+  //    collapsing Show less immediately reconciles preview away from the hidden legacy model.
+  await closeAndReset();
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{Enter}");
+  await expect
+    .element(page.getByRole("option", { name: /GPT-5\.3 Codex/ }))
+    .toHaveAttribute("data-highlighted", "");
+  await expect.element(page.getByRole("radio", { name: /Minimal/ })).toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(committed).toHaveTextContent("codex:gpt-5.3-codex:");
+
+  await closeAndReset();
+  await userEvent.click(trigger);
+  await page.getByRole("button", { name: "Codex", exact: true }).click();
+  await expect.element(page.getByPlaceholder("Search models...")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{Enter}");
+  await expect.element(page.getByRole("radio", { name: /Minimal/ })).toBeVisible();
+  await userEvent.keyboard("{ArrowDown}{Enter}");
+  await expect.element(page.getByRole("radio", { name: /Minimal/ })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("radio", { name: "Persistent" })).toBeVisible();
+  await page.getByRole("radio", { name: "Persistent" }).click();
+  await expect
+    .element(committed)
+    .toHaveTextContent("codex:gpt-6.3-astra:reasoningEffort=persistent");
 });
