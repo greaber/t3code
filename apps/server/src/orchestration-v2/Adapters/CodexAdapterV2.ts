@@ -1564,22 +1564,29 @@ const CODEX_DISCONNECT_MESSAGES = new Set([
 
 function codexTerminalFailure(input: {
   readonly context: ActiveCodexTurnContext;
-  readonly failureMessage?: string;
-  readonly failureErrorInfo?: CodexErrorInfo;
+  readonly failureError?: CodexSchema.V2TurnCompletedNotification__TurnError;
   readonly providerRetry?: ActiveCodexProviderRetry;
 }): OrchestrationV2ProviderFailure {
   const previousFailure = input.context.latestProviderFailure ?? input.providerRetry;
+  const failureMessage = input.failureError?.message;
+  const failureErrorInfo = input.failureError?.codexErrorInfo ?? undefined;
   const failureCode =
-    input.failureErrorInfo === undefined ? undefined : codexErrorInfoCode(input.failureErrorInfo);
-  const failureClass = codexTerminalFailureClass(input.failureErrorInfo, failureCode ?? null);
+    failureErrorInfo === undefined ? undefined : codexErrorInfoCode(failureErrorInfo);
+  const failureClass = codexTerminalFailureClass(failureErrorInfo, failureCode ?? null);
+  const completion = withCodexManagedFailure(
+    makeProviderFailure({ message: failureMessage, code: failureCode, class: failureClass }),
+    input.failureError,
+  );
+  if (input.failureError?.additionalDetails && completion.code !== (failureCode ?? null))
+    return completion;
   // Retry exhaustion without a status cannot replace the notification's evidence.
   const completionHasClass =
-    failureCode != null && !codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failureCode);
+    failureCode != null && !codexTerminalErrorNeedsEvidence(failureErrorInfo, failureCode);
   const retry = input.providerRetry;
   const notification = input.context.latestProviderFailure;
-  const nativeMessage = input.failureMessage ?? previousFailure?.nativeMessage;
+  const nativeMessage = failureMessage ?? previousFailure?.nativeMessage;
   // A generic completion can omit a sharing limit or denial from additionalDetails.
-  if (codexErrorHttpStatus(input.failureErrorInfo) === null) {
+  if (codexErrorHttpStatus(failureErrorInfo) === null) {
     for (const source of [notification, retry]) {
       if (
         source !== undefined &&
@@ -1595,32 +1602,24 @@ function codexTerminalFailure(input: {
   }
   let failure =
     previousFailure !== undefined &&
-    (input.failureMessage === undefined ||
-      input.failureMessage === previousFailure.nativeMessage) &&
+    (failureMessage === undefined || failureMessage === previousFailure.nativeMessage) &&
     (failureCode === undefined || failureCode === previousFailure.nativeCode) &&
     (!completionHasClass || previousFailure.failure.class === failureClass)
       ? previousFailure.failure
-      : withCodexManagedFailure(
-          makeProviderFailure({
-            message: input.failureMessage,
-            code: failureCode,
-            class: failureClass,
-          }),
-          input.failureMessage,
-        );
+      : completion;
   // Codex 0.164 reports an exhausted stream error as `other` with the same details.
   if (
-    codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failure.code) &&
+    codexTerminalErrorNeedsEvidence(failureErrorInfo, failure.code) &&
     failure.class === "provider_error" &&
     (notification === undefined ||
       notification.failure.class === "transport_error" ||
       codexTerminalErrorNeedsEvidence(notification.errorInfo, notification.nativeCode)) &&
     ((retry !== undefined &&
-      input.failureMessage !== undefined &&
-      input.failureMessage === retry.nativeDetails &&
+      failureMessage !== undefined &&
+      failureMessage === retry.nativeDetails &&
       codexTerminalFailureClass(retry.errorInfo, retry.nativeCode) === "transport_error") ||
       (notification?.failure.class === "transport_error" &&
-        input.failureMessage === notification.nativeMessage))
+        failureMessage === notification.nativeMessage))
   ) {
     failure = { ...failure, class: "transport_error" };
   }
@@ -7216,8 +7215,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             readonly status: OrchestrationV2ProviderTurn["status"];
             readonly completedAt: DateTime.Utc;
             readonly promptDropped?: true;
-            readonly failureMessage?: string;
-            readonly failureErrorInfo?: CodexErrorInfo;
+            readonly failureError?: CodexSchema.V2TurnCompletedNotification__TurnError;
             readonly providerRetry?: ActiveCodexProviderRetry;
           }): Effect.fn.Return<CodexRootTerminalEvent> {
             const terminalStatus = providerTurnStatusToTerminal(input.status);
@@ -7355,8 +7353,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             readonly status: OrchestrationV2ProviderTurn["status"];
             readonly completedAt: DateTime.Utc;
             readonly promptDropped?: true;
-            readonly failureMessage?: string;
-            readonly failureErrorInfo?: CodexErrorInfo;
+            readonly failureError?: CodexSchema.V2TurnCompletedNotification__TurnError;
             readonly providerRetry?: ActiveCodexProviderRetry;
             readonly goalHoldTurn?: OrchestrationV2ProviderTurn;
           }) {
@@ -7579,8 +7576,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly status: OrchestrationV2ProviderTurn["status"];
           readonly completedAt: DateTime.Utc;
           readonly promptDropped?: true;
-          readonly failureMessage?: string;
-          readonly failureErrorInfo?: CodexErrorInfo;
+          readonly failureError?: CodexSchema.V2TurnCompletedNotification__TurnError;
           readonly continueRun?: boolean;
           readonly reportedAgentItemIds?: ReadonlySet<string>;
           readonly stalledRetry?: {
@@ -8013,7 +8009,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const context = terminal.context;
           if (
             terminal.status !== "failed" ||
-            (terminal.failureMessage === undefined &&
+            (terminal.failureError?.message === undefined &&
               context.latestProviderFailure === undefined) ||
             context.subagent !== null ||
             (context.input.message.attachments.length === 0 &&
@@ -8041,7 +8037,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 // Starting with empty input before Codex records the prompt could resume an older task.
                 if (context.promptPending) return false;
                 const errorInfo =
-                  terminal.failureErrorInfo ??
+                  terminal.failureError?.codexErrorInfo ??
                   context.latestProviderFailure?.errorInfo ??
                   previous?.errorInfo;
                 if (!canRetryCodexConnection(failure, errorInfo)) return false;
@@ -8056,7 +8052,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const state: ActiveCodexProviderRetry = {
                 context: previous?.context ?? context,
                 nativeMessage:
-                  terminal.failureMessage ??
+                  terminal.failureError?.message ??
                   context.latestProviderFailure?.nativeMessage ??
                   failure.message,
                 nativeCode: failure.code,
@@ -8203,14 +8199,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               }),
               ...(promptDropped ? { promptDropped: true as const } : {}),
-              ...(payload.turn.error?.message === undefined
-                ? {}
-                : {
-                    failureMessage: payload.turn.error.message,
-                    ...(payload.turn.error.codexErrorInfo == null
-                      ? {}
-                      : { failureErrorInfo: payload.turn.error.codexErrorInfo }),
-                  }),
+              ...(payload.turn.error == null ? {} : { failureError: payload.turn.error }),
             };
             if (!(yield* retryFailedTurn(terminal))) yield* finalizeCodexTurn(terminal);
           }),

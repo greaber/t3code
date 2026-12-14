@@ -10651,6 +10651,28 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       expectedMessage: "Usage settings",
     },
     {
+      name: "completion-only-denial",
+      promptRecorded: true,
+      notification: false,
+      code: "responseStreamDisconnected",
+      errorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+      completionDetails: "chatpass_v2_scope_not_authorized",
+      expectedClass: "transport_error",
+      expectedCode: "chatpass_v2_scope_not_authorized",
+      expectedMessage: "does not authorize",
+    },
+    {
+      name: "completion-only-limit",
+      promptRecorded: true,
+      notification: false,
+      code: "other",
+      message: "stream disconnected before completion: error sending request",
+      completionDetails: "subscription_sharing_usage_limit_exceeded",
+      expectedClass: "usage_limit",
+      expectedCode: "subscription_sharing_usage_limit_exceeded",
+      expectedMessage: "Usage settings",
+    },
+    {
       name: "managed-denial-in-details",
       promptRecorded: true,
       code: "responseStreamDisconnected",
@@ -10985,6 +11007,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                         : scenario.name.startsWith("replacement")
                           ? "A different failure."
                           : message,
+                    ...("completionDetails" in scenario
+                      ? { additionalDetails: scenario.completionDetails }
+                      : {}),
                     ...("terminalMessage" in scenario
                       ? {
                           codexErrorInfo:
