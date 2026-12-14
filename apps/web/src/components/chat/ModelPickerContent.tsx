@@ -98,144 +98,6 @@ type ModelPickerItem = {
   isUnavailable?: boolean | undefined;
 };
 
-function computeModelPickerView(input: {
-  readonly flatModels: ReadonlyArray<ModelPickerItem>;
-  readonly selectedInstanceId: ProviderInstanceId | "favorites";
-  readonly searchQuery: string;
-  readonly lockedProvider: ProviderDriverKind | null;
-  readonly matchesLockedProvider: (
-    entry: Pick<ProviderInstanceEntry, "driverKind" | "continuationGroupKey">,
-  ) => boolean;
-  readonly favoritesSet: ReadonlySet<string>;
-  readonly instanceOrder: ReadonlyArray<ProviderInstanceId>;
-  readonly expandedLegacyInstances: ReadonlySet<ProviderInstanceId>;
-  readonly subProvidersByInstance: ReadonlyMap<
-    ProviderInstanceId,
-    NonNullable<ProviderInstanceEntry["snapshot"]["subProviders"]>
-  >;
-  readonly expandedSubProviderKeys: ReadonlySet<string>;
-}) {
-  const {
-    flatModels,
-    selectedInstanceId,
-    searchQuery,
-    lockedProvider,
-    matchesLockedProvider,
-    favoritesSet,
-    instanceOrder,
-    expandedLegacyInstances,
-    subProvidersByInstance,
-    expandedSubProviderKeys,
-  } = input;
-  const isSearching = searchQuery.trim().length > 0;
-  const filteredModels = (() => {
-    let result = flatModels;
-
-    if (isSearching) {
-      const candidates =
-        lockedProvider !== null ? result.filter((m) => matchesLockedProvider(m)) : result;
-      return rankModelPickerSearch(candidates, searchQuery, (model) => ({
-        name: model.name,
-        slug: model.slug,
-        ...(model.shortName ? { shortName: model.shortName } : {}),
-        ...(model.subProvider ? { subProvider: model.subProvider } : {}),
-        driverKind: model.driverKind,
-        providerDisplayName: model.instanceDisplayName,
-        isFavorite: favoritesSet.has(providerModelKey(model.instanceId, model.slug)),
-      }));
-    }
-
-    if (lockedProvider !== null) {
-      result = result.filter((m) => matchesLockedProvider(m));
-      if (selectedInstanceId === "favorites") {
-        result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
-      } else {
-        result = result.filter((m) => m.instanceId === selectedInstanceId);
-      }
-    } else if (selectedInstanceId === "favorites") {
-      result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
-    } else {
-      result = result.filter((m) => m.instanceId === selectedInstanceId);
-    }
-
-    return sortProviderModelItems(result, {
-      favoriteModelKeys: favoritesSet,
-      groupFavorites: selectedInstanceId !== "favorites",
-      instanceOrder: selectedInstanceId === "favorites" ? instanceOrder : [],
-    });
-  })();
-
-  const legacySection = (() => {
-    if (isSearching || selectedInstanceId === "favorites") {
-      return null;
-    }
-    const currentModels: ModelPickerItem[] = [];
-    const legacyModels: ModelPickerItem[] = [];
-    for (const model of filteredModels) {
-      const isLegacy =
-        model.isLegacy && !favoritesSet.has(providerModelKey(model.instanceId, model.slug));
-      (isLegacy ? legacyModels : currentModels).push(model);
-    }
-    if (legacyModels.length === 0) {
-      return null;
-    }
-    return {
-      key: modelPickerLegacySectionKey(selectedInstanceId),
-      currentModels,
-      legacyModels,
-      isExpanded: expandedLegacyInstances.has(selectedInstanceId),
-    };
-  })();
-
-  // A provider whose models run on several backends, such as fx, lists each
-  // backend as a collapsible heading. Search and Favorites stay flat.
-  const subProviderSections = (() => {
-    const subProviders =
-      isSearching || selectedInstanceId === "favorites"
-        ? undefined
-        : subProvidersByInstance.get(selectedInstanceId);
-    if (!subProviders || selectedInstanceId === "favorites") return null;
-    const { ungrouped, groups } = groupModelsBySubProvider(
-      filteredModels,
-      subProviders,
-      (model) => model.subProvider,
-    );
-    return {
-      ungrouped,
-      sections: groups.map(({ subProvider, models }) => {
-        const key = modelPickerSubProviderSectionKey(selectedInstanceId, subProvider.name);
-        return {
-          key,
-          name: subProvider.name,
-          unavailableReason: subProvider.unavailableReason,
-          models,
-          isExpanded: expandedSubProviderKeys.has(key),
-        };
-      }),
-    };
-  })();
-
-  const visibleModels = (() => {
-    if (subProviderSections) {
-      return [
-        ...subProviderSections.ungrouped,
-        ...subProviderSections.sections.flatMap((section) =>
-          section.isExpanded ? section.models : [],
-        ),
-      ];
-    }
-    if (!legacySection) {
-      return filteredModels;
-    }
-    return [
-      ...legacySection.currentModels,
-      ...(legacySection.isExpanded ? legacySection.legacyModels : []),
-    ];
-  })();
-
-  return { filteredModels, legacySection, subProviderSections, visibleModels };
-}
-
 export function resolveModelPickerSelectedModel(input: {
   driverKind: ProviderDriverKind | undefined;
   model: string;
@@ -537,6 +399,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes this picker's mount to global keydown handlers
   useLayoutEffect(() => registerModelPickerContent(), []);
   const highlightedModelKeyRef = useRef<string | null>(null);
+  const previewModelKeyRef = useRef<string | null>(null);
+  const hasNavigatedRef = useRef(false);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
   const activeEntry = props.instanceEntries.find(
     (entry) => entry.instanceId === props.activeInstanceId,
@@ -680,6 +544,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     }
     const resolvedModel = resolveSelectableModel(entry.driverKind, modelSlug, options);
     if (!resolvedModel) return null;
+    previewModelKeyRef.current = null;
     onPreviewModelChange?.(null);
     if (additive && onToggleModel) {
       onToggleModel(instanceId, resolvedModel);
@@ -837,20 +702,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const showSidebar = !isSearching && sidebarInstanceEntries.length > 0;
   const instanceOrder = instanceEntries.map((entry) => entry.instanceId);
 
-  const viewFor = (targetInstanceId: ProviderInstanceId | "favorites", targetQuery: string) =>
-    computeModelPickerView({
-      flatModels,
-      selectedInstanceId: targetInstanceId,
-      searchQuery: targetQuery,
-      lockedProvider,
-      matchesLockedProvider,
-      favoritesSet,
-      instanceOrder,
-      expandedLegacyInstances,
-      subProvidersByInstance,
-      expandedSubProviderKeys,
-    });
-
   const toPreviewTarget = (
     instanceId: ProviderInstanceId,
     modelSlug: string,
@@ -865,33 +716,156 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     return { instanceId, model: resolvedModel };
   };
 
-  const previewTargetForModels = (
-    models: ReadonlyArray<ModelPickerItem>,
-    preferFirstWhenActivePresent: boolean,
-  ): ModelPickerPreviewTarget | null => {
-    if (
-      !preferFirstWhenActivePresent &&
-      activeModelKey !== null &&
-      models.some((model) => modelPickerModelKey(model.instanceId, model.slug) === activeModelKey)
-    ) {
-      return null;
+  const setPreviewFromModelKey = (modelKey: string | null) => {
+    if (modelKey === null || modelKey === activeModelKey) {
+      previewModelKeyRef.current = null;
+      onPreviewModelChange?.(null);
+      return;
     }
-    for (const model of models) {
-      if (modelPickerModelKey(model.instanceId, model.slug) === activeModelKey) {
+    const parsed = parseModelPickerModelKey(modelKey);
+    const target = parsed ? toPreviewTarget(parsed.instanceId, parsed.slug) : null;
+    previewModelKeyRef.current = target
+      ? modelPickerModelKey(target.instanceId, target.model)
+      : null;
+    onPreviewModelChange?.(target);
+  };
+
+  const resolveModelsForView = (tabInstanceId: ProviderInstanceId | "favorites", query: string) => {
+    const searching = query.trim().length > 0;
+    const filteredModels = (() => {
+      let result = flatModels;
+
+      if (searching) {
+        const candidates =
+          lockedProvider !== null ? result.filter((m) => matchesLockedProvider(m)) : result;
+        return rankModelPickerSearch(candidates, query, (model) => ({
+          name: model.name,
+          slug: model.slug,
+          ...(model.shortName ? { shortName: model.shortName } : {}),
+          ...(model.subProvider ? { subProvider: model.subProvider } : {}),
+          driverKind: model.driverKind,
+          providerDisplayName: model.instanceDisplayName,
+          isFavorite: favoritesSet.has(providerModelKey(model.instanceId, model.slug)),
+        }));
+      }
+
+      if (lockedProvider !== null) {
+        result = result.filter((m) => matchesLockedProvider(m));
+        if (tabInstanceId === "favorites") {
+          result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
+        } else {
+          result = result.filter((m) => m.instanceId === tabInstanceId);
+        }
+      } else if (tabInstanceId === "favorites") {
+        result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
+      } else {
+        result = result.filter((m) => m.instanceId === tabInstanceId);
+      }
+
+      return sortProviderModelItems(result, {
+        favoriteModelKeys: favoritesSet,
+        groupFavorites: tabInstanceId !== "favorites",
+        instanceOrder: tabInstanceId === "favorites" ? instanceOrder : [],
+      });
+    })();
+
+    const legacySection = (() => {
+      if (searching || tabInstanceId === "favorites") {
         return null;
       }
-      const target = toPreviewTarget(model.instanceId, model.slug);
-      if (target) return target;
+      const currentModels: ModelPickerItem[] = [];
+      const legacyModels: ModelPickerItem[] = [];
+      for (const model of filteredModels) {
+        const isLegacy =
+          model.isLegacy && !favoritesSet.has(providerModelKey(model.instanceId, model.slug));
+        (isLegacy ? legacyModels : currentModels).push(model);
+      }
+      if (legacyModels.length === 0) {
+        return null;
+      }
+      return {
+        key: modelPickerLegacySectionKey(tabInstanceId),
+        currentModels,
+        legacyModels,
+        isExpanded: expandedLegacyInstances.has(tabInstanceId),
+      };
+    })();
+
+    // A provider whose models run on several backends, such as fx, lists each
+    // backend as a collapsible heading. Search and Favorites stay flat.
+    const subProviderSections = (() => {
+      const subProviders =
+        searching || tabInstanceId === "favorites"
+          ? undefined
+          : subProvidersByInstance.get(tabInstanceId);
+      if (!subProviders || tabInstanceId === "favorites") return null;
+      const { ungrouped, groups } = groupModelsBySubProvider(
+        filteredModels,
+        subProviders,
+        (model) => model.subProvider,
+      );
+      return {
+        ungrouped,
+        sections: groups.map(({ subProvider, models }) => {
+          const key = modelPickerSubProviderSectionKey(tabInstanceId, subProvider.name);
+          return {
+            key,
+            name: subProvider.name,
+            unavailableReason: subProvider.unavailableReason,
+            models,
+            isExpanded: expandedSubProviderKeys.has(key),
+          };
+        }),
+      };
+    })();
+
+    const visibleModels = (() => {
+      if (subProviderSections) {
+        return [
+          ...subProviderSections.ungrouped,
+          ...subProviderSections.sections.flatMap((section) =>
+            section.isExpanded ? section.models : [],
+          ),
+        ];
+      }
+      if (!legacySection) {
+        return filteredModels;
+      }
+      return [
+        ...legacySection.currentModels,
+        ...(legacySection.isExpanded ? legacySection.legacyModels : []),
+      ];
+    })();
+
+    return { filteredModels, legacySection, subProviderSections, visibleModels };
+  };
+
+  const syncTabPreview = (tabInstanceId: ProviderInstanceId | "favorites") => {
+    const { visibleModels: nextVisibleModels } = resolveModelsForView(tabInstanceId, "");
+    if (
+      activeModelKey !== null &&
+      nextVisibleModels.some(
+        (model) => modelPickerModelKey(model.instanceId, model.slug) === activeModelKey,
+      )
+    ) {
+      setPreviewFromModelKey(null);
+      return;
     }
-    return null;
+    const firstSelectable = nextVisibleModels.find(
+      (model) => toPreviewTarget(model.instanceId, model.slug) !== null,
+    );
+    setPreviewFromModelKey(
+      firstSelectable
+        ? modelPickerModelKey(firstSelectable.instanceId, firstSelectable.slug)
+        : null,
+    );
   };
 
   const handleSelectInstance = (instanceId: ProviderInstanceId | "favorites") => {
+    hasNavigatedRef.current = true;
+    highlightedModelKeyRef.current = null;
+    syncTabPreview(instanceId);
     setSelectedInstanceId(instanceId);
-    if (onPreviewModelChange) {
-      const nextView = viewFor(instanceId, "");
-      onPreviewModelChange(previewTargetForModels(nextView.visibleModels, false));
-    }
     // Focusing the search on touch raises the on-screen keyboard on every provider tap.
     if (window.matchMedia("(pointer: coarse)").matches) return;
     window.requestAnimationFrame(() => {
@@ -899,10 +873,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     });
   };
 
-  const { filteredModels, legacySection, subProviderSections, visibleModels } = viewFor(
-    selectedInstanceId,
-    searchQuery,
-  );
+  const { filteredModels, legacySection, subProviderSections, visibleModels } =
+    resolveModelsForView(selectedInstanceId, searchQuery);
   const subProviderSectionByKey = new Map(
     subProviderSections?.sections.map((section) => [section.key, section] as const),
   );
@@ -1098,7 +1070,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           />
         )}
 
+        {/* Keyed on the tab so switching providers never inherits the previous tab's active index. */}
         <Combobox<string, boolean>
+          key={selectedInstanceId}
           inline
           items={allItemKeys}
           filteredItems={filteredItemKeys}
@@ -1110,25 +1084,27 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           value={onToggleModel ? [...selectedModelKeySet] : activeModelKey}
           onItemHighlighted={(modelKey, eventDetails) => {
             highlightedModelKeyRef.current = typeof modelKey === "string" ? modelKey : null;
-            if (eventDetails.reason === "keyboard") {
-              if (eventDetails.index >= 0) {
-                void modelListRef.current?.scrollIndexIntoView?.({
-                  index: eventDetails.index,
-                  animated: false,
-                });
-              }
-              if (onPreviewModelChange && typeof modelKey === "string") {
-                const highlighted = parseModelPickerModelKey(modelKey);
-                if (highlighted) {
-                  if (modelKey === activeModelKey) {
-                    onPreviewModelChange(null);
-                  } else {
-                    const target = toPreviewTarget(highlighted.instanceId, highlighted.slug);
-                    if (target) onPreviewModelChange(target);
-                  }
-                }
-              }
+            if (eventDetails.reason === "keyboard" && eventDetails.index >= 0) {
+              void modelListRef.current?.scrollIndexIntoView?.({
+                index: eventDetails.index,
+                animated: false,
+              });
             }
+            if (eventDetails.reason === "pointer") return;
+            if (eventDetails.reason === "keyboard") {
+              hasNavigatedRef.current = true;
+            }
+            if (!hasNavigatedRef.current) return;
+            if (typeof modelKey !== "string") {
+              // Blurring search (e.g. clicking the effort column) clears Base UI's highlight;
+              // only drop preview when the filtered list is actually empty.
+              if (filteredItemKeys.length === 0) {
+                setPreviewFromModelKey(null);
+              }
+              return;
+            }
+            if (!parseModelPickerModelKey(modelKey)) return;
+            setPreviewFromModelKey(modelKey);
           }}
           onValueChange={(value, details) => {
             const modelKey = Array.isArray(value)
@@ -1169,13 +1145,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               value={searchQuery}
               onChange={(e) => {
                 const nextQuery = e.target.value;
+                hasNavigatedRef.current = true;
                 if (!isSearching) setSearchHeight(pickerContentRef.current?.offsetHeight ?? 0);
                 setSearchQuery(nextQuery);
-                if (onPreviewModelChange) {
-                  const nextView = viewFor(selectedInstanceId, nextQuery);
-                  onPreviewModelChange(
-                    previewTargetForModels(nextView.visibleModels, nextQuery.trim().length > 0),
-                  );
+                if (nextQuery.trim().length === 0) {
+                  syncTabPreview(selectedInstanceId);
                 }
               }}
               onKeyDown={(e) => {
@@ -1223,34 +1197,40 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 ) {
                   e.preventDefault();
                   e.stopPropagation();
-                  // The column shows the selected model's effort, so a highlighted model is picked
-                  // first; the owning popup then moves focus to that model's levels.
-                  const highlighted = highlightedModelKeyRef.current
-                    ? parseModelPickerModelKey(highlightedModelKeyRef.current)
-                    : null;
+                  // The column shows the selected model's effort, so a highlighted or previewed
+                  // model is picked first; the owning popup then moves focus to that model's levels.
+                  const targetKey =
+                    highlightedModelKeyRef.current ??
+                    (previewModelKeyRef.current !== activeModelKey
+                      ? previewModelKeyRef.current
+                      : null);
+                  const targetModel = targetKey ? parseModelPickerModelKey(targetKey) : null;
                   const pickedNew =
-                    highlighted !== null &&
-                    highlightedModelKeyRef.current !== activeModelKey &&
-                    handleModelSelect(highlighted.slug, highlighted.instanceId) !== null;
+                    targetModel !== null &&
+                    targetKey !== activeModelKey &&
+                    handleModelSelect(targetModel.slug, targetModel.instanceId) !== null;
                   if (!pickedNew) props.onFocusEffort();
                   return;
                 }
-                if (e.key === "Enter" && highlightedModelKeyRef.current) {
+                const enterTargetKey =
+                  highlightedModelKeyRef.current ??
+                  (previewModelKeyRef.current !== activeModelKey
+                    ? previewModelKeyRef.current
+                    : null);
+                if (e.key === "Enter" && enterTargetKey) {
                   (e as typeof e & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
                   e.preventDefault();
                   e.stopPropagation();
-                  const legacyInstanceId = parseModelPickerLegacySectionKey(
-                    highlightedModelKeyRef.current,
-                  );
+                  const legacyInstanceId = parseModelPickerLegacySectionKey(enterTargetKey);
                   if (legacyInstanceId) {
                     toggleLegacySection(legacyInstanceId);
                     return;
                   }
-                  if (subProviderSectionByKey.has(highlightedModelKeyRef.current)) {
-                    toggleSubProviderSection(highlightedModelKeyRef.current);
+                  if (subProviderSectionByKey.has(enterTargetKey)) {
+                    toggleSubProviderSection(enterTargetKey);
                     return;
                   }
-                  const model = parseModelPickerModelKey(highlightedModelKeyRef.current);
+                  const model = parseModelPickerModelKey(enterTargetKey);
                   if (model) {
                     handleModelSelect(model.slug, model.instanceId, e.shiftKey);
                   }

@@ -27,7 +27,7 @@ import {
 import {
   composerTargetKey,
   type DraftThreadEnvMode,
-  isSameModel,
+  resolveRememberedModelPickOptions,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { cancelHeldComposerSend } from "./preparingComposerImages";
@@ -206,21 +206,18 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     }
     const rememberedOptions =
       useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
-    const threadSelection = activeThread.modelSelection;
     // This pick replaces the stored options, so the thread's own model carries them over.
     const pickOptions = hasExplicitModelOptions
       ? options.modelOptions
-      : rememberedOptions !== undefined && rememberedOptions.length > 0
-        ? rememberedOptions
-        : threadSelection.instanceId === instanceId &&
-            entry !== undefined &&
-            isSameModel(
-              { providers: providerStatuses, selectedProvider: entry.driver, settings },
-              threadSelection,
-              { instanceId, model: resolvedModel },
-            )
-          ? threadSelection.options
-          : undefined;
+      : resolveRememberedModelPickOptions({
+          rememberedOptions,
+          threadSelection: activeThread.modelSelection,
+          instanceId,
+          model: resolvedModel,
+          driverKind: entry?.driver,
+          providers: providerStatuses,
+          settings,
+        });
     const nextModelSelection: ModelSelection =
       pickOptions !== undefined && pickOptions.length > 0
         ? { instanceId, model: resolvedModel, options: [...pickOptions] }
