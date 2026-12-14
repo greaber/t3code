@@ -70,6 +70,7 @@ import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as EffectOutbox from "../EffectOutbox.ts";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
@@ -224,7 +225,7 @@ describe("CodexAdapterV2 runtime policy", () => {
             // Some Responses providers reject `detailed`; `auto` is the most detailed a model supports.
             assert.equal(params.summary, "auto");
             if (hasT3Mcp) assert.isDefined(params.additionalContext?.["t3_code_runtime"]);
-            else assert.deepEqual(params.additionalContext ?? {}, platformContext);
+            else assert.deepEqual(params.additionalContext, replayContext.additionalContext);
           }
         }
       }),
@@ -736,6 +737,7 @@ function recordedPrompt(
   threadId: string,
   turnId: string,
   text: string,
+  id = `prompt-${turnId}`,
 ): CodexReplay.CodexAppServerReplayEntry {
   return {
     type: "emit_inbound",
@@ -747,7 +749,7 @@ function recordedPrompt(
         completedAtMs: 1782622440000,
         item: {
           type: "userMessage",
-          id: `prompt-${turnId}`,
+          id,
           content: [{ type: "text", text, text_elements: [] }],
         },
       },
@@ -6302,6 +6304,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     })),
     { name: "websocket", outcome: "recover", error: lostWebSocket },
     { name: "websocket", outcome: "stop", error: lostWebSocket },
+    {
+      name: "websocket",
+      outcome: "after-steer",
+      error: { ...lostWebSocket, additionalDetails: "Request failed." },
+    },
     ...(
       [
         ["stream-end", "stream closed before response.completed"],
@@ -6324,6 +6331,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
       },
     },
+    { name: "disconnect", outcome: "draft", error: disconnected },
     { name: "disconnect", outcome: "exhaust", error: disconnected },
     { name: "disconnect", outcome: "completion-only", error: disconnected },
     {
@@ -6374,6 +6382,67 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         prompt,
       });
       entries.push(recordedPrompt(nativeThreadId, nativeTurnId(0), prompt));
+      const appNote = { key: "mcp_app_item-1", text: "Pressed: blue" };
+      const result = "Delegate finished.";
+      if (outcome === "after-steer") {
+        entries.push(
+          {
+            type: "expect_outbound",
+            frame: {
+              id: 4,
+              method: "turn/steer",
+              params: {
+                threadId: nativeThreadId,
+                expectedTurnId: nativeTurnId(0),
+                input: [
+                  {
+                    type: "text",
+                    text: "<external_mcp_app_item-1>Pressed: blue</external_mcp_app_item-1>",
+                  },
+                  { type: "text", text: result },
+                ],
+              },
+            },
+          },
+          { type: "emit_inbound", frame: { id: 4, result: { turnId: nativeTurnId(0) } } },
+          recordedPrompt(nativeThreadId, nativeTurnId(0), result, "steer"),
+        );
+      }
+      if (outcome === "draft") {
+        const turnId = nativeTurnId(0);
+        entries.push(
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "item/started",
+              params: {
+                threadId: nativeThreadId,
+                turnId,
+                startedAtMs: 1782622440500,
+                item: {
+                  type: "agentMessage",
+                  id: "draft",
+                  phase: "final_answer",
+                  text: "",
+                  memoryCitation: null,
+                },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "item/agentMessage/delta",
+              params: {
+                threadId: nativeThreadId,
+                turnId,
+                itemId: "draft",
+                delta: "Incomplete answer",
+              },
+            },
+          },
+        );
+      }
       // A speed picked while the first attempt runs; the retry must not send the old one.
       const changedTier = outcome === "keep-changed-tier" ? "fast" : undefined;
       if (changedTier !== undefined) {
@@ -6412,7 +6481,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const retries = outcome === "exhaust" ? 5 : outcome === "stop" ? 0 : 1;
       const steeredText = "Use the smaller change.";
       for (let attempt = 1; attempt <= retries; attempt++) {
-        const startId = 3 + attempt + (renamedBeforeRetry || changedTier !== undefined ? 1 : 0);
+        const startId =
+          3 +
+          attempt +
+          (renamedBeforeRetry || changedTier !== undefined || outcome === "after-steer" ? 1 : 0);
         const start = codexReplayPreamble({
           nativeThreadId,
           nativeTurnId: nativeTurnId(attempt),
@@ -6505,7 +6577,28 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }
         }
         if (outcome === "exhaust") entries.push(...failureEntries(attempt));
+        if (outcome === "draft") {
+          entries.push({
+            type: "emit_inbound",
+            frame: {
+              method: "item/completed",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId(attempt),
+                completedAtMs: 1782622441000,
+                item: {
+                  type: "agentMessage",
+                  id: "answer",
+                  text: "Recovered answer",
+                  phase: "final_answer",
+                  memoryCitation: null,
+                },
+              },
+            },
+          });
+        }
         if (
+          outcome === "draft" ||
           outcome === "recover" ||
           outcome === "keep-changed-tier" ||
           outcome === "completion-only" ||
@@ -6526,13 +6619,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           });
         }
-        if (outcome === "stop-continued" || outcome === "steer") {
-          const steering = outcome === "steer";
+        if (outcome === "stop-continued" || outcome === "steer" || outcome === "after-steer") {
+          const steering = outcome !== "stop-continued";
           entries.push(
             {
               type: "expect_outbound",
               frame: {
-                id: 5,
+                id: startId + 1,
                 method: steering ? "turn/steer" : "turn/interrupt",
                 params: steering
                   ? {
@@ -6545,7 +6638,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
             {
               type: "emit_inbound",
-              frame: { id: 5, result: steering ? { turnId: nativeTurnId(attempt) } : {} },
+              frame: { id: startId + 1, result: steering ? { turnId: nativeTurnId(attempt) } : {} },
             },
             {
               type: "emit_inbound",
@@ -6591,6 +6684,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         text: prompt,
       });
       yield* harness.runtime.startTurn(turnInput);
+      if (outcome === "after-steer") {
+        yield* harness.until(() =>
+          harness.events.some((event) => event.type === "provider_turn.updated"),
+        );
+        const started = harness.events.find((event) => event.type === "provider_turn.updated")!;
+        yield* harness.runtime.steerTurn({
+          ...turnInput,
+          providerTurnId: started.providerTurn.id,
+          appContext: [appNote],
+          message: { ...turnInput.message, text: result },
+        });
+      }
       if (changedTier !== undefined) {
         yield* harness.until(() =>
           harness.events.some(
@@ -6633,10 +6738,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           });
         }
         const steering =
-          outcome === "steer"
+          outcome === "steer" || outcome === "after-steer"
             ? yield* harness.runtime
                 .steerTurn({
                   ...turnInput,
+                  ...(outcome === "after-steer" ? { appContext: [appNote] } : {}),
                   providerTurnId,
                   message: { ...turnInput.message, text: steeredText },
                 })
@@ -6690,6 +6796,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(
         terminal?.status,
         outcome === "recover" ||
+          outcome === "draft" ||
+          outcome === "after-steer" ||
           outcome === "keep-changed-tier" ||
           outcome === "completion-only" ||
           outcome === "steer" ||
@@ -6719,7 +6827,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
       assert.lengthOf(new Set(retryItems.map((item) => item.id)), 1);
 
-      if (outcome === "recover") {
+      if (outcome === "draft") {
+        assert.deepEqual(
+          assistantMessages(harness.events).map(({ message }) => message.text),
+          ["Recovered answer"],
+        );
+      }
+      if (outcome === "recover" || (name === "websocket" && outcome === "stop")) {
         const fs = yield* FileSystem.FileSystem;
         const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-capacity-retry-" });
         const localTranscript = yield* decodeReplayTranscriptJson(
@@ -6776,13 +6890,50 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.status,
             "running",
           );
+          const endStatus = outcome === "stop" ? "interrupted" : "completed";
           const completed = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(
-              (event) => event.type === "run.updated" && event.payload.status === "completed",
+              (event) => event.type === "run.updated" && event.payload.status === endStatus,
             ),
             Stream.runHead,
             Effect.forkChild({ startImmediately: true }),
           );
+          if (outcome === "stop") {
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+            const messageId = MessageId.make("message:steer-during-backoff");
+            const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("steer-during-backoff"),
+              threadId,
+              messageId,
+              text: steeredText,
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "steer_active", targetRunId: run.id },
+            });
+            const waiting = Option.getOrThrow(
+              yield* outbox.claimNext({ workerId: "steer-worker" }),
+            );
+            assert.equal(waiting.request.type, "provider-turn.steer");
+            yield* orchestrator.dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make("stop-during-backoff"),
+              threadId,
+            });
+            assert.equal(Option.getOrThrow(yield* outbox.get(waiting.id)).status, "cancelled");
+            yield* worker.drain();
+            yield* Fiber.join(completed);
+            yield* TestClock.adjust("2 seconds");
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              projection.providerTurns.map((turn) => turn.status),
+              ["interrupted"],
+            );
+            assert.isNull((yield* Ref.get(driver.state)).failure);
+            return;
+          }
           yield* TestClock.adjust("2 seconds");
           yield* Fiber.join(completed);
           yield* worker.drain();
@@ -10419,6 +10570,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     },
     {
       name: "exhausted-500",
+      promptRecorded: true,
       code: "responseTooManyFailedAttempts",
       errorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 500 } },
       notification: false,
@@ -10494,6 +10646,30 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       message: CHATGPT_SHARING_LIMIT_MESSAGE,
       notification: false,
       resetAfter: true,
+      expectedClass: "usage_limit",
+      expectedCode: "subscription_sharing_usage_limit_exceeded",
+      expectedMessage: "Usage settings",
+    },
+    {
+      name: "managed-denial-in-details",
+      promptRecorded: true,
+      code: "responseStreamDisconnected",
+      errorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+      notification: true,
+      message: "stream disconnected before completion: error sending request",
+      details: "chatpass_v2_scope_not_authorized",
+      terminalMessage: "stream disconnected before completion: error sending request",
+      expectedClass: "transport_error",
+      expectedCode: "chatpass_v2_scope_not_authorized",
+      expectedMessage: "does not authorize",
+    },
+    {
+      name: "managed-limit-in-details",
+      promptRecorded: true,
+      code: "responseStreamDisconnected",
+      errorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+      notification: true,
+      details: "subscription_sharing_usage_limit_exceeded",
       expectedClass: "usage_limit",
       expectedCode: "subscription_sharing_usage_limit_exceeded",
       expectedMessage: "Usage settings",

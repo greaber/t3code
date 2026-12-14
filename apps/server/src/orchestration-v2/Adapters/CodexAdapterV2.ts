@@ -1575,6 +1575,24 @@ function codexTerminalFailure(input: {
   // Retry exhaustion without a status cannot replace the notification's evidence.
   const completionHasClass =
     failureCode != null && !codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failureCode);
+  const retry = input.providerRetry;
+  const notification = input.context.latestProviderFailure;
+  const nativeMessage = input.failureMessage ?? previousFailure?.nativeMessage;
+  // A generic completion can omit a sharing limit or denial from additionalDetails.
+  if (codexErrorHttpStatus(input.failureErrorInfo) === null) {
+    for (const source of [notification, retry]) {
+      if (
+        source !== undefined &&
+        nativeMessage === source.nativeMessage &&
+        (failureCode === undefined ||
+          failureCode === "other" ||
+          failureCode === source.nativeCode) &&
+        classifyCodexManagedError(source.failure.code)
+      )
+        return source.failure;
+      if (codexErrorHttpStatus(source?.errorInfo) !== null) break;
+    }
+  }
   let failure =
     previousFailure !== undefined &&
     (input.failureMessage === undefined ||
@@ -1590,8 +1608,6 @@ function codexTerminalFailure(input: {
           }),
           input.failureMessage,
         );
-  const retry = input.providerRetry;
-  const notification = input.context.latestProviderFailure;
   // Codex 0.164 reports an exhausted stream error as `other` with the same details.
   if (
     codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failure.code) &&
@@ -1609,18 +1625,16 @@ function codexTerminalFailure(input: {
     failure = { ...failure, class: "transport_error" };
   }
   if (failure.code === "other" || failure.code === null) {
-    if (
-      failure.message === LOST_INTERRUPT_SOCKET ||
-      Option.isSome(decodeLostInterruptSocket(failure.message))
-    ) {
-      return {
-        ...failure,
-        class: "transport_error",
-        message: "Codex lost its upstream WebSocket while updating the response.",
-      };
-    }
-    if (CODEX_DISCONNECT_MESSAGES.has(failure.message)) {
-      return { ...failure, class: "transport_error" };
+    for (const message of new Set([nativeMessage, failure.message])) {
+      if (message === undefined) continue;
+      if (message === LOST_INTERRUPT_SOCKET || Option.isSome(decodeLostInterruptSocket(message))) {
+        return {
+          ...failure,
+          class: "transport_error",
+          message: "Codex lost its upstream WebSocket while updating the response.",
+        };
+      }
+      if (CODEX_DISCONNECT_MESSAGES.has(message)) return { ...failure, class: "transport_error" };
     }
   }
   return failure;
@@ -7634,11 +7648,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
               const retried = input.context.retriedFinalAnswers;
+              // A continuation has its own answer IDs. Discard drafts before they can become messages.
+              const unfinished = input.continueRun
+                ? (yield* Ref.get(finalAnswerItemIdsByTurn)).get(input.nativeTurnId)
+                : undefined;
               const discardRetriedAnswer =
-                input.status === "completed" && retried?.size
-                  ? (id: string) =>
-                      retried.get(id) === "superseded" && !input.reportedAgentItemIds?.has(id)
-                  : undefined;
+                unfinished !== undefined
+                  ? (id: string) => unfinished.has(id)
+                  : input.status === "completed" && retried?.size
+                    ? (id: string) =>
+                        retried.get(id) === "superseded" && !input.reportedAgentItemIds?.has(id)
+                    : undefined;
               yield* agentMessageDeltas.flushTurn(input.nativeTurnId, discardRetriedAnswer);
               yield* reasoningDeltas.flushTurn(input.nativeTurnId);
               yield* planDeltas.flushTurn(input.nativeTurnId);
@@ -8461,6 +8481,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
+            // The thread already contains its app notes, including any delivered by steer.
+            // Keep the sent-note cache intact so the next steer cannot repeat them.
+            const continuation = retryContinuations.get(threadId);
+            const resumeRecordedInput =
+              continuation !== undefined && !continuation.context.promptPending;
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               models,
@@ -8476,7 +8501,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
-              ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
+              ...(resumeRecordedInput || turnInput.appContext === undefined
+                ? {}
+                : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
@@ -8485,13 +8512,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updated.set(threadId, pendingTurn);
               return updated;
             });
-            yield* Ref.update(additionalContextByThread, (current) => {
-              const next = new Map(current);
-              if (turnStartParams.additionalContext)
-                next.set(threadId, turnStartParams.additionalContext);
-              else next.delete(threadId);
-              return next;
-            });
+            if (!resumeRecordedInput) {
+              yield* Ref.update(additionalContextByThread, (current) => {
+                const next = new Map(current);
+                if (turnStartParams.additionalContext)
+                  next.set(threadId, turnStartParams.additionalContext);
+                else next.delete(threadId);
+                return next;
+              });
+            }
             // Completion can remove the old context while turn/start is in flight.
             const previousTurns = new Map([
               ...(yield* Ref.get(settledTurns)),
