@@ -377,9 +377,10 @@ export const layerExecutor: Layer.Layer<
                   : { modelSelection: effect.request.modelSelection }),
               })
               .pipe(
-                Effect.tap(() =>
+                Effect.flatMap((outcome) =>
                   Effect.gen(function* () {
-                    if (effect.request.type !== "provider-turn.steer") return;
+                    if (outcome === "cancelled" || effect.request.type !== "provider-turn.steer")
+                      return;
                     const messageId = effect.request.messageId;
                     const projection = yield* threads.getThreadRecords(
                       effect.threadId,

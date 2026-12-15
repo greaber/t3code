@@ -14599,7 +14599,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           "dynamic_tool",
           "subagent",
           "assistant_message",
-          "error",
           "reasoning",
         ],
         turnItemStatuses: ["pending", "running", "waiting"],
@@ -14989,18 +14988,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies PendingOrchestrationEffectV2,
       ...otherProviderInterrupts,
     ]);
-    // A steer waiting for a retry holds the thread's outbox ahead of Stop.
-    if (
-      projection.turnItems.some(
-        (item) =>
-          item.runId === run.id && item.type === "error" && item.retry?.retryDelayMs != null,
-      )
-    ) {
-      return {
-        effectTypes: ["provider-turn.steer"],
-        reason: `Run ${run.id} was stopped during provider retry.`,
-      } as const;
-    }
     return undefined;
   });
 

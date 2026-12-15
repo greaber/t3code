@@ -7,6 +7,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  type RunId,
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
@@ -73,7 +74,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerTurnId: ProviderTurnId;
     readonly messageId: MessageId;
     readonly modelSelection?: ModelSelection;
-  }) => Effect.Effect<void, ProviderTurnControlError>;
+  }) => Effect.Effect<void | "cancelled", ProviderTurnControlError>;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
   readonly applyModelSelection: (input: {
     readonly threadId: ThreadId;
@@ -215,6 +216,24 @@ export const layer: Layer.Layer<
         });
       }
       return { context, providerThread: interruptProviderThread, providerTurn, session };
+    });
+
+    const awaitInterrupt = Effect.fn("ProviderTurnControlService.awaitInterrupt")(function* (
+      threadId: ThreadId,
+      runId: RunId,
+    ) {
+      const afterSequence = yield* eventSink.latestSequence({ threadId });
+      if (yield* projections.hasRunInterruptRequest(threadId, runId)) return;
+      yield* eventSink.stream({ threadId, afterSequence, eventType: "turn-item.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "run_interrupt_request" &&
+            event.payload.runId === runId &&
+            event.payload.status !== "cancelled",
+        ),
+        Stream.runHead,
+      );
     });
 
     const awaitSettled = Effect.fn("ProviderTurnControlService.awaitSettled")(function* (
@@ -452,8 +471,14 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          yield* loaded.session.value
+          return yield* loaded.session.value
             .steerTurn({
+              interrupt: {
+                requested: Effect.suspend(() =>
+                  projections.hasRunInterruptRequest(input.threadId, run.id),
+                ),
+                awaitRequest: awaitInterrupt(input.threadId, run.id),
+              },
               threadId: input.threadId,
               runId: run.id,
               providerThread: loaded.providerThread,

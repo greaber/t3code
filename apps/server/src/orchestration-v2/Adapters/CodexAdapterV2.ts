@@ -9161,8 +9161,30 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (activeTurn === undefined && startingRetry?.providerTurnId === providerTurnId) {
                 activeTurn = startingRetry;
               }
+              const steerStatus = (status: "pending" | "completed") =>
+                emitProviderEvent({
+                  type: "steer.updated",
+                  driver: CODEX_PROVIDER,
+                  threadId: turnInput.threadId,
+                  runId: turnInput.runId,
+                  messageId: turnInput.message.messageId,
+                  status,
+                });
+              const deferred =
+                activeTurn?.turnRetryPending !== undefined ||
+                (activeTurn?.turnRetryAttempt !== undefined &&
+                  activeTurn.providerTurnId !== turnInput.providerTurnId);
+              if (deferred) yield* steerStatus("pending");
               while (activeTurn?.turnRetryPending !== undefined) {
-                activeTurn = yield* Deferred.await(activeTurn.turnRetryPending);
+                const next = Deferred.await(activeTurn.turnRetryPending);
+                activeTurn = yield* turnInput.interrupt === undefined
+                  ? next
+                  : Effect.raceFirst(
+                      next,
+                      turnInput.interrupt.awaitRequest.pipe(Effect.as(undefined)),
+                    );
+                // Leave unread steers pending for the run's Stop notice or follow-up.
+                if (activeTurn === undefined) return "cancelled" as const;
               }
               if (activeTurn === undefined) {
                 return yield* toProtocolError(
@@ -9178,6 +9200,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unsentNotes = (turnInput.appContext ?? []).filter(
                 (entry) => sentContext?.[entry.key]?.value !== entry.text,
               );
+              // Stop can commit before the worker claims this steer or as the retry starts.
+              if (deferred && turnInput.interrupt && (yield* turnInput.interrupt.requested))
+                return "cancelled" as const;
               yield* client.request("turn/steer", {
                 expectedTurnId: activeTurn.nativeTurnId,
                 input: [
@@ -9189,6 +9214,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ],
                 threadId,
               });
+              if (deferred) yield* steerStatus("completed");
               if (unsentNotes.length > 0) {
                 yield* Ref.update(additionalContextByThread, (current) => {
                   const next = new Map(current);
