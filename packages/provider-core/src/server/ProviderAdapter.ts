@@ -634,6 +634,7 @@ export function resumeTurnInput(
 }
 
 export interface ProviderAdapterV2SteerInput {
+  readonly deferred?: true;
   /** A steer waiting for a replacement turn blocks the interrupt behind it in the outbox. */
   readonly interrupt?: {
     readonly requested: Effect.Effect<boolean, Error>;
@@ -838,6 +839,8 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly compactThread?: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** During a timed retry, record steers as pending until the adapter acknowledges them. */
+  readonly defersSteersDuringRetry?: true;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void | "cancelled", ProviderAdapterV2Error>;

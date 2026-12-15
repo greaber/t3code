@@ -9145,6 +9145,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
             );
           },
+          defersSteersDuringRetry: true,
           steerTurn: Effect.fn("CodexAdapterV2.steerTurn")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
@@ -9171,6 +9172,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   status,
                 });
               const deferred =
+                turnInput.deferred === true ||
                 activeTurn?.turnRetryPending !== undefined ||
                 (activeTurn?.turnRetryAttempt !== undefined &&
                   activeTurn.providerTurnId !== turnInput.providerTurnId);
@@ -9187,6 +9189,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 if (activeTurn === undefined) return "cancelled" as const;
               }
               if (activeTurn === undefined) {
+                // The native turn can end before its terminal event reaches the projection.
+                if (turnInput.deferred) return "cancelled" as const;
                 return yield* toProtocolError(
                   `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
                 );

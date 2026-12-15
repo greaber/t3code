@@ -6791,6 +6791,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly runId: OrchestrationV2Run["id"];
         readonly nodeId: OrchestrationV2ExecutionNode["id"];
         readonly providerTurnId: typeof providerTurn.id | null;
+        readonly deferred?: boolean;
         readonly providerThreadId: OrchestrationV2ProviderThread["id"];
         readonly providerInstanceId: ProviderInstanceId;
         readonly modelSwitch?: OrchestrationV2ModelSwitch | undefined;
@@ -6839,10 +6840,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nativeItemRef: null,
           parentItemId: null,
           ordinal: messageInput.ordinal ?? (yield* nextTurnItemOrdinal(input.projection)),
-          status: "completed",
+          status: messageInput.deferred ? "pending" : "completed",
           title: null,
           startedAt: now,
-          completedAt: now,
+          completedAt: messageInput.deferred ? null : now,
           updatedAt: now,
           type: "user_message",
           messageId: input.messageId,
@@ -6930,7 +6931,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         });
       }
+      // The replacement can finish before the worker gets to a second steer.
+      const deferred =
+        session.defersSteersDuringRetry === true &&
+        input.projection.turnItems.some(
+          (item) =>
+            item.runId === targetRun.id &&
+            item.type === "error" &&
+            item.status === "running" &&
+            item.retry?.retryDelayMs != null,
+        );
       yield* appendSteeringMessage({
+        deferred,
         runId: targetRun.id,
         nodeId: rootNodeId,
         providerTurnId: providerTurn.id,
@@ -6945,6 +6957,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: input.command.threadId,
           request: {
             type: "provider-turn.steer",
+            ...(deferred ? { deferred: true as const } : {}),
             providerSessionId,
             providerThreadId: providerThread.id,
             providerTurnId: providerTurn.id,
@@ -12598,8 +12611,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "runtimeRequests",
         "subagents",
       ],
-      // User messages measure a restart's model switch. Steering reads root and live nodes only.
-      { turnItemTypes: ["user_message"], messageRoles: ["user"], omitSettledLeafNodes: true },
+      // User messages measure a restart's model switch. Retry rows identify deferred steers.
+      {
+        turnItemTypes: ["user_message", "error"],
+        messageRoles: ["user"],
+        omitSettledLeafNodes: true,
+      },
     );
     if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({

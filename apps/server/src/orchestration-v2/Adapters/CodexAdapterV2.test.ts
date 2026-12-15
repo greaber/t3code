@@ -15,6 +15,7 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
@@ -71,6 +72,8 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "../EffectWorker.ts";
+import * as EffectOutbox from "../EffectOutbox.ts";
+import * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -6852,6 +6855,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       if (
         outcome === "recover" ||
         (name === "websocket" && outcome === "stop") ||
+        outcome === "start-fails" ||
+        outcome === "completed-first" ||
         outcome === "stop-continued" ||
         (name === "connect" && outcome === "steer")
       ) {
@@ -6911,83 +6916,130 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.status,
             "running",
           );
-          const stopping = outcome === "stop" || outcome === "stop-continued";
-          const endStatus = stopping ? "interrupted" : "completed";
-          const completed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) => event.type === "run.updated" && event.payload.status === endStatus,
-            ),
-            Stream.runHead,
-            Effect.forkChild({ startImmediately: true }),
+          const stopping =
+            outcome === "stop" || outcome === "stop-continued" || outcome === "completed-first";
+          const endStatus = stopping
+            ? "interrupted"
+            : outcome === "start-fails"
+              ? "failed"
+              : "completed";
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(predicate),
+              Stream.runHead,
+              Effect.forkChild({ startImmediately: true }),
+            );
+          const completed = yield* watch(
+            (event) => event.type === "run.updated" && event.payload.status === endStatus,
           );
-          if (stopping || outcome === "steer") {
+          if (stopping || outcome === "steer" || outcome === "start-fails") {
             const messageId = MessageId.make("message:steer-during-backoff");
-            const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+            const active = yield* orchestrator.getThreadProjection(threadId);
+            const run = active.runs.at(-1)!;
             const steer = (id: MessageId) =>
               orchestrator.dispatch({
                 type: "message.dispatch",
                 commandId: CommandId.make(`steer:${id}`),
                 threadId,
                 messageId: id,
-                text: steeredText,
+                text: id === messageId ? steeredText : "Second instruction.",
                 attachments: [],
                 createdBy: "user",
                 creationSource: "web",
                 dispatchMode: { type: "steer_active", targetRunId: run.id },
               });
-            const observe = (id: MessageId, status: "pending" | "cancelled" | "completed") =>
-              orchestrator.streamDomainEvents.pipe(
-                Stream.filter(
-                  (event) =>
-                    event.type === "turn-item.updated" &&
-                    event.payload.type === "user_message" &&
-                    event.payload.messageId === id &&
-                    event.payload.status === status,
-                ),
-                Stream.runHead,
-                Effect.forkChild({ startImmediately: true }),
-              );
-            yield* steer(messageId);
-            const delivered = yield* observe(messageId, stopping ? "cancelled" : "completed");
+            const secondId = MessageId.make("message:second-steer");
             const stop = () =>
               orchestrator.dispatch({
                 type: "thread.stop",
                 commandId: CommandId.make("stop-during-backoff"),
                 threadId,
               });
-            if (outcome === "stop-continued") {
-              // The replacement starts before the worker gets the queued steer and Stop.
+            const settledSteer = (id: MessageId) =>
+              watch((event) =>
+                stopping
+                  ? event.type === "turn-item.updated" &&
+                    event.payload.type === "user_message" &&
+                    event.payload.messageId === id &&
+                    event.payload.status === "cancelled"
+                  : event.type === "run.created" &&
+                    event.payload.status === "queued" &&
+                    event.payload.userMessageId === id,
+              );
+            const assertPending = Effect.fnUntraced(function* (id: MessageId) {
+              const item = (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
+                (item) => item.type === "user_message" && item.messageId === id,
+              );
+              assert.equal(item?.status, "pending");
+              assert.isNull(item?.completedAt);
+            });
+            yield* steer(messageId);
+            yield* assertPending(messageId);
+            const firstCancelled = stopping ? yield* settledSteer(messageId) : undefined;
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+            if (outcome === "stop-continued" || outcome === "completed-first") {
+              // Stop commits before the worker gets the steer. A fast retry can even finish first.
+              const finished =
+                outcome === "completed-first"
+                  ? yield* watch(
+                      (event) =>
+                        event.type === "provider-turn.updated" &&
+                        event.payload.status === "completed",
+                    )
+                  : undefined;
               yield* stop();
               yield* TestClock.adjust("2 seconds");
+              if (finished) yield* Fiber.join(finished);
               yield* worker.drain();
+              yield* Fiber.join(completed);
+              assert.equal(
+                Option.getOrThrow(yield* outbox.firstSteer(threadId, messageId)).status,
+                "succeeded",
+              );
             } else {
-              const pending = yield* observe(messageId, "pending");
+              const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+              const session = Option.getOrThrow(yield* manager.get(active.providerSessions[0]!.id));
+              const pending = yield* session.events.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "steer.updated" &&
+                    event.messageId === messageId &&
+                    event.status === "pending",
+                ),
+                Stream.runHead,
+                Effect.forkChild({ startImmediately: true }),
+              );
               const delivering = yield* worker
                 .runOnce()
                 .pipe(Effect.forkChild({ startImmediately: true }));
               yield* Fiber.join(pending);
-              if (stopping) {
-                // One steer is waiting in the adapter and the second hasn't reached it yet.
-                const secondId = MessageId.make("message:second-steer");
-                yield* steer(secondId);
-                const cancelled = yield* observe(secondId, "cancelled");
-                yield* stop();
-                yield* Fiber.join(delivering);
-                yield* worker.drain();
-                yield* Fiber.join(cancelled);
-              } else {
-                yield* TestClock.adjust("2 seconds");
-                yield* Fiber.join(delivering);
-              }
+              // The second steer is still in the outbox when the replacement finishes.
+              yield* steer(secondId);
+              yield* assertPending(secondId);
+              const second = yield* settledSteer(secondId);
+              if (stopping) yield* stop();
+              else yield* TestClock.adjust("2 seconds");
+              yield* Fiber.join(delivering);
+              if (stopping) yield* worker.drain();
+              yield* Fiber.join(completed);
+              // Drain the obsolete steer and the completion checkpoint ahead of its follow-up.
+              if (!stopping) yield* worker.drain(outcome === "steer" ? 2 : 1);
+              yield* Fiber.join(second);
+              assert.equal(
+                Option.getOrThrow(yield* outbox.firstSteer(threadId, secondId)).status,
+                "succeeded",
+              );
             }
-            yield* Fiber.join(delivered);
-            yield* Fiber.join(completed);
-            yield* worker.drain();
+            if (firstCancelled) yield* Fiber.join(firstCancelled);
             if (outcome === "stop") yield* TestClock.adjust("2 seconds");
             const projection = yield* orchestrator.getThreadProjection(threadId);
             assert.deepEqual(
               projection.providerTurns.map((turn) => turn.status),
-              outcome === "stop" ? ["interrupted"] : ["failed", endStatus],
+              outcome === "stop"
+                ? ["interrupted"]
+                : outcome === "start-fails"
+                  ? ["failed"]
+                  : ["failed", outcome === "stop-continued" ? "interrupted" : "completed"],
             );
             assert.deepEqual(
               projection.turnItems.flatMap((item) =>
@@ -6995,18 +7047,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               ),
               outcome === "stop"
                 ? ["cancelled", "cancelled"]
-                : [stopping ? "cancelled" : "completed"],
+                : stopping
+                  ? ["cancelled"]
+                  : outcome === "steer"
+                    ? ["completed"]
+                    : [],
             );
-            assert.lengthOf(
-              projection.turnItems.filter(
-                (item) =>
-                  item.type === "system_notice" &&
-                  item.title === "Steer delivery not confirmed" &&
-                  item.message.includes(steeredText),
-              ),
-              outcome === "stop" ? 2 : stopping ? 1 : 0,
+            const notices = projection.turnItems.flatMap((item) =>
+              item.type === "system_notice" && item.title === "Steer delivery not confirmed"
+                ? [item.message]
+                : [],
             );
-            assert.lengthOf(projection.runs, 1);
+            assert.lengthOf(notices, outcome === "stop" ? 2 : stopping ? 1 : 0);
+            if (stopping) assert.include(notices.join(" "), steeredText);
+            if (outcome === "stop") assert.include(notices.join(" "), "Second instruction.");
+            assert.deepEqual(
+              projection.runs.slice(1).map((run) => run.userMessageId),
+              stopping ? [] : outcome === "steer" ? [secondId] : [messageId, secondId],
+            );
             assert.isNull((yield* Ref.get(driver.state)).failure);
             return;
           }

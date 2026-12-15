@@ -68,6 +68,7 @@ export interface ProviderTurnControlServiceV2Shape {
     ProviderTurnControlError
   >;
   readonly steer: (input: {
+    readonly deferred?: true;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
@@ -440,6 +441,12 @@ export const layer: Layer.Layer<
       steer: Effect.fn("ProviderTurnControlService.steer")(
         function* (input) {
           const context = yield* projections.getProviderControlContext(input.threadId, input);
+          // Run settlement already owns the follow-up or Stop notice for an unread steer.
+          if (
+            input.deferred &&
+            (context.run?.status !== "running" || context.message?.runId !== context.run.id)
+          )
+            return "cancelled" as const;
           const ownership = context.message?.delegatedCompletion;
           if (ownership !== undefined) {
             const projection = yield* projections.getThreadRecords(input.threadId, ["runs"], {
@@ -473,6 +480,7 @@ export const layer: Layer.Layer<
           );
           return yield* loaded.session.value
             .steerTurn({
+              ...(input.deferred ? { deferred: true } : {}),
               interrupt: {
                 requested: Effect.suspend(() =>
                   projections.hasRunInterruptRequest(input.threadId, run.id),

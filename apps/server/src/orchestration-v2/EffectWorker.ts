@@ -367,6 +367,7 @@ export const layerExecutor: Layer.Layer<
           case "provider-turn.steer":
             return providerTurnControl
               .steer({
+                ...(effect.request.deferred ? { deferred: true } : {}),
                 threadId: effect.threadId,
                 providerSessionId: effect.request.providerSessionId,
                 providerThreadId: effect.request.providerThreadId,
