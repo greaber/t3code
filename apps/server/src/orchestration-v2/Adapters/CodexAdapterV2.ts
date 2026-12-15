@@ -1490,8 +1490,10 @@ function failureResetAt(
 
 interface ActiveCodexTurnContext {
   promptPending?: boolean;
-  /** Set when an earlier capacity continuation started before the user prompt was recorded. */
+  /** Set when an earlier continuation started before the initial user prompt was recorded. */
   unrecordedUserPrompt?: boolean;
+  /** Pending internal reprompt text awaiting confirmation in a recorded userMessage item. */
+  pendingRepromptText?: string | undefined;
   hookStopReason?: string;
   appliedServiceTier?: string;
   turnRetryAttempt?: number;
@@ -1540,6 +1542,7 @@ interface ActiveCodexProviderRetry {
   /** Retry row carried into a continuation turn for UI continuity, not new turn failure evidence. */
   readonly carriedOver?: true;
   readonly recoveryKind?: "turn" | "cyberPolicy";
+  readonly repromptText?: string;
   readonly nativeMessage: string;
   readonly nativeCode: string | null;
   readonly nativeDetails?: string;
@@ -1575,6 +1578,16 @@ const CODEX_DISCONNECT_MESSAGES = new Set([
 
 function isCodexCyberPolicyCode(code: string | null | undefined): boolean {
   return code === "cyberPolicy" || code === "cyber_policy";
+}
+
+function codexUserMessageHasText(
+  item: {
+    readonly type: "userMessage";
+    readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+  },
+  text: string,
+): boolean {
+  return item.content.some((part) => part.type === "text" && part.text === text);
 }
 
 function codexTerminalFailure(input: {
@@ -3123,6 +3136,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (continuation !== undefined) {
             if (continuation.context.promptPending || continuation.context.unrecordedUserPrompt) {
               context.unrecordedUserPrompt = true;
+            }
+            if (continuation.retry.repromptText !== undefined) {
+              context.pendingRepromptText = continuation.retry.repromptText;
             }
             if (continuation.context.turnRetryAttempt !== undefined) {
               context.turnRetryAttempt = continuation.context.turnRetryAttempt;
@@ -5905,6 +5921,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
               });
+              if (goalHold.context.promptPending || goalHold.context.unrecordedUserPrompt) {
+                next.unrecordedUserPrompt = true;
+              }
               if (goalHold.context.cyberPolicyRetryAttempt !== undefined) {
                 next.cyberPolicyRetryAttempt = goalHold.context.cyberPolicyRetryAttempt;
               }
@@ -6194,7 +6213,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
             if (payload.item.type === "userMessage") {
               context.promptPending = false;
-              context.unrecordedUserPrompt = false;
+              if (
+                context.pendingRepromptText !== undefined &&
+                codexUserMessageHasText(payload.item, context.pendingRepromptText)
+              ) {
+                context.pendingRepromptText = undefined;
+              }
               yield* emitSubagentUserMessage(
                 context,
                 payload.item,
@@ -6378,7 +6402,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
             if (payload.item.type === "userMessage") {
               context.promptPending = false;
-              context.unrecordedUserPrompt = false;
+              if (
+                context.pendingRepromptText !== undefined &&
+                codexUserMessageHasText(payload.item, context.pendingRepromptText)
+              ) {
+                context.pendingRepromptText = undefined;
+              }
               if (yield* emitSubagentUserMessage(context, payload.item)) {
                 return;
               }
@@ -8080,6 +8109,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 if ((context.cyberPolicyRetryAttempt ?? 0) >= CODEX_MAX_CYBER_POLICY_RETRIES)
                   return false;
               } else {
+                // Never fall back to empty input before an internal defensive reprompt is recorded.
+                if (context.pendingRepromptText !== undefined) return false;
                 if ((context.turnRetryAttempt ?? 0) >= CODEX_MAX_TURN_RETRIES) return false;
                 if (failure.code !== "serverOverloaded") {
                   // Starting with empty input before Codex records the prompt could resume an older task.
@@ -8103,23 +8134,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const retryDelayMs = isCyberPolicy
                 ? Math.min(1_000 * 2 ** (attempt - 1), 5_000)
                 : Math.min(2_000 * 2 ** (attempt - 1), 30_000);
+              const repromptText = isCyberPolicy
+                ? (CODEX_CYBER_POLICY_REPROMPTS[attempt - 1] ?? CODEX_CYBER_POLICY_REPROMPTS[1])
+                : undefined;
               const retryInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput> =
-                isCyberPolicy
-                  ? [
-                      {
-                        type: "text",
-                        text:
-                          CODEX_CYBER_POLICY_REPROMPTS[attempt - 1] ??
-                          CODEX_CYBER_POLICY_REPROMPTS[1],
-                      },
-                    ]
-                  : [];
+                repromptText === undefined ? [] : [{ type: "text", text: repromptText }];
               const pending = yield* Deferred.make<ActiveCodexTurnContext | undefined>();
               context.turnRetryPending = pending;
               const now = yield* DateTime.now;
               const state: ActiveCodexProviderRetry = {
                 context: previous?.context ?? context,
                 recoveryKind: isCyberPolicy ? "cyberPolicy" : "turn",
+                ...(repromptText === undefined ? {} : { repromptText }),
                 nativeMessage:
                   terminal.failureError?.message ??
                   context.latestProviderFailure?.nativeMessage ??
@@ -8255,11 +8281,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 : nativeStatus;
             // Codex can acknowledge turn/start before recording the user message.
             if (
-              (context.promptPending || context.unrecordedUserPrompt) &&
+              context.promptPending &&
               payload.turn.items.some((item) => item.type === "userMessage")
             ) {
               context.promptPending = false;
-              context.unrecordedUserPrompt = false;
+            }
+            const pendingRepromptText = context.pendingRepromptText;
+            if (
+              pendingRepromptText !== undefined &&
+              payload.turn.items.some(
+                (item) =>
+                  item.type === "userMessage" && codexUserMessageHasText(item, pendingRepromptText),
+              )
+            ) {
+              context.pendingRepromptText = undefined;
             }
             const promptDropped = nativeStatus === "interrupted" && context.promptPending === true;
             const terminal = {

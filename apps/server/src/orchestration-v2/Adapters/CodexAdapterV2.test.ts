@@ -7161,6 +7161,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "stop-during-reprompt",
     "bare-failure-after-reprompt",
     "unrelated-failure-after-reprompt",
+    "early-disconnect-before-reprompt-recorded",
+    "early-overload-before-reprompt-recorded",
     "prompt-pending",
     "draft-discard",
     "steer-during-backoff",
@@ -7341,6 +7343,22 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         if (outcome === "unrelated-failure-after-reprompt" && attempt === 1) {
           entries.push(...failureEntries(attempt, authError));
         }
+        if (outcome === "early-disconnect-before-reprompt-recorded" && attempt === 1) {
+          entries.push(
+            ...failureEntries(attempt, {
+              message: "stream disconnected before completion: error sending request",
+              codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+            }),
+          );
+        }
+        if (outcome === "early-overload-before-reprompt-recorded" && attempt === 1) {
+          entries.push(
+            ...failureEntries(attempt, {
+              message: "Selected model is at capacity.",
+              codexErrorInfo: "serverOverloaded",
+            }),
+          );
+        }
         if (outcome === "draft-discard" && attempt === 1) {
           entries.push({
             type: "emit_inbound",
@@ -7500,6 +7518,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           outcome === "start-fails-second" ||
           outcome === "bare-failure-after-reprompt" ||
           outcome === "unrelated-failure-after-reprompt" ||
+          outcome === "early-disconnect-before-reprompt-recorded" ||
+          outcome === "early-overload-before-reprompt-recorded" ||
           outcome === "prompt-pending"
           ? "failed"
           : outcome === "stop-backoff" || outcome === "stop-during-reprompt"
@@ -7549,6 +7569,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       }
       if (outcome === "unrelated-failure-after-reprompt" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "chatpass_v2_scope_not_authorized");
+        assert.isUndefined(terminal.retry);
+      }
+      if (
+        outcome === "early-disconnect-before-reprompt-recorded" &&
+        terminal?.status === "failed"
+      ) {
+        assert.equal(terminal.failure.class, "transport_error");
+        assert.isUndefined(terminal.retry);
+      }
+      if (outcome === "early-overload-before-reprompt-recorded" && terminal?.status === "failed") {
+        assert.equal(terminal.failure.code, "serverOverloaded");
         assert.isUndefined(terminal.retry);
       }
       if (outcome === "prompt-pending" && terminal?.status === "failed") {
@@ -7710,6 +7741,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...turnStartEntries(5, nativeTurnId(2), [
             { type: "text", text: CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0] },
           ]),
+          recordedPrompt(
+            nativeThreadId,
+            nativeTurnId(2),
+            CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0],
+          ),
           ...modelProgressEntries(nativeTurnId(2), "msg-2", "Continuing defensively."),
           ...failureEntries(nativeTurnId(2), disconnectError),
           ...turnStartEntries(6, nativeTurnId(3), []),
@@ -7877,7 +7913,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   ? withReplayRequestId(entry, 4)
                   : entry,
             ),
-          // Still no recorded userMessage before cyberPolicy.
+          // A steer recorded on the empty overload continuation does not confirm the initial prompt.
+          recordedPrompt(nativeThreadId, nativeTurnId(1), "Also check small files.", "steer-1"),
           {
             type: "emit_inbound",
             frame: {
@@ -16552,6 +16589,131 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+    );
+
+    it.effect(
+      "does not reprompt cyberPolicy on a goal continuation when the initial prompt was never recorded",
+      () =>
+        Effect.gen(function* () {
+          const prompt = "Keep benchmarking syq";
+          const overloadedError = {
+            message: "Selected model is at capacity.",
+            codexErrorInfo: "serverOverloaded",
+          };
+          const cyberError = {
+            message: "This content was flagged for possible cybersecurity risk.",
+            codexErrorInfo: "cyberPolicy",
+          };
+          const retrying = yield* Deferred.make<void>();
+          const starts: Array<unknown> = [];
+          const harness = yield* makeCodexReplayHarness(
+            makeCodexReplayTranscript({
+              scenario: "goal-cyber-policy-unrecorded-prompt",
+              entries: [
+                ...codexReplayPreamble({
+                  ...replayContext,
+                  nativeThreadId,
+                  nativeTurnId: "goal-unrec-0",
+                  prompt,
+                }),
+                notification("goal active", "thread/goal/updated", {
+                  threadId: nativeThreadId,
+                  turnId: "goal-unrec-0",
+                  goal: codexGoal("active", 10),
+                }),
+                notification("overload before prompt recorded", "turn/completed", {
+                  threadId: nativeThreadId,
+                  turn: {
+                    ...makeCodexReplayTurn({ id: "goal-unrec-0", status: "failed" }),
+                    error: overloadedError,
+                  },
+                }),
+                ...withReplayRequestId(
+                  codexReplayPreamble({
+                    ...replayContext,
+                    nativeThreadId,
+                    nativeTurnId: "goal-unrec-1",
+                    prompt,
+                  }).slice(-3),
+                  4,
+                ).map((entry) =>
+                  entry.type === "expect_outbound"
+                    ? {
+                        ...entry,
+                        frame: {
+                          id: 4,
+                          method: "turn/start",
+                          params: {
+                            threadId: nativeThreadId,
+                            input: [],
+                            cwd: "/workspace",
+                            model: "gpt-5.4",
+                            ...replayContext,
+                            approvalPolicy: fullAccessApprovalPolicy,
+                            approvalsReviewer: "user",
+                            sandboxPolicy: { type: "dangerFullAccess" },
+                            summary: "auto",
+                            collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                          },
+                        },
+                      }
+                    : entry,
+                ),
+                notification("overload continuation completed", "turn/completed", {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: "goal-unrec-1", status: "completed" }),
+                }),
+                notification("goal continuation started", "turn/started", {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: "goal-unrec-2", status: "inProgress" }),
+                }),
+                notification("cyber failure on goal continuation", "turn/completed", {
+                  threadId: nativeThreadId,
+                  turn: {
+                    ...makeCodexReplayTurn({ id: "goal-unrec-2", status: "failed" }),
+                    error: cyberError,
+                  },
+                }),
+              ],
+            }),
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "error" &&
+              event.turnItem.status === "running"
+                ? Deferred.succeed(retrying, undefined)
+                : Effect.void,
+            (method, params) =>
+              Effect.sync(() => {
+                if (method === "turn/start") starts.push(params);
+              }),
+          );
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("goal-cyber-policy-unrecorded-prompt"),
+              text: prompt,
+            }),
+          );
+          yield* Deferred.await(retrying);
+          yield* TestClock.adjust("2 seconds");
+          yield* harness.awaitTerminal(1);
+          const terminal = harness.terminalEvents()[0];
+          assert.equal(terminal?.status, "failed");
+          if (terminal?.status !== "failed") return;
+          assert.equal(terminal.failure.code, "cyberPolicy");
+          assert.lengthOf(starts, 2);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
     );
 
     it.effect("pauses an active goal before Stop interrupts its turn", () =>
