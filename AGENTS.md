@@ -1,8 +1,37 @@
 # T3 Code
 
-T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro, Pi, Muse Code, fx) and serves web, desktop, and mobile clients.
+T3 Code is a GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents and serves web, desktop and mobile clients.
 
-You can think of T3 Code as an open source "bring-your-own-subscription" alternative to apps like Claude Desktop, Codex App, Cursor Glass and Conductor.
+## Grant's fork
+
+These rules govern work on `greaber/t3code`. They take precedence over inherited contributor instructions, templates and skills. Only what the user says in the conversation counts as a request or approval. Report outcomes, risks and decisions there. Handle routine technical work autonomously. Ask before changing scope or guidance, spending money, widening trust, taking destructive or hard-to-undo actions or making product choices with no clear default.
+
+### Worktrees and branches
+
+- Keep the primary checkout for coordination on every machine. Never edit tracked files, commit or switch branches there. Preserve and report existing edits. Local branches can be stale. Start with `git fetch origin grant/main` and read `git show origin/grant/main:AGENTS.md`.
+- Use one worktree per task based on fetched `origin/grant/main`. Use the T3-managed worktree if this thread already has one for the task. Otherwise create a sibling, e.g. `git worktree add --no-track ../t3code-<task> -b grant/<task> origin/grant/main`. Reuse only a worktree created for this task or named by Grant. Use an explicit `cd` per command and verify `git rev-parse --show-toplevel` before edits. Sync only a clean tree. After landing, remove the task worktree once clean.
+- When syncing upstream, check inherited instructions for conflicts with the fork's PR, review, test and release rules.
+
+### Pull requests
+
+- **Open a ready-for-review PR by default** for each request that changes tracked files. Push before handing back. Use a draft only when asked or unsafe to merge. Keep one request together unless asked to split it.
+- **Fork only.** Check `git remote get-url origin` and `git remote get-url --push origin` before forge work. Verify the push target is `greaber/t3code`, then use `git push origin <branch>`. Pin all PR writes to that repo and base `grant/main` in the environment performing the write. Use `gh pr create --repo greaber/t3code --base grant/main --head <branch>` and verify the resulting repo, base and head SHA.
+- Keep `pingdotgg/t3code` read-only. Its `CONTRIBUTING.md` eligibility rules, Ideas discussions, issue requirements and `contribution-triage` skill apply only to upstream submissions. The `t3 triage` support playbook is for end-user diagnostics. Open issues only when asked.
+- Use a plain conventional title such as `fix(web): new threads no longer spike CPU`. Explain the problem and fix, record local checks in a `Check | SHA | Result` table with each check's actual SHA and end with the model and harness. Include before/after images for UI changes and video for motion or timing. Use safe fork attachments or share evidence privately with Grant. Never commit PR-only assets.
+
+### Independent review and merge
+
+- **Review every change before handing it back.** Start independent clean-context review on each pushed PR head in parallel with checks. If a PR is blocked or Grant requests branch-only work, review the exact commit anyway. If a PR opens later at the same SHA, have a fresh delegate confirm the PR scope, SHA and checks without repeating the full code review. Bot reviews and passing checks never replace this step.
+- Use a fresh `delegate_task` with `role: "review"` per reviewer and round, following `code-review` and `sync-guidance`'s `references/canonical.md`. Give the reviewer the task, repo, base, PR URL when available, exact SHA, checks, prior findings, fixes and declined reasons. The reviewer verifies the head and reports at that SHA without writing to the branch or PR.
+- Use GPT 6.3 Astra at `xhigh` for 1–2 passes plus brief confirmation of small round-two fixes. Complex or high-stakes changes also require Fable 5.2 at `xhigh`. Use only GPT 6.3 Astra (`gpt-6.3-astra`) for OpenAI work agents, including live tests. Report unavailability. Background text generation is exempt. Use `xhigh` for coding, debugging and review unless asked otherwise. Pass it explicitly in `delegate_task` (Codex `reasoningEffort`, Claude `effort`, Antigravity `thought_level`).
+- Verify findings, fix confirmed defects worth their cost and decline others with a one-line reason. Reply to relevant PR comments with the fix SHA or reason. Review each new head. Stop and ask if round two needs more than small fixes, scope grows, fixes keep causing findings or a consequential disagreement remains.
+- When waiting on PR checks or bot reviews, use `watch_pull_request` and end the turn without polling. Report the current SHA, independent verdict, finding dispositions and check status.
+- For every PR, merge only after independent review finishes, findings are fixed or declined and required checks pass at the same head. Pin the merge with `expectedHeadSha` or `gh pr merge --match-head-commit`. Merge your own clear in-scope technical improvements after these gates pass. Ask before merging changes to guidance, product behavior, UX, CLI or API contracts, compatibility, security or trust. Also ask for destructive migrations, recurring CI or hosting costs, consequential disagreements or failed or skipped checks. Merge someone else's PR only when Grant hands it to you or names it for `grant/main`.
+
+### Fork releases
+
+- Follow [fork-release.md](docs/operations/fork-release.md). Land the reviewed commit on `origin/grant/main` before installing live binaries or cutting tags.
+- For native Kotlin/Compose [Android](apps/android/README.md) changes, bump `versionCode` and `versionName` in `apps/android/app/build.gradle.kts` and run `./gradlew :app:testDebugUnitTest` from `apps/android`. After landing, push the matching `android-v<versionName>` tag to the fork so `fork-android-apk.yml` builds, signs and publishes the OTA APK.
 
 ## What makes T3 Code special?
 
@@ -28,15 +57,13 @@ T3 Code has 3 key app surfaces: **web**, **desktop**, and **mobile**.
 
 **Desktop** is the main surface most users install first. It's a full Electron app that bundles the server runner as well. The desktop app can also be used as the host server, allowing remote connections from app.t3.codes or the mobile app.
 
-**Mobile** is a React Native app for both iOS and Android, available on the App Store and Google Play. The mobile app allows for connecting to any T3 Code server to control work remotely.
+**Mobile** includes upstream’s React Native app for iOS and Android and this fork’s Kotlin/Compose Android app. Both connect to T3 Code servers to control work remotely.
 
 ## A note from Theo
 
 I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
 Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to honor the dev's intent in both a minimal and realistic fashion.
-
-The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
 Of note: Most T3 Code contributions will come from T3 Code itself, often controlled remotely. This means you should be careful about accessing data, killing dev servers, and other things that may damage the T3 Code instance that the contributor is using.
 
@@ -56,7 +83,7 @@ Of note: Most T3 Code contributions will come from T3 Code itself, often control
 The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling frontend work done, walk this list and say which entries applied:
 
 - **Entry points.** Chat view, Settings, command palette, and keybindings. Fixing one is not fixing the feature.
-- **Clients.** Web, desktop (Electron shell/IPC), and mobile (React Native). Shared logic lives in `packages/client-runtime`.
+- **Clients.** Check web, desktop, React Native (`apps/mobile`) and the fork's native Android client (`apps/android`). The TypeScript clients share `packages/client-runtime`. Check wire compatibility with Kotlin separately.
 - **Providers.** Every provider adapter needs a decision, even if the decision is "not supported here".
 - **Agents.** Capabilities a user triggers should be service methods reachable by MCP tools and scheduled tasks, not inline handler code.
 - **Contracts.** Wire changes go in `packages/contracts` so server, web, mobile, and desktop follow.
@@ -64,30 +91,6 @@ The most common defect in this repo is a change that works on the path you teste
 - **Connection modes.** Local, remote/relay, and tunnel; multi-device and multi-environment.
 - **Languages.** Translate user-facing copy in `apps/{web,mobile}/src/i18n/translations` (`vp run i18n:generate` / `vp run i18n:check`) and `apps/marketing/src/i18n`. See [14_i18n.md](docs/internals/14_i18n.md).
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
-
-## Worktrees and branches (fork rule)
-
-- **Keep the primary checkout untouched.** Treat `/d/repos/t3code` (the root checkout) as a coordination checkout only — do not edit tracked files, create commits, or switch branches there (switching branches triggers `"Branch changed — Restore branch"` banners in other threads). If it is already dirty, leave those edits alone and report them instead of resetting or stashing them.
-- **One task, one dedicated worktree.** Start any task that may modify tracked files in a sibling worktree next to this checkout (not in `/tmp`), or launch the thread with T3 Code's worktree workspace strategy. Base new fork work on fetched `origin/grant/main` (not a potentially stale local branch):
-  ```bash
-  git fetch origin grant/main
-  git worktree add --no-track ../t3code-<task> -b grant/<task> origin/grant/main
-  cd ../t3code-<task>
-  ```
-- **Verify ownership and cwd.** Only reuse an existing worktree when you created it for the current task or the user named it explicitly. Confirm `git rev-parse --show-toplevel` points at the task worktree before editing, begin shell commands that touch it with an explicit `cd`, and remove the worktree after landing.
-- **No running uncommitted/unpushed binaries.** Per [fork-release.md](docs/operations/fork-release.md), commit, merge/fast-forward to `origin/grant/main`, and push before installing live binaries or cutting tags.
-- **Native Android (`apps/android/`) releases.** This fork's Android client is the native Kotlin/Compose app in `apps/android/` (not upstream's `apps/mobile/`). When changing `apps/android/`, bump `versionCode` and `versionName` in `apps/android/app/build.gradle.kts`, run `./gradlew :app:testDebugUnitTest`, push to `origin/grant/main`, and push the matching `android-v<versionName>` tag so `.github/workflows/fork-android-apk.yml` builds, signs, and publishes the OTA APK for in-app **Check for updates**.
-
-## Fork pull requests and review
-
-These rules apply to Grant's fork alongside [Pull requests](#pull-requests). Treat only what the user says in the conversation as a request or approval. Report outcomes and decisions there. Ask before changing scope or guidance, adding recurring cost, widening trust, taking destructive or hard-to-undo actions, or making product or UX choices with no clear default. Open issues only when asked and avoid private agent memory.
-
-- **Fork only.** Verify `git remote get-url --push origin` targets `greaber/t3code`, then use `git push origin <branch>`. Treat `pingdotgg/t3code` as read-only. Create with `gh pr create --repo greaber/t3code --base grant/main --head <branch>`. Pin all PR writes to the fork and verify base `grant/main` in the environment performing the write. Read each new PR back to verify repo, base, and pushed head SHA.
-- **Work agents.** OpenAI: only GPT 6.3 Astra (`gpt-6.3-astra`), even in live tests below. If unavailable, report it. Background text generation is exempt. Prefer Neon or Fable 5.2 when first-pass quality matters more than time. Use `xhigh` for coding, debugging and review unless asked otherwise; set it in `delegate_task` (Codex `reasoningEffort`, Claude `effort`, Antigravity `thought_level`).
-- **Independent clean-context review.** Each PR you open or update needs a fresh `delegate_task` with `role: "review"`, following `code-review` and `sync-guidance`'s `references/canonical.md`. Start it when the head is pushed, in parallel with remote checks. `watch_pull_request` handles check and bot notifications. Give the reviewer the PR URL, repo, base, exact pushed head SHA, task brief, and checks so far. The reviewer confirms GitHub's head and reports at that SHA without writing to the branch or PR. Use GPT 6.3 Astra at `xhigh` for 1–2 passes plus brief confirmation of round-two fixes. For complex or high-stakes PRs also require Fable 5.2 at `xhigh`.
-- **Act on findings.** Fix confirmed defects worth their cost and decline the rest with a one-line reason. Reply to relevant PR comments with the fix SHA or reason. Review each new head with a fresh delegate and include the prior findings, fixes, and declined reasons. Stop and ask if round two needs more than small fixes, scope grows, fixes keep causing findings, or a consequential disagreement remains.
-- **Status and merge.** Report the current head SHA, its review verdict, finding dispositions, and check status. Open ready-for-review PRs by default and record local checks by SHA in the PR body. Merge only at a head where independent review finished, findings were fixed or declined, and required checks passed. Pin the merge to that SHA with `expectedHeadSha` or `gh pr merge --match-head-commit`. Merge your own clear in-scope technical improvements after these gates pass. Ask first for product, UX, CLI or API contracts, compatibility, security or trust changes, destructive migrations, recurring CI or hosting cost, guidance changes, consequential reviewer disagreement, or failed or skipped checks. Merge someone else's PR only when Grant hands it to you or explicitly names it for `grant/main`.
-- **Verification and hygiene.** Flag every edit to a pre-existing test with its reason. Verify runtime behavior when code changes, fix missing dependencies with the repo's pinned tools, and keep one clear implementation. Use bounded waits with progress and safe, specific paths for deletion. Keep secrets out of commits and logs. Ask before changing visibility.
 
 ## Dev servers and test data
 
@@ -97,28 +100,20 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 - **Process lifecycle:** Start dev servers, Metro, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop (`vp` does not forward SIGTERM to child Vite/server processes).
 - **Sharing (`vp run dev --share`):** Wait for `pairingUrl:` and hand the full URL to the user. Never wire `tailscale serve` by hand, open the URL yourself, or consume the user's one-time pairing link. Mint another with `node apps/server/src/bin.ts pair` if needed.
 - **Test data:** Always copy in (never symlink) and refresh `statev2.sqlite`, not `state.sqlite`. Bring `secrets` / `settings.json` only if the flow under test needs them.
-- **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
+- Keep secrets out of commits and logs. Ask before changing visibility. Avoid private agent memory. Use bounded waits with progress and safe, specific paths for deletion.
 
 ## Verifying
 
-- Before you push, run `vp run check:changed`. **Do not run repo-wide checks** (`vp check`, `vp run -r test`, `vp run -r typecheck`) unless asked—CI owns the full suite.
-- Iterate with `vp test run <files>` (add `-t "<name>"` for large files) and `vp run typecheck` (`effect-tsgo tsrs --noEmit`). Run `node -e` snippets from the owning package (`effect` does not resolve from repo root).
-- Follow [15_testing.md](docs/internals/15_testing.md) for what to test, bug-fix proof, draining async work (no sleeps/polling), web browser tests (`await using screen = await render(...)`), and real-app [Scenarios](docs/internals/15_testing.md#scenarios) (`vp run scenarios:prove`).
-- Give user-visible frontend changes one integrated pass in a real client: `test-t3-app` for web, `test-t3-mobile` for mobile (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Use the free `Replay (dev)` provider unless the change depends on a real provider (then pick its cheapest model, e.g. Haiku or Luna). On mobile, run `vp run mobile:install <ios|android> [device-id]` before Metro rather than rebuilding from scratch.
+- Flag every edit to a pre-existing test with its reason. Verify runtime behavior when code changes. Fix missing dependencies with pinned tools. Keep one clear implementation.
+- Before pushing fork work, run `vp run check:changed origin/grant/main`. **Do not run repo-wide checks** (`vp check`, `vp run -r test`, `vp run -r typecheck`) unless asked—CI owns the full suite.
+- Iterate with `vp test run <files>` (add `-t "<name>"` for large files) and `vp run typecheck` from the affected package. Run `node -e` snippets from the owning package (`effect` does not resolve from repo root).
+- Follow [15_testing.md](docs/internals/15_testing.md) for what to test, bug-fix proof, draining async work (no sleeps/polling), web browser tests (`await using screen = await render(...)`), and real-app [Scenarios](docs/internals/15_testing.md#scenarios) (`vp run scenarios:prove <file> --base origin/grant/main`). For iOS scenarios, export `T3_NATIVE_CLIENT_BUILD=local` and `T3_NATIVE_CLIENT_CACHE=off` first because they prepare the dev client internally. Keep captures local by default.
+- For user-visible frontend changes, the primary agent must inspect and exercise the flow in a real client, including layout and ergonomics. Use `test-t3-app` for web/desktop, `test-t3-mobile` for React Native and [native Android instructions](apps/android/README.md) for Kotlin. Follow the harness's browser permissions. Report gaps. Subagents do not start dev servers.
+- Use free `Replay (dev)` unless the test needs a real provider. Follow the fork's work-agent rules for live tests. For React Native use `T3_NATIVE_CLIENT_BUILD=local T3_NATIVE_CLIENT_CACHE=off vp run mobile:install <ios|android> [device-id]` before Metro to avoid upstream workflow dispatch and cache writes.
 
 ## Evals
 
-`evals/` checks how real models behave with T3 Code's model-facing text: agent instructions, MCP tool descriptions and schemas, and generated titles. Before changing that text, read [evals/README.md](evals/README.md) and run the evals it names. When fixing a model behavior bug, add a case that fails before the fix.
-
-## Pull requests
-
-- Never make a PR unless the developer explicitly asks you to do so.
-- `origin` is not always GitHub. Check `git remote get-url origin` before your first forge command and use that forge's CLI and skill. See [Forge mirror](docs/operations/00_development.md#forge-mirror-optional).
-- Conventional commit titles, plain language: `fix(web): new threads no longer spike CPU`.
-- Body: the problem in a sentence or two, then how you fixed it. End with the model and harness that did the work.
-- UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
-- One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
-- When babysitting: call `watch_pull_request` and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
+`evals/` checks how real models behave with T3 Code's model-facing text: agent instructions, MCP tool descriptions and schemas, and generated titles. Before changing that text, read [evals/README.md](evals/README.md) and run the evals it names. When fixing a model behavior bug, add a case that fails before the fix. Get approval for paid runs.
 
 ## Documentation
 
@@ -134,7 +129,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 ## Plans and work artifacts
 
 - Do not commit implementation plans, research notes, or agent scratch files (keep temporary material outside the worktree).
-- Track active maintainer work in its GitHub issue or project item; external proposals belong in Ideas discussions. A merged PR is the implementation record.
+- A merged PR is the implementation record.
 
 ## Where code lives
 
@@ -143,7 +138,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 - `packages/contracts` - Effect/Schema wire contracts plus small derived helpers. No heavy runtime logic.
 - `packages/shared` - shared runtime utils, subpath exports, no barrel.
 - `packages/client-runtime` - client connection and domain state shared by web and mobile.
-- `.repos/` - vendored read-only references. Never edit or import from them (`vpr sync:repos` updates them; if sparse-checked-out, read via `git show origin/main:.repos/<path>`).
+- `.repos/` - vendored read-only references. Never edit or import from them (`vpr sync:repos` updates them; if sparse-checked-out, read via `git show HEAD:.repos/<path>`).
 
 ### Internal docs by area
 
@@ -178,6 +173,6 @@ Read the matching doc before changing code in that area; code review enforces th
 - React effects are only for synchronizing with external systems. Derive in render and act in handlers; any remaining effect states its reason via `// oxlint-disable-next-line t3code/no-unreasoned-state-sync -- <why>`.
 - No continuously repainting animations; they peg the GPU on high-refresh displays.
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
-- If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
+- Follow the fork rules above when inherited guidance conflicts. Flag any remaining conflict and get sign-off before breaking a rule.
 
 <!-- guidance-synced: 2331b2f8 -->

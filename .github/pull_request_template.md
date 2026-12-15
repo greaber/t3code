@@ -1,7 +1,5 @@
 <!--
-Read CONTRIBUTING.md before opening a PR. Review capacity is limited, and meeting
-the requirements does not guarantee review or merging. Solve one underlying problem.
-The same requirements apply to drafts. Draft status does not defer triage or closure.
+For greaber/t3code, target grant/main and follow AGENTS.md. Keep one request together.
 Use a conventional commit title in plain language, such as "fix(web): new threads no longer spike CPU".
 -->
 
@@ -13,22 +11,20 @@ reproduction steps or environment where relevant. -->
 ## Change
 
 <!-- Explain how this fixes the problem. If it spans components or clients,
-explain why those changes are needed for the same fix. Split independent fixes. -->
+explain how those changes fit the request. -->
 
 ## Scope
 
-<!-- We accept bug fixes, not features. Link the issue that shows the bug. For a
-small fix of an obvious bug, say why it needs no issue. If a maintainer asked for
-this PR, link the request. -->
+<!-- Explain the scope and any changes to existing tests. Link a relevant issue if one exists. -->
 
 ## Verification
 
 <!-- Describe the focused tests or manual checks you ran and the observed results
-for the changed behavior. State anything you could not check. "Tests pass" alone
-is insufficient; broad repo-wide checks are not required.
+for the changed behavior. Record local checks in a Check | SHA | Result table.
+State anything you could not check. Focus on the affected packages.
 
 For UI changes, include clear before/after screenshots. Include a short recording
 when motion, timing, transitions, or interaction details are needed to demonstrate
-the change. Upload evidence to GitHub and embed or link it here. Never commit PR-only assets. -->
+the change. Include sanitized evidence if safe to publish. Never commit PR-only assets. -->
 
 <!-- If you used an agent, end with the model and harness that did the work. -->

@@ -1,6 +1,6 @@
 ---
 name: test-t3-mobile
-description: Test T3 Code's native iOS and Android app through its Device panel and returned AgentDevice command. Use for mobile verification, native-client builds, Metro launch, and mobile pairing against isolated development state.
+description: Test the React Native iOS and Android app in apps/mobile with AgentDevice, Metro and an isolated backend. For the fork's Kotlin client see apps/android/README.md.
 ---
 
 # Test T3 Mobile
@@ -28,19 +28,17 @@ when inspecting or seeding SQLite. Stop the test server before fixture writes.
 
 ## Launch T3 Code Dev
 
-From the checkout being tested on the selected device host, run:
+For the fork, set both variables for every `mobile:install` invocation, including
+`--prepare` and `--session`. This avoids dispatching a build on `pingdotgg/t3code`
+or uploading the client to its shared cache. On the device host, run
 
 ```bash
+export T3_NATIVE_CLIENT_BUILD=local T3_NATIVE_CLIENT_CACHE=off
 vp run mobile:install <ios|android> <device-id>
 ```
 
-This installs the dev client for the checkout's native fingerprint: from the
-device, the local cache, or the shared cache in seconds, building once only
-when no machine has that fingerprint yet: in the `Mobile Dev Client` workflow
-on Blacksmith when HEAD is pushed and `gh` may dispatch it (the command waits),
-otherwise here (5-15 minutes, logged to the file it names). The device id may be omitted when exactly one device is booted. It
-prints one JSON line; on failure it names the next command. Mobile verification
-includes that step unless the user prohibits it.
+The installer reuses a matching device or local build. A cache miss builds
+locally (5–15 minutes). Omit the device ID when exactly one device is booted.
 
 For a device you opened in an agent-device session elsewhere (a device pool,
 cloud, or remote host), run `vp run mobile:install <ios|android> --session <s>
@@ -107,5 +105,5 @@ vp run mobile:audit report --dir /tmp/mobile-audit/after \
 ```
 
 Attach the generated `report.md` summary and annotated PNG(s) to your response
-to the user (embedded by absolute file path) and to the PR description (uploaded
-via `ghdrop` or forge assets; never commit generated audit artifacts).
+to the user by absolute path. Share sanitized evidence on the fork PR only
+when safe to publish. Never commit generated audit artifacts.

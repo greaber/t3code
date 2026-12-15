@@ -1,9 +1,16 @@
 ---
 name: contribution-triage
-description: Enforce T3 Code's PR contribution policy by closing ineligible submissions and triggering Macroscope review for eligible work within authorized scope. Supports explicit dry runs. Use for contribution moderation, not installation diagnostics or a full code review.
+description: Upstream only. Assess pingdotgg/t3code's PR contribution policy in read-only mode from this fork. For greaber/t3code PRs follow AGENTS.md.
 ---
 
 # Contribution triage
+
+**Fork scope.** The moderation procedures below describe upstream maintainer
+work. In Grant's fork, use them only for a requested read-only assessment
+of upstream submissions. Never close, label, comment on or route a PR using
+this skill here. Review fork PRs under [AGENTS.md](../../../AGENTS.md#independent-review-and-merge).
+
+## Upstream maintainer reference only
 
 Enforce [CONTRIBUTING.md](../../../CONTRIBUTING.md), the authoritative eligibility policy:
 close PRs with established violations and send eligible PRs to Macroscope for deeper review.

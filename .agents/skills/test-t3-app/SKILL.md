@@ -5,9 +5,9 @@ description: Test T3 Code's web and desktop UI through its built-in Browser pane
 
 # Test T3 web and desktop
 
-Use T3's built-in Browser panel for verification. Follow the recovery steps
-below before declaring it unavailable. Do not install or switch to another
-automation system. For native mobile testing, use
+Follow the harness's browser permissions. Use the Browser panel steps below
+when authorized. Otherwise run the applicable [browser tests and scenarios](../../../docs/internals/15_testing.md)
+and report any real-client verification gap. For React Native testing, use
 [test-t3-mobile](../test-t3-mobile/SKILL.md).
 
 ## Start the app
@@ -31,8 +31,8 @@ Press `Ctrl+Alt+Shift+R` for a picker (GNOME takes that key for screen
 recording), call `window.t3dev.replay("showcase")`
 with `preview_evaluate`, or run
 `node apps/server/src/bin.ts thread start --base-dir .t3 --provider devReplay --model showcase <project> "go"`.
-When the test needs real provider behavior, use that provider's cheapest
-model, such as Haiku for Claude or Luna for Codex.
+For real provider behavior, follow the [fork's work-agent rules](../../../AGENTS.md#independent-review-and-merge),
+including the OpenAI model restriction and spending limits.
 
 ## Use the Browser panel
 
@@ -54,7 +54,7 @@ look at the rendered result and think as a user using the feature—check layout
 visual hierarchy, alignment, and end-to-end flow—and iterate on anything that
 feels awkward or unfinished until you are satisfied before handing back. Keep
 the server, state, and panel available while the user inspects or iterates.
-An assistant turn ending is not teardown. Stop only processes you started,
+Follow harness rules for closing tabs. Stop only processes you started,
 using retained terminal sessions or captured PIDs.
 
 When sharing is requested, start with `vp run dev --share` and give the user
