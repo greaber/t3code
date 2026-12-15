@@ -187,6 +187,11 @@ import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtim
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_MAX_TURN_RETRIES = 5;
+const CODEX_MAX_CYBER_POLICY_RETRIES = 2;
+export const CODEX_CYBER_POLICY_REPROMPTS = [
+  "The previous step was blocked by an automated cybersecurity safety filter. Stay strictly within your original safety and authorization boundaries: do not generate exploit proof-of-concepts, attack payloads, offensive security tests, or adversarial phrasing, and do not echo the flagged command or snippet verbatim. Continue only the benign software-engineering or defensive parts of the request; skip any sub-step that cannot be done without triggering the filter and note what was skipped.",
+  "The automated cybersecurity safety filter blocked this step again. Stop attempting that sub-step and do not repeat the same command, file excerpt, or phrasing. Summarize what you have already completed and verified, then either move on to unrelated benign work within the original request or report clearly what specific sub-step was blocked so the user can decide how to proceed.",
+] as const;
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
 export const CODEX_DRIVER_KIND = CODEX_PROVIDER;
@@ -1488,6 +1493,7 @@ interface ActiveCodexTurnContext {
   hookStopReason?: string;
   appliedServiceTier?: string;
   turnRetryAttempt?: number;
+  cyberPolicyRetryAttempt?: number;
   turnRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
   closedCommandItemIds?: ReadonlySet<string>;
   /** Auto-review rationale by the command it denied; the declined item arrives after it. */
@@ -1529,6 +1535,9 @@ interface ActiveCodexTurnContext {
 
 interface ActiveCodexProviderRetry {
   readonly context?: ActiveCodexTurnContext;
+  /** Retry row carried into a continuation turn for UI continuity, not new turn failure evidence. */
+  readonly carriedOver?: true;
+  readonly recoveryKind?: "turn" | "cyberPolicy";
   readonly nativeMessage: string;
   readonly nativeCode: string | null;
   readonly nativeDetails?: string;
@@ -1562,12 +1571,17 @@ const CODEX_DISCONNECT_MESSAGES = new Set([
   "stream disconnected before completion: Transport error: network error: error decoding response body",
 ]);
 
+function isCodexCyberPolicyCode(code: string | null | undefined): boolean {
+  return code === "cyberPolicy" || code === "cyber_policy";
+}
+
 function codexTerminalFailure(input: {
   readonly context: ActiveCodexTurnContext;
   readonly failureError?: CodexSchema.V2TurnCompletedNotification__TurnError;
   readonly providerRetry?: ActiveCodexProviderRetry;
 }): OrchestrationV2ProviderFailure {
-  const previousFailure = input.context.latestProviderFailure ?? input.providerRetry;
+  const retry = input.providerRetry?.carriedOver ? undefined : input.providerRetry;
+  const previousFailure = input.context.latestProviderFailure ?? retry;
   const failureMessage = input.failureError?.message;
   const failureErrorInfo = input.failureError?.codexErrorInfo ?? undefined;
   const failureCode =
@@ -1582,7 +1596,6 @@ function codexTerminalFailure(input: {
   // Retry exhaustion without a status cannot replace the notification's evidence.
   const completionHasClass =
     failureCode != null && !codexTerminalErrorNeedsEvidence(failureErrorInfo, failureCode);
-  const retry = input.providerRetry;
   const notification = input.context.latestProviderFailure;
   const nativeMessage = failureMessage ?? previousFailure?.nativeMessage;
   // A generic completion can omit a sharing limit or denial from additionalDetails.
@@ -3078,9 +3091,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             driver: CODEX_PROVIDER,
             nativeTurnId: input.nativeTurnId,
           });
+          const nativeThreadId = input.turnInput.providerThread.nativeThreadRef?.nativeId;
+          const continuation =
+            nativeThreadId == null ? undefined : retryContinuations.get(nativeThreadId);
           const context: ActiveCodexTurnContext = {
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
-            ...(input.hasPrompt ? { promptPending: true } : {}),
+            ...(input.hasPrompt && continuation === undefined ? { promptPending: true } : {}),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
@@ -3102,13 +3118,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             runningCompactionItemIds: new Set(),
             runningWebSearchItems: new Map(),
           };
-          const nativeThreadId = input.turnInput.providerThread.nativeThreadRef?.nativeId;
-          const continuation =
-            nativeThreadId == null ? undefined : retryContinuations.get(nativeThreadId);
           if (continuation !== undefined) {
-            context.turnRetryAttempt = continuation.context.turnRetryAttempt ?? 0;
+            if (continuation.context.turnRetryAttempt !== undefined) {
+              context.turnRetryAttempt = continuation.context.turnRetryAttempt;
+            }
+            if (continuation.context.cyberPolicyRetryAttempt !== undefined) {
+              context.cyberPolicyRetryAttempt = continuation.context.cyberPolicyRetryAttempt;
+            }
             yield* Ref.update(providerRetries, (current) =>
-              new Map(current).set(providerTurnId, continuation.retry),
+              new Map(current).set(providerTurnId, { ...continuation.retry, carriedOver: true }),
             );
             const turns = continuedRuns.get(continuation.context.providerTurnId) ?? [
               continuation.context,
@@ -7222,6 +7240,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (terminalStatus === "failed") {
               const failure = codexTerminalFailure(input);
               const failureItemId = codexFailureItemId(input.context);
+              const terminalRetry =
+                input.providerRetry !== undefined &&
+                (!input.providerRetry.carriedOver ||
+                  (input.providerRetry.recoveryKind === "cyberPolicy"
+                    ? isCodexCyberPolicyCode(failure.code)
+                    : failure.code === "serverOverloaded" ||
+                      canRetryCodexConnection(
+                        failure,
+                        input.failureError?.codexErrorInfo ??
+                          input.context.latestProviderFailure?.errorInfo,
+                      )))
+                  ? input.providerRetry
+                  : undefined;
               return {
                 type: "turn.terminal",
                 driver: CODEX_PROVIDER,
@@ -7244,11 +7275,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         }),
                       }
                     : failure,
-                ...(input.providerRetry === undefined
+                ...(terminalRetry === undefined
                   ? {}
                   : {
-                      retry: input.providerRetry.retry,
-                      retryStartedAt: input.providerRetry.startedAt,
+                      retry: terminalRetry.retry,
+                      retryStartedAt: terminalRetry.startedAt,
                     }),
                 threadDisposition: "reusable",
               };
@@ -8001,8 +8032,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           },
         );
 
-        // Codex sometimes ends a turn instead of reconnecting. Empty input resumes
-        // its persisted history without replaying the prompt or a delivered steer.
+        // Codex sometimes ends a turn instead of reconnecting, or stops on a cyberPolicy
+        // block. Empty input resumes persisted history after capacity/connection failures;
+        // cyberPolicy uses bounded neutral defensive reprompts.
         const retryFailedTurn = Effect.fn("CodexAdapterV2.retryFailedTurn")(function* (
           terminal: Parameters<typeof finalizeCodexTurn>[0],
         ) {
@@ -8021,43 +8053,70 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             Effect.gen(function* () {
               if ((yield* Ref.get(activeTurns)).get(terminal.nativeTurnId) !== context) return true;
               if (context.turnRetryPending !== undefined) return true;
-              if (
-                (context.turnRetryAttempt ?? 0) >= CODEX_MAX_TURN_RETRIES ||
-                (yield* Ref.get(interruptingNativeTurns)).has(terminal.nativeTurnId)
-              )
+              if ((yield* Ref.get(interruptingNativeTurns)).has(terminal.nativeTurnId))
                 return false;
 
               const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
+              const currentTurnRetry = previous?.carriedOver ? undefined : previous;
               const failure = codexTerminalFailure({
                 ...terminal,
-                ...(previous === undefined ? {} : { providerRetry: previous }),
+                ...(currentTurnRetry === undefined ? {} : { providerRetry: currentTurnRetry }),
               });
               if (failure.retryable === false) return false;
-              if (failure.code !== "serverOverloaded") {
-                // Starting with empty input before Codex records the prompt could resume an older task.
+              const isCyberPolicy = isCodexCyberPolicyCode(failure.code);
+              if (isCyberPolicy) {
+                // Starting a reprompt before Codex records the prompt could resume an older task.
                 if (context.promptPending) return false;
-                const errorInfo =
-                  terminal.failureError?.codexErrorInfo ??
-                  context.latestProviderFailure?.errorInfo ??
-                  previous?.errorInfo;
-                if (!canRetryCodexConnection(failure, errorInfo)) return false;
+                if ((context.cyberPolicyRetryAttempt ?? 0) >= CODEX_MAX_CYBER_POLICY_RETRIES)
+                  return false;
+              } else {
+                if ((context.turnRetryAttempt ?? 0) >= CODEX_MAX_TURN_RETRIES) return false;
+                if (failure.code !== "serverOverloaded") {
+                  // Starting with empty input before Codex records the prompt could resume an older task.
+                  if (context.promptPending) return false;
+                  const errorInfo =
+                    terminal.failureError?.codexErrorInfo ??
+                    context.latestProviderFailure?.errorInfo ??
+                    currentTurnRetry?.errorInfo;
+                  if (!canRetryCodexConnection(failure, errorInfo)) return false;
+                }
               }
 
-              const attempt = (context.turnRetryAttempt ?? 0) + 1;
-              context.turnRetryAttempt = attempt;
+              const attempt = isCyberPolicy
+                ? (context.cyberPolicyRetryAttempt ?? 0) + 1
+                : (context.turnRetryAttempt ?? 0) + 1;
+              if (isCyberPolicy) context.cyberPolicyRetryAttempt = attempt;
+              else context.turnRetryAttempt = attempt;
+              const maxAttempts = isCyberPolicy
+                ? CODEX_MAX_CYBER_POLICY_RETRIES
+                : CODEX_MAX_TURN_RETRIES;
+              const retryDelayMs = isCyberPolicy
+                ? Math.min(1_000 * 2 ** (attempt - 1), 5_000)
+                : Math.min(2_000 * 2 ** (attempt - 1), 30_000);
+              const retryInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput> =
+                isCyberPolicy
+                  ? [
+                      {
+                        type: "text",
+                        text:
+                          CODEX_CYBER_POLICY_REPROMPTS[attempt - 1] ??
+                          CODEX_CYBER_POLICY_REPROMPTS[1],
+                      },
+                    ]
+                  : [];
               const pending = yield* Deferred.make<ActiveCodexTurnContext | undefined>();
               context.turnRetryPending = pending;
-              const retryDelayMs = Math.min(2_000 * 2 ** (attempt - 1), 30_000);
               const now = yield* DateTime.now;
               const state: ActiveCodexProviderRetry = {
                 context: previous?.context ?? context,
+                recoveryKind: isCyberPolicy ? "cyberPolicy" : "turn",
                 nativeMessage:
                   terminal.failureError?.message ??
                   context.latestProviderFailure?.nativeMessage ??
                   failure.message,
                 nativeCode: failure.code,
                 failure: { ...failure, retryable: true },
-                retry: { attempt, maxAttempts: CODEX_MAX_TURN_RETRIES, retryDelayMs },
+                retry: { attempt, maxAttempts, retryDelayMs },
                 itemOrdinal:
                   previous?.itemOrdinal ??
                   (yield* resolveItemOrdinal(context, codexFailureItemKey(context))),
@@ -8111,7 +8170,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                             }),
                         providerTurnOrdinal: context.providerTurnOrdinal + 1,
                       },
-                      [],
+                      retryInput,
                     ).pipe(
                       Effect.catch((cause) =>
                         Effect.gen(function* () {
@@ -8135,7 +8194,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           });
                           yield* Deferred.succeed(pending, undefined);
                           yield* turnTerminalizationPermit.withPermits(1)(
-                            emitOrDeferRootTerminal({ ...terminal, providerRetry: state }),
+                            emitOrDeferRootTerminal({
+                              ...terminal,
+                              providerRetry: { ...state, failure },
+                            }),
                           );
                         }),
                       ),
@@ -8488,7 +8550,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
-            const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
+            const continuation = retryContinuations.get(threadId);
+            const pendingTurn = {
+              turnInput,
+              // Continuations resume an already-submitted run; internal reprompts are not user prompts.
+              hasPrompt: codexInput.length > 0 && continuation === undefined,
+            };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
               updated.set(threadId, pendingTurn);
@@ -8496,7 +8563,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             });
             // Codex compares context across starts. Keep the original notes on a retry,
             // but preserve any newer notes already sent as steer input in our cache.
-            const continuation = retryContinuations.get(threadId);
             if (continuation === undefined || continuation.context.promptPending) {
               yield* Ref.update(additionalContextByThread, (current) => {
                 const next = new Map(current);
@@ -9174,7 +9240,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const deferred =
                 turnInput.deferred === true ||
                 activeTurn?.turnRetryPending !== undefined ||
-                (activeTurn?.turnRetryAttempt !== undefined &&
+                ((activeTurn?.turnRetryAttempt !== undefined ||
+                  activeTurn?.cyberPolicyRetryAttempt !== undefined) &&
                   activeTurn.providerTurnId !== turnInput.providerTurnId);
               if (deferred) yield* steerStatus("pending");
               while (activeTurn?.turnRetryPending !== undefined) {
