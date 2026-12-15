@@ -7,6 +7,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  type RunId,
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
@@ -67,13 +68,14 @@ export interface ProviderTurnControlServiceV2Shape {
     ProviderTurnControlError
   >;
   readonly steer: (input: {
+    readonly deferred?: true;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
     readonly messageId: MessageId;
     readonly modelSelection?: ModelSelection;
-  }) => Effect.Effect<void, ProviderTurnControlError>;
+  }) => Effect.Effect<void | "cancelled", ProviderTurnControlError>;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
   readonly applyModelSelection: (input: {
     readonly threadId: ThreadId;
@@ -215,6 +217,24 @@ export const layer: Layer.Layer<
         });
       }
       return { context, providerThread: interruptProviderThread, providerTurn, session };
+    });
+
+    const awaitInterrupt = Effect.fn("ProviderTurnControlService.awaitInterrupt")(function* (
+      threadId: ThreadId,
+      runId: RunId,
+    ) {
+      const afterSequence = yield* eventSink.latestSequence({ threadId });
+      if (yield* projections.hasRunInterruptRequest(threadId, runId)) return;
+      yield* eventSink.stream({ threadId, afterSequence, eventType: "turn-item.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "run_interrupt_request" &&
+            event.payload.runId === runId &&
+            event.payload.status !== "cancelled",
+        ),
+        Stream.runHead,
+      );
     });
 
     const awaitSettled = Effect.fn("ProviderTurnControlService.awaitSettled")(function* (
@@ -421,6 +441,11 @@ export const layer: Layer.Layer<
       steer: Effect.fn("ProviderTurnControlService.steer")(
         function* (input) {
           const context = yield* projections.getProviderControlContext(input.threadId, input);
+          if (
+            input.deferred &&
+            (context.run === undefined || context.message?.runId !== context.run.id)
+          )
+            return "cancelled" as const;
           const ownership = context.message?.delegatedCompletion;
           if (ownership !== undefined) {
             const projection = yield* projections.getThreadRecords(input.threadId, ["runs"], {
@@ -437,6 +462,23 @@ export const layer: Layer.Layer<
             )
               return;
           }
+          const declined = (cause: unknown) =>
+            Effect.fail(
+              new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "steer",
+                providerTurnId: input.providerTurnId,
+                steerDeclined: true,
+                cause,
+              }),
+            );
+          // Run settlement handles unread user messages. A notification needs the worker's
+          // declined-steer follow-up, which checks Stop and stale questions under the thread lock.
+          const undelivered = () =>
+            context.message?.notification !== undefined || ownership !== undefined
+              ? declined("The turn ended before the notification could be delivered.")
+              : Effect.succeed("cancelled" as const);
+          if (input.deferred && context.run?.status !== "running") return yield* undelivered();
           const loaded = yield* load({ ...input, operation: "steer" });
           if (Option.isNone(loaded.session)) return;
           const { message, run } = loaded.context;
@@ -452,8 +494,15 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          yield* loaded.session.value
+          const outcome = yield* loaded.session.value
             .steerTurn({
+              ...(input.deferred ? { deferred: true } : {}),
+              interrupt: {
+                requested: Effect.suspend(() =>
+                  projections.hasRunInterruptRequest(input.threadId, run.id),
+                ),
+                awaitRequest: awaitInterrupt(input.threadId, run.id),
+              },
               threadId: input.threadId,
               runId: run.id,
               providerThread: loaded.providerThread,
@@ -483,18 +532,7 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
-              Effect.catchTags({
-                ProviderAdapterSteerDeclinedError: (cause) =>
-                  Effect.fail(
-                    new ProviderTurnControlError({
-                      threadId: input.threadId,
-                      operation: "steer",
-                      providerTurnId: input.providerTurnId,
-                      steerDeclined: true,
-                      cause,
-                    }),
-                  ),
-              }),
+              Effect.catchTags({ ProviderAdapterSteerDeclinedError: declined }),
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
@@ -513,6 +551,7 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+          if (outcome === "cancelled") return yield* undelivered();
         },
         (effect, input) =>
           effect.pipe(

@@ -634,6 +634,12 @@ export function resumeTurnInput(
 }
 
 export interface ProviderAdapterV2SteerInput {
+  readonly deferred?: true;
+  /** A steer waiting for a replacement turn blocks the interrupt behind it in the outbox. */
+  readonly interrupt?: {
+    readonly requested: Effect.Effect<boolean, Error>;
+    readonly awaitRequest: Effect.Effect<void, Error>;
+  };
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -833,9 +839,11 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly compactThread?: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** During a timed retry, record steers as pending until the adapter acknowledges them. */
+  readonly defersSteersDuringRetry?: true;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
-  ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  ) => Effect.Effect<void | "cancelled", ProviderAdapterV2Error>;
   /** Applies a thread's new selection to its running process where the provider can; otherwise it waits for the next turn. */
   readonly applyModelSelection?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;

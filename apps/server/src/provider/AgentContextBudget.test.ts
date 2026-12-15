@@ -4,6 +4,7 @@ import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -186,9 +187,16 @@ it.effect("agent context matches the committed budget", () =>
       ),
     };
 
+    // The shared budget is measured on Linux. Pin the extra space and macOS TCC
+    // instructions separately so changes to that text also fail the check.
+    const macosBytes = HostProcess.Platform.defaultValue() === "darwin" ? 406 : 0;
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
-    ).toEqual(budget);
+    ).toEqual({
+      ...budget,
+      claudeSystemAppendBytes: budget.claudeSystemAppendBytes + macosBytes,
+      codexAdditionalContextBytes: budget.codexAdditionalContextBytes + macosBytes,
+    });
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );

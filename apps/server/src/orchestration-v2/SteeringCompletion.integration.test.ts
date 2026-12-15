@@ -65,6 +65,7 @@ it.effect.each(
       [false, "during delivery"],
       [false, "before dispatch"],
       [true, "after delivery"],
+      [true, "after a cancelled steer"],
       [true, "without native steering"],
       [true, "with interrupting native steering"],
       [true, "settled only"],
@@ -74,14 +75,20 @@ it.effect.each(
       [false, "during continuation"],
       ["question", "during delivery"],
     ] as const
-  ).map(([kind, timing]) => ({
-    mailbox: kind === true,
-    question: kind === "question",
-    timing,
-    label:
-      kind === "question" ? "delegated task question" : kind ? "mailbox notification" : "steering",
-  })),
-)("delivers $label when completion wins $timing", ({ mailbox, question, timing }) =>
+  ).map(([kind, timing]) => {
+    const label =
+      kind === "question" ? "delegated task question" : kind ? "mailbox notification" : "steering";
+    return {
+      mailbox: kind === true,
+      question: kind === "question",
+      timing,
+      scenario:
+        timing === "after a cancelled steer"
+          ? "keeps a delegated result unacknowledged after a cancelled steer"
+          : `delivers ${label} when completion wins ${timing}`,
+    };
+  }),
+)("$scenario", ({ mailbox, question, timing }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
@@ -168,6 +175,7 @@ it.effect.each(
             steerTurn: (turn) =>
               Effect.gen(function* () {
                 steerCalls += 1;
+                if (timing === "after a cancelled steer") return "cancelled" as const;
                 if (timing === "after delivery" || timing === "during continuation") return;
                 yield* Deferred.succeed(steerEntered, undefined);
                 yield* Deferred.await(rejectSteer);
@@ -408,6 +416,18 @@ it.effect.each(
         assert.equal(
           continued.messages.find((message) => message.id === messageId)?.runId,
           first.runId,
+        );
+        return;
+      }
+      if (timing === "after a cancelled steer") {
+        yield* worker.drain();
+        assert.equal(steerCalls, 1);
+        const undelivered = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(undelivered.subagents[0]?.completionDelivery?.state, "claimed");
+        assert.equal(undelivered.runs[0]?.delegatedCompletion?.delivery?.messageId, messageId);
+        assert.deepEqual(
+          undelivered.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
+          [messageId],
         );
         return;
       }
