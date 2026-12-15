@@ -744,6 +744,8 @@ class CodexAppServerUnresponsiveError extends Schema.TaggedError<CodexAppServerU
   }
 }
 
+const isCodexAppServerUnresponsiveError = Schema.is(CodexAppServerUnresponsiveError);
+
 class CodexAppServerRetiredError extends Schema.TaggedError<CodexAppServerRetiredError>()(
   "CodexAppServerRetiredError",
   {},
@@ -2694,12 +2696,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Queue.fail lets readers take items already buffered before they see the failure.
         // Buffered events drain before the session manager drops this runtime; refuse work meanwhile.
         let retired = false;
-        let onRetireAppServer: Effect.Effect<void> = Effect.void;
+        let onRetireAppServer: (cause: unknown) => Effect.Effect<void> = () => Effect.void;
         const retireAppServer = Effect.fn("CodexAdapterV2.retireAppServer")(function* (
           cause: unknown,
         ) {
           retired = true;
-          yield* onRetireAppServer;
+          yield* onRetireAppServer(cause);
           yield* Queue.fail(
             events,
             new ProviderAdapter.ProviderAdapterEventStreamError({
@@ -3277,15 +3279,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           });
         });
 
-        onRetireAppServer = Effect.gen(function* () {
+        // Shares retireAppServer's span.
+        onRetireAppServer = Effect.fnUntraced(function* (cause: unknown) {
           const endedAt = yield* DateTime.now;
+          const failureCode = isCodexAppServerUnresponsiveError(cause)
+            ? "request_timeout"
+            : "process_exit";
           for (const context of (yield* Ref.get(activeTurns)).values()) {
-            yield* recordCyberPolicyRecoveryOutcome(
-              context,
-              "other_failure",
-              endedAt,
-              "process_exit",
-            );
+            yield* recordCyberPolicyRecoveryOutcome(context, "other_failure", endedAt, failureCode);
           }
         });
 
@@ -6607,6 +6608,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             if (payload.item.type === "collabAgentToolCall" && payload.item.tool !== "spawnAgent") {
+              if (payload.item.status === "completed") {
+                const activeTurn = (yield* Ref.get(activeTurns)).get(payload.turnId);
+                if (
+                  activeTurn?.cyberPolicyRecovery !== undefined &&
+                  !activeTurn.cyberPolicyRecovery.recorded
+                ) {
+                  activeTurn.cyberPolicyRecovery.workItemsCompleted += 1;
+                }
+              }
               yield* updateSubagentStates({ item: payload.item });
               return;
             }

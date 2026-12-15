@@ -1184,199 +1184,224 @@ describe("CodexAdapterV2 process exit", () => {
     ),
   );
 
-  it.effect("records an active cyberPolicy reprompt outcome when the app-server exits", () =>
-    Effect.gen(function* () {
-      const seed = 5511;
-      const expectedVariant = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt([]).pipe(
-        Random.withSeed(seed),
-      );
-      const scenario = "process-exit-active-cyber-reprompt";
-      const nativeThreadId = `native-${scenario}`;
-      const prompt = "Benchmark small-file transfer windows in syq.";
-      const preamble = withConfigReadBeforeTurnStart(
-        codexReplayPreamble({
-          nativeThreadId,
-          nativeTurnId: `${nativeThreadId}-0`,
-          prompt,
-        }),
-      );
-      const input = yield* Queue.unbounded<Uint8Array, Cause.Done>();
-      const outputEnded = yield* Deferred.make<void>();
-      const repromptRunning = yield* Deferred.make<void>();
-      const retryScheduled = yield* Deferred.make<number>();
-      let turnStartCount = 0;
-      const encoder = new TextEncoder();
-      const emit = (frame: unknown) =>
-        Queue.offer(input, encoder.encode(`${JSON.stringify(frame)}\n`));
-      const terminationError = new CodexError.CodexAppServerTransportError({
-        operation: "read-process-exit-status",
-        pid: 53,
-        cause: PlatformError.systemError({
-          _tag: "Unknown",
-          module: "ChildProcess",
-          method: "exitCode",
-          cause: new Error("Process exited with code 137"),
-        }),
-      });
-      const client = yield* CodexClient.make(
-        Stdio.make({
-          args: Effect.succeed([]),
-          stdin: Stream.fromQueue(input),
-          stdout: () =>
-            Sink.forEach((chunk: string | Uint8Array) =>
-              Effect.gen(function* () {
-                const frame = JSON.parse(
-                  typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
-                ) as { readonly id?: number; readonly method: string };
-                if (frame.method === "turn/start") {
-                  const turnId = `${nativeThreadId}-${turnStartCount}`;
-                  turnStartCount += 1;
-                  yield* emit({
-                    id: frame.id,
-                    result: { turn: makeCodexReplayTurn({ id: turnId, status: "inProgress" }) },
-                  });
-                  yield* emit({
-                    method: "turn/started",
-                    params: {
-                      threadId: nativeThreadId,
-                      turn: makeCodexReplayTurn({ id: turnId, status: "inProgress" }),
-                    },
-                  });
-                  return;
-                }
-                const response = preamble.find(
-                  (entry) =>
-                    entry.type === "emit_inbound" &&
-                    entry.label === frame.method &&
-                    Predicate.isObject(entry.frame) &&
-                    "id" in entry.frame,
-                );
-                if (response?.type === "emit_inbound" && Predicate.isObject(response.frame)) {
-                  yield* emit({ ...response.frame, id: frame.id });
-                }
-              }),
-            ).pipe(Sink.ensuring(Deferred.succeed(outputEnded, undefined))),
-          stderr: () => Sink.drain,
-        }),
-        {},
-        Effect.succeed(terminationError),
-      );
-      const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig(scenario).pipe(
-        Effect.orDie,
-      );
-      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
-        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-        settings: DEFAULT_CODEX_SETTINGS,
-        environment: {},
-        clientFactory: { open: () => Effect.succeed(client) },
-        digest: yield* Digest.Digest,
-        fileSystem: yield* FileSystem.FileSystem,
-        idAllocator: yield* IdAllocator.IdAllocatorV2,
-        serverConfig,
-      });
-      const threadId = ThreadId.make(`thread-${scenario}`);
-      const runtime = yield* adapter.openSession({
-        threadId,
-        providerSessionId: ProviderSessionId.make(`session-${scenario}`),
-        modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
-      });
-      const eventReader = yield* runtime.events.pipe(
-        Stream.runForEach((event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "error" &&
-          event.turnItem.status === "running" &&
-          event.turnItem.retry?.retryDelayMs != null
-            ? Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs)
-            : event.type === "provider_turn.updated" &&
-                event.providerTurn.nativeTurnRef?.nativeId === `${nativeThreadId}-1` &&
-                event.providerTurn.status === "running"
-              ? Deferred.succeed(repromptRunning, undefined)
-              : Effect.void,
-        ),
-        Effect.forkScoped,
-      );
-      const providerThread = yield* runtime.ensureThread({
-        threadId,
-        modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
-      });
-      yield* runtime.startTurn(
-        makeCodexTestTurnInput({
+  it.effect.each(["process_exit", "request_timeout"] as const)(
+    "records an active cyberPolicy reprompt outcome when the app-server retires (%s)",
+    (retirement) =>
+      Effect.gen(function* () {
+        const seed = 5511;
+        const expectedVariant = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt([]).pipe(
+          Random.withSeed(seed),
+        );
+        const scenario = `process-exit-active-cyber-reprompt-${retirement}`;
+        const nativeThreadId = `native-${scenario}`;
+        const prompt = "Benchmark small-file transfer windows in syq.";
+        const preamble = withConfigReadBeforeTurnStart(
+          codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: `${nativeThreadId}-0`,
+            prompt,
+          }),
+        );
+        const input = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+        const outputEnded = yield* Deferred.make<void>();
+        const repromptRunning = yield* Deferred.make<void>();
+        const retryScheduled = yield* Deferred.make<number>();
+        const timeoutRequestSeen = yield* Deferred.make<void>();
+        let turnStartCount = 0;
+        let threadStartCount = 0;
+        const encoder = new TextEncoder();
+        const emit = (frame: unknown) =>
+          Queue.offer(input, encoder.encode(`${JSON.stringify(frame)}\n`));
+        const terminationError = new CodexError.CodexAppServerTransportError({
+          operation: "read-process-exit-status",
+          pid: 53,
+          cause: PlatformError.systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "exitCode",
+            cause: new Error("Process exited with code 137"),
+          }),
+        });
+        const client = yield* CodexClient.make(
+          Stdio.make({
+            args: Effect.succeed([]),
+            stdin: Stream.fromQueue(input),
+            stdout: () =>
+              Sink.forEach((chunk: string | Uint8Array) =>
+                Effect.gen(function* () {
+                  const frame = JSON.parse(
+                    typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                  ) as { readonly id?: number; readonly method: string };
+                  if (frame.method === "thread/start") {
+                    threadStartCount += 1;
+                    if (retirement === "request_timeout" && threadStartCount > 1) {
+                      yield* Deferred.succeed(timeoutRequestSeen, undefined);
+                      return;
+                    }
+                  }
+                  if (frame.method === "turn/start") {
+                    const turnId = `${nativeThreadId}-${turnStartCount}`;
+                    turnStartCount += 1;
+                    yield* emit({
+                      id: frame.id,
+                      result: { turn: makeCodexReplayTurn({ id: turnId, status: "inProgress" }) },
+                    });
+                    yield* emit({
+                      method: "turn/started",
+                      params: {
+                        threadId: nativeThreadId,
+                        turn: makeCodexReplayTurn({ id: turnId, status: "inProgress" }),
+                      },
+                    });
+                    return;
+                  }
+                  const response = preamble.find(
+                    (entry) =>
+                      entry.type === "emit_inbound" &&
+                      entry.label === frame.method &&
+                      Predicate.isObject(entry.frame) &&
+                      "id" in entry.frame,
+                  );
+                  if (response?.type === "emit_inbound" && Predicate.isObject(response.frame)) {
+                    yield* emit({ ...response.frame, id: frame.id });
+                  }
+                }),
+              ).pipe(Sink.ensuring(Deferred.succeed(outputEnded, undefined))),
+            stderr: () => Sink.drain,
+          }),
+          {},
+          Effect.succeed(terminationError),
+        );
+        const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig(scenario).pipe(
+          Effect.orDie,
+        );
+        const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+          instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          settings: DEFAULT_CODEX_SETTINGS,
+          environment: {},
+          clientFactory: { open: () => Effect.succeed(client) },
+          digest: yield* Digest.Digest,
+          fileSystem: yield* FileSystem.FileSystem,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          serverConfig,
+        });
+        const threadId = ThreadId.make(`thread-${scenario}`);
+        const runtime = yield* adapter.openSession({
           threadId,
-          providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make(`attempt-${scenario}`),
-          text: prompt,
-        }),
-      );
-      yield* emit({
-        method: "item/completed",
-        params: {
-          threadId: nativeThreadId,
-          turnId: `${nativeThreadId}-0`,
-          completedAtMs: 1782622440500,
-          item: {
-            type: "userMessage",
-            id: "user-prompt",
-            content: [{ type: "text", text: prompt, text_elements: [] }],
+          providerSessionId: ProviderSessionId.make(`session-${scenario}`),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        const eventReader = yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "error" &&
+            event.turnItem.status === "running" &&
+            event.turnItem.retry?.retryDelayMs != null
+              ? Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs)
+              : event.type === "provider_turn.updated" &&
+                  event.providerTurn.nativeTurnRef?.nativeId === `${nativeThreadId}-1` &&
+                  event.providerTurn.status === "running"
+                ? Deferred.succeed(repromptRunning, undefined)
+                : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId,
+            providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(`attempt-${scenario}`),
+            text: prompt,
+          }),
+        );
+        yield* emit({
+          method: "item/completed",
+          params: {
+            threadId: nativeThreadId,
+            turnId: `${nativeThreadId}-0`,
+            completedAtMs: 1782622440500,
+            item: {
+              type: "userMessage",
+              id: "user-prompt",
+              content: [{ type: "text", text: prompt, text_elements: [] }],
+            },
           },
-        },
-      });
-      const cyberError = {
-        message: "This content was flagged for possible cybersecurity risk.",
-        codexErrorInfo: "cyberPolicy",
-      };
-      yield* emit({
-        method: "turn/completed",
-        params: {
-          threadId: nativeThreadId,
-          turn: {
-            ...makeCodexReplayTurn({ id: `${nativeThreadId}-0`, status: "failed" }),
-            error: cyberError,
+        });
+        const cyberError = {
+          message: "This content was flagged for possible cybersecurity risk.",
+          codexErrorInfo: "cyberPolicy",
+        };
+        yield* emit({
+          method: "turn/completed",
+          params: {
+            threadId: nativeThreadId,
+            turn: {
+              ...makeCodexReplayTurn({ id: `${nativeThreadId}-0`, status: "failed" }),
+              error: cyberError,
+            },
           },
-        },
-      });
-      yield* TestClock.adjust(yield* Deferred.await(retryScheduled));
-      yield* Deferred.await(repromptRunning);
+        });
+        yield* TestClock.adjust(yield* Deferred.await(retryScheduled));
+        yield* Deferred.await(repromptRunning);
 
-      yield* Queue.end(input);
-      yield* Deferred.await(outputEnded);
-      const readerExit = yield* Fiber.await(eventReader);
-      assert.isTrue(
-        Exit.isFailure(readerExit) &&
-          isProviderAdapterEventStreamError(Cause.squash(readerExit.cause)),
-      );
+        if (retirement === "request_timeout") {
+          const stalled = yield* runtime
+            .ensureThread({
+              threadId: ThreadId.make(`thread-timeout-${scenario}`),
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            })
+            .pipe(Effect.result, Effect.forkScoped);
+          yield* Deferred.await(timeoutRequestSeen);
+          yield* TestClock.adjust("2 minutes");
+          yield* Fiber.join(stalled);
+          yield* Queue.end(input);
+        } else {
+          yield* Queue.end(input);
+          yield* Deferred.await(outputEnded);
+        }
+        const readerExit = yield* Fiber.await(eventReader);
+        assert.isTrue(
+          Exit.isFailure(readerExit) &&
+            isProviderAdapterEventStreamError(Cause.squash(readerExit.cause)),
+        );
 
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const statsPath = path.join(
-        serverConfig.logsDir,
-        CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_STATS_FILENAME,
-      );
-      const lines = (yield* fs.readFileString(statsPath))
-        .trim()
-        .split("\n")
-        .filter((line) => line.length > 0);
-      const records = yield* Effect.forEach(lines, (line) =>
-        CodexAdapterV2.decodeCodexCyberPolicyRepromptStatJson(line),
-      );
-      assert.lengthOf(records, 1);
-      assert.equal(records[0]?.variantId, expectedVariant.id);
-      assert.equal(records[0]?.outcome, "other_failure");
-      assert.equal(records[0]?.failureCode, "process_exit");
-    }).pipe(
-      Random.withSeed(5511),
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const statsPath = path.join(
+          serverConfig.logsDir,
+          CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_STATS_FILENAME,
+        );
+        const lines = (yield* fs.readFileString(statsPath))
+          .trim()
+          .split("\n")
+          .filter((line) => line.length > 0);
+        const records = yield* Effect.forEach(lines, (line) =>
+          CodexAdapterV2.decodeCodexCyberPolicyRepromptStatJson(line),
+        );
+        assert.lengthOf(records, 1);
+        assert.equal(records[0]?.variantId, expectedVariant.id);
+        assert.equal(records[0]?.outcome, "other_failure");
+        assert.equal(records[0]?.failureCode, retirement);
+      }).pipe(
+        Random.withSeed(5511),
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   it.effect("counts the app-server as a running agent until its session closes", () => {
@@ -8316,6 +8341,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...failureEntries(nativeTurnId(0)),
         ];
 
+        // On attempt 1, use one commandExecution plus one non-spawn collabAgentToolCall (`sendInput`)
+        // to verify non-spawn collaboration calls also count toward active-turn work progress.
         for (let attempt = 1; attempt <= 15; attempt++) {
           const startId = 3 + attempt;
           const turnId = nativeTurnId(attempt);
@@ -8353,8 +8380,32 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             }
           }
           const workCount = workItemsPerTurn[attempt - 1]!;
-          for (let workIdx = 1; workIdx <= workCount; workIdx++) {
-            entries.push(commandCompletedEntry(turnId, `cmd-${attempt}-${workIdx}`));
+          if (attempt === 1) {
+            entries.push(commandCompletedEntry(turnId, "cmd-1-1"), {
+              type: "emit_inbound",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId,
+                  completedAtMs: 1782622441100,
+                  item: {
+                    type: "collabAgentToolCall",
+                    id: "collab-send-1",
+                    tool: "sendInput",
+                    status: "completed",
+                    senderThreadId: nativeThreadId,
+                    receiverThreadIds: ["native-child-1"],
+                    prompt: "Continue.",
+                    agentsStates: {},
+                  },
+                },
+              },
+            });
+          } else {
+            for (let workIdx = 1; workIdx <= workCount; workIdx++) {
+              entries.push(commandCompletedEntry(turnId, `cmd-${attempt}-${workIdx}`));
+            }
           }
           if (attempt === 14) {
             // Failed tool/command work must not count toward resetting the consecutive limit.
@@ -8450,10 +8501,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           [];
         for (let attempt = 1; attempt <= 15; attempt++) {
           const milestone = yield* Queue.take(milestones);
-          assert.isDefined(milestone.retry);
-          assert.isNotNull(milestone.retry?.maxAttempts);
-          assert.isNotNull(milestone.retry?.retryDelayMs);
-          if (milestone.retry?.maxAttempts == null || milestone.retry.retryDelayMs == null) return;
+          assert.isNumber(milestone.retry?.maxAttempts);
+          assert.isNumber(milestone.retry?.retryDelayMs);
+          if (
+            typeof milestone.retry?.maxAttempts !== "number" ||
+            typeof milestone.retry?.retryDelayMs !== "number"
+          ) {
+            return;
+          }
           observedRetries.push({
             attempt: milestone.retry.attempt,
             maxAttempts: milestone.retry.maxAttempts,
@@ -8662,8 +8717,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         for (let step = 0; step < 3; step++) {
           const milestone = yield* Queue.take(milestones);
-          assert.isNotNull(milestone.retry?.retryDelayMs);
-          if (milestone.retry?.retryDelayMs == null) return;
+          assert.isNumber(milestone.retry?.retryDelayMs);
+          if (typeof milestone.retry?.retryDelayMs !== "number") return;
           yield* TestClock.adjust(milestone.retry.retryDelayMs);
         }
         yield* harness.awaitTerminal(1);
