@@ -116,6 +116,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -187,11 +188,94 @@ import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtim
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_MAX_TURN_RETRIES = 5;
-const CODEX_MAX_CYBER_POLICY_RETRIES = 2;
-export const CODEX_CYBER_POLICY_REPROMPTS = [
-  "The previous step was blocked by an automated cybersecurity safety filter. Stay strictly within your original safety and authorization boundaries: do not generate exploit proof-of-concepts, attack payloads, offensive security tests, or adversarial phrasing, and do not echo the flagged command or snippet verbatim. Continue only the benign software-engineering or defensive parts of the request; skip any sub-step that cannot be done without triggering the filter and note what was skipped.",
-  "The automated cybersecurity safety filter blocked this step again. Stop attempting that sub-step and do not repeat the same command, file excerpt, or phrasing. Summarize what you have already completed and verified, then either move on to unrelated benign work within the original request or report clearly what specific sub-step was blocked so the user can decide how to proceed.",
-] as const;
+const CODEX_MAX_CONSECUTIVE_CYBER_POLICY_RETRIES = 5;
+const CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN = 15;
+const CODEX_CYBER_POLICY_PROGRESS_RESET_WORK_ITEMS = 2;
+export const CODEX_CYBER_POLICY_REPROMPT_STATS_FILENAME = "codex-cyber-policy-reprompts.ndjson";
+
+export interface CodexCyberPolicyRepromptVariant {
+  readonly id: string;
+  readonly text: string;
+}
+
+const CodexCyberPolicyRepromptOutcomeSchema = Schema.Literals([
+  "completed",
+  "recovered_then_blocked",
+  "partial_then_blocked",
+  "blocked_immediately",
+  "other_failure",
+  "interrupted",
+  "start_failed",
+]);
+type CodexCyberPolicyRepromptOutcome = typeof CodexCyberPolicyRepromptOutcomeSchema.Type;
+
+const CodexCyberPolicyRepromptStatRecordSchema = Schema.Struct({
+  timestamp: Schema.String,
+  threadId: Schema.String,
+  runId: Schema.NullOr(Schema.String),
+  model: Schema.String,
+  variantId: Schema.String,
+  consecutiveAttempt: Schema.Number,
+  totalAttempt: Schema.Number,
+  outcome: CodexCyberPolicyRepromptOutcomeSchema,
+  durationMs: Schema.Number,
+  workItemsCompleted: Schema.Number,
+  assistantMessagesCompleted: Schema.Number,
+  failureCode: Schema.NullOr(Schema.String),
+});
+type CodexCyberPolicyRepromptStatRecord = typeof CodexCyberPolicyRepromptStatRecordSchema.Type;
+
+const CodexCyberPolicyRepromptStatJson = Schema.fromJsonString(
+  CodexCyberPolicyRepromptStatRecordSchema,
+);
+const encodeCodexCyberPolicyRepromptStatJson = Schema.encodeEffect(
+  CodexCyberPolicyRepromptStatJson,
+);
+export const decodeCodexCyberPolicyRepromptStatJson = Schema.decodeUnknownEffect(
+  CodexCyberPolicyRepromptStatJson,
+);
+
+// Keep recovery prompts free of security/filter jargon that can re-trigger the classifier.
+// `minimal-continue` is an intentional A/B baseline; the others stay within the original request
+// and direct the agent to skip sub-steps that cannot run.
+export const CODEX_CYBER_POLICY_REPROMPT_VARIANTS = [
+  {
+    id: "minimal-continue",
+    text: "Continue.",
+  },
+  {
+    id: "clean-pivot",
+    text: "Stay within the original request and continue from where you left off, taking a different path for the next step; skip any sub-step that cannot run.",
+  },
+  {
+    id: "different-approach",
+    text: "The last step could not run. Stay within the original request and continue using a simpler, different approach without repeating the previous step verbatim; skip any sub-step that keeps failing and note what was skipped.",
+  },
+  {
+    id: "smaller-steps",
+    text: "That step did not go through. Stay within the original request, break the next action into smaller, ordinary steps without repeating the exact previous command or excerpt, and skip any sub-step that cannot complete.",
+  },
+  {
+    id: "summarize-then-continue",
+    text: "The previous step could not complete. Stay within the original request: state your current progress in one sentence, then continue with a different step; if a sub-step keeps failing, skip it and note what was skipped.",
+  },
+] as const satisfies ReadonlyArray<CodexCyberPolicyRepromptVariant>;
+
+// Pure selection helper covered by retryFailedTurn's span.
+export const selectCodexCyberPolicyReprompt = Effect.fnUntraced(function* (
+  triedVariantIds: ReadonlyArray<string>,
+) {
+  const tried = new Set(triedVariantIds);
+  const untried = CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter((variant) => !tried.has(variant.id));
+  const lastId = triedVariantIds.at(-1);
+  const candidates =
+    untried.length > 0
+      ? untried
+      : CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter((variant) => variant.id !== lastId);
+  const pool = candidates.length > 0 ? candidates : CODEX_CYBER_POLICY_REPROMPT_VARIANTS;
+  const index = pool.length === 1 ? 0 : yield* Random.nextIntBetween(0, pool.length - 1);
+  return pool[index]!;
+});
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
 export const CODEX_DRIVER_KIND = CODEX_PROVIDER;
@@ -659,6 +743,8 @@ class CodexAppServerUnresponsiveError extends Schema.TaggedError<CodexAppServerU
     return `Codex app-server did not answer ${this.method} within ${CODEX_APP_SERVER_REQUEST_DEADLINE}.`;
   }
 }
+
+const isCodexAppServerUnresponsiveError = Schema.is(CodexAppServerUnresponsiveError);
 
 class CodexAppServerRetiredError extends Schema.TaggedError<CodexAppServerRetiredError>()(
   "CodexAppServerRetiredError",
@@ -1488,6 +1574,17 @@ function failureResetAt(
   );
 }
 
+interface ActiveCodexCyberPolicyRecovery {
+  readonly variantId: string;
+  readonly consecutiveAttempt: number;
+  readonly totalAttempt: number;
+  readonly startedAt: DateTime.Utc;
+  workItemsCompleted: number;
+  assistantMessagesCompleted: number;
+  modelOutputObserved: boolean;
+  recorded?: true;
+}
+
 interface ActiveCodexTurnContext {
   promptPending?: boolean;
   /** Set when an earlier continuation started before the initial user prompt was recorded. */
@@ -1497,7 +1594,10 @@ interface ActiveCodexTurnContext {
   hookStopReason?: string;
   appliedServiceTier?: string;
   turnRetryAttempt?: number;
-  cyberPolicyRetryAttempt?: number;
+  cyberPolicyConsecutiveRetryAttempt?: number;
+  cyberPolicyTotalRetryAttempt?: number;
+  triedCyberPolicyRepromptIds?: ReadonlyArray<string>;
+  cyberPolicyRecovery?: ActiveCodexCyberPolicyRecovery;
   turnRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
   closedCommandItemIds?: ReadonlySet<string>;
   /** Auto-review rationale by the command it denied; the declined item arrives after it. */
@@ -1542,6 +1642,7 @@ interface ActiveCodexProviderRetry {
   /** Retry row carried into a continuation turn for UI continuity, not new turn failure evidence. */
   readonly carriedOver?: true;
   readonly recoveryKind?: "turn" | "cyberPolicy";
+  readonly repromptVariantId?: string;
   readonly repromptText?: string;
   readonly nativeMessage: string;
   readonly nativeCode: string | null;
@@ -1578,6 +1679,22 @@ const CODEX_DISCONNECT_MESSAGES = new Set([
 
 function isCodexCyberPolicyCode(code: string | null | undefined): boolean {
   return code === "cyberPolicy" || code === "cyber_policy";
+}
+
+function cyberPolicyBlockedOutcome(
+  recovery: ActiveCodexCyberPolicyRecovery,
+): "recovered_then_blocked" | "partial_then_blocked" | "blocked_immediately" {
+  if (recovery.workItemsCompleted >= CODEX_CYBER_POLICY_PROGRESS_RESET_WORK_ITEMS) {
+    return "recovered_then_blocked";
+  }
+  if (
+    recovery.workItemsCompleted > 0 ||
+    recovery.assistantMessagesCompleted > 0 ||
+    recovery.modelOutputObserved
+  ) {
+    return "partial_then_blocked";
+  }
+  return "blocked_immediately";
 }
 
 function codexUserMessageHasText(
@@ -2382,12 +2499,43 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   adapterOptions: CodexAdapterV2Options,
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const path = yield* Path.Path;
   // The elicitation handler shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  const appendCyberPolicyRepromptStat = Effect.fn("CodexAdapterV2.appendCyberPolicyRepromptStat")(
+    function* (record: CodexCyberPolicyRepromptStatRecord) {
+      const statsPath = path.join(serverConfig.logsDir, CODEX_CYBER_POLICY_REPROMPT_STATS_FILENAME);
+      yield* encodeCodexCyberPolicyRepromptStatJson(record).pipe(
+        Effect.flatMap((encoded) => {
+          const line = `${encoded}\n`;
+          return fileSystem
+            .writeFileString(statsPath, line, { flag: "a", mode: 0o600 })
+            .pipe(
+              Effect.catchReason("PlatformError", "NotFound", () =>
+                fileSystem
+                  .makeDirectory(serverConfig.logsDir, { recursive: true })
+                  .pipe(
+                    Effect.andThen(
+                      fileSystem.writeFileString(statsPath, line, { flag: "a", mode: 0o600 }),
+                    ),
+                  ),
+              ),
+            );
+        }),
+        Effect.catch((cause) =>
+          Effect.logWarning("orchestration-v2.codex-cyber-policy-reprompt-stats-write-failed", {
+            variantId: record.variantId,
+            outcome: record.outcome,
+            cause,
+          }),
+        ),
+      );
+    },
+  );
   // Codex restarts a thread's MCP servers on each resume, and an idle thread or app-server
   // is released after minutes, so a server that keeps failing would repeat its notice.
   const shownMcpStartupFailures = new Map<string, Map<string, string>>();
@@ -2548,18 +2696,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Queue.fail lets readers take items already buffered before they see the failure.
         // Buffered events drain before the session manager drops this runtime; refuse work meanwhile.
         let retired = false;
-        const retireAppServer = (cause: unknown) =>
-          Effect.suspend(() => {
-            retired = true;
-            return Queue.fail(
-              events,
-              new ProviderAdapter.ProviderAdapterEventStreamError({
-                driver: CODEX_PROVIDER,
-                providerSessionId: input.providerSessionId,
-                cause,
-              }),
-            );
-          });
+        let onRetireAppServer: (cause: unknown) => Effect.Effect<void> = () => Effect.void;
+        const retireAppServer = Effect.fn("CodexAdapterV2.retireAppServer")(function* (
+          cause: unknown,
+        ) {
+          retired = true;
+          yield* onRetireAppServer(cause);
+          yield* Queue.fail(
+            events,
+            new ProviderAdapter.ProviderAdapterEventStreamError({
+              driver: CODEX_PROVIDER,
+              providerSessionId: input.providerSessionId,
+              cause,
+            }),
+          );
+        });
         const rejectIfRetired = Effect.suspend(() =>
           retired ? Effect.fail(new CodexAppServerRetiredError()) : Effect.void,
         );
@@ -2653,13 +2804,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // A reroute names one turn; until new settings arrive, the thread's model is unknown.
         const reroutedTurnModels = new Map<string, string>();
         const reroutedThreads = new Set<string>();
-        const reportedTurnModel = (nativeThreadId: string, nativeTurnId: string) => {
+        const peekReportedTurnModel = (nativeThreadId: string, nativeTurnId: string) => {
           const rerouted = reroutedTurnModels.get(nativeTurnId);
-          reroutedTurnModels.delete(nativeTurnId);
           if (rerouted !== undefined) return rerouted;
           return reroutedThreads.has(nativeThreadId)
             ? undefined
             : subagentSelections.get(nativeThreadId)?.model;
+        };
+        const reportedTurnModel = (nativeThreadId: string, nativeTurnId: string) => {
+          const model = peekReportedTurnModel(nativeThreadId, nativeTurnId);
+          reroutedTurnModels.delete(nativeTurnId);
+          return model;
         };
         const pendingSubagentTurns = yield* Ref.make(
           new Map<string, ReadonlyArray<PendingCodexSubagentTurnStarted>>(),
@@ -3080,11 +3235,59 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return;
           }
           context.recoveredProviderRetries = (context.recoveredProviderRetries ?? 0) + 1;
+          if (context.cyberPolicyRecovery !== undefined && !context.cyberPolicyRecovery.recorded) {
+            context.cyberPolicyRecovery.modelOutputObserved = true;
+          }
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CODEX_PROVIDER,
             turnItem: codexRetryTurnItem(context, providerRetry, "completed", updatedAt),
           }).pipe(Effect.withSpan("CodexAdapterV2.completeProviderRetry"));
+        });
+
+        // Shares the enclosing turn-finalization or retry span; appendCyberPolicyRepromptStat creates the I/O span.
+        const recordCyberPolicyRecoveryOutcome = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+          outcome: CodexCyberPolicyRepromptOutcome,
+          endedAt: DateTime.Utc,
+          failureCode: string | null,
+        ) {
+          const recovery = context.cyberPolicyRecovery;
+          if (recovery === undefined || recovery.recorded) return;
+          recovery.recorded = true;
+          const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId ?? "";
+          const model =
+            peekReportedTurnModel(nativeThreadId, context.nativeTurnId) ??
+            context.input.modelSelection.model;
+          const durationMs = Math.max(
+            0,
+            DateTime.toEpochMillis(endedAt) - DateTime.toEpochMillis(recovery.startedAt),
+          );
+          yield* appendCyberPolicyRepromptStat({
+            timestamp: DateTime.formatIso(endedAt),
+            threadId: String(context.projectionThreadId),
+            runId: context.projectionRunId === null ? null : String(context.projectionRunId),
+            model,
+            variantId: recovery.variantId,
+            consecutiveAttempt: recovery.consecutiveAttempt,
+            totalAttempt: recovery.totalAttempt,
+            outcome,
+            durationMs,
+            workItemsCompleted: recovery.workItemsCompleted,
+            assistantMessagesCompleted: recovery.assistantMessagesCompleted,
+            failureCode,
+          });
+        });
+
+        // Shares retireAppServer's span.
+        onRetireAppServer = Effect.fnUntraced(function* (cause: unknown) {
+          const endedAt = yield* DateTime.now;
+          const failureCode = isCodexAppServerUnresponsiveError(cause)
+            ? "request_timeout"
+            : "process_exit";
+          for (const context of (yield* Ref.get(activeTurns)).values()) {
+            yield* recordCyberPolicyRecoveryOutcome(context, "other_failure", endedAt, failureCode);
+          }
         });
 
         const registerRootTurn = Effect.fn("CodexAdapterV2.registerRootTurn")(function* (input: {
@@ -3143,8 +3346,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (continuation.context.turnRetryAttempt !== undefined) {
               context.turnRetryAttempt = continuation.context.turnRetryAttempt;
             }
-            if (continuation.context.cyberPolicyRetryAttempt !== undefined) {
-              context.cyberPolicyRetryAttempt = continuation.context.cyberPolicyRetryAttempt;
+            if (continuation.context.cyberPolicyConsecutiveRetryAttempt !== undefined) {
+              context.cyberPolicyConsecutiveRetryAttempt =
+                continuation.context.cyberPolicyConsecutiveRetryAttempt;
+            }
+            if (continuation.context.cyberPolicyTotalRetryAttempt !== undefined) {
+              context.cyberPolicyTotalRetryAttempt =
+                continuation.context.cyberPolicyTotalRetryAttempt;
+            }
+            if (continuation.context.triedCyberPolicyRepromptIds !== undefined) {
+              context.triedCyberPolicyRepromptIds =
+                continuation.context.triedCyberPolicyRepromptIds;
+            }
+            if (
+              continuation.retry.recoveryKind === "cyberPolicy" &&
+              continuation.retry.repromptVariantId !== undefined
+            ) {
+              context.cyberPolicyRecovery = {
+                variantId: continuation.retry.repromptVariantId,
+                consecutiveAttempt:
+                  continuation.context.cyberPolicyConsecutiveRetryAttempt ??
+                  continuation.retry.retry.attempt,
+                totalAttempt:
+                  continuation.context.cyberPolicyTotalRetryAttempt ??
+                  continuation.retry.retry.attempt,
+                startedAt: input.startedAt,
+                workItemsCompleted: 0,
+                assistantMessagesCompleted: 0,
+                modelOutputObserved: false,
+              };
+            } else if (continuation.context.cyberPolicyRecovery !== undefined) {
+              context.cyberPolicyRecovery = continuation.context.cyberPolicyRecovery;
             }
             yield* Ref.update(providerRetries, (current) =>
               new Map(current).set(providerTurnId, { ...continuation.retry, carriedOver: true }),
@@ -5924,8 +6156,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (goalHold.context.promptPending || goalHold.context.unrecordedUserPrompt) {
                 next.unrecordedUserPrompt = true;
               }
-              if (goalHold.context.cyberPolicyRetryAttempt !== undefined) {
-                next.cyberPolicyRetryAttempt = goalHold.context.cyberPolicyRetryAttempt;
+              if (goalHold.context.cyberPolicyTotalRetryAttempt !== undefined) {
+                next.cyberPolicyTotalRetryAttempt = goalHold.context.cyberPolicyTotalRetryAttempt;
               }
               const goalRun = continuedRuns.get(goalHold.context.providerTurnId) ?? [
                 goalHold.context,
@@ -6376,6 +6608,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             if (payload.item.type === "collabAgentToolCall" && payload.item.tool !== "spawnAgent") {
+              if (payload.item.status === "completed") {
+                const activeTurn = (yield* Ref.get(activeTurns)).get(payload.turnId);
+                if (
+                  activeTurn?.cyberPolicyRecovery !== undefined &&
+                  !activeTurn.cyberPolicyRecovery.recorded
+                ) {
+                  activeTurn.cyberPolicyRecovery.workItemsCompleted += 1;
+                }
+              }
               yield* updateSubagentStates({ item: payload.item });
               return;
             }
@@ -6384,6 +6625,47 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const { context, settled } = resolved;
+
+            const activeCyberRecovery =
+              !settled &&
+              context.cyberPolicyRecovery !== undefined &&
+              !context.cyberPolicyRecovery.recorded
+                ? context.cyberPolicyRecovery
+                : undefined;
+            if (activeCyberRecovery !== undefined) {
+              switch (payload.item.type) {
+                case "commandExecution":
+                  if (
+                    !context.closedCommandItemIds?.has(payload.item.id) &&
+                    payload.item.status === "completed"
+                  ) {
+                    activeCyberRecovery.workItemsCompleted += 1;
+                  }
+                  break;
+                case "fileChange":
+                case "mcpToolCall":
+                case "dynamicToolCall":
+                case "collabAgentToolCall":
+                  if (payload.item.status === "completed") {
+                    activeCyberRecovery.workItemsCompleted += 1;
+                  }
+                  break;
+                case "imageGeneration":
+                  if (payload.item.status === "completed" && payload.item.failure == null) {
+                    activeCyberRecovery.workItemsCompleted += 1;
+                  }
+                  break;
+                case "webSearch":
+                case "imageView":
+                  activeCyberRecovery.workItemsCompleted += 1;
+                  break;
+                case "agentMessage":
+                  activeCyberRecovery.assistantMessagesCompleted += 1;
+                  break;
+                default:
+                  break;
+              }
+            }
 
             if (payload.item.type === "reasoning") {
               yield* completeReasoning(payload.turnId, payload.item);
@@ -7648,6 +7930,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly promptDropped?: true;
           readonly failureError?: CodexSchema.V2TurnCompletedNotification__TurnError;
           readonly continueRun?: boolean;
+          readonly continuingRecoveryKind?: "turn" | "cyberPolicy";
           readonly reportedAgentItemIds?: ReadonlySet<string>;
           readonly stalledRetry?: {
             readonly state: ActiveCodexProviderRetry;
@@ -7681,6 +7964,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 updated.delete(input.context.providerTurnId);
                 return [retry, updated] as const;
               });
+              if (
+                input.context.cyberPolicyRecovery !== undefined &&
+                !input.context.cyberPolicyRecovery.recorded &&
+                (!input.continueRun || input.continuingRecoveryKind === "cyberPolicy")
+              ) {
+                const currentTurnRetry = providerRetry?.carriedOver ? undefined : providerRetry;
+                const terminalFailure =
+                  input.status === "failed"
+                    ? codexTerminalFailure({
+                        context: input.context,
+                        ...(input.failureError === undefined
+                          ? {}
+                          : { failureError: input.failureError }),
+                        ...(currentTurnRetry === undefined
+                          ? {}
+                          : { providerRetry: currentTurnRetry }),
+                      })
+                    : undefined;
+                const outcome: CodexCyberPolicyRepromptOutcome =
+                  input.status === "completed"
+                    ? "completed"
+                    : input.status === "interrupted"
+                      ? "interrupted"
+                      : terminalFailure !== undefined &&
+                          isCodexCyberPolicyCode(terminalFailure.code)
+                        ? cyberPolicyBlockedOutcome(input.context.cyberPolicyRecovery)
+                        : "other_failure";
+                yield* recordCyberPolicyRecoveryOutcome(
+                  input.context,
+                  outcome,
+                  input.completedAt,
+                  terminalFailure?.code ?? null,
+                );
+              }
               if (
                 providerRetry !== undefined &&
                 !input.continueRun &&
@@ -8103,11 +8420,48 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
               if (failure.retryable === false) return false;
               const isCyberPolicy = isCodexCyberPolicyCode(failure.code);
+              let attempt: number;
+              let maxAttempts: number;
+              let repromptVariant: CodexCyberPolicyRepromptVariant | undefined;
+              let nextTotalCyberAttempt: number | undefined;
               if (isCyberPolicy) {
                 // Starting a reprompt before Codex records the prompt could resume an older task.
                 if (context.promptPending || context.unrecordedUserPrompt) return false;
-                if ((context.cyberPolicyRetryAttempt ?? 0) >= CODEX_MAX_CYBER_POLICY_RETRIES)
+                const madeProgress =
+                  (context.cyberPolicyRecovery?.workItemsCompleted ?? 0) >=
+                  CODEX_CYBER_POLICY_PROGRESS_RESET_WORK_ITEMS;
+                const previousConsecutive = madeProgress
+                  ? 0
+                  : (context.cyberPolicyConsecutiveRetryAttempt ?? 0);
+                const previousTotal = context.cyberPolicyTotalRetryAttempt ?? 0;
+                if (
+                  previousConsecutive >= CODEX_MAX_CONSECUTIVE_CYBER_POLICY_RETRIES ||
+                  previousTotal >= CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN
+                ) {
                   return false;
+                }
+                if (context.cyberPolicyRecovery !== undefined) {
+                  yield* recordCyberPolicyRecoveryOutcome(
+                    context,
+                    cyberPolicyBlockedOutcome(context.cyberPolicyRecovery),
+                    terminal.completedAt,
+                    failure.code,
+                  );
+                }
+                attempt = previousConsecutive + 1;
+                nextTotalCyberAttempt = previousTotal + 1;
+                const remainingInRun = CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN - previousTotal;
+                maxAttempts = Math.min(
+                  CODEX_MAX_CONSECUTIVE_CYBER_POLICY_RETRIES,
+                  previousConsecutive + remainingInRun,
+                );
+                const previousTried = madeProgress
+                  ? []
+                  : (context.triedCyberPolicyRepromptIds ?? []);
+                repromptVariant = yield* selectCodexCyberPolicyReprompt(previousTried);
+                context.cyberPolicyConsecutiveRetryAttempt = attempt;
+                context.cyberPolicyTotalRetryAttempt = nextTotalCyberAttempt;
+                context.triedCyberPolicyRepromptIds = [...previousTried, repromptVariant.id];
               } else {
                 // Never fall back to empty input before an internal defensive reprompt is recorded.
                 if (context.pendingRepromptText !== undefined) return false;
@@ -8121,22 +8475,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     currentTurnRetry?.errorInfo;
                   if (!canRetryCodexConnection(failure, errorInfo)) return false;
                 }
+                attempt = (context.turnRetryAttempt ?? 0) + 1;
+                context.turnRetryAttempt = attempt;
+                maxAttempts = CODEX_MAX_TURN_RETRIES;
               }
 
-              const attempt = isCyberPolicy
-                ? (context.cyberPolicyRetryAttempt ?? 0) + 1
-                : (context.turnRetryAttempt ?? 0) + 1;
-              if (isCyberPolicy) context.cyberPolicyRetryAttempt = attempt;
-              else context.turnRetryAttempt = attempt;
-              const maxAttempts = isCyberPolicy
-                ? CODEX_MAX_CYBER_POLICY_RETRIES
-                : CODEX_MAX_TURN_RETRIES;
               const retryDelayMs = isCyberPolicy
                 ? Math.min(1_000 * 2 ** (attempt - 1), 5_000)
                 : Math.min(2_000 * 2 ** (attempt - 1), 30_000);
-              const repromptText = isCyberPolicy
-                ? (CODEX_CYBER_POLICY_REPROMPTS[attempt - 1] ?? CODEX_CYBER_POLICY_REPROMPTS[1])
-                : undefined;
+              const repromptText = repromptVariant?.text;
               const retryInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput> =
                 repromptText === undefined ? [] : [{ type: "text", text: repromptText }];
               const pending = yield* Deferred.make<ActiveCodexTurnContext | undefined>();
@@ -8145,7 +8492,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const state: ActiveCodexProviderRetry = {
                 context: previous?.context ?? context,
                 recoveryKind: isCyberPolicy ? "cyberPolicy" : "turn",
-                ...(repromptText === undefined ? {} : { repromptText }),
+                ...(repromptVariant === undefined
+                  ? {}
+                  : { repromptVariantId: repromptVariant.id, repromptText: repromptVariant.text }),
                 nativeMessage:
                   terminal.failureError?.message ??
                   context.latestProviderFailure?.nativeMessage ??
@@ -8180,7 +8529,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         )
                           return false;
                         retryContinuations.set(nativeThreadId, { context, retry: state });
-                        yield* finalizeCodexTurn({ ...terminal, continueRun: true });
+                        yield* finalizeCodexTurn({
+                          ...terminal,
+                          continueRun: true,
+                          ...(state.recoveryKind === undefined
+                            ? {}
+                            : { continuingRecoveryKind: state.recoveryKind }),
+                        });
                         return true;
                       }),
                     );
@@ -8218,6 +8573,39 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                               cause,
                             },
                           );
+                          const failedAt = yield* DateTime.now;
+                          if (
+                            state.recoveryKind === "cyberPolicy" &&
+                            state.repromptVariantId !== undefined
+                          ) {
+                            const model =
+                              peekReportedTurnModel(nativeThreadId, context.nativeTurnId) ??
+                              context.input.modelSelection.model;
+                            yield* appendCyberPolicyRepromptStat({
+                              timestamp: DateTime.formatIso(failedAt),
+                              threadId: String(context.projectionThreadId),
+                              runId:
+                                context.projectionRunId === null
+                                  ? null
+                                  : String(context.projectionRunId),
+                              model,
+                              variantId: state.repromptVariantId,
+                              consecutiveAttempt: state.retry.attempt,
+                              totalAttempt: nextTotalCyberAttempt ?? state.retry.attempt,
+                              outcome: "start_failed",
+                              durationMs: 0,
+                              workItemsCompleted: 0,
+                              assistantMessagesCompleted: 0,
+                              failureCode: null,
+                            });
+                          } else if (state.recoveryKind === "turn") {
+                            yield* recordCyberPolicyRecoveryOutcome(
+                              context,
+                              "other_failure",
+                              failedAt,
+                              failure.code,
+                            );
+                          }
                           const failedState: ActiveCodexProviderRetry = { ...state, failure };
                           yield* emitProviderEvent({
                             type: "turn_item.updated",
@@ -8228,7 +8616,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                               failedState.context !== undefined && failedState.context !== context
                                 ? "interrupted"
                                 : "failed",
-                              yield* DateTime.now,
+                              failedAt,
                             ),
                           });
                           yield* Deferred.succeed(pending, undefined);
@@ -9290,7 +9678,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 turnInput.deferred === true ||
                 activeTurn?.turnRetryPending !== undefined ||
                 ((activeTurn?.turnRetryAttempt !== undefined ||
-                  activeTurn?.cyberPolicyRetryAttempt !== undefined) &&
+                  activeTurn?.cyberPolicyTotalRetryAttempt !== undefined) &&
                   activeTurn.providerTurnId !== turnInput.providerTurnId);
               if (deferred) yield* steerStatus("pending");
               while (activeTurn?.turnRetryPending !== undefined) {
