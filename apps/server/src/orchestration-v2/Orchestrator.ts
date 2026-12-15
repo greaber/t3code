@@ -6911,10 +6911,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const instanceChanged =
         input.projection.thread.providerInstanceId !== input.modelSelection.instanceId;
       // Only a user's steer carries the picker's selection; the adapter applies it to the live turn.
-      const steerCarriesSelection =
+      const isUserSteer =
         input.delegatedCompletion === undefined && input.notification === undefined;
       if (
-        steerCarriesSelection &&
+        isUserSteer &&
         (instanceChanged ||
           !modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection))
       ) {
@@ -6942,7 +6942,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             item.retry?.retryDelayMs != null,
         );
       yield* appendSteeringMessage({
-        deferred,
+        // Notification items report the event itself. Only user messages track receipt here.
+        deferred: deferred && isUserSteer,
         runId: targetRun.id,
         nodeId: rootNodeId,
         providerTurnId: providerTurn.id,
@@ -6962,7 +6963,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerThreadId: providerThread.id,
             providerTurnId: providerTurn.id,
             messageId: input.messageId,
-            ...(steerCarriesSelection ? { modelSelection: input.modelSelection } : {}),
+            ...(isUserSteer ? { modelSelection: input.modelSelection } : {}),
             steerFollowUpAfterRunOrdinal: Math.max(
               0,
               ...input.projection.runs.map((run) => run.ordinal),

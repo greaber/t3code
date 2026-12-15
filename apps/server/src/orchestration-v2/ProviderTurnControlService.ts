@@ -441,10 +441,9 @@ export const layer: Layer.Layer<
       steer: Effect.fn("ProviderTurnControlService.steer")(
         function* (input) {
           const context = yield* projections.getProviderControlContext(input.threadId, input);
-          // Run settlement already owns the follow-up or Stop notice for an unread steer.
           if (
             input.deferred &&
-            (context.run?.status !== "running" || context.message?.runId !== context.run.id)
+            (context.run === undefined || context.message?.runId !== context.run.id)
           )
             return "cancelled" as const;
           const ownership = context.message?.delegatedCompletion;
@@ -463,6 +462,23 @@ export const layer: Layer.Layer<
             )
               return;
           }
+          const declined = (cause: unknown) =>
+            Effect.fail(
+              new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "steer",
+                providerTurnId: input.providerTurnId,
+                steerDeclined: true,
+                cause,
+              }),
+            );
+          // Run settlement handles unread user messages. A notification needs the worker's
+          // declined-steer follow-up, which checks Stop and stale questions under the thread lock.
+          const undelivered = () =>
+            context.message?.notification !== undefined || ownership !== undefined
+              ? declined("The turn ended before the notification could be delivered.")
+              : Effect.succeed("cancelled" as const);
+          if (input.deferred && context.run?.status !== "running") return yield* undelivered();
           const loaded = yield* load({ ...input, operation: "steer" });
           if (Option.isNone(loaded.session)) return;
           const { message, run } = loaded.context;
@@ -478,7 +494,7 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          return yield* loaded.session.value
+          const outcome = yield* loaded.session.value
             .steerTurn({
               ...(input.deferred ? { deferred: true } : {}),
               interrupt: {
@@ -516,18 +532,7 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
-              Effect.catchTags({
-                ProviderAdapterSteerDeclinedError: (cause) =>
-                  Effect.fail(
-                    new ProviderTurnControlError({
-                      threadId: input.threadId,
-                      operation: "steer",
-                      providerTurnId: input.providerTurnId,
-                      steerDeclined: true,
-                      cause,
-                    }),
-                  ),
-              }),
+              Effect.catchTags({ ProviderAdapterSteerDeclinedError: declined }),
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
@@ -546,6 +551,7 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+          if (outcome === "cancelled") return yield* undelivered();
         },
         (effect, input) =>
           effect.pipe(

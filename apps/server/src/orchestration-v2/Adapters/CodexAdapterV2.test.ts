@@ -6309,6 +6309,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     })),
     { name: "websocket", outcome: "recover", error: lostWebSocket },
     { name: "websocket", outcome: "stop", error: lostWebSocket },
+    ...(["steer", "start-fails", "stop"] as const).map((outcome) => ({
+      name: "delegated-question" as const,
+      outcome,
+      error: lostWebSocket,
+    })),
     {
       name: "websocket",
       outcome: "after-steer",
@@ -6495,7 +6500,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }
       const retries = outcome === "exhaust" ? 5 : outcome === "stop" ? 0 : 1;
-      const steeredText = "Use the smaller change.";
+      const questions = name === "delegated-question";
+      const steeredText = questions ? "Which change should I use?" : "Use the smaller change.";
       for (let attempt = 1; attempt <= retries; attempt++) {
         const startId =
           3 +
@@ -6854,6 +6860,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       }
       if (
         outcome === "recover" ||
+        questions ||
         (name === "websocket" && outcome === "stop") ||
         outcome === "start-fails" ||
         outcome === "completed-first" ||
@@ -6936,17 +6943,34 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             const messageId = MessageId.make("message:steer-during-backoff");
             const active = yield* orchestrator.getThreadProjection(threadId);
             const run = active.runs.at(-1)!;
+            const secondText = questions ? "Should I commit?" : "Second instruction.";
             const steer = (id: MessageId) =>
               orchestrator.dispatch({
                 type: "message.dispatch",
                 commandId: CommandId.make(`steer:${id}`),
                 threadId,
                 messageId: id,
-                text: id === messageId ? steeredText : "Second instruction.",
+                text: id === messageId ? steeredText : secondText,
                 attachments: [],
-                createdBy: "user",
-                creationSource: "web",
-                dispatchMode: { type: "steer_active", targetRunId: run.id },
+                ...(questions
+                  ? {
+                      createdBy: "agent" as const,
+                      creationSource: "server" as const,
+                      notification: {
+                        source: {
+                          kind: "delegated_task" as const,
+                          taskIds: [NodeId.make(`task:${id}`)],
+                        },
+                        outcome: "updated" as const,
+                        summary: "Delegated task has a question",
+                      },
+                      dispatchMode: { type: "queue_after_active" as const },
+                    }
+                  : {
+                      createdBy: "user" as const,
+                      creationSource: "web" as const,
+                      dispatchMode: { type: "steer_active" as const, targetRunId: run.id },
+                    }),
               });
             const secondId = MessageId.make("message:second-steer");
             const stop = () =>
@@ -6966,16 +6990,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     event.payload.status === "queued" &&
                     event.payload.userMessageId === id,
               );
-            const assertPending = Effect.fnUntraced(function* (id: MessageId) {
-              const item = (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
+            const assertDispatched = Effect.fnUntraced(function* (id: MessageId) {
+              const projection = yield* orchestrator.getThreadProjection(threadId);
+              if (questions) {
+                assert.equal(
+                  projection.messages.find((message) => message.id === id)?.runId,
+                  run.id,
+                );
+                return;
+              }
+              const item = projection.turnItems.find(
                 (item) => item.type === "user_message" && item.messageId === id,
               );
               assert.equal(item?.status, "pending");
               assert.isNull(item?.completedAt);
             });
             yield* steer(messageId);
-            yield* assertPending(messageId);
-            const firstCancelled = stopping ? yield* settledSteer(messageId) : undefined;
+            yield* assertDispatched(messageId);
+            const firstCancelled =
+              stopping && !questions ? yield* settledSteer(messageId) : undefined;
             const outbox = yield* EffectOutbox.EffectOutboxV2;
             if (outcome === "stop-continued" || outcome === "completed-first") {
               // Stop commits before the worker gets the steer. A fast retry can even finish first.
@@ -7015,8 +7048,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               yield* Fiber.join(pending);
               // The second steer is still in the outbox when the replacement finishes.
               yield* steer(secondId);
-              yield* assertPending(secondId);
-              const second = yield* settledSteer(secondId);
+              yield* assertDispatched(secondId);
+              const second = questions ? undefined : yield* settledSteer(secondId);
               if (stopping) yield* stop();
               else yield* TestClock.adjust("2 seconds");
               yield* Fiber.join(delivering);
@@ -7024,7 +7057,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               yield* Fiber.join(completed);
               // Drain the obsolete steer and the completion checkpoint ahead of its follow-up.
               if (!stopping) yield* worker.drain(outcome === "steer" ? 2 : 1);
-              yield* Fiber.join(second);
+              if (second) yield* Fiber.join(second);
               assert.equal(
                 Option.getOrThrow(yield* outbox.firstSteer(threadId, secondId)).status,
                 "succeeded",
@@ -7041,6 +7074,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   ? ["failed"]
                   : ["failed", outcome === "stop-continued" ? "interrupted" : "completed"],
             );
+            assert.deepEqual(
+              projection.runs.slice(1).map((run) => run.userMessageId),
+              stopping ? [] : outcome === "steer" ? [secondId] : [messageId, secondId],
+            );
+            assert.isNull((yield* Ref.get(driver.state)).failure);
+            if (questions) {
+              assert.deepEqual(
+                projection.turnItems.flatMap((item) =>
+                  item.type === "notification" ? [item.status] : [],
+                ),
+                ["completed", "completed"],
+              );
+              for (const followUp of projection.runs.slice(1)) {
+                const message = projection.messages.find(
+                  (message) => message.runId === followUp.id,
+                );
+                assert.equal(message?.notification?.source.kind, "delegated_task");
+              }
+              return;
+            }
             assert.deepEqual(
               projection.turnItems.flatMap((item) =>
                 item.type === "user_message" && item.inputIntent === "steer" ? [item.status] : [],
@@ -7061,11 +7114,6 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             assert.lengthOf(notices, outcome === "stop" ? 2 : stopping ? 1 : 0);
             if (stopping) assert.include(notices.join(" "), steeredText);
             if (outcome === "stop") assert.include(notices.join(" "), "Second instruction.");
-            assert.deepEqual(
-              projection.runs.slice(1).map((run) => run.userMessageId),
-              stopping ? [] : outcome === "steer" ? [secondId] : [messageId, secondId],
-            );
-            assert.isNull((yield* Ref.get(driver.state)).failure);
             return;
           }
           yield* TestClock.adjust("2 seconds");

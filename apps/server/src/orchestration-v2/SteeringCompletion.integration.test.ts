@@ -425,6 +425,10 @@ it.effect.each(
         const undelivered = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(undelivered.subagents[0]?.completionDelivery?.state, "claimed");
         assert.equal(undelivered.runs[0]?.delegatedCompletion?.delivery?.messageId, messageId);
+        assert.deepEqual(
+          undelivered.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
+          [messageId],
+        );
         return;
       }
       if (timing === "after delivery") yield* worker.drain();
