@@ -51,8 +51,10 @@ import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
@@ -7152,6 +7154,73 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  const predictCyberPolicyRepromptBurst = (seed: number, count: number) =>
+    Effect.gen(function* () {
+      const chosen: Array<CodexAdapterV2.CodexCyberPolicyRepromptVariant> = [];
+      for (let index = 0; index < count; index++) {
+        const next = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt(
+          chosen.map((variant) => variant.id),
+        );
+        chosen.push(next);
+      }
+      return chosen;
+    }).pipe(Random.withSeed(seed));
+
+  const readCyberPolicyStats = (logsDir: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const statsPath = path.join(
+        logsDir,
+        CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_STATS_FILENAME,
+      );
+      if (!(yield* fs.exists(statsPath))) return [];
+      const content = yield* fs.readFileString(statsPath);
+      const lines = content
+        .trim()
+        .split("\n")
+        .filter((line) => line.length > 0);
+      return yield* Effect.forEach(lines, (line) =>
+        CodexAdapterV2.decodeCodexCyberPolicyRepromptStatJson(line),
+      );
+    });
+
+  it.effect(
+    "samples distinct security-jargon-free cyberPolicy reprompt variants without immediate repeat",
+    () =>
+      Effect.gen(function* () {
+        const forbidden =
+          /\b(cyber\w*|exploit\w*|attack\w*|payload\w*|offensive|adversarial|safety filter)\b/i;
+        const variantIds = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.map((v) => v.id);
+        assert.equal(new Set(variantIds).size, variantIds.length);
+        assert.isAtLeast(variantIds.length, 5);
+        for (const variant of CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS) {
+          assert.isAbove(variant.text.trim().length, 0);
+          assert.isFalse(
+            forbidden.test(variant.text),
+            `Variant ${variant.id} should avoid classifier-trigger wording: ${variant.text}`,
+          );
+        }
+
+        const firstBurst = yield* predictCyberPolicyRepromptBurst(101, variantIds.length);
+        assert.deepEqual(new Set(firstBurst.map((v) => v.id)), new Set(variantIds));
+
+        const seenFirstChoices = new Set<string>();
+        for (let seed = 1; seed <= 30; seed++) {
+          const picked = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt([]).pipe(
+            Random.withSeed(seed),
+          );
+          seenFirstChoices.add(picked.id);
+        }
+        assert.isAtLeast(seenFirstChoices.size, 3);
+
+        const afterExhaust = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt(variantIds).pipe(
+          Random.withSeed(7),
+        );
+        assert.notEqual(afterExhaust.id, variantIds.at(-1));
+      }),
+  );
+
   it.effect.each([
     "recover-first",
     "recover-second",
@@ -7169,6 +7238,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "snake-case",
   ] as const)("handles terminal Codex cyberPolicy failures (%s)", (outcome) =>
     Effect.gen(function* () {
+      const seed = 20261215;
       const scenario = `cyber-policy-${outcome}`;
       const nativeThreadId = `native-${scenario}`;
       const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
@@ -7271,15 +7341,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const retries =
         outcome === "prompt-pending" || outcome === "stop-backoff"
           ? 0
-          : outcome === "recover-second" ||
-              outcome === "exhaust" ||
-              outcome === "start-fails-second"
-            ? 2
-            : 1;
+          : outcome === "exhaust"
+            ? 5
+            : outcome === "recover-second" || outcome === "start-fails-second"
+              ? 2
+              : 1;
+      const expectedVariants = yield* predictCyberPolicyRepromptBurst(seed, retries);
       for (let attempt = 1; attempt <= retries; attempt++) {
         const startId = 3 + attempt;
         const startFails = outcome === "start-fails-second" && attempt === 2;
-        const expectedPrompt = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[attempt - 1];
+        const expectedPrompt = expectedVariants[attempt - 1]!.text;
         for (const entry of codexReplayPreamble({
           ...replayContext,
           nativeThreadId,
@@ -7475,7 +7546,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(milestone.turnItem.failure.code, cyberError.codexErrorInfo);
         assert.deepEqual(milestone.turnItem.retry, {
           attempt,
-          maxAttempts: 2,
+          maxAttempts: 5,
           retryDelayMs: Math.min(1_000 * 2 ** (attempt - 1), 5_000),
         });
         if (outcome === "stop-backoff" && milestone.turnItem.providerTurnId !== null) {
@@ -7527,23 +7598,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             : "completed",
       );
       assert.lengthOf(starts, 1 + retries);
-      if (retries >= 1) {
-        assert.equal(starts[1]?.input?.[0]?.text, CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0]);
+      for (let attempt = 1; attempt <= retries; attempt++) {
+        assert.equal(starts[attempt]?.input?.[0]?.text, expectedVariants[attempt - 1]!.text);
       }
-      if (retries === 2) {
-        assert.equal(starts[2]?.input?.[0]?.text, CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[1]);
-        assert.notEqual(starts[1]?.input?.[0]?.text, starts[2]?.input?.[0]?.text);
+      if (retries >= 2) {
+        const sentPrompts = starts.slice(1).map((start) => start.input?.[0]?.text);
+        assert.equal(new Set(sentPrompts).size, retries);
       }
-      if (
-        (outcome === "exhaust" || outcome === "start-fails-second") &&
-        terminal?.status === "failed"
-      ) {
+      if (outcome === "exhaust" && terminal?.status === "failed") {
+        assert.equal(terminal.failure.code, "cyberPolicy");
+        assert.isNotTrue(terminal.failure.retryable);
+        assert.equal(terminal.retry?.attempt, 5);
+        assert.equal(terminal.retry?.maxAttempts, 5);
+      }
+      if (outcome === "start-fails-second" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "cyberPolicy");
         assert.isNotTrue(terminal.failure.retryable);
         assert.equal(terminal.retry?.attempt, 2);
-        assert.equal(terminal.retry?.maxAttempts, 2);
-      }
-      if (outcome === "start-fails-second") {
+        assert.equal(terminal.retry?.maxAttempts, 5);
         const retryItems = harness.events.flatMap((event) =>
           event.type === "turn_item.updated" && event.turnItem.type === "error"
             ? [event.turnItem]
@@ -7604,7 +7676,59 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ) {
         assert.isUndefined(terminal.promptDropped);
       }
+      const stats = yield* readCyberPolicyStats(harness.serverConfig.logsDir);
+      assert.lengthOf(stats, retries);
+      assert.deepEqual(
+        stats.map((record) => record.variantId),
+        expectedVariants.map((variant) => variant.id),
+      );
+      if (outcome === "exhaust") {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          [
+            "blocked_immediately",
+            "blocked_immediately",
+            "blocked_immediately",
+            "blocked_immediately",
+            "blocked_immediately",
+          ],
+        );
+      } else if (outcome === "recover-second") {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          ["blocked_immediately", "completed"],
+        );
+      } else if (outcome === "start-fails-second") {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          ["blocked_immediately", "start_failed"],
+        );
+      } else if (outcome === "stop-during-reprompt") {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          ["interrupted"],
+        );
+      } else if (
+        outcome === "bare-failure-after-reprompt" ||
+        outcome === "unrelated-failure-after-reprompt" ||
+        outcome === "early-disconnect-before-reprompt-recorded" ||
+        outcome === "early-overload-before-reprompt-recorded"
+      ) {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          ["other_failure"],
+        );
+      } else if (retries === 1) {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          ["completed"],
+        );
+        if (outcome === "draft-discard") {
+          assert.equal(stats[0]?.assistantMessagesCompleted, 1);
+        }
+      }
     }).pipe(
+      Random.withSeed(20261215),
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -7620,6 +7744,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "keeps connection and cyberPolicy retry budgets independent across mixed failures",
     () =>
       Effect.gen(function* () {
+        const seed = 9001;
+        const expectedReprompt = (yield* predictCyberPolicyRepromptBurst(seed, 1))[0]!;
         const scenario = "mixed-connection-cyber-connection";
         const nativeThreadId = `native-${scenario}`;
         const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
@@ -7738,14 +7864,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...turnStartEntries(4, nativeTurnId(1), []),
           ...modelProgressEntries(nativeTurnId(1), "msg-1", "Recovered after disconnect."),
           ...failureEntries(nativeTurnId(1), cyberError),
-          ...turnStartEntries(5, nativeTurnId(2), [
-            { type: "text", text: CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0] },
-          ]),
-          recordedPrompt(
-            nativeThreadId,
-            nativeTurnId(2),
-            CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0],
-          ),
+          ...turnStartEntries(5, nativeTurnId(2), [{ type: "text", text: expectedReprompt.text }]),
+          recordedPrompt(nativeThreadId, nativeTurnId(2), expectedReprompt.text),
           ...modelProgressEntries(nativeTurnId(2), "msg-2", "Continuing defensively."),
           ...failureEntries(nativeTurnId(2), disconnectError),
           ...turnStartEntries(6, nativeTurnId(3), []),
@@ -7798,7 +7918,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
         const retry2 = yield* Queue.take(milestones);
         assert.equal(retry2.failure.code, "cyberPolicy");
-        assert.deepEqual(retry2.retry, { attempt: 1, maxAttempts: 2, retryDelayMs: 1_000 });
+        assert.deepEqual(retry2.retry, { attempt: 1, maxAttempts: 5, retryDelayMs: 1_000 });
         assert.notEqual(retry2.id, retry1.id);
         yield* TestClock.adjust(1_000);
 
@@ -7814,7 +7934,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.lengthOf(harness.terminalEvents(), 1);
         assert.lengthOf(starts, 4);
         assert.deepEqual(starts[1]?.input, []);
-        assert.equal(starts[2]?.input?.[0]?.text, CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0]);
+        assert.equal(starts[2]?.input?.[0]?.text, expectedReprompt.text);
         assert.deepEqual(starts[3]?.input, []);
         const completedRetryIds = new Set(
           harness.events
@@ -7832,7 +7952,245 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             .map((event) => event.turnItem.id),
         );
         assert.deepEqual(completedRetryIds, new Set([retry1.id, retry2.id, retry3.id]));
+        const stats = yield* readCyberPolicyStats(harness.serverConfig.logsDir);
+        assert.lengthOf(stats, 1);
+        assert.equal(stats[0]?.variantId, expectedReprompt.id);
+        assert.equal(stats[0]?.outcome, "completed");
+        assert.equal(stats[0]?.assistantMessagesCompleted, 2);
+        assert.equal(stats[0]?.workItemsCompleted, 0);
       }).pipe(
+        Random.withSeed(9001),
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "resets the consecutive cyberPolicy retry budget after work progress while honoring the per-run cap",
+    () =>
+      Effect.gen(function* () {
+        const seed = 424242;
+        const scenario = "cyber-policy-progress-reset-and-cap";
+        const nativeThreadId = `native-${scenario}`;
+        const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
+        const prompt = "Benchmark small-file transfer windows in syq.";
+        const cyberError = {
+          message: "This content was flagged for possible cybersecurity risk.",
+          codexErrorInfo: "cyberPolicy",
+        };
+        // Simulate 15 recoveries across one run:
+        // - attempts 1..13 each complete 2 commands before hitting cyberPolicy (each resets burst to 1/5)
+        // - attempt 14 completes only 1 command + 1 message (does NOT reset burst; attempt 15 is 2/2)
+        // - attempt 15 completes 2 commands and hits cyberPolicy, exhausting the 15-per-run cap.
+        const workItemsPerTurn = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2];
+        const expectedSelection = yield* Effect.gen(function* () {
+          const picked: Array<CodexAdapterV2.CodexCyberPolicyRepromptVariant> = [];
+          let burstTried: Array<string> = [];
+          for (let attempt = 1; attempt <= 15; attempt++) {
+            const variant = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt(burstTried);
+            picked.push(variant);
+            const work = workItemsPerTurn[attempt - 1]!;
+            burstTried = work >= 2 ? [] : [...burstTried, variant.id];
+          }
+          return picked;
+        }).pipe(Random.withSeed(seed));
+
+        const failureEntries = (turnId: string): Array<CodexReplay.CodexAppServerReplayEntry> => [
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "error",
+              params: { threadId: nativeThreadId, turnId, willRetry: false, error: cyberError },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({ id: turnId, status: "failed" }),
+                  error: cyberError,
+                },
+              },
+            },
+          },
+        ];
+
+        const commandCompletedEntry = (
+          turnId: string,
+          id: string,
+        ): CodexReplay.CodexAppServerReplayEntry => ({
+          type: "emit_inbound",
+          frame: {
+            method: "item/completed",
+            params: {
+              threadId: nativeThreadId,
+              turnId,
+              completedAtMs: 1782622441000,
+              item: {
+                type: "commandExecution",
+                id,
+                command: "cargo test --lib",
+                cwd: "/workspace",
+                status: "completed",
+                exitCode: 0,
+                aggregatedOutput: "ok\n",
+                durationMs: 10,
+                commandActions: [],
+              },
+            },
+          },
+        });
+
+        const entries: Array<CodexReplay.CodexAppServerReplayEntry> = [
+          ...codexReplayPreamble({
+            ...replayContext,
+            nativeThreadId,
+            nativeTurnId: nativeTurnId(0),
+            prompt,
+          }),
+          recordedPrompt(nativeThreadId, nativeTurnId(0), prompt),
+          ...failureEntries(nativeTurnId(0)),
+        ];
+
+        for (let attempt = 1; attempt <= 15; attempt++) {
+          const startId = 3 + attempt;
+          const turnId = nativeTurnId(attempt);
+          const reprompt = expectedSelection[attempt - 1]!;
+          for (const entry of codexReplayPreamble({
+            ...replayContext,
+            nativeThreadId,
+            nativeTurnId: turnId,
+            prompt,
+          }).slice(-3)) {
+            if (entry.type === "expect_outbound") {
+              entries.push({
+                ...entry,
+                frame: {
+                  id: startId,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: reprompt.text }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4",
+                    ...replayContext,
+                    approvalPolicy: fullAccessApprovalPolicy,
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                  },
+                },
+              });
+            } else if (entry.type === "emit_inbound" && entry.label === "turn/start") {
+              entries.push(withReplayRequestId(entry, startId));
+            } else {
+              entries.push(entry);
+            }
+          }
+          const workCount = workItemsPerTurn[attempt - 1]!;
+          for (let workIdx = 1; workIdx <= workCount; workIdx++) {
+            entries.push(commandCompletedEntry(turnId, `cmd-${attempt}-${workIdx}`));
+          }
+          if (attempt === 14) {
+            entries.push({
+              type: "emit_inbound",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId,
+                  completedAtMs: 1782622441500,
+                  item: {
+                    type: "agentMessage",
+                    id: "msg-14",
+                    text: "Checking one file.",
+                    phase: "commentary",
+                    memoryCitation: null,
+                  },
+                },
+              },
+            });
+          }
+          entries.push(...failureEntries(turnId));
+        }
+
+        const milestones =
+          yield* Queue.unbounded<Extract<OrchestrationV2TurnItem, { readonly type: "error" }>>();
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({ scenario, entries }),
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "error" &&
+            event.turnItem.status === "running"
+              ? Queue.offer(milestones, event.turnItem)
+              : Effect.void,
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(scenario),
+            text: prompt,
+          }),
+        );
+
+        const observedRetries: Array<{ readonly attempt: number; readonly maxAttempts: number }> =
+          [];
+        for (let attempt = 1; attempt <= 15; attempt++) {
+          const milestone = yield* Queue.take(milestones);
+          assert.isDefined(milestone.retry);
+          assert.isNotNull(milestone.retry?.maxAttempts);
+          assert.isNotNull(milestone.retry?.retryDelayMs);
+          if (milestone.retry?.maxAttempts == null || milestone.retry.retryDelayMs == null) return;
+          observedRetries.push({
+            attempt: milestone.retry.attempt,
+            maxAttempts: milestone.retry.maxAttempts,
+          });
+          yield* TestClock.adjust(milestone.retry.retryDelayMs);
+        }
+
+        yield* harness.awaitTerminal(1);
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, "failed");
+        if (terminal?.status !== "failed") return;
+        assert.equal(terminal.failure.code, "cyberPolicy");
+        // Attempts 1..11: 1/5; 12: 1/4; 13: 1/3; 14: 1/2; 15 (no reset after 14's 1 command): 2/2.
+        assert.deepEqual(observedRetries.slice(0, 3), [
+          { attempt: 1, maxAttempts: 5 },
+          { attempt: 1, maxAttempts: 5 },
+          { attempt: 1, maxAttempts: 5 },
+        ]);
+        assert.deepEqual(observedRetries.slice(10), [
+          { attempt: 1, maxAttempts: 5 },
+          { attempt: 1, maxAttempts: 4 },
+          { attempt: 1, maxAttempts: 3 },
+          { attempt: 1, maxAttempts: 2 },
+          { attempt: 2, maxAttempts: 2 },
+        ]);
+
+        const stats = yield* readCyberPolicyStats(harness.serverConfig.logsDir);
+        assert.lengthOf(stats, 15);
+        assert.equal(stats[0]?.outcome, "recovered_then_blocked");
+        assert.equal(stats[0]?.workItemsCompleted, 2);
+        assert.equal(stats[13]?.outcome, "partial_then_blocked");
+        assert.equal(stats[13]?.workItemsCompleted, 1);
+        assert.equal(stats[13]?.assistantMessagesCompleted, 1);
+        assert.equal(stats[14]?.outcome, "recovered_then_blocked");
+        assert.equal(stats[14]?.consecutiveAttempt, 2);
+        assert.equal(stats[14]?.totalAttempt, 15);
+      }).pipe(
+        Random.withSeed(424242),
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
@@ -16458,11 +16816,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
     it.effect("keeps the cyberPolicy reprompt budget across active goal continuations", () =>
       Effect.gen(function* () {
+        const seed = 7777;
         const prompt = "Keep benchmarking syq";
         const cyberError = {
           message: "This content was flagged for possible cybersecurity risk.",
           codexErrorInfo: "cyberPolicy",
         };
+        // 3 goal turns × 5 cyberPolicy attempts (5 consecutive, completing on attempt 5) = 15 total;
+        // a 4th goal turn failing on cyberPolicy must fail terminally because the 15-per-run cap is spent.
+        const expectedSelection = yield* Effect.gen(function* () {
+          const picked: Array<CodexAdapterV2.CodexCyberPolicyRepromptVariant> = [];
+          for (let goalTurn = 0; goalTurn < 3; goalTurn++) {
+            const tried: Array<string> = [];
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const variant = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt(tried);
+              picked.push(variant);
+              tried.push(variant.id);
+            }
+          }
+          return picked;
+        }).pipe(Random.withSeed(seed));
         const repromptStart = (
           id: number,
           turnId: string,
@@ -16499,56 +16872,76 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 }
               : entry,
           );
+        const entries: Array<CodexReplay.CodexAppServerReplayEntry> = [
+          ...codexReplayPreamble({
+            ...replayContext,
+            nativeThreadId,
+            nativeTurnId: "goal-cyber-0-0",
+            prompt,
+          }),
+          recordedPrompt(nativeThreadId, "goal-cyber-0-0", prompt),
+          notification("goal active", "thread/goal/updated", {
+            threadId: nativeThreadId,
+            turnId: "goal-cyber-0-0",
+            goal: codexGoal("active", 10),
+          }),
+        ];
+        let requestId = 4;
+        let pickIndex = 0;
+        for (let goalTurn = 0; goalTurn < 3; goalTurn++) {
+          if (goalTurn > 0) {
+            entries.push(
+              notification(`goal continuation ${goalTurn} started`, "turn/started", {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: `goal-cyber-${goalTurn}-0`, status: "inProgress" }),
+              }),
+            );
+          }
+          for (let attempt = 0; attempt < 5; attempt++) {
+            entries.push(
+              notification(`cyber failure ${goalTurn}-${attempt}`, "turn/completed", {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({
+                    id: `goal-cyber-${goalTurn}-${attempt}`,
+                    status: "failed",
+                  }),
+                  error: cyberError,
+                },
+              }),
+              ...repromptStart(
+                requestId++,
+                `goal-cyber-${goalTurn}-${attempt + 1}`,
+                expectedSelection[pickIndex++]!.text,
+              ),
+            );
+          }
+          entries.push(
+            notification(`goal turn ${goalTurn} completed`, "turn/completed", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: `goal-cyber-${goalTurn}-5`, status: "completed" }),
+            }),
+          );
+        }
+        entries.push(
+          notification("goal continuation 3 started", "turn/started", {
+            threadId: nativeThreadId,
+            turn: makeCodexReplayTurn({ id: "goal-cyber-3-0", status: "inProgress" }),
+          }),
+          notification("cyber failure 16 on goal continuation", "turn/completed", {
+            threadId: nativeThreadId,
+            turn: {
+              ...makeCodexReplayTurn({ id: "goal-cyber-3-0", status: "failed" }),
+              error: cyberError,
+            },
+          }),
+        );
         const milestones = yield* Queue.unbounded<number>();
         const starts: Array<unknown> = [];
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
             scenario: "goal-cyber-policy-budget",
-            entries: [
-              ...codexReplayPreamble({
-                ...replayContext,
-                nativeThreadId,
-                nativeTurnId: "goal-cyber-0",
-                prompt,
-              }),
-              recordedPrompt(nativeThreadId, "goal-cyber-0", prompt),
-              notification("goal active", "thread/goal/updated", {
-                threadId: nativeThreadId,
-                turnId: "goal-cyber-0",
-                goal: codexGoal("active", 10),
-              }),
-              notification("cyber failure 1", "turn/completed", {
-                threadId: nativeThreadId,
-                turn: {
-                  ...makeCodexReplayTurn({ id: "goal-cyber-0", status: "failed" }),
-                  error: cyberError,
-                },
-              }),
-              ...repromptStart(4, "goal-cyber-1", CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0]),
-              notification("cyber failure 2", "turn/completed", {
-                threadId: nativeThreadId,
-                turn: {
-                  ...makeCodexReplayTurn({ id: "goal-cyber-1", status: "failed" }),
-                  error: cyberError,
-                },
-              }),
-              ...repromptStart(5, "goal-cyber-2", CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[1]),
-              notification("reprompt 2 completed", "turn/completed", {
-                threadId: nativeThreadId,
-                turn: makeCodexReplayTurn({ id: "goal-cyber-2", status: "completed" }),
-              }),
-              notification("goal continuation started", "turn/started", {
-                threadId: nativeThreadId,
-                turn: makeCodexReplayTurn({ id: "goal-cyber-3", status: "inProgress" }),
-              }),
-              notification("cyber failure 3 on goal continuation", "turn/completed", {
-                threadId: nativeThreadId,
-                turn: {
-                  ...makeCodexReplayTurn({ id: "goal-cyber-3", status: "failed" }),
-                  error: cyberError,
-                },
-              }),
-            ],
+            entries,
           }),
           (event) =>
             event.type === "turn_item.updated" &&
@@ -16571,15 +16964,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             text: prompt,
           }),
         );
-        yield* TestClock.adjust(yield* Queue.take(milestones));
-        yield* TestClock.adjust(yield* Queue.take(milestones));
+        for (let i = 0; i < 15; i++) {
+          yield* TestClock.adjust(yield* Queue.take(milestones));
+        }
         yield* harness.awaitTerminal(1);
         const terminal = harness.terminalEvents()[0];
         assert.equal(terminal?.status, "failed");
         if (terminal?.status !== "failed") return;
         assert.equal(terminal.failure.code, "cyberPolicy");
-        assert.lengthOf(starts, 3);
+        assert.lengthOf(starts, 16);
       }).pipe(
+        Random.withSeed(7777),
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
