@@ -7156,6 +7156,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "recover-first",
     "recover-second",
     "exhaust",
+    "start-fails-second",
     "stop-backoff",
     "stop-during-reprompt",
     "bare-failure-after-reprompt",
@@ -7268,11 +7269,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const retries =
         outcome === "prompt-pending" || outcome === "stop-backoff"
           ? 0
-          : outcome === "recover-second" || outcome === "exhaust"
+          : outcome === "recover-second" ||
+              outcome === "exhaust" ||
+              outcome === "start-fails-second"
             ? 2
             : 1;
       for (let attempt = 1; attempt <= retries; attempt++) {
         const startId = 3 + attempt;
+        const startFails = outcome === "start-fails-second" && attempt === 2;
         const expectedPrompt = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[attempt - 1];
         for (const entry of codexReplayPreamble({
           ...replayContext,
@@ -7301,12 +7305,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             });
           } else if (entry.type === "emit_inbound" && entry.label === "turn/start") {
-            entries.push(withReplayRequestId(entry, startId));
-          } else {
+            entries.push(
+              startFails
+                ? {
+                    type: "emit_inbound",
+                    frame: {
+                      id: startId,
+                      error: { code: -32603, message: "Start failed" },
+                    },
+                  }
+                : withReplayRequestId(entry, startId),
+            );
+          } else if (!startFails) {
             entries.push(entry);
           }
         }
-        if (outcome === "exhaust" || (outcome === "recover-second" && attempt === 1)) {
+        if (
+          outcome === "exhaust" ||
+          ((outcome === "recover-second" || outcome === "start-fails-second") && attempt === 1)
+        ) {
           entries.push(...failureEntries(attempt));
         }
         if (outcome === "bare-failure-after-reprompt" && attempt === 1) {
@@ -7480,6 +7497,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(
         terminal?.status,
         outcome === "exhaust" ||
+          outcome === "start-fails-second" ||
           outcome === "bare-failure-after-reprompt" ||
           outcome === "unrelated-failure-after-reprompt" ||
           outcome === "prompt-pending"
@@ -7496,11 +7514,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(starts[2]?.input?.[0]?.text, CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[1]);
         assert.notEqual(starts[1]?.input?.[0]?.text, starts[2]?.input?.[0]?.text);
       }
-      if (outcome === "exhaust" && terminal?.status === "failed") {
+      if (
+        (outcome === "exhaust" || outcome === "start-fails-second") &&
+        terminal?.status === "failed"
+      ) {
         assert.equal(terminal.failure.code, "cyberPolicy");
         assert.isNotTrue(terminal.failure.retryable);
         assert.equal(terminal.retry?.attempt, 2);
         assert.equal(terminal.retry?.maxAttempts, 2);
+      }
+      if (outcome === "start-fails-second") {
+        const retryItems = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "error"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.equal(retryItems.at(-1)?.status, "interrupted");
+        assert.isNotTrue(retryItems.at(-1)?.failure.retryable);
+        assert.isFalse(retryItems.some((item) => item.status === "failed"));
       }
       if (outcome === "bare-failure-after-reprompt" && terminal?.status === "failed") {
         assert.equal(terminal.failure.class, "provider_error");
@@ -7765,6 +7796,135 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             .map((event) => event.turnItem.id),
         );
         assert.deepEqual(completedRetryIds, new Set([retry1.id, retry2.id, retry3.id]));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "does not reprompt cyberPolicy after serverOverloaded when the initial prompt was never recorded",
+    () =>
+      Effect.gen(function* () {
+        const scenario = "cyber-policy-unrecorded-after-overload";
+        const nativeThreadId = `native-${scenario}`;
+        const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
+        const prompt = "Benchmark small-file transfer windows in syq.";
+        const overloadedError = {
+          message: "Selected model is at capacity.",
+          codexErrorInfo: "serverOverloaded",
+        };
+        const cyberError = {
+          message: "This content was flagged for possible cybersecurity risk.",
+          codexErrorInfo: "cyberPolicy",
+        };
+        const entries: Array<CodexReplay.CodexAppServerReplayEntry> = [
+          ...codexReplayPreamble({
+            ...replayContext,
+            nativeThreadId,
+            nativeTurnId: nativeTurnId(0),
+            prompt,
+          }),
+          // No recorded userMessage before serverOverloaded.
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({ id: nativeTurnId(0), status: "failed" }),
+                  error: overloadedError,
+                },
+              },
+            },
+          },
+          ...codexReplayPreamble({
+            ...replayContext,
+            nativeThreadId,
+            nativeTurnId: nativeTurnId(1),
+            prompt,
+          })
+            .slice(-3)
+            .map((entry) =>
+              entry.type === "expect_outbound"
+                ? {
+                    ...entry,
+                    frame: {
+                      id: 4,
+                      method: "turn/start",
+                      params: {
+                        threadId: nativeThreadId,
+                        input: [],
+                        cwd: "/workspace",
+                        model: "gpt-5.4",
+                        ...replayContext,
+                        approvalPolicy: fullAccessApprovalPolicy,
+                        approvalsReviewer: "user",
+                        sandboxPolicy: { type: "dangerFullAccess" },
+                        summary: "auto",
+                        collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                      },
+                    },
+                  }
+                : entry.type === "emit_inbound" && entry.label === "turn/start"
+                  ? withReplayRequestId(entry, 4)
+                  : entry,
+            ),
+          // Still no recorded userMessage before cyberPolicy.
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({ id: nativeTurnId(1), status: "failed" }),
+                  error: cyberError,
+                },
+              },
+            },
+          },
+        ];
+        const retrying = yield* Deferred.make<void>();
+        const starts: Array<unknown> = [];
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({ scenario, entries }),
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "error" &&
+            event.turnItem.status === "running"
+              ? Deferred.succeed(retrying, undefined)
+              : Effect.void,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "turn/start") starts.push(params);
+            }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(scenario),
+            text: prompt,
+          }),
+        );
+        yield* Deferred.await(retrying);
+        yield* TestClock.adjust("2 seconds");
+        yield* harness.awaitTerminal(1);
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, "failed");
+        if (terminal?.status !== "failed") return;
+        assert.equal(terminal.failure.code, "cyberPolicy");
+        assert.isUndefined(terminal.retry);
+        assert.lengthOf(starts, 2);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -16248,6 +16408,141 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
       }).pipe(
         Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect("keeps the cyberPolicy reprompt budget across active goal continuations", () =>
+      Effect.gen(function* () {
+        const prompt = "Keep benchmarking syq";
+        const cyberError = {
+          message: "This content was flagged for possible cybersecurity risk.",
+          codexErrorInfo: "cyberPolicy",
+        };
+        const repromptStart = (
+          id: number,
+          turnId: string,
+          text: string,
+        ): Array<CodexReplay.CodexAppServerReplayEntry> =>
+          withReplayRequestId(
+            codexReplayPreamble({
+              ...replayContext,
+              nativeThreadId,
+              nativeTurnId: turnId,
+              prompt,
+            }).slice(-3),
+            id,
+          ).map((entry) =>
+            entry.type === "expect_outbound"
+              ? {
+                  ...entry,
+                  frame: {
+                    id,
+                    method: "turn/start",
+                    params: {
+                      threadId: nativeThreadId,
+                      input: [{ type: "text", text }],
+                      cwd: "/workspace",
+                      model: "gpt-5.4",
+                      ...replayContext,
+                      approvalPolicy: fullAccessApprovalPolicy,
+                      approvalsReviewer: "user",
+                      sandboxPolicy: { type: "dangerFullAccess" },
+                      summary: "auto",
+                      collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                    },
+                  },
+                }
+              : entry,
+          );
+        const milestones = yield* Queue.unbounded<number>();
+        const starts: Array<unknown> = [];
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "goal-cyber-policy-budget",
+            entries: [
+              ...codexReplayPreamble({
+                ...replayContext,
+                nativeThreadId,
+                nativeTurnId: "goal-cyber-0",
+                prompt,
+              }),
+              recordedPrompt(nativeThreadId, "goal-cyber-0", prompt),
+              notification("goal active", "thread/goal/updated", {
+                threadId: nativeThreadId,
+                turnId: "goal-cyber-0",
+                goal: codexGoal("active", 10),
+              }),
+              notification("cyber failure 1", "turn/completed", {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({ id: "goal-cyber-0", status: "failed" }),
+                  error: cyberError,
+                },
+              }),
+              ...repromptStart(4, "goal-cyber-1", CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[0]),
+              notification("cyber failure 2", "turn/completed", {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({ id: "goal-cyber-1", status: "failed" }),
+                  error: cyberError,
+                },
+              }),
+              ...repromptStart(5, "goal-cyber-2", CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPTS[1]),
+              notification("reprompt 2 completed", "turn/completed", {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: "goal-cyber-2", status: "completed" }),
+              }),
+              notification("goal continuation started", "turn/started", {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: "goal-cyber-3", status: "inProgress" }),
+              }),
+              notification("cyber failure 3 on goal continuation", "turn/completed", {
+                threadId: nativeThreadId,
+                turn: {
+                  ...makeCodexReplayTurn({ id: "goal-cyber-3", status: "failed" }),
+                  error: cyberError,
+                },
+              }),
+            ],
+          }),
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "error" &&
+            event.turnItem.status === "running" &&
+            event.turnItem.retry?.retryDelayMs != null
+              ? Queue.offer(milestones, event.turnItem.retry.retryDelayMs)
+              : Effect.void,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "turn/start") starts.push(params);
+            }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("goal-cyber-policy-budget"),
+            text: prompt,
+          }),
+        );
+        yield* TestClock.adjust(yield* Queue.take(milestones));
+        yield* TestClock.adjust(yield* Queue.take(milestones));
+        yield* harness.awaitTerminal(1);
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, "failed");
+        if (terminal?.status !== "failed") return;
+        assert.equal(terminal.failure.code, "cyberPolicy");
+        assert.lengthOf(starts, 3);
+      }).pipe(
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,

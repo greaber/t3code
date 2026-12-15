@@ -1490,6 +1490,8 @@ function failureResetAt(
 
 interface ActiveCodexTurnContext {
   promptPending?: boolean;
+  /** Set when an earlier capacity continuation started before the user prompt was recorded. */
+  unrecordedUserPrompt?: boolean;
   hookStopReason?: string;
   appliedServiceTier?: string;
   turnRetryAttempt?: number;
@@ -3119,6 +3121,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             runningWebSearchItems: new Map(),
           };
           if (continuation !== undefined) {
+            if (continuation.context.promptPending || continuation.context.unrecordedUserPrompt) {
+              context.unrecordedUserPrompt = true;
+            }
             if (continuation.context.turnRetryAttempt !== undefined) {
               context.turnRetryAttempt = continuation.context.turnRetryAttempt;
             }
@@ -5900,6 +5905,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
               });
+              if (goalHold.context.cyberPolicyRetryAttempt !== undefined) {
+                next.cyberPolicyRetryAttempt = goalHold.context.cyberPolicyRetryAttempt;
+              }
               const goalRun = continuedRuns.get(goalHold.context.providerTurnId) ?? [
                 goalHold.context,
               ];
@@ -6186,6 +6194,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
             if (payload.item.type === "userMessage") {
               context.promptPending = false;
+              context.unrecordedUserPrompt = false;
               yield* emitSubagentUserMessage(
                 context,
                 payload.item,
@@ -6369,6 +6378,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
             if (payload.item.type === "userMessage") {
               context.promptPending = false;
+              context.unrecordedUserPrompt = false;
               if (yield* emitSubagentUserMessage(context, payload.item)) {
                 return;
               }
@@ -8066,7 +8076,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const isCyberPolicy = isCodexCyberPolicyCode(failure.code);
               if (isCyberPolicy) {
                 // Starting a reprompt before Codex records the prompt could resume an older task.
-                if (context.promptPending) return false;
+                if (context.promptPending || context.unrecordedUserPrompt) return false;
                 if ((context.cyberPolicyRetryAttempt ?? 0) >= CODEX_MAX_CYBER_POLICY_RETRIES)
                   return false;
               } else {
@@ -8182,13 +8192,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                               cause,
                             },
                           );
+                          const failedState: ActiveCodexProviderRetry = { ...state, failure };
                           yield* emitProviderEvent({
                             type: "turn_item.updated",
                             driver: CODEX_PROVIDER,
                             turnItem: codexRetryTurnItem(
                               context,
-                              state,
-                              "failed",
+                              failedState,
+                              failedState.context !== undefined && failedState.context !== context
+                                ? "interrupted"
+                                : "failed",
                               yield* DateTime.now,
                             ),
                           });
@@ -8196,7 +8209,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           yield* turnTerminalizationPermit.withPermits(1)(
                             emitOrDeferRootTerminal({
                               ...terminal,
-                              providerRetry: { ...state, failure },
+                              providerRetry: failedState,
                             }),
                           );
                         }),
@@ -8242,10 +8255,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 : nativeStatus;
             // Codex can acknowledge turn/start before recording the user message.
             if (
-              context.promptPending &&
+              (context.promptPending || context.unrecordedUserPrompt) &&
               payload.turn.items.some((item) => item.type === "userMessage")
             ) {
               context.promptPending = false;
+              context.unrecordedUserPrompt = false;
             }
             const promptDropped = nativeStatus === "interrupted" && context.promptPending === true;
             const terminal = {
