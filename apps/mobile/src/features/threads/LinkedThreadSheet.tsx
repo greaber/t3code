@@ -347,13 +347,17 @@ export function LinkedThreadView(props: {
           scrollEventThrottle={64}
           onScroll={({ nativeEvent }) => {
             const { contentInset, contentOffset, contentSize, layoutMeasurement } = nativeEvent;
-            const offset = contentOffset.y + contentInset.top;
+            const maxOffset = Math.max(
+              0,
+              contentSize.height +
+                contentInset.top +
+                contentInset.bottom -
+                layoutMeasurement.height,
+            );
+            const offset = Math.min(maxOffset, Math.max(0, contentOffset.y + contentInset.top));
             const movingUp = offset < previousOffset.current;
             previousOffset.current = offset;
-            atEnd.current =
-              !movingUp &&
-              !view?.history.loading &&
-              contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
+            atEnd.current = !movingUp && !view?.history.loading && maxOffset - offset < 80;
             if (
               movingUp &&
               offset <= layoutMeasurement.height &&

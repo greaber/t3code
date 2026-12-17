@@ -1008,7 +1008,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const handleScroll = () => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
-    historyPrefetch.onScroll(listIdentityKey, scrollHistory, state.scroll);
+    historyPrefetch.onScroll(listIdentityKey, scrollHistory, state);
     const isAtEnd = rememberPosition(liveFollowEnabled && !anchoredEndSpace);
     if (isAtEnd !== undefined && !citationPositioning) {
       onIsAtEndChange(isAtEnd);

@@ -215,7 +215,7 @@ fun ThreadScreen(
         val visible = listState.layoutInfo.visibleItemsInfo
         if (visible.firstOrNull()?.key != "older") return@SideEffect
         val anchor = visible.getOrNull(1) ?: return@SideEffect
-        val newIndex = displayEntries.indexOfFirst { it.key == anchor.key }
+        val newIndex = displayEntries.indexOfHistoryAnchor(anchor.key)
         if (newIndex > 0) {
             val headerSize = if (historyCursor != null) 1 else 0
             listState.requestScrollToItem(newIndex + headerSize, -anchor.offset)
@@ -738,6 +738,17 @@ internal sealed interface TimelineDisplayEntry {
 
     data class WorkGroup(val items: List<ThreadItemEntity>) : TimelineDisplayEntry {
         override val key: String get() = "work:${items.first().itemId}"
+    }
+}
+
+// Prepending tool calls can put the first visible step inside a different group.
+internal fun List<TimelineDisplayEntry>.indexOfHistoryAnchor(key: Any): Int {
+    val stepId = (key as? String)?.removePrefix("work:") ?: return -1
+    return indexOfFirst { entry ->
+        entry.key == key || when (entry) {
+            is TimelineDisplayEntry.Single -> entry.item.itemId == stepId
+            is TimelineDisplayEntry.WorkGroup -> entry.items.any { it.itemId == stepId }
+        }
     }
 }
 

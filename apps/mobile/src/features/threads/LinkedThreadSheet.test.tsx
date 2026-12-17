@@ -58,7 +58,7 @@ vi.mock("react-native", () => {
             onScroll({
               nativeEvent: {
                 contentOffset: { y: event.currentTarget.scrollTop },
-                contentInset: { top: 0 },
+                contentInset: { top: 0, bottom: 0 },
                 contentSize: { height: Number(event.currentTarget.dataset.height ?? 2400) },
                 layoutMeasurement: { height: 400 },
               },
@@ -166,6 +166,9 @@ it.effect(
             viewport.dispatchEvent(new Event("scroll"));
           });
         };
+        scroll(2000);
+        scroll(2040);
+        scroll(2010);
         scroll(2000);
         resize();
         expect(scrollToEnd).toHaveBeenCalled();

@@ -3899,8 +3899,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
   const scrollHistory = props.jumpToMessageId ? undefined : props.historyControls;
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const offset = listRef.current?.getState().scroll;
-    if (offset !== undefined) historyPrefetch.onScroll(feedThreadKey, scrollHistory, offset);
+    const state = listRef.current?.getState();
+    if (state) historyPrefetch.onScroll(feedThreadKey, scrollHistory, state);
     reportHeaderMaterialVisibility(
       event.nativeEvent.contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
     );

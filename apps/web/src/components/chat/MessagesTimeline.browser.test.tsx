@@ -1408,45 +1408,52 @@ describe("MessagesTimeline messages", () => {
     expect(onLoadEarlier).toHaveBeenCalledTimes(3);
   });
 
-  it("loads again on a fresh scroll up when a short page stays within one screen of the top", async () => {
-    setup();
-    const base = baseProps();
-    const onLoadEarlier = vi.fn();
-    const entries = Array.from({ length: 60 }, (_, i) => message(`Message ${i}`, {}, `turn-${i}`));
-    const timeline = (start: number, loading = false) => (
-      <div style={{ height: 420 }}>
-        <MessagesTimeline
-          {...base}
-          liveFollowEnabled={false}
-          timelineEntries={entries.slice(start)}
-          historyControls={{ hasMoreHistory: true, loading, error: null, onLoadEarlier }}
-        />
-      </div>
-    );
-    await using screen = await renderElement(timeline(30));
-    const viewport = base.listRef.current!.getScrollableNode()!;
-    await vi.waitFor(() => {
-      expect(viewport.scrollTop).toBeGreaterThan(viewport.clientHeight);
-      expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeLessThan(2);
-    });
-    viewport.scrollTop = viewport.clientHeight / 2;
-    await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(1));
-    await screen.rerender(timeline(30, true));
-    viewport.scrollTop = 100;
-    await expect.element(screen.getByText("Message 32", { exact: true })).toBeVisible();
-    await vi.waitFor(() => expect(base.listRef.current!.getState().scroll).toBeCloseTo(100, 0));
-    await screen.rerender(timeline(29));
-    await vi.waitFor(() => {
-      expect(viewport.scrollTop).toBeGreaterThan(100);
-      expect(viewport.scrollTop).toBeLessThan(viewport.clientHeight);
-    });
-    expect(onLoadEarlier).toHaveBeenCalledTimes(1);
-    await act(() =>
-      viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true })),
-    );
-    viewport.scrollTop = 0;
-    await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(2));
-  });
+  it.each(["new gesture", "momentum"])(
+    "loads again with %s when a short page stays within one screen of the top",
+    async (input) => {
+      setup();
+      const base = baseProps();
+      const onLoadEarlier = vi.fn();
+      const entries = Array.from({ length: 60 }, (_, i) =>
+        message(`Message ${i}`, {}, `turn-${i}`),
+      );
+      const timeline = (start: number, loading = false) => (
+        <div style={{ height: 420 }}>
+          <MessagesTimeline
+            {...base}
+            liveFollowEnabled={false}
+            timelineEntries={entries.slice(start)}
+            historyControls={{ hasMoreHistory: true, loading, error: null, onLoadEarlier }}
+          />
+        </div>
+      );
+      await using screen = await renderElement(timeline(30));
+      const viewport = base.listRef.current!.getScrollableNode()!;
+      await vi.waitFor(() => {
+        expect(viewport.scrollTop).toBeGreaterThan(viewport.clientHeight);
+        expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeLessThan(2);
+      });
+      viewport.scrollTop = viewport.clientHeight / 2;
+      await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(1));
+      await screen.rerender(timeline(30, true));
+      viewport.scrollTop = 100;
+      await expect.element(screen.getByText("Message 32", { exact: true })).toBeVisible();
+      await vi.waitFor(() => expect(base.listRef.current!.getState().scroll).toBeCloseTo(100, 0));
+      await screen.rerender(timeline(29));
+      await vi.waitFor(() => {
+        expect(viewport.scrollTop).toBeGreaterThan(100);
+        expect(viewport.scrollTop).toBeLessThan(viewport.clientHeight);
+      });
+      expect(onLoadEarlier).toHaveBeenCalledTimes(1);
+      if (input === "new gesture") {
+        await act(() =>
+          viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true })),
+        );
+      }
+      viewport.scrollTop = input === "new gesture" ? 50 : 0;
+      await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(2));
+    },
+  );
 
   it("does not keep requesting history when pages collapse into a short feed", async () => {
     setup();
