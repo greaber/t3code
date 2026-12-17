@@ -24,6 +24,7 @@ import {
   exhaustedUsageWindow,
   paceOf,
   paceRemainingPercent,
+  recentAutoResets,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
 } from "./usageLimits.ts";
@@ -242,7 +243,11 @@ describe("pools", () => {
       driver: claude,
       instanceId: ProviderInstanceId.make("claude"),
       auth: { status: "authenticated", email: "Same@example.com" },
-      usageLimits: { checkedAt, windows: [{ ...window, usedPercent: 40 }] },
+      usageLimits: {
+        checkedAt,
+        windows: [{ ...window, usedPercent: 40 }],
+        autoResetCreditUsedAt: "2026-09-03T10:00:00.000Z",
+      },
     });
     const input = new Map([
       [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [native] } }],
@@ -269,7 +274,11 @@ describe("pools", () => {
                     driver: claude,
                     email: "same@example.com",
                     plan: "Claude Subscription",
-                    usageLimits: { checkedAt, windows: [{ ...window, usedPercent: 10 }] },
+                    usageLimits: {
+                      checkedAt,
+                      windows: [{ ...window, usedPercent: 10 }],
+                      autoResetCreditUsedAt: "2026-08-20T10:00:00.000Z",
+                    },
                   },
                 ],
               },
@@ -290,6 +299,11 @@ describe("pools", () => {
       ],
     });
     expect(accounts[0]?.limits.windows[0]?.usedPercent).toBe(55);
+    // The latest automatic reset survives a fresher reading that does not carry it, for a week.
+    expect(recentAutoResets(accounts, now).map((reset) => reset.at)).toEqual([
+      "2026-09-03T10:00:00.000Z",
+    ]);
+    expect(recentAutoResets(accounts, now + 7 * 24 * 60 * 60 * 1000)).toEqual([]);
   });
 
   it("uses the freshest reported plan even when the newest quota has no plan", () => {

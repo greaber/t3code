@@ -10476,6 +10476,7 @@
   "33638d35a13557cc": "Mantener los hilos con PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Reanudar tras los límites de uso",
+  "0006ed1573f8ab71": "Usar créditos de restablecimiento automáticamente",
   "20e3a8aab5f9426a": "Posponer hasta que se restablezcan los límites",
   "beef8e501e1ac466": "Opciones de posponer",
   "81cf438219f0a618": "Ajuste de línea",
@@ -10583,6 +10584,7 @@
   "bee548d674abd0d2": "Restablecer clonar en carpetas del host al valor predeterminado",
   "ef27c4211844aef9": "Posponer",
   "4df30d44eb0b0728": "Reanuda automáticamente los hilos cuando se restablecen sus límites de uso. Puedes cancelar la reanudación automática en cada hilo.",
+  "ca5d9e8f5ff81593": "Usa un crédito de restablecimiento acumulado cuando el límite de uso de una cuenta esté casi agotado y no se vaya a restablecer en las próximas 12 horas.",
   "0769f91ca46e3003": "Pospone los hilos hasta que se restablezcan sus límites de uso. Activa la reanudación automática para que el agente continúe tras el restablecimiento.",
   "7c27e91e75cce7a3": "Resolver automáticamente",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12269,6 +12271,7 @@
   "cb309dc06cf679ae": "posponer valores predefinidos horas más tarde esta noche mañana la próxima semana recordar",
   "6751449c6188912d": "uso cuota límite de uso restablecer reactivar recuperar continuar",
   "0aedae6a82c09429": "uso cuota límite de uso restablecer recuperar continuar",
+  "89a54cb0f91e7646": "uso cuota límite de uso restablecer crédito canjear automático activar",
   "85dbcfec2d41f534": "ocultar agrupar en ejecución seguimiento hilos bandeja de entrada barra lateral estante en curso",
   "405a2295152c9d77": "beta carpetas proyecto árbol barra lateral clásica",
   "de42c4690914cee4": "beta barra lateral simple boring sidebar filas de carpetas multilínea rama pull request detalles",
@@ -12748,6 +12751,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "cd067c3af54b44a6": [
+    "Se usó automáticamente un crédito de restablecimiento para",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

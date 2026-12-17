@@ -257,14 +257,15 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
   let listsIdentity = true;
   const readAccount = Effect.gen(function* () {
     const sources = yield* UsageLimitSources.make;
-    return Effect.gen(function* () {
+    const read = Effect.gen(function* () {
       yield* sources.refresh;
       const [source] = yield* sources.current;
       return source?.accounts[0]?.usageLimits;
     });
+    return [read, sources.recordAutoResetCredit] as const;
   });
   return Effect.gen(function* () {
-    const read = yield* readAccount;
+    const [read, recordAutoResetCredit] = yield* readAccount;
     // Nothing to keep yet: the account stays listed as unreadable.
     expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
     refused = false;
@@ -273,6 +274,14 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
     expect(good?.unavailable).toBeUndefined();
     refused = true;
     expect(yield* read).toEqual(good);
+    // A reset the server used on its own stays on the account through later readings.
+    const usedAt = "2026-06-10T00:06:00.000Z";
+    yield* recordAutoResetCredit({
+      sourceId: UsageLimitSourceId.make("hub"),
+      accountId: "first.json",
+      at: usedAt,
+    });
+    expect(yield* read).toEqual({ ...good, autoResetCreditUsedAt: usedAt });
     // The same auth file now holds another login, whose reading is unknown.
     workspace = "account-b";
     expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });

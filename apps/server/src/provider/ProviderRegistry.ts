@@ -146,6 +146,12 @@ export class ProviderRegistry extends Context.Service<
       readonly targetVersion?: string | undefined;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
+    /** Shows a reset credit the server redeemed on its own on the instance's usage limits. */
+    readonly recordAutoResetCredit: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly at: string;
+    }) => Effect.Effect<void>;
+
     readonly streamChanges: Stream.Stream<ReadonlyArray<ServerProvider>>;
   }
 >()("t3/provider/ProviderRegistry") {}
@@ -586,6 +592,9 @@ export const layer = Layer.effect(
       >
     >(new Map());
 
+    // Kept beside the probes, which replace usage limits wholesale.
+    const autoResetCreditsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, string>>(new Map());
+
     const liveSubsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ProviderInstance>>(
       new Map(),
     );
@@ -636,9 +645,18 @@ export const layer = Layer.effect(
       },
     ) {
       const manifest = yield* manifestService.current;
+      const autoResetCredits = yield* Ref.get(autoResetCreditsRef);
       const nextProvidersWithUpdateState = yield* Effect.forEach(
         nextProviders,
-        applyProviderUpdateState,
+        (provider) =>
+          applyProviderUpdateState(provider).pipe(
+            Effect.map((next) => {
+              const at = autoResetCredits.get(next.instanceId);
+              return at && next.usageLimits
+                ? { ...next, usageLimits: { ...next.usageLimits, autoResetCreditUsedAt: at } }
+                : next;
+            }),
+          ),
         {
           concurrency: "unbounded",
         },
@@ -756,6 +774,18 @@ export const layer = Layer.effect(
         return yield* upsertProviders([nextProvider], {
           persist: false,
         });
+      },
+    );
+
+    const recordAutoResetCredit = Effect.fn("ProviderRegistry.recordAutoResetCredit")(
+      function* (input: { readonly instanceId: ProviderInstanceId; readonly at: string }) {
+        yield* Ref.update(autoResetCreditsRef, (previous) =>
+          new Map(previous).set(input.instanceId, input.at),
+        );
+        const current = (yield* Ref.get(providersRef)).find(
+          (provider) => provider.instanceId === input.instanceId,
+        );
+        if (current) yield* upsertProviders([current], { persist: false });
       },
     );
 
@@ -1551,6 +1581,7 @@ export const layer = Layer.effect(
         ),
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
+      recordAutoResetCredit,
       get streamChanges() {
         return Stream.fromPubSub(changesPubSub);
       },

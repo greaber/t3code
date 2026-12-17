@@ -110,6 +110,7 @@ export function AutoSettleSettingsRows(props: {
   const writeToAll = (
     patch: Partial<AutoSettleSettings> & {
       autoResumeLimitedThreads?: boolean;
+      autoUseResetCredits?: boolean;
       snoozeLimitedThreads?: boolean;
     },
   ) => props.write(patch);
@@ -146,6 +147,16 @@ export function AutoSettleSettingsRows(props: {
             value={uniformMobileSetting(displayTargets, "autoResumeLimitedThreads")}
             disabled={disabledFor("autoResumeLimitedThreads")}
             onValueChange={(value) => writeToAll({ autoResumeLimitedThreads: value })}
+          />
+          <SettingsSwitchRow
+            icon="ticket"
+            label={gt("Auto-use reset credits")}
+            subtitle={gt(
+              "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
+            )}
+            value={uniformMobileSetting(displayTargets, "autoUseResetCredits")}
+            disabled={disabledFor("autoUseResetCredits")}
+            onValueChange={(value) => writeToAll({ autoUseResetCredits: value })}
           />
           <SettingsSwitchRow
             icon="clock"

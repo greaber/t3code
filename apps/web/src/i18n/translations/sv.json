@@ -10486,6 +10486,7 @@
   "33638d35a13557cc": "Behåll trådar med en PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Återuppta efter användningsgränser",
+  "0006ed1573f8ab71": "Använd återställningskrediter automatiskt",
   "20e3a8aab5f9426a": "Snooza tills gränserna återställs",
   "beef8e501e1ac466": "Snooze-alternativ",
   "81cf438219f0a618": "Radbrytning",
@@ -10593,6 +10594,7 @@
   "bee548d674abd0d2": "Återställ kloning till värdmappar till standard",
   "ef27c4211844aef9": "Snooza",
   "4df30d44eb0b0728": "Återuppta trådar automatiskt när deras användningsgränser återställs. Du kan avbryta automatisk återupptagning i varje tråd.",
+  "ca5d9e8f5ff81593": "Använd en sparad återställningskredit när ett kontos användningsgräns nästan är förbrukad och inte återställs inom de närmaste 12 timmarna.",
   "0769f91ca46e3003": "Snooza trådar tills deras användningsgränser återställs. Aktivera automatisk återupptagning för att fortsätta agenten efter återställningen.",
   "7c27e91e75cce7a3": "Markera som klar automatiskt",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12282,6 +12284,7 @@
   "cb309dc06cf679ae": "snooza förval tider senare i kväll i morgon nästa vecka påminn snooze",
   "6751449c6188912d": "användning kvot hastighetsbegränsning återställning vakna återhämta fortsätt",
   "0aedae6a82c09429": "användning kvot hastighetsbegränsning återställning återhämta fortsätt",
+  "89a54cb0f91e7646": "användning kvot hastighetsbegränsning återställning kredit lös in automatiskt",
   "85dbcfec2d41f534": "dölj fäll ihop pågående bevakning trådar inkorg sidofält hylla",
   "405a2295152c9d77": "beta mappar projektträd klassiskt sidofält",
   "de42c4690914cee4": "beta enkelt sidofält mapprader flera rader gren pull request detaljer",
@@ -12761,6 +12764,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "cd067c3af54b44a6": [
+    "Återställningskredit använd automatiskt för",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

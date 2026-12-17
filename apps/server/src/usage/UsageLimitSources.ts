@@ -71,6 +71,12 @@ export class UsageLimitSources extends Context.Service<
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
+    /** Shows a reset credit the server redeemed on its own on that account's usage limits. */
+    readonly recordAutoResetCredit: (input: {
+      readonly sourceId: UsageLimitSourceId;
+      readonly accountId: string;
+      readonly at: string;
+    }) => Effect.Effect<void>;
   }
 >()("t3/usage/UsageLimitSources") {}
 
@@ -210,9 +216,26 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  // Kept beside the readings, which replace each account wholesale.
+  const autoResetCreditsRef = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+  const autoResetKey = (sourceId: string, accountId: string) => `${sourceId}\u0000${accountId}`;
+
   const publish = Effect.fn("UsageLimitSources.publish")(function* (
-    next: ReadonlyArray<UsageLimitSourceSnapshot>,
+    readings: ReadonlyArray<UsageLimitSourceSnapshot>,
   ) {
+    const autoResets = yield* Ref.get(autoResetCreditsRef);
+    const next =
+      autoResets.size === 0
+        ? readings
+        : readings.map((source) => ({
+            ...source,
+            accounts: source.accounts.map((account) => {
+              const at = autoResets.get(autoResetKey(source.id, account.id));
+              return at
+                ? { ...account, usageLimits: { ...account.usageLimits, autoResetCreditUsedAt: at } }
+                : account;
+            }),
+          }));
     const changed = yield* Ref.modify(stateRef, (previous) =>
       Equal.equals(previous, next) ? [false, previous] : [true, next],
     );
@@ -265,6 +288,20 @@ export const make = Effect.gen(function* () {
     return result;
   }, refreshLock.withPermits(1));
 
+  const recordAutoResetCredit = Effect.fn("UsageLimitSources.recordAutoResetCredit")(
+    function* (input: {
+      readonly sourceId: UsageLimitSourceId;
+      readonly accountId: string;
+      readonly at: string;
+    }) {
+      yield* Ref.update(autoResetCreditsRef, (previous) =>
+        new Map(previous).set(autoResetKey(input.sourceId, input.accountId), input.at),
+      );
+      yield* publish(yield* Ref.get(stateRef));
+    },
+    refreshLock.withPermits(1),
+  );
+
   yield* settingsService.streamChanges.pipe(
     Stream.map((settings) => settings.usageLimitSources),
     Stream.changes,
@@ -297,6 +334,7 @@ export const make = Effect.gen(function* () {
   return {
     current: Ref.get(stateRef),
     consumeResetCredit,
+    recordAutoResetCredit,
     refresh,
     get streamChanges() {
       return Stream.unwrap(

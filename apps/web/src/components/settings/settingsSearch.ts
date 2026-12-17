@@ -516,6 +516,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "auto-use-reset-credits",
+    title: msg("Auto-use reset credits"),
+    to: "/settings/threads",
+    searchTerms: [msg("usage quota rate limit reset credit redeem automatic arm")],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

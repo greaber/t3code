@@ -97,6 +97,10 @@ function codexRateLimitsToWindows(
   return windows;
 }
 
+/** A Codex reset refills the plan's rate-limit windows, not a workspace's monthly credit limit. */
+export const codexResetCreditRefills = (windowId: string) =>
+  windowId === "primary" || windowId === "secondary";
+
 function codexResetCreditsToContract(
   summary: CodexResetCreditsSummary | null | undefined,
 ): ServerProviderResetCredits | undefined {

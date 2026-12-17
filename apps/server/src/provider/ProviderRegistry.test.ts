@@ -2675,6 +2675,20 @@ it.layer(
           );
           assert.strictEqual(refreshedFirst?.usageLimits?.checkedAt, "2026-06-10T00:05:00.000Z");
 
+          // A reset the server used on its own stays on the account's limits after the next reading.
+          yield* registry.recordAutoResetCredit({
+            instanceId: first.instance.instanceId,
+            at: "2026-06-10T00:06:00.000Z",
+          });
+          yield* registry.refreshUsageLimits();
+          const marked = (yield* registry.getProviders).find(
+            (entry) => entry.instanceId === first.instance.instanceId,
+          );
+          assert.strictEqual(
+            marked?.usageLimits?.autoResetCreditUsedAt,
+            "2026-06-10T00:06:00.000Z",
+          );
+
           yield* first.takeMaintenanceReads;
           yield* Ref.set(updateEvents, []);
           yield* registry.refreshAfterUpdate(first.instance.driverKind, first.instance.instanceId);

@@ -10487,6 +10487,7 @@
   "33638d35a13557cc": "Zostawiaj wątki z pull requestem",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Wznawianie po limitach użycia",
+  "0006ed1573f8ab71": "Automatycznie wykorzystuj kredyty resetu",
   "20e3a8aab5f9426a": "Uśpij do resetu limitów",
   "beef8e501e1ac466": "Opcje uśpienia",
   "81cf438219f0a618": "Zawijanie wierszy",
@@ -10594,6 +10595,7 @@
   "bee548d674abd0d2": "Zresetuj klonowanie do folderów hosta do domyślnego",
   "ef27c4211844aef9": "Uśpij",
   "4df30d44eb0b0728": "Automatycznie wznawiaj wątki po zresetowaniu ich limitów użycia. Automatyczne wznawianie możesz anulować w każdym wątku.",
+  "ca5d9e8f5ff81593": "Wykorzystaj zgromadzony kredyt resetu, gdy limit użycia konta jest prawie wyczerpany i nie zresetuje się przez kolejne 12 godzin.",
   "0769f91ca46e3003": "Usypiaj wątki do zresetowania ich limitów użycia. Włącz automatyczne wznawianie, aby kontynuować agenta po resecie.",
   "7c27e91e75cce7a3": "Automatyczne dokańczanie",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12283,6 +12285,7 @@
   "cb309dc06cf679ae": "uśpij gotowe ustawienia czasy później dziś wieczorem jutro w przyszłym tygodniu przypomnij",
   "6751449c6188912d": "użycie limit limit zapytań reset obudź odzyskaj kontynuuj",
   "0aedae6a82c09429": "użycie limit limit zapytań reset odzyskaj kontynuuj",
+  "89a54cb0f91e7646": "użycie limit limit zapytań reset kredyt wykorzystaj automatycznie",
   "85dbcfec2d41f534": "ukryj zwiń uruchomione monitorowane wątki skrzynka panel boczny półka",
   "405a2295152c9d77": "beta foldery drzewo projektu klasyczny panel boczny",
   "de42c4690914cee4": "beta nudny panel boczny foldery wiersze wielolinijkowe gałąź pull request szczegóły",
@@ -12762,6 +12765,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "cd067c3af54b44a6": [
+    "Automatycznie wykorzystano kredyt resetu dla",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

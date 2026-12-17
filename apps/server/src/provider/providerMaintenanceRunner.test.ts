@@ -231,6 +231,7 @@ function makeRegistry(
       getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
         Effect.succeed(lifecycleFor(provider)),
       setProviderMaintenanceActionState,
+      recordAutoResetCredit: () => Effect.void,
       streamChanges: Stream.empty,
     };
 

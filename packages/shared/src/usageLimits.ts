@@ -375,6 +375,12 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     ];
     const winner = fresher ? next : previous;
     const creditSource = creditSources.get(key);
+    const autoResetCreditUsedAt = [
+      previous.limits.autoResetCreditUsedAt,
+      next.limits.autoResetCreditUsedAt,
+    ]
+      .filter((at) => at !== undefined)
+      .sort((left, right) => Date.parse(right) - Date.parse(left))[0];
     // A hub e-mail names the account better than the driver's default instance name.
     const hubEmail = [previous, next].some(
       (account) => account.environments.length === 0 && account.email,
@@ -399,6 +405,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         ...(creditSource?.limits.resetCredits
           ? { resetCredits: creditSource.limits.resetCredits }
           : { resetCredits: undefined }),
+        ...(autoResetCreditUsedAt ? { autoResetCreditUsedAt } : {}),
       },
     });
   };
@@ -458,6 +465,21 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     }
   }
   return [...accounts.values()];
+}
+
+const AUTO_RESET_NOTICE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Accounts a server redeemed a reset credit for on its own in the last week, newest first. */
+export function recentAutoResets(accounts: readonly LimitAccount[], now: number) {
+  return accounts
+    .flatMap((account) => {
+      const at = account.limits.autoResetCreditUsedAt;
+      const atMs = at === undefined ? Number.NaN : Date.parse(at);
+      return at !== undefined && Number.isFinite(atMs) && now - atMs < AUTO_RESET_NOTICE_MS
+        ? [{ account, at, atMs }]
+        : [];
+    })
+    .sort((left, right) => right.atMs - left.atMs);
 }
 
 /** Hub accounts whose read failed and that no other report shows as a row, with their names. */

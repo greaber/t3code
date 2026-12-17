@@ -10478,6 +10478,7 @@
   "33638d35a13557cc": "Garder les fils avec une PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Reprendre après les limites d’utilisation",
+  "0006ed1573f8ab71": "Utiliser automatiquement les crédits de réinitialisation",
   "20e3a8aab5f9426a": "Reporter jusqu’à la réinitialisation des limites",
   "beef8e501e1ac466": "Options de report",
   "81cf438219f0a618": "Retour à la ligne",
@@ -10585,6 +10586,7 @@
   "bee548d674abd0d2": "Réinitialiser le clonage dans les dossiers de l’hôte à la valeur par défaut",
   "ef27c4211844aef9": "Report",
   "4df30d44eb0b0728": "Reprend automatiquement les fils quand leurs limites d’utilisation sont réinitialisées. Vous pouvez annuler la reprise automatique dans chaque fil.",
+  "ca5d9e8f5ff81593": "Utilise un crédit de réinitialisation en réserve quand la limite d’utilisation d’un compte est presque épuisée et ne sera pas réinitialisée avant 12 heures.",
   "0769f91ca46e3003": "Reporte les fils jusqu’à la réinitialisation de leurs limites d’utilisation. Activez la reprise automatique pour que l’agent continue après la réinitialisation.",
   "7c27e91e75cce7a3": "Clôture automatique",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12274,6 +12276,7 @@
   "cb309dc06cf679ae": "reporter préréglages heures plus tard ce soir demain semaine prochaine rappel",
   "6751449c6188912d": "utilisation quota limite de débit réinitialisation réveil récupérer continuer",
   "0aedae6a82c09429": "utilisation quota limite de débit réinitialisation récupérer continuer",
+  "89a54cb0f91e7646": "utilisation quota limite de débit réinitialisation crédit utiliser automatique activer",
   "85dbcfec2d41f534": "masquer regrouper en cours surveillance fils boîte de réception barre latérale étagère",
   "405a2295152c9d77": "bêta dossiers arborescence de projets barre latérale classique",
   "de42c4690914cee4": "bêta barre latérale classique lignes de dossier multiligne branche détails pull request",
@@ -12753,6 +12756,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "cd067c3af54b44a6": [
+    "Crédit de réinitialisation utilisé automatiquement pour",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

@@ -9,6 +9,7 @@ import {
   collectLimitPools,
   displayLimitWindows,
   paceRemainingPercent,
+  recentAutoResets,
   remainingPercent,
   type LimitAccount,
   type LimitPoolWindow,
@@ -23,6 +24,7 @@ import { Fragment, type ReactNode, use, useId, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useNowMinuteMs } from "../../lib/clock";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { relativeTime } from "../../lib/time";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { Defs, Path, Pattern, Rect, Svg } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -487,7 +489,9 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  const pools = collectLimitPools(collectLimitAccounts(selected), now);
+  const accounts = collectLimitAccounts(selected);
+  const pools = collectLimitPools(accounts, now);
+  const autoResets = recentAutoResets(accounts, now);
   const quotaSources = collectHttpQuotaSources(selected);
   const m = useMessages();
   const notices = collectLimitNotices(selected, m);
@@ -540,6 +544,19 @@ export function UsageLimitsSection({
                   {providerClients.get(pool.driver)?.label ?? pool.driver}
                 </Text>
               </View>
+              {autoResets
+                .filter(({ account }) => account.driver === pool.driver)
+                .map(({ account, at }) => (
+                  <View key={account.key} className="flex-row items-center gap-1.5 px-1">
+                    <SymbolView name="ticket" size={12} tintColorClassName="accent-icon" />
+                    <Text className="shrink text-xs text-foreground-muted">
+                      {gt("Used a reset credit automatically for {account} · {elapsed} ago", {
+                        account: accountName(account, m),
+                        elapsed: relativeTime(at, now, m),
+                      })}
+                    </Text>
+                  </View>
+                ))}
               {windows.map((window) => {
                 const details =
                   pool.driver === "cursor"

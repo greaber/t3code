@@ -561,6 +561,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
       ? [gt("Resume after usage limits")]
       : []),
+    ...(settings.autoUseResetCredits !== DEFAULT_UNIFIED_SETTINGS.autoUseResetCredits
+      ? [gt("Auto-use reset credits")]
+      : []),
     ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
       ? [gt("Snooze until limits reset")]
       : []),
@@ -749,6 +752,7 @@ export function useSettingsRestore(onRestored?: () => void) {
           DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
         sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
         autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
+        autoUseResetCredits: DEFAULT_UNIFIED_SETTINGS.autoUseResetCredits,
         snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
         snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
         responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
@@ -2092,6 +2096,24 @@ export function ThreadsSettingsPanel() {
                 updateSettings({ autoResumeLimitedThreads: Boolean(checked) })
               }
               aria-label={gt("Resume after usage limits")}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          {...setting("auto-use-reset-credits")}
+          description={gt(
+            "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
+          )}
+          settingKeys={["autoUseResetCredits"]}
+          control={
+            <ScopedSwitch
+              settingKeys={["autoUseResetCredits"]}
+              checked={settings.autoUseResetCredits}
+              onCheckedChange={(checked) =>
+                updateSettings({ autoUseResetCredits: Boolean(checked) })
+              }
+              aria-label={gt("Auto-use reset credits")}
             />
           }
         />
