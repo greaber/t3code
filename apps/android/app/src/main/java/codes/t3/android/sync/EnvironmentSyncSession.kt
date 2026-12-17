@@ -75,7 +75,7 @@ class EnvironmentSyncSession(
     @Volatile
     private var shellReady = false
 
-    private val shellRefresh = ShellRefresh()
+    private val shellRefresh = ShellRefresh { activeSocket?.checkAfterStall() }
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
     private val batchSyncTrigger = Channel<Unit>(Channel.CONFLATED)
@@ -138,6 +138,8 @@ class EnvironmentSyncSession(
     fun isConnected(): Boolean = activeSocket != null
 
     fun hasCurrentList(): Boolean = isConnected() && shellReady
+
+    fun hasLiveList(): Boolean = shellReady && activeSocket?.hasRecentTraffic() == true
 
     private suspend fun runLoop() {
         var backoffMs = 500L

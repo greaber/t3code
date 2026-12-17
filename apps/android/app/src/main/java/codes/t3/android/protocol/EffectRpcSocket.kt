@@ -198,21 +198,32 @@ class EffectRpcSocket(
         webSocket?.send(json.encodeToString(JsonObject.serializer(), frame))
     }
 
+    fun hasRecentTraffic(): Boolean = _state.value == SocketLifecycleState.Open &&
+        System.currentTimeMillis() - lastInboundAtMs in 0L..(pingIntervalMs + pingTimeoutMs)
+
+    // A resumed socket may have died while Android suspended our normal heartbeat.
+    // Probe before closing so a slow list alone never forces a reconnect.
+    fun checkAfterStall() {
+        scope.launch(Dispatchers.IO) { checkHeartbeat(3_000L) }
+    }
+
+    private suspend fun checkHeartbeat(timeoutMs: Long) {
+        if (_state.value != SocketLifecycleState.Open) return
+        val beforePing = lastInboundAtMs
+        sendPing()
+        delay(timeoutMs)
+        if (_state.value == SocketLifecycleState.Open && lastInboundAtMs == beforePing) {
+            webSocket?.cancel()
+            markClosed(IllegalStateException("Server stopped responding to ping"))
+        }
+    }
+
     private fun startHeartbeat() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == SocketLifecycleState.Open) {
                 delay(pingIntervalMs)
-                if (_state.value != SocketLifecycleState.Open) break
-                val beforePing = lastInboundAtMs
-                sendPing()
-                delay(pingTimeoutMs)
-                if (_state.value == SocketLifecycleState.Open && lastInboundAtMs == beforePing) {
-                    val timeoutError = IllegalStateException("Server stopped responding to ping")
-                    webSocket?.cancel()
-                    markClosed(timeoutError)
-                    break
-                }
+                checkHeartbeat(pingTimeoutMs)
             }
         }
     }

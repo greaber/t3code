@@ -144,7 +144,8 @@ class ShellRefreshTest {
 
     @Test
     fun timeoutAndDisconnectCannotSatisfyTheNextPull() = runTest {
-        val refresh = ShellRefresh()
+        var probes = 0
+        val refresh = ShellRefresh { probes++ }
         val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
         backgroundScope.launch {
             refresh.collect(
@@ -155,8 +156,11 @@ class ShellRefreshTest {
         }
         subscriptions.receive()
         val stalled = async { refresh.request() }
+        val concurrent = async { refresh.request() }
         val late = subscriptions.receive()
         assertFalse(stalled.await())
+        assertFalse(concurrent.await())
+        assertEquals(1, probes)
         val disconnected = async { refresh.request() }
         subscriptions.receive()
         late.trySend(marker)
@@ -168,5 +172,6 @@ class ShellRefreshTest {
         val recovered = async { refresh.request() }
         subscriptions.receive().send(marker)
         assertTrue(recovered.await())
+        assertEquals(1, probes)
     }
 }

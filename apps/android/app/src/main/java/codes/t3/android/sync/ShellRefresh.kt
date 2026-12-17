@@ -13,7 +13,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-internal class ShellRefresh {
+internal class ShellRefresh(private val onTimeout: () -> Unit = {}) {
     private class Request(val includeArchived: Boolean) {
         val result = CompletableDeferred<Boolean>()
         var waiters = 0
@@ -32,7 +32,7 @@ internal class ShellRefresh {
         val success = try {
             if (pending === next) wake()
             withTimeoutOrNull(12_000L) { pending.result.await() } ?: run {
-                pending.result.complete(false)
+                if (pending.result.complete(false)) onTimeout()
                 false
             }
         } finally {

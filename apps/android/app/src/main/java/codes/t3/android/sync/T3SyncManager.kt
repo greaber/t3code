@@ -393,7 +393,7 @@ class T3SyncManager(private val appContext: Context) {
         db.environments().getEnabledIds().map { id ->
             async {
                 val session = sessions[id] ?: return@async id
-                if (skipCurrent && !includeArchived && session.hasCurrentList()) return@async null
+                if (skipCurrent && !includeArchived && session.hasLiveList()) return@async null
                 if (session.refresh(includeArchived)) null else id
             }
         }.awaitAll().filterNotNull()

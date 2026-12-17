@@ -38,7 +38,7 @@ class T3Notifier(private val context: Context) {
             "Background Sync",
             NotificationManager.IMPORTANCE_MIN,
         ).apply {
-            description = "Keeps T3 Code conversations continuously synced in the background"
+            description = "Shows the background connection to your T3 Code servers"
             setShowBadge(false)
         }
         val alertsChannel = NotificationChannel(
@@ -95,7 +95,7 @@ class T3Notifier(private val context: Context) {
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)
-        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        postAlert(notificationId, builder.build())
     }
 
     fun notifyPendingRequest(
@@ -135,7 +135,15 @@ class T3Notifier(private val context: Context) {
             )
         }
 
-        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        postAlert(notificationId, builder.build())
+    }
+
+    private fun postAlert(notificationId: Int, notification: Notification) {
+        try {
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
+        } catch (_: SecurityException) {
+            // Permission can be revoked after the check. Keep processing server updates.
+        }
     }
 
     fun cancelNotification(notificationId: Int) {
