@@ -286,6 +286,45 @@ class ProtocolTests {
     }
 
     @Test
+    fun forkHistoryKeepsAncestorOrderEvenWhenLocalIdsAndOrdinalsRestart() {
+        val rows = """[
+            {"visibility":"inherited","sourceThreadId":"root","sourceItemId":"same",
+             "item":{"id":"same","type":"user_message","ordinal":100,"messageId":"m","text":"First"}},
+            {"visibility":"inherited","sourceThreadId":"parent","sourceItemId":"same",
+             "item":{"id":"same","type":"user_message","ordinal":50,"messageId":"m","text":"Second"}},
+            {"visibility":"local","sourceThreadId":"child","sourceItemId":"same",
+             "item":{"id":"same","type":"user_message","ordinal":1,"messageId":"m","text":"Third"}}
+        ]"""
+        val page = T3ProtocolParser.parseHistoryPage(json.parseToJsonElement("""{"items":$rows}""").jsonObject)
+        val snapshot = T3ProtocolParser.parseThreadProjection(
+            json.parseToJsonElement("""{"thread":{"id":"child"},"visibleTurnItems":$rows}""").jsonObject, 1,
+        )!!
+        assertEquals(page, snapshot.items)
+        assertEquals(3, page.map { it.itemId }.distinct().size)
+        assertEquals(listOf("First", "Second", "Third"), page.sortedBy { it.ordinal }.map { it.text })
+        assertEquals(1, page.last().ordinal)
+    }
+
+    @Test
+    fun optionalQuestionsAndEmptyMultiSelectDoNotBlockRequiredAnswers() {
+        val questions = T3ProtocolParser.parseQuestionsFromPayload(
+            """{"questions":[
+                {"id":"a","question":"Pick one","options":[{"label":"Yes"}]},
+                {"id":"b","question":"Skip","required":false,"options":[{"label":"No"}]},
+                {"id":"c","question":"Select any","multiSelect":true,"options":[{"label":"One"},{"label":"Two"}]}
+            ]}""",
+        )
+        assertEquals(null, T3Commands.userInputAnswers(questions, emptyMap(), emptyMap()))
+        val answers = T3Commands.userInputAnswers(questions, mapOf("a" to listOf("Yes")), emptyMap())!!
+        assertEquals(json.parseToJsonElement("""{"a":"Yes","c":[]}"""), answers)
+        val multiple = T3Commands.userInputAnswers(
+            questions, mapOf("c" to listOf("One", "Two")), mapOf("a" to "Custom"),
+        )!!
+        val command = T3Commands.respondUserInput("thread", "request", multiple)
+        assertEquals(json.parseToJsonElement("""{"a":"Custom","c":["One","Two"]}"""), command["answers"])
+    }
+
+    @Test
     fun liveQuestionUsesTheRuntimeRequestIdAndClosesWhenResolved() {
         val turn = json.parseToJsonElement(
             """{"id":"turn:question","type":"user_input_request","requestId":"req:abc","status":"waiting",

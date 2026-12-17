@@ -434,7 +434,7 @@ fun NewThreadSheet(
                 placeholder = { Text("What should the agent work on? ($ for skills, / for commands)") },
                 minLines = 3,
                 maxLines = 6,
-                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Initial message" },
+                modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = "Initial message" },
             )
 
             Button(

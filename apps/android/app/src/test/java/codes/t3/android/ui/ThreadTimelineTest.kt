@@ -28,6 +28,15 @@ class ThreadTimelineTest {
     }
 
     @Test
+    fun queuedEditsReplaceOlderEchoesUntilTheAuthoritativeTurnArrives() {
+        val edited = fallback.copy(text = "Edited", updatedAt = 2)
+        assertEquals(edited, edited.mergeUserMessage(fallback, isFallback = true))
+        assertEquals(edited, fallback.mergeUserMessage(edited, isFallback = true))
+        val turn = fallback.copy(status = "completed", ordinal = 12)
+        assertEquals(turn, edited.mergeUserMessage(turn, isFallback = true))
+    }
+
+    @Test
     fun aLongRunIsSplitAndOnlyTheActiveQuestionGetsAForm() {
         val work = List(75) { fallback.copy(itemId = "work$it", type = "command_execution") }
         val question = fallback.copy(itemId = "item", type = "user_input_request")

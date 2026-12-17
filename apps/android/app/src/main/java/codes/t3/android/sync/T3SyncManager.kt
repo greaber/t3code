@@ -518,7 +518,7 @@ class T3SyncManager(private val appContext: Context) {
         envId: String,
         threadId: String,
         requestId: String,
-        answers: Map<String, String>,
+        answers: JsonObject,
     ) {
         dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
     }

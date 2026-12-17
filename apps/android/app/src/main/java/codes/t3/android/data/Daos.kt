@@ -266,6 +266,9 @@ interface ThreadItemDao {
     @Query("SELECT COALESCE(MAX(ordinal), -1) FROM thread_items WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun getMaxOrdinal(envId: String, threadId: String): Int
 
+    @Query("SELECT COALESCE(MIN(ordinal), 0) FROM thread_items WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun getMinOrdinal(envId: String, threadId: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<ThreadItemEntity>)
 

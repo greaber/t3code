@@ -83,7 +83,7 @@ class EnvironmentSyncSession(
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
     private val batchSyncTrigger = Channel<Unit>(Channel.CONFLATED)
-    private class Focus(val id: String, val reload: Boolean = false)
+    private class Focus(val id: String, var reload: Boolean = false)
     private val focus = MutableStateFlow<Focus?>(null)
 
     private val notifiedRequests = ConcurrentHashMap.newKeySet<String>()
@@ -609,6 +609,7 @@ class EnvironmentSyncSession(
                 socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).collect { elem ->
                     val obj = elem as? JsonObject ?: return@collect
                     handleThreadStreamItem(threadId, obj)
+                    if (obj["kind"]?.jsonPrimitive?.contentOrNull == "snapshot") target.reload = false
                 }
             } catch (err: CancellationException) {
                 throw err
@@ -632,7 +633,10 @@ class EnvironmentSyncSession(
         db.withTransaction {
             // A newer snapshot can replace the window while this request is in flight.
             if (db.threads().getById(envId, threadId)?.historyCursor != cursor) return@withTransaction
-            db.threadItems().insertHistory(items)
+            val offset = db.threadItems().getMinOrdinal(envId, threadId).coerceAtMost(0)
+            db.threadItems().insertHistory(items.map {
+                if (it.ordinal < 0) it.copy(ordinal = offset + it.ordinal) else it
+            })
             db.threads().updateHistoryCursor(envId, threadId, next)
         }
     }

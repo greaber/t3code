@@ -138,23 +138,37 @@ object T3Commands {
         }
     }
 
+    internal fun userInputAnswers(
+        questions: List<UserQuestion>,
+        choices: Map<String, List<String>>,
+        custom: Map<String, String>,
+    ): JsonObject? {
+        val result = mutableMapOf<String, JsonElement>()
+        for (q in questions) {
+            val text = custom[q.id]?.takeIf { q.allowCustomAnswer }
+            val selected = choices[q.id].orEmpty()
+            result[q.id] = when {
+                !text.isNullOrBlank() -> JsonPrimitive(text)
+                q.multiSelect && (selected.isNotEmpty() || q.required != true) -> JsonArray(selected.map(::JsonPrimitive))
+                selected.isNotEmpty() -> JsonPrimitive(selected.first())
+                q.required == false && q.options.isEmpty() -> JsonPrimitive("")
+                q.required == false -> continue
+                else -> return null
+            }
+        }
+        return JsonObject(result)
+    }
+
     fun respondUserInput(
         threadId: String,
         requestId: String,
-        answers: Map<String, String>,
+        answers: JsonObject,
     ): JsonObject = buildJsonObject {
         put("type", "runtime-request.respond")
         put("commandId", newCommandId())
         put("threadId", threadId)
         put("requestId", requestId)
-        put(
-            "answers",
-            buildJsonObject {
-                for ((questionId, answer) in answers) {
-                    put(questionId, answer)
-                }
-            },
-        )
+        put("answers", answers)
     }
 
     fun renameThread(threadId: String, title: String): JsonObject = buildJsonObject {

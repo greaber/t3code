@@ -132,6 +132,8 @@ data class UserQuestion(
     val options: List<UserQuestionOption> = emptyList(),
     val multiSelect: Boolean = false,
     val allowCustomAnswer: Boolean = true,
+    val required: Boolean? = null,
+    val initialAnswer: String? = null,
 )
 
 @Serializable
@@ -557,8 +559,7 @@ object T3ProtocolParser {
             visibleItems != null && visibleItems.isNotEmpty() -> {
                 visibleItems.mapIndexedNotNull { idx, elem ->
                     val wrapper = elem as? JsonObject ?: return@mapIndexedNotNull null
-                    val inner = wrapper["item"] as? JsonObject ?: wrapper
-                    parseTurnItem(inner, idx, messageTextById)
+                    parseProjectedItem(wrapper, idx, visibleItems.size, messageTextById)
                 }
             }
             rawTurnItems != null && rawTurnItems.isNotEmpty() -> {
@@ -608,12 +609,27 @@ object T3ProtocolParser {
         )
     }
 
-    internal fun parseHistoryPage(page: JsonObject): List<ParsedTurnItem> =
-        page.getValue("items").jsonArray.map { element ->
-            val item = element.jsonObject.getValue("item").jsonObject
-            val ordinal = requireNotNull(item.getValue("ordinal").jsonPrimitive.intOrNull)
-            requireNotNull(parseTurnItem(item, ordinal))
+    internal fun parseHistoryPage(page: JsonObject): List<ParsedTurnItem> {
+        val rows = page.getValue("items").jsonArray
+        return rows.mapIndexed { index, row ->
+            requireNotNull(parseProjectedItem(row.jsonObject, index, rows.size, emptyMap()))
         }
+    }
+
+    private fun parseProjectedItem(
+        row: JsonObject,
+        index: Int,
+        count: Int,
+        messages: Map<String, String>,
+    ): ParsedTurnItem? {
+        val item = parseTurnItem(row["item"] as? JsonObject ?: row, index, messages) ?: return null
+        if (row["visibility"]?.jsonPrimitive?.contentOrNull != "inherited") return item
+        // Fork ancestors have independent item IDs and ordinals. Keep the projected prefix
+        // in server order below zero, reserving nonnegative ordinals for live local events.
+        val source = row.getValue("sourceThreadId").jsonPrimitive.content
+        val id = row.getValue("sourceItemId").jsonPrimitive.content
+        return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count)
+    }
 
     fun parseTurnItem(
         obj: JsonObject,
@@ -645,7 +661,7 @@ object T3ProtocolParser {
                     text = text,
                     detailJson = null,
                     streaming = false,
-                    status = status,
+                    status = status ?: "completed",
                     createdAt = createdAt,
                     updatedAt = updatedAt,
                 )
@@ -1032,6 +1048,8 @@ object T3ProtocolParser {
                 options = options,
                 multiSelect = q["multiSelect"]?.jsonPrimitive?.booleanOrNull == true,
                 allowCustomAnswer = q["allowCustomAnswer"]?.jsonPrimitive?.booleanOrNull != false,
+                required = q["required"]?.jsonPrimitive?.booleanOrNull,
+                initialAnswer = q["initialAnswer"]?.jsonPrimitive?.contentOrNull,
             )
         }
     }

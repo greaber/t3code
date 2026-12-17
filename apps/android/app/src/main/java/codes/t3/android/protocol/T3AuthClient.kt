@@ -304,7 +304,9 @@ class T3AuthClient(
             .header("x-t3-orchestration-protocol", "2")
             .apply { if (accessToken.isNotBlank()) header("Authorization", "Bearer $accessToken") }
             .build()
-        httpClientForUrl(baseUrl, tailnetId).newCall(request).execute().use { response ->
+        val call = httpClientForUrl(baseUrl, tailnetId).newCall(request)
+        call.timeout().timeout(15, TimeUnit.SECONDS)
+        call.execute().use { response ->
             check(response.isSuccessful) { "Couldn’t load older messages (HTTP ${response.code})" }
             json.parseToJsonElement(response.body!!.string()).jsonObject
         }

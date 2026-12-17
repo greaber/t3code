@@ -120,6 +120,8 @@ data class ThreadItemEntity(
 // already supplied it, and replay can deliver that message again after the turn.
 internal fun ThreadItemEntity.mergeUserMessage(existing: ThreadItemEntity?, isFallback: Boolean): ThreadItemEntity {
     if (existing == null) return this
+    // A queued message can be edited before any turn has been created.
+    if (isFallback && existing.status == null && updatedAt >= existing.updatedAt) return this
     val turn = if (isFallback) existing else this
     val message = if (isFallback) this else existing
     return if (turn.text.isEmpty() && message.text.isNotEmpty()) turn.copy(text = message.text) else turn

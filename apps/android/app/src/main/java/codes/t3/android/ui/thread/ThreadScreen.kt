@@ -97,6 +97,7 @@ import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.ProviderSkillOption
 import codes.t3.android.protocol.ProviderSlashCommandOption
 import codes.t3.android.protocol.T3AuthClient
+import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.sync.T3SyncManager
@@ -115,6 +116,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonObject
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1043,7 +1045,7 @@ private fun PendingRequestCard(
     request: PendingRequestEntity,
     onReload: () -> Unit,
     onApprove: (decision: String) -> Unit,
-    onAnswerQuestions: (Map<String, String>) -> Unit,
+    onAnswerQuestions: (JsonObject) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -1088,15 +1090,31 @@ private fun PendingRequestCard(
                 TextButton(onClick = onReload) { Text("Reload question") }
                 return@Column
             }
-            var answers by rememberSaveable(request.requestId) { mutableStateOf(mapOf<String, String>()) }
+            var choices by rememberSaveable(request.requestId) { mutableStateOf(mapOf<String, List<String>>()) }
+            var custom by rememberSaveable(request.requestId) {
+                mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
+            }
+            val answers = T3Commands.userInputAnswers(questions, choices, custom)
             for (q in questions) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(q.question, style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
+                    if (q.multiSelect) {
+                        Text("Select all that apply", style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
+                    }
+                    val picked = choices[q.id].orEmpty()
                     for (opt in q.options) {
                         val value = opt.value ?: opt.label
-                        val selected = answers[q.id] == value
+                        val selected = value in picked
                         OutlinedButton(
-                            onClick = { answers = answers + (q.id to value) },
+                            onClick = {
+                                val next = when {
+                                    selected -> picked - value
+                                    q.multiSelect -> picked + value
+                                    else -> listOf(value)
+                                }
+                                choices = choices + (q.id to next)
+                                custom = custom - q.id
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (selected) T3Colors.AccentSurface else Color.Transparent,
@@ -1113,18 +1131,21 @@ private fun PendingRequestCard(
                     }
                     if (q.allowCustomAnswer) {
                         OutlinedTextField(
-                            value = answers[q.id].orEmpty(),
-                            onValueChange = { answers = answers + (q.id to it) },
+                            value = custom[q.id].orEmpty(),
+                            onValueChange = {
+                                custom = custom + (q.id to it)
+                                if (it.isNotBlank()) choices = choices - q.id
+                            },
                             placeholder = { Text("Custom answer…") },
                             maxLines = 5,
-                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Custom answer" },
+                            modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = "Custom answer" },
                         )
                     }
                 }
             }
             Button(
-                onClick = { onAnswerQuestions(answers.toMap()) },
-                enabled = questions.all { !answers[it.id].isNullOrBlank() },
+                onClick = { if (answers != null) onAnswerQuestions(answers) },
+                enabled = answers != null,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,
                     contentColor = Color(0xFF042016),
@@ -1320,7 +1341,7 @@ private fun ThreadComposerBar(
                     )
                 },
                 maxLines = 5,
-                modifier = Modifier.weight(1f).semantics { contentDescription = "Message agent" },
+                modifier = Modifier.weight(1f).semantics(mergeDescendants = true) { contentDescription = "Message agent" },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = T3Colors.Accent,
                     unfocusedBorderColor = T3Colors.Border,
