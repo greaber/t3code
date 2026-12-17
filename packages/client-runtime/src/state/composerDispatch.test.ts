@@ -17,7 +17,12 @@ it("queues a recording or WAV for the next model on the same Codex instance", ()
     files: [{ name: "note.WAV" }],
     recording: false,
   };
-  for (const draft of [input, { ...input, files: [], recording: true }]) {
+  const switchingAwayFromAstra = {
+    ...input,
+    runs: [{ id: "run", modelSelection: selection }],
+    selection: running,
+  };
+  for (const draft of [input, { ...input, files: [], recording: true }, switchingAwayFromAstra]) {
     expect(
       resolveComposerDispatchMode({
         running: true,

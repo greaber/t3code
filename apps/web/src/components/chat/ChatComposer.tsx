@@ -2053,10 +2053,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerApprovalState ||
     activePendingIsResponding ||
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
-  const canAttachAudio =
-    !activePendingProgress && fileStagingLimit !== null && multipleModelSelections === null;
+  const canAttachAudio = !activePendingProgress && fileStagingLimit !== null;
   const acceptsAudio =
     canAttachAudio &&
+    multipleModelSelections === null &&
     selectedProviderStatus?.models.some(
       (model) => model.slug === selectedModel && model.supportsAudioInput,
     ) === true;
@@ -2123,7 +2123,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const canSteer =
     threadCanSteer &&
     !(
-      acceptsAudio &&
       (phase === "running" || phase === "connecting") &&
       audioBlocksSteering({
         recording: speechInput.rawAudio && voiceInputActive,
