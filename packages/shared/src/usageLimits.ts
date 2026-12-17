@@ -216,7 +216,7 @@ function accountKey(
     : null;
 }
 
-interface AccountReport {
+export interface AccountReport {
   readonly driver: ServerProvider["driver"];
   readonly email?: string | undefined;
   readonly workspaceId?: string | undefined;
@@ -231,7 +231,7 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
 });
 
 // Include every enabled login, even unreadable workspaces.
-function accountKeyResolver(reports: Iterable<AccountReport>) {
+export function accountKeyResolver(reports: Iterable<AccountReport>) {
   const workspaces = new Map<string, Set<string>>();
   for (const report of reports) {
     const key = accountKey(report.driver, report.email, report.usageLimits);
@@ -375,12 +375,9 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     ];
     const winner = fresher ? next : previous;
     const creditSource = creditSources.get(key);
-    const autoResetCreditUsedAt = [
-      previous.limits.autoResetCreditUsedAt,
-      next.limits.autoResetCreditUsedAt,
-    ]
-      .filter((at) => at !== undefined)
-      .sort((left, right) => Date.parse(right) - Date.parse(left))[0];
+    const autoResetCredit = [previous.limits.autoResetCredit, next.limits.autoResetCredit]
+      .filter((notice) => notice !== undefined)
+      .sort((left, right) => Date.parse(right.at) - Date.parse(left.at))[0];
     // A hub e-mail names the account better than the driver's default instance name.
     const hubEmail = [previous, next].some(
       (account) => account.environments.length === 0 && account.email,
@@ -405,7 +402,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         ...(creditSource?.limits.resetCredits
           ? { resetCredits: creditSource.limits.resetCredits }
           : { resetCredits: undefined }),
-        ...(autoResetCreditUsedAt ? { autoResetCreditUsedAt } : {}),
+        ...(autoResetCredit ? { autoResetCredit } : {}),
       },
     });
   };
@@ -467,16 +464,49 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
   return [...accounts.values()];
 }
 
-const AUTO_RESET_NOTICE_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long Usage → Limits shows an automatic reset, and how long servers keep its record. */
+export const AUTO_RESET_NOTICE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** A reset credit a server redeemed on its own, for the verified login it was spent on. */
+export interface AutoResetRecord {
+  readonly driver: ServerProvider["driver"];
+  readonly email: string;
+  readonly workspaceId?: string | undefined;
+  readonly at: string;
+  readonly warning?: string | undefined;
+}
+
+/** The latest record for this login. A report without an email names no verified login. */
+export function latestAutoReset(
+  records: readonly AutoResetRecord[],
+  report: AccountReport,
+): AutoResetRecord | undefined {
+  const email = report.email?.trim().toLowerCase();
+  if (!email) return undefined;
+  return records
+    .filter(
+      (record) =>
+        record.driver === report.driver &&
+        record.email.trim().toLowerCase() === email &&
+        (record.workspaceId === undefined ||
+          report.workspaceId === undefined ||
+          record.workspaceId === report.workspaceId),
+    )
+    .reduce<AutoResetRecord | undefined>(
+      (latest, record) =>
+        latest === undefined || Date.parse(record.at) > Date.parse(latest.at) ? record : latest,
+      undefined,
+    );
+}
 
 /** Accounts a server redeemed a reset credit for on its own in the last week, newest first. */
 export function recentAutoResets(accounts: readonly LimitAccount[], now: number) {
   return accounts
     .flatMap((account) => {
-      const at = account.limits.autoResetCreditUsedAt;
-      const atMs = at === undefined ? Number.NaN : Date.parse(at);
-      return at !== undefined && Number.isFinite(atMs) && now - atMs < AUTO_RESET_NOTICE_MS
-        ? [{ account, at, atMs }]
+      const notice = account.limits.autoResetCredit;
+      const atMs = notice === undefined ? Number.NaN : Date.parse(notice.at);
+      return notice !== undefined && Number.isFinite(atMs) && now - atMs < AUTO_RESET_NOTICE_MS
+        ? [{ account, at: notice.at, warning: notice.warning, atMs }]
         : [];
     })
     .sort((left, right) => right.atMs - left.atMs);

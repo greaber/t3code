@@ -2580,7 +2580,7 @@ it.layer(
               textGeneration: {} as ProviderInstance["textGeneration"],
             } satisfies ProviderInstance;
             const takeMaintenanceReads = Ref.getAndSet(maintenanceReads, []);
-            return { instance, invalidations, probes, takeMaintenanceReads };
+            return { instance, invalidations, probes, takeMaintenanceReads, snapshotRef };
           });
         const first = yield* makeInstance("codex_first");
         const second = yield* makeInstance("codex_second");
@@ -2675,19 +2675,36 @@ it.layer(
           );
           assert.strictEqual(refreshedFirst?.usageLimits?.checkedAt, "2026-06-10T00:05:00.000Z");
 
-          // A reset the server used on its own stays on the account's limits after the next reading.
-          yield* registry.recordAutoResetCredit({
-            instanceId: first.instance.instanceId,
-            at: "2026-06-10T00:06:00.000Z",
-          });
+          // An automatic reset shows on the login it was spent on, through later readings, and
+          // leaves with that login when the instance signs in to another account.
+          const signIn = (email: string) =>
+            Ref.update(first.snapshotRef, (current) => ({
+              ...current,
+              auth: { status: "authenticated" as const, email },
+            }));
+          const autoReset = Effect.map(
+            registry.getProviders,
+            (providers) =>
+              providers.find((entry) => entry.instanceId === first.instance.instanceId)?.usageLimits
+                ?.autoResetCredit,
+          );
+          yield* signIn("me@example.com");
+          yield* registry.setAutoResetRecords([
+            {
+              driver: first.instance.driverKind,
+              email: "Me@example.com",
+              at: "2026-06-10T00:06:00.000Z",
+              warning: "Credit redeemed, but the hub cooldown could not be cleared.",
+            },
+          ]);
           yield* registry.refreshUsageLimits();
-          const marked = (yield* registry.getProviders).find(
-            (entry) => entry.instanceId === first.instance.instanceId,
-          );
-          assert.strictEqual(
-            marked?.usageLimits?.autoResetCreditUsedAt,
-            "2026-06-10T00:06:00.000Z",
-          );
+          assert.deepStrictEqual(yield* autoReset, {
+            at: "2026-06-10T00:06:00.000Z",
+            warning: "Credit redeemed, but the hub cooldown could not be cleared.",
+          });
+          yield* signIn("someone-else@example.com");
+          yield* registry.refreshUsageLimits();
+          assert.isUndefined(yield* autoReset);
 
           yield* first.takeMaintenanceReads;
           yield* Ref.set(updateEvents, []);

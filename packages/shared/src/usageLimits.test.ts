@@ -246,7 +246,7 @@ describe("pools", () => {
       usageLimits: {
         checkedAt,
         windows: [{ ...window, usedPercent: 40 }],
-        autoResetCreditUsedAt: "2026-09-03T10:00:00.000Z",
+        autoResetCredit: { at: "2026-09-03T10:00:00.000Z" },
       },
     });
     const input = new Map([
@@ -277,7 +277,7 @@ describe("pools", () => {
                     usageLimits: {
                       checkedAt,
                       windows: [{ ...window, usedPercent: 10 }],
-                      autoResetCreditUsedAt: "2026-08-20T10:00:00.000Z",
+                      autoResetCredit: { at: "2026-08-20T10:00:00.000Z", warning: "Stale" },
                     },
                   },
                 ],

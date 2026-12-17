@@ -12,7 +12,7 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import { hubRoutes } from "@t3tools/shared/usageLimits";
+import { hubRoutes, latestAutoReset, type AutoResetRecord } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -71,12 +71,10 @@ export class UsageLimitSources extends Context.Service<
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
-    /** Shows a reset credit the server redeemed on its own on that account's usage limits. */
-    readonly recordAutoResetCredit: (input: {
-      readonly sourceId: UsageLimitSourceId;
-      readonly accountId: string;
-      readonly at: string;
-    }) => Effect.Effect<void>;
+    /** Shows each login's latest automatic reset on the hub accounts signed in to it. */
+    readonly setAutoResetRecords: (records: ReadonlyArray<AutoResetRecord>) => Effect.Effect<void>;
+    /** A run stopped at a usage limit: with auto-use armed, re-read the hubs now, in the background. */
+    readonly limitReached: Effect.Effect<void>;
   }
 >()("t3/usage/UsageLimitSources") {}
 
@@ -216,35 +214,56 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  // Kept beside the readings, which replace each account wholesale.
-  const autoResetCreditsRef = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
-  const autoResetKey = (sourceId: string, accountId: string) => `${sourceId}\u0000${accountId}`;
+  // Read inside each state update, so a notice and the reading it decorates change together.
+  let autoResetRecords: ReadonlyArray<AutoResetRecord> = [];
+  const withAutoResets = (
+    snapshots: ReadonlyArray<UsageLimitSourceSnapshot>,
+  ): ReadonlyArray<UsageLimitSourceSnapshot> =>
+    snapshots.map((source) => ({
+      ...source,
+      accounts: source.accounts.map((account) => {
+        const record = latestAutoReset(autoResetRecords, account);
+        const { autoResetCredit: _previous, ...usageLimits } = account.usageLimits;
+        return {
+          ...account,
+          usageLimits: record
+            ? {
+                ...usageLimits,
+                autoResetCredit: {
+                  at: record.at,
+                  ...(record.warning ? { warning: record.warning } : {}),
+                },
+              }
+            : usageLimits,
+        };
+      }),
+    }));
 
-  const publish = Effect.fn("UsageLimitSources.publish")(function* (
-    readings: ReadonlyArray<UsageLimitSourceSnapshot>,
+  const publishWith = Effect.fn("UsageLimitSources.publish")(function* (
+    update: (
+      previous: ReadonlyArray<UsageLimitSourceSnapshot>,
+    ) => ReadonlyArray<UsageLimitSourceSnapshot>,
   ) {
-    const autoResets = yield* Ref.get(autoResetCreditsRef);
-    const next =
-      autoResets.size === 0
-        ? readings
-        : readings.map((source) => ({
-            ...source,
-            accounts: source.accounts.map((account) => {
-              const at = autoResets.get(autoResetKey(source.id, account.id));
-              return at
-                ? { ...account, usageLimits: { ...account.usageLimits, autoResetCreditUsedAt: at } }
-                : account;
-            }),
-          }));
-    const changed = yield* Ref.modify(stateRef, (previous) =>
-      Equal.equals(previous, next) ? [false, previous] : [true, next],
-    );
-    if (changed) yield* PubSub.publish(changes, next);
+    const published = yield* Ref.modify(stateRef, (previous) => {
+      const next = withAutoResets(update(previous));
+      return Equal.equals(previous, next) ? ([null, previous] as const) : ([next, next] as const);
+    });
+    if (published) yield* PubSub.publish(changes, published);
+  });
+  const publish = (next: ReadonlyArray<UsageLimitSourceSnapshot>) => publishWith(() => next);
+
+  const setAutoResetRecords = Effect.fn("UsageLimitSources.setAutoResetRecords")(function* (
+    records: ReadonlyArray<AutoResetRecord>,
+  ) {
+    autoResetRecords = records;
+    yield* publishWith((previous) => previous);
   });
 
   // Serialize refreshes so slow old-settings reads cannot resurrect removed sources after newer refreshes.
   const refreshLock = yield* Semaphore.make(1);
+  const lastRefreshAtRef = yield* Ref.make(Number.NEGATIVE_INFINITY);
   const refresh = Effect.gen(function* () {
+    yield* Ref.set(lastRefreshAtRef, DateTime.toEpochMillis(yield* DateTime.now));
     const settings = yield* settingsService.getSettings.pipe(
       Effect.orElseSucceed((): ServerSettings | null => null),
     );
@@ -288,20 +307,6 @@ export const make = Effect.gen(function* () {
     return result;
   }, refreshLock.withPermits(1));
 
-  const recordAutoResetCredit = Effect.fn("UsageLimitSources.recordAutoResetCredit")(
-    function* (input: {
-      readonly sourceId: UsageLimitSourceId;
-      readonly accountId: string;
-      readonly at: string;
-    }) {
-      yield* Ref.update(autoResetCreditsRef, (previous) =>
-        new Map(previous).set(autoResetKey(input.sourceId, input.accountId), input.at),
-      );
-      yield* publish(yield* Ref.get(stateRef));
-    },
-    refreshLock.withPermits(1),
-  );
-
   yield* settingsService.streamChanges.pipe(
     Stream.map((settings) => settings.usageLimitSources),
     Stream.changes,
@@ -329,12 +334,50 @@ export const make = Effect.gen(function* () {
     ),
   ).pipe(Effect.forkScoped);
 
+  // Armed auto-use watches hub-only logins with no client attached and the screen locked; it
+  // skips only a sleeping host, and only a read the client-driven poll has not just made.
+  const armedAndAwake = settingsService.getSettings.pipe(
+    Effect.map((settings) => settings.autoUseResetCredits),
+    Effect.orElseSucceed(() => false),
+    Effect.flatMap((armed) =>
+      armed
+        ? Effect.map(
+            backgroundPolicy.snapshot,
+            ({ hostPower }) => hostPower.stale || !hostPower.suspended,
+          )
+        : Effect.succeed(false),
+    ),
+  );
+  yield* Effect.forever(
+    Effect.gen(function* () {
+      const configured = yield* interval;
+      const wait = Duration.isPositive(configured)
+        ? configured
+        : DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL;
+      yield* Effect.sleep(wait);
+      if (!(yield* armedAndAwake)) return;
+      const sinceLastMs =
+        DateTime.toEpochMillis(yield* DateTime.now) - (yield* Ref.get(lastRefreshAtRef));
+      if (sinceLastMs >= Duration.toMillis(wait) / 2) yield* refresh;
+    }).pipe(Effect.ignoreCause({ log: true })),
+  ).pipe(Effect.forkScoped);
+
   yield* refresh.pipe(Effect.forkScoped);
+
+  const scope = yield* Effect.scope;
+  const limitReached = settingsService.getSettings.pipe(
+    Effect.map((settings) => settings.autoUseResetCredits),
+    Effect.orElseSucceed(() => false),
+    Effect.flatMap((armed) =>
+      armed ? refresh.pipe(Effect.forkIn(scope), Effect.asVoid) : Effect.void,
+    ),
+  );
 
   return {
     current: Ref.get(stateRef),
     consumeResetCredit,
-    recordAutoResetCredit,
+    setAutoResetRecords,
+    limitReached,
     refresh,
     get streamChanges() {
       return Stream.unwrap(
@@ -385,8 +428,10 @@ export class UsageLimitResetFallback extends Context.Reference<{
     endpoint: string | null,
     model: string | null,
   ) => Effect.Effect<string | null>;
+  /** A run stopped at a usage limit: with auto-use armed, hubs are re-read now, not at the next poll. */
+  readonly limitReached: Effect.Effect<void>;
 }>("t3/usage/UsageLimitResetFallback", {
-  defaultValue: () => ({ resetAt: () => Effect.succeed(null) }),
+  defaultValue: () => ({ resetAt: () => Effect.succeed(null), limitReached: Effect.void }),
 }) {}
 
 function matchingHubSources(
@@ -410,6 +455,10 @@ export const layerResetFallback = Layer.effect(
   Effect.gen(function* () {
     const sources = yield* UsageLimitSources;
     return {
+      // Only a hint: a failed re-read never holds up the failed run being recorded.
+      limitReached: Effect.suspend(() => sources.limitReached).pipe(
+        Effect.ignoreCause({ log: true }),
+      ),
       resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (driver, endpoint, model) {
         // Only the hub serving this instance counts; hubPoolResetAt still requires every routed account spent.
         const matched = Effect.map(sources.current, (current) =>

@@ -278,6 +278,7 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
     };
     const lookups: ProviderInstanceId[] = [];
     const hubLookups: Array<[string, string | null, string | null]> = [];
+    let limitHits = 0;
     const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) =>
         Effect.sync(() => {
@@ -338,6 +339,8 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       }
       assert.deepEqual(lookups, [instance.instanceId, instance.instanceId]);
       assert.deepEqual(hubLookups, [["cursor", "http://hub.test:8317", "gpt-5.4"]]);
+      // Only the usage-limit failure asks armed auto-use to re-read its hubs.
+      assert.equal(limitHits, 1);
       yield* Deferred.await(refreshed);
     }).pipe(
       Effect.provide(makeLayerTest(layerTestEventSink, instances)),
@@ -347,6 +350,9 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
             hubLookups.push([driver, endpoint, model]);
             return "2026-11-13T18:00:00.000Z";
           }),
+        limitReached: Effect.sync(() => {
+          limitHits += 1;
+        }),
       }),
     );
   }),
@@ -459,6 +465,7 @@ it.effect(
               hubLookups.push([driver, endpoint, model]);
               return "2026-11-15T18:00:00.000Z";
             }),
+          limitReached: Effect.void,
         }),
       );
     }),

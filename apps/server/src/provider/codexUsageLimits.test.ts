@@ -111,6 +111,38 @@ describe("codexRateLimitsToLimits", () => {
     });
   });
 
+  it("pins the soonest-expiring rate-limit credit so every redeemer sends the same key", () => {
+    const limits = codexRateLimitsToLimits({
+      checkedAt,
+      snapshot: { planType: "plus" },
+      resetCredits: {
+        availableCount: 3,
+        credits: [
+          {
+            id: "later",
+            resetType: "codexRateLimits",
+            status: "available",
+            expiresAt: 1_790_000_000,
+          },
+          {
+            id: "spent",
+            resetType: "codexRateLimits",
+            status: "redeemed",
+            expiresAt: 1_780_000_000,
+          },
+          { id: "other", resetType: "unknown", status: "available", expiresAt: 1_781_000_000 },
+          {
+            id: "soonest",
+            resetType: "codexRateLimits",
+            status: "available",
+            expiresAt: 1_785_000_000,
+          },
+        ],
+      },
+    });
+    expect(limits.resetCredits?.nextCreditId).toBe("soonest");
+  });
+
   it("treats a lone duration-less primary as monthly on Free and Go", () => {
     expect(
       codexRateLimitsToLimits({

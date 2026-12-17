@@ -671,20 +671,20 @@ function PoolSection({
         />
         {label}
       </h2>
-      {autoResets.map(({ account, at }) => (
-        <p
-          key={account.key}
-          className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground"
-        >
-          <TicketIcon className="size-3.5 shrink-0" aria-hidden />
-          <T>
-            Used a reset credit automatically for{" "}
-            <Var>
-              <AccountName account={account} className="font-medium text-foreground" />
-            </Var>{" "}
-            · <Var>{formatDayAwareTimestamp(at, timestampFormat, now, undefined, m)}</Var>
-          </T>
-        </p>
+      {autoResets.map(({ account, at, warning }) => (
+        <div key={account.key} className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+            <TicketIcon className="size-3.5 shrink-0" aria-hidden />
+            <T>
+              Used a reset credit automatically for{" "}
+              <Var>
+                <AccountName account={account} className="font-medium text-foreground" />
+              </Var>{" "}
+              · <Var>{formatDayAwareTimestamp(at, timestampFormat, now, undefined, m)}</Var>
+            </T>
+          </p>
+          {warning ? <p className="ps-5">{warning}</p> : null}
+        </div>
       ))}
       {windows.map((window) => {
         const details =

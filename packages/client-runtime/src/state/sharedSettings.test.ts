@@ -13,10 +13,12 @@ describe("splitSharedServerPatch", () => {
       splitSharedServerPatch({
         agentInstructions: "Follow my global rules.",
         worktreesDirectory: "/tmp/wt",
+        // Arming auto-use spends credits, so it stays on the server it was set on.
+        autoUseResetCredits: true,
       }),
     ).toEqual({
       sharedPatch: { agentInstructions: "Follow my global rules." },
-      localPatch: { worktreesDirectory: "/tmp/wt" },
+      localPatch: { worktreesDirectory: "/tmp/wt", autoUseResetCredits: true },
     });
   });
 });

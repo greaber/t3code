@@ -140,7 +140,7 @@ const kindsRefilling = (windowId: string): ReadonlyArray<ResetKind> => {
 export function claudeResetCreditRefilling(
   credits: ServerProviderResetCredits,
   windowId: string,
-): string | undefined {
+): ServerProviderResetCreditOption | undefined {
   const kinds = kindsRefilling(windowId);
   const expiry = (option: ServerProviderResetCreditOption) =>
     option.expiresAt === undefined ? Infinity : Date.parse(option.expiresAt);
@@ -149,7 +149,7 @@ export function claudeResetCreditRefilling(
       (option) =>
         option.availableCount > 0 && kinds.some((kind) => RESET_KINDS[kind].label === option.label),
     )
-    .toSorted((left, right) => expiry(left) - expiry(right))[0]?.creditId;
+    .toSorted((left, right) => expiry(left) - expiry(right))[0];
 }
 
 export function claudeResetCreditsToContract(
@@ -177,10 +177,13 @@ export function claudeResetCreditsToContract(
     const kind = grantKind(grant);
     byKind.set(kind, [...(byKind.get(kind) ?? []), grant]);
   }
+  const endsAt = (grant: typeof Grant.Type) =>
+    grant.ends_at == null ? Infinity : Date.parse(grant.ends_at);
   const options = (Object.keys(RESET_KINDS) as Array<ResetKind>).flatMap(
     (kind): Array<ServerProviderResetCreditOption> => {
       const grants = byKind.get(kind);
-      const target = grants?.[0];
+      // Each kind offers its soonest-expiring grant, so a credit is not left to lapse.
+      const target = grants?.toSorted((left, right) => endsAt(left) - endsAt(right))[0];
       if (!grants || !target) return [];
       const optionExpiresAt = expiresAt(target);
       return [

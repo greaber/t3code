@@ -445,8 +445,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     readCurrentSnapshot = snapshot.getSnapshot;
 
     // Same rules as Codex: serialised on the config directory that holds the
-    // login, one request id kept until Claude answers (a cooldown or rate
-    // limit is an answer), then a re-probe.
+    // login and keyed by the grant and how many resets it had left, then a re-probe.
     const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = Effect.fn(
       "ClaudeDriver.consumeResetCredit",
     )(
@@ -459,9 +458,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             : credits?.options?.some((option) => option.creditId === creditId)
               ? creditId
               : undefined;
-        if (!grantId || !current.version) return "noCredit" as const;
+        if (!grantId || !current.version) return { outcome: "noCredit" as const };
         const version = current.version;
-        return yield* resetCreditCoordinator.redeem(
+        // A grant can hold several resets; the count left tells one redemption of it from the next.
+        const left =
+          credits?.options?.find((option) => option.creditId === grantId)?.availableCount ??
+          credits?.availableCount ??
+          0;
+        const organization = yield* ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath);
+        const outcome = yield* resetCreditCoordinator.redeem(
           configDir,
           (requestId) =>
             ClaudeResetCredits.consumeClaudeResetCredit({
@@ -472,7 +477,22 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               requestId,
             }),
           ClaudeResetCredits.isSettledClaudeResetCreditFailure,
+          organization ? { account: organization, credit: `${grantId}:${left}` } : undefined,
         );
+        const confirmed = yield* ResetCreditCoordinator.refreshAfterRedemption({
+          outcome,
+          getSnapshot: snapshot.getSnapshot,
+          refresh: Cache.invalidateAll(capabilitiesProbeCache).pipe(
+            Effect.andThen(snapshot.refresh),
+          ),
+        });
+        return confirmed
+          ? { outcome }
+          : {
+              outcome,
+              warning:
+                "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
+            };
       },
       Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -488,26 +508,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 : "Claude could not redeem the reset.",
             cause,
           }),
-      ),
-      Effect.tap((outcome) =>
-        ResetCreditCoordinator.refreshAfterRedemption({
-          outcome,
-          getSnapshot: snapshot.getSnapshot,
-          refresh: Cache.invalidateAll(capabilitiesProbeCache).pipe(
-            Effect.andThen(snapshot.refresh),
-          ),
-        }).pipe(
-          Effect.filterOrFail(
-            (confirmed) => confirmed,
-            () =>
-              new ProviderDriverError({
-                driver: DRIVER_KIND,
-                instanceId,
-                detail:
-                  "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
-              }),
-          ),
-        ),
       ),
     );
 

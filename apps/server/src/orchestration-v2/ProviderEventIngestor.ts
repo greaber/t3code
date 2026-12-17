@@ -704,6 +704,7 @@ export const layer: Layer.Layer<
               const reported = (yield* agentScope.oomKilled(input.threadId))
                 ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
                 : input.event.failure;
+              if (reported.class === "usage_limit") yield* usageLimitResets.limitReached;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
               const shouldCheckHubReset =
                 reported.class === "usage_limit" &&

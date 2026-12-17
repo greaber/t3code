@@ -30,6 +30,7 @@ import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { latestAutoReset, type AutoResetRecord } from "@t3tools/shared/usageLimits";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -146,11 +147,8 @@ export class ProviderRegistry extends Context.Service<
       readonly targetVersion?: string | undefined;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
-    /** Shows a reset credit the server redeemed on its own on the instance's usage limits. */
-    readonly recordAutoResetCredit: (input: {
-      readonly instanceId: ProviderInstanceId;
-      readonly at: string;
-    }) => Effect.Effect<void>;
+    /** Shows each login's latest automatic reset on the usage limits of instances signed in to it. */
+    readonly setAutoResetRecords: (records: ReadonlyArray<AutoResetRecord>) => Effect.Effect<void>;
 
     readonly streamChanges: Stream.Stream<ReadonlyArray<ServerProvider>>;
   }
@@ -441,6 +439,34 @@ export const mergeProviderSnapshot = (
   };
 };
 
+/** Sets or clears the notice for the login the snapshot is signed in to now. */
+const withAutoReset = (
+  provider: ServerProvider,
+  records: ReadonlyArray<AutoResetRecord>,
+): ServerProvider => {
+  if (!provider.usageLimits) return provider;
+  const record = latestAutoReset(records, {
+    driver: provider.driver,
+    email: provider.auth.email,
+    workspaceId: provider.auth.workspaceId,
+  });
+  const current = provider.usageLimits.autoResetCredit;
+  if (current?.at === record?.at && current?.warning === record?.warning) return provider;
+  const { autoResetCredit: _previous, ...usageLimits } = provider.usageLimits;
+  return {
+    ...provider,
+    usageLimits: record
+      ? {
+          ...usageLimits,
+          autoResetCredit: {
+            at: record.at,
+            ...(record.warning ? { warning: record.warning } : {}),
+          },
+        }
+      : usageLimits,
+  };
+};
+
 const haveProvidersChanged = (
   previousProviders: ReadonlyArray<ServerProvider>,
   nextProviders: ReadonlyArray<ServerProvider>,
@@ -592,8 +618,8 @@ export const layer = Layer.effect(
       >
     >(new Map());
 
-    // Kept beside the probes, which replace usage limits wholesale.
-    const autoResetCreditsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, string>>(new Map());
+    // Read inside each providers update, so a notice and the snapshot it decorates change together.
+    let autoResetRecords: ReadonlyArray<AutoResetRecord> = [];
 
     const liveSubsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ProviderInstance>>(
       new Map(),
@@ -612,7 +638,7 @@ export const layer = Layer.effect(
         workspaceSnapshots: _workspaceSnapshots,
         workspaceRescannedAt: _workspaceRescannedAt,
         ...machineProvider
-      } = provider;
+      } = withAutoReset(provider, []);
       yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -645,18 +671,9 @@ export const layer = Layer.effect(
       },
     ) {
       const manifest = yield* manifestService.current;
-      const autoResetCredits = yield* Ref.get(autoResetCreditsRef);
       const nextProvidersWithUpdateState = yield* Effect.forEach(
         nextProviders,
-        (provider) =>
-          applyProviderUpdateState(provider).pipe(
-            Effect.map((next) => {
-              const at = autoResetCredits.get(next.instanceId);
-              return at && next.usageLimits
-                ? { ...next, usageLimits: { ...next.usageLimits, autoResetCreditUsedAt: at } }
-                : next;
-            }),
-          ),
+        applyProviderUpdateState,
         {
           concurrency: "unbounded",
         },
@@ -682,7 +699,7 @@ export const layer = Layer.effect(
 
           const providers = orderProviderSnapshots(
             [...mergedProviders.values()].map((provider) =>
-              classifyCompatibility(provider, manifest),
+              withAutoReset(classifyCompatibility(provider, manifest), autoResetRecords),
             ),
           );
           const providersToPersist = providers.filter((provider) =>
@@ -774,18 +791,6 @@ export const layer = Layer.effect(
         return yield* upsertProviders([nextProvider], {
           persist: false,
         });
-      },
-    );
-
-    const recordAutoResetCredit = Effect.fn("ProviderRegistry.recordAutoResetCredit")(
-      function* (input: { readonly instanceId: ProviderInstanceId; readonly at: string }) {
-        yield* Ref.update(autoResetCreditsRef, (previous) =>
-          new Map(previous).set(input.instanceId, input.at),
-        );
-        const current = (yield* Ref.get(providersRef)).find(
-          (provider) => provider.instanceId === input.instanceId,
-        );
-        if (current) yield* upsertProviders([current], { persist: false });
       },
     );
 
@@ -1255,6 +1260,15 @@ export const layer = Layer.effect(
         Effect.map(([, nextProviders]) => nextProviders),
       );
 
+    const setAutoResetRecords = Effect.fn("ProviderRegistry.setAutoResetRecords")(function* (
+      records: ReadonlyArray<AutoResetRecord>,
+    ) {
+      autoResetRecords = records;
+      yield* updateProviders((providers) =>
+        providers.map((provider) => withAutoReset(provider, records)),
+      );
+    });
+
     const refreshWorkspaceSnapshot = Effect.fn("refreshWorkspaceSnapshot")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
@@ -1581,7 +1595,7 @@ export const layer = Layer.effect(
         ),
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
-      recordAutoResetCredit,
+      setAutoResetRecords,
       get streamChanges() {
         return Stream.fromPubSub(changesPubSub);
       },

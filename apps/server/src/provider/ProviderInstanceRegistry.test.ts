@@ -911,9 +911,29 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         result: "reset",
         usageFailsAfterClaim: false,
       });
-      expect(outcome).toMatchObject({ _tag: "Success", success: "reset" });
+      expect(outcome).toMatchObject({ _tag: "Success", success: { outcome: "reset" } });
+      expect(outcome._tag === "Success" ? outcome.success.warning : "failed").toBeUndefined();
       expect(after.usageLimits?.windows[0]?.usedPercent).toBe(0);
     }),
+  );
+
+  it.live.skipIf(windowsHost)(
+    "settles a reset Claude applied even when its new limits cannot be read back",
+    () =>
+      Effect.gen(function* () {
+        const { outcome } = yield* redeemClaudeReset({
+          result: "reset",
+          usageFailsAfterClaim: true,
+        });
+        expect(outcome).toMatchObject({
+          _tag: "Success",
+          success: {
+            outcome: "reset",
+            warning:
+              "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
+          },
+        });
+      }),
   );
 
   it.live.skipIf(windowsHost)(
@@ -924,7 +944,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           result: "already_used",
           usageFailsAfterClaim: true,
         });
-        expect(outcome).toMatchObject({ _tag: "Success", success: "alreadyRedeemed" });
+        expect(outcome).toMatchObject({ _tag: "Success", success: { outcome: "alreadyRedeemed" } });
       }),
   );
 

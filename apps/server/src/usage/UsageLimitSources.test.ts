@@ -1,5 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { expect, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
   SecretProviderId,
@@ -15,6 +15,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
@@ -262,10 +263,10 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
       const [source] = yield* sources.current;
       return source?.accounts[0]?.usageLimits;
     });
-    return [read, sources.recordAutoResetCredit] as const;
+    return [read, sources.setAutoResetRecords] as const;
   });
   return Effect.gen(function* () {
-    const [read, recordAutoResetCredit] = yield* readAccount;
+    const [read, setAutoResetRecords] = yield* readAccount;
     // Nothing to keep yet: the account stays listed as unreadable.
     expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
     refused = false;
@@ -274,17 +275,22 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
     expect(good?.unavailable).toBeUndefined();
     refused = true;
     expect(yield* read).toEqual(good);
-    // A reset the server used on its own stays on the account through later readings.
+    // An automatic reset stays on its login through later readings.
     const usedAt = "2026-06-10T00:06:00.000Z";
-    yield* recordAutoResetCredit({
-      sourceId: UsageLimitSourceId.make("hub"),
-      accountId: "first.json",
-      at: usedAt,
-    });
-    expect(yield* read).toEqual({ ...good, autoResetCreditUsedAt: usedAt });
-    // The same auth file now holds another login, whose reading is unknown.
+    yield* setAutoResetRecords([
+      {
+        driver: ProviderDriverKind.make("codex"),
+        email: "first@example.com",
+        workspaceId: "account-a",
+        at: usedAt,
+      },
+    ]);
+    expect(yield* read).toEqual({ ...good, autoResetCredit: { at: usedAt } });
+    // The same auth file now holds another login, whose reading is unknown and has no reset.
     workspace = "account-b";
-    expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
+    const switched = yield* read;
+    expect(switched).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
+    expect(switched?.autoResetCredit).toBeUndefined();
     // A file that lists no login cannot show whether the next one is the same.
     listsIdentity = false;
     refused = false;
@@ -360,6 +366,74 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
     ]),
   );
 });
+
+it.effect(
+  "armed auto-use keeps reading hubs with no client attached, except while the host sleeps",
+  () => {
+    const start = Date.parse("2026-11-13T12:00:00.000Z");
+    const reads: Array<number> = [];
+    let suspended = false;
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(start);
+      const listed = yield* Queue.unbounded<number>();
+      yield* UsageLimitSources.make.pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.gen(function* () {
+              if (new URL(request.url).pathname.endsWith("/auth-files")) {
+                const at = DateTime.toEpochMillis(yield* DateTime.now) - start;
+                reads.push(at);
+                yield* Queue.offer(listed, at);
+              }
+              return HttpClientResponse.fromWeb(request, Response.json({ files: [] }));
+            }),
+          ),
+        ),
+      );
+      assert.equal(yield* Queue.take(listed), 0);
+      // A locked screen and no client lease still read every five minutes.
+      yield* TestClock.adjust("5 minutes");
+      assert.equal(yield* Queue.take(listed), 5 * 60_000);
+      suspended = true;
+      yield* TestClock.adjust("5 minutes");
+      suspended = false;
+      yield* TestClock.adjust("5 minutes");
+      // Nothing was read while the host slept.
+      assert.equal(yield* Queue.take(listed), 15 * 60_000);
+      assert.deepEqual(reads, [0, 5 * 60_000, 15 * 60_000]);
+    }).pipe(
+      Effect.provide([
+        ServerSettings.layerTest({
+          autoUseResetCredits: true,
+          usageLimitSources: {
+            [UsageLimitSourceId.make("hub")]: {
+              kind: "cliproxy",
+              url: "http://hub.test:8317",
+              managementKey: "management-secret",
+              enabled: true,
+            },
+          },
+        }),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+          snapshot: Effect.sync(
+            () =>
+              ({
+                hostPower: { locked: "true", suspended, stale: false },
+              }) as never,
+          ),
+        }),
+        Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: (references) => Effect.succeed(references.map(() => undefined)),
+          invalidate: () => Effect.void,
+        }),
+        NodeCrypto.layer,
+      ]),
+    );
+  },
+);
 
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");
 const at = (hours: number) => DateTime.formatIso(DateTime.makeUnsafe(NOW + hours * 3_600_000));
