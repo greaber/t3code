@@ -2,13 +2,21 @@
 
 Dictate into the composer, citation comments, diff/file annotations, PR comments, and desktop browser annotations. Transcripts land in your draft for review—nothing is sent to an agent until you submit.
 
-## Choose where audio goes
+## Send a recording to a model
 
-- **Web and desktop**: Nothing is recorded or sent until you choose a destination in **Settings → Voice → Transcribe with**:
+On desktop or web, turn on **Settings → Voice → Raw audio** on each device where you want it. Choose a model that accepts audio, such as GPT-6.3 Astra. Use **Record audio** or the dictation shortcut to record, then select the checkmark to attach a WAV file. You can listen to it, remove it or type more before sending. Press **Esc** to discard a recording or **Send** to finish and submit it immediately.
+
+The recording goes to the thread’s environment and model as an attachment and stays in the conversation. You can also attach an existing WAV file. Other models and text fields keep using your dictation settings. Turn off **Raw audio** to use dictation in the composer again.
+
+In the native Kotlin Android app, use the microphone in a new or existing thread with an audio-capable model. Allow microphone access when prompted, stop recording and send the clip with or without text.
+
+## Choose where dictation audio goes
+
+- **Web and desktop**: For dictation, choose a destination in **Settings → Voice → Transcribe with**:
   - **On this Mac (Apple Speech)** (macOS 26+ desktop): Transcribes locally on your Mac (silence filtering and filler removal unavailable; dictionary applies only with cleanup enabled).
   - **A connected environment**: Sends audio over your authenticated connection to transcribe locally on that host and discards the audio. Never silently fails over to another host.
   - **Cloud providers (OpenAI, Grok Voice Transcribe, OpenRouter)**: Configure an API key (or [secret reference](./secrets.md)) on an environment to forward recordings to that provider. OpenRouter lets each user pick a model from its live STT catalog and requests zero data retention.
-- **Mobile (iOS and Android)**: Transcribes on-device by default (iOS 26+ or Android 12+ with compatible Google speech services; first use may download a speech model, then works offline). To transcribe on a paired environment or cloud provider instead, configure **Settings → Voice → Transcribe on**. Keep T3 Code open while dictating on Android.
+- **React Native app (iOS and Android)**: Transcribes on-device by default (iOS 26+ or Android 12+ with compatible Google speech services; first use may download a speech model, then works offline). To transcribe on a paired environment or cloud provider instead, configure **Settings → Voice → Transcribe on**. Keep T3 Code open while dictating on Android.
 
 ## Set up a local transcription model
 

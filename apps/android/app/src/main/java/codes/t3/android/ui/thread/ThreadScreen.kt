@@ -80,6 +80,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -89,30 +90,39 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import codes.t3.android.R
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.protocol.AudioModel
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.ProviderSkillOption
 import codes.t3.android.protocol.ProviderSlashCommandOption
+import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.WorkspaceCatalog
+import codes.t3.android.protocol.audioModel
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.AudioPreview
+import codes.t3.android.ui.components.ComposerAudio
 import codes.t3.android.ui.components.ComposerCompletionLogic
 import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.components.MarkdownText
+import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
+import codes.t3.android.ui.components.rememberComposerAudio
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -182,7 +192,10 @@ fun ThreadScreen(
             .flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    var composerValue by remember { mutableStateOf(TextFieldValue("")) }
+    var composerValue by remember(envId, threadId) { mutableStateOf(TextFieldValue("")) }
+    val audioModel = providers.audioModel(thread?.providerInstanceId, thread?.model)
+    val audio = rememberComposerAudio(envId, threadId, audioModel)
+    var sendingAudio by remember(envId, threadId) { mutableStateOf(false) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showResumeMirrorDialog by remember { mutableStateOf(false) }
@@ -478,6 +491,9 @@ fun ThreadScreen(
             ThreadComposerBar(
                 thread = thread,
                 isLive = isLive,
+                audio = audio,
+                audioModel = audioModel,
+                sendingAudio = sendingAudio,
                 value = composerValue,
                 onValueChange = { composerValue = it },
                 skills = mergedCatalog.skills,
@@ -503,7 +519,30 @@ fun ThreadScreen(
                     }
                 },
                 onSend = {
+                    if (sendingAudio || !audio.canSubmit(audioModel)) return@ThreadComposerBar
                     val textToSend = composerValue.text.trim()
+                    val recording = audio.prompt
+                    if (recording != null) {
+                        audio.stop()
+                        sendingAudio = true
+                        val options = thread?.modelOptionsJson
+                        scope.launch {
+                            try {
+                                val queuedOffline = syncManager.sendAudio(envId, threadId, textToSend, options, recording)
+                                if (queuedOffline) Toast.makeText(context, R.string.audio_queued, Toast.LENGTH_LONG).show()
+                                composerValue = TextFieldValue("")
+                                audio.discard()
+                            } catch (err: Exception) {
+                                ensureActive()
+                                val message = (err as? RpcFailureException)?.message
+                                    ?: context.getString(R.string.audio_send_failed)
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            } finally {
+                                sendingAudio = false
+                            }
+                        }
+                        return@ThreadComposerBar
+                    }
                     if (textToSend.isEmpty()) return@ThreadComposerBar
                     composerValue = TextFieldValue("")
                     val mode = if (isLive) activeDispatchMode else "start_immediately"
@@ -892,12 +931,15 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
                         .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
                         .padding(horizontal = 13.dp, vertical = 10.dp),
                 ) {
-                    SelectionContainer {
-                        Text(
-                            text = item.text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = T3Colors.Foreground,
-                        )
+                    item.title?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent) }
+                    if (item.text.isNotBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = item.text,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = T3Colors.Foreground,
+                            )
+                        }
                     }
                 }
                 if (item.text.isNotBlank()) {
@@ -1292,6 +1334,9 @@ private fun OutboxMessageCard(
 private fun ThreadComposerBar(
     thread: ThreadEntity?,
     isLive: Boolean,
+    audio: ComposerAudio,
+    audioModel: AudioModel?,
+    sendingAudio: Boolean,
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     skills: List<ProviderSkillOption>,
@@ -1333,16 +1378,18 @@ private fun ThreadComposerBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val modelLabel = thread?.model?.takeIf { it.isNotBlank() } ?: "Select model"
-            PillButton(text = modelLabel, onClick = onOpenModelPicker)
+            PillButton(text = modelLabel, enabled = !audio.recording && !sendingAudio, onClick = onOpenModelPicker)
             val modeLabel = buildString {
                 append(thread?.runtimeMode ?: "full-access")
                 if (thread?.interactionMode == "plan") append(" · plan")
             }
-            PillButton(text = modeLabel, onClick = onOpenModePicker)
+            PillButton(text = modeLabel, enabled = !audio.recording && !sendingAudio, onClick = onOpenModePicker)
             Spacer(Modifier.weight(1f))
             if (isLive) {
                 PillButton(
-                    text = if (activeDispatchMode == "steer_active") "Steer" else "Queue",
+                    text = if (audio.hasAudio) stringResource(R.string.audio_queue)
+                        else if (activeDispatchMode == "steer_active") "Steer" else "Queue",
+                    enabled = !audio.hasAudio,
                     accent = true,
                     onClick = onToggleDispatchMode,
                 )
@@ -1357,7 +1404,7 @@ private fun ThreadComposerBar(
             }
         }
 
-        if (activeTrigger != null) {
+        if (activeTrigger != null && !sendingAudio) {
             ComposerCompletionPanel(
                 trigger = activeTrigger,
                 skills = skills,
@@ -1369,6 +1416,7 @@ private fun ThreadComposerBar(
             )
         }
 
+        AudioPreview(audio, audioModel, sendingAudio)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
@@ -1377,9 +1425,15 @@ private fun ThreadComposerBar(
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,
+                readOnly = sendingAudio,
+                trailingIcon = if (audioModel != null && !audio.hasAudio) {
+                    { RecordAudioButton(audio, audioModel) }
+                } else null,
                 placeholder = {
                     Text(
-                        if (isLive) {
+                        if (audio.hasAudio) {
+                            stringResource(R.string.audio_optional_text)
+                        } else if (isLive) {
                             if (activeDispatchMode == "steer_active") "Steer running agent…" else "Queue follow-up…"
                         } else {
                             "Message agent… ($ for skills, / for commands)"
@@ -1396,7 +1450,8 @@ private fun ThreadComposerBar(
                     unfocusedContainerColor = T3Colors.Background,
                 ),
             )
-            val canSend = value.text.isNotBlank()
+            val canSend = !sendingAudio && audio.canSubmit(audioModel) &&
+                (value.text.isNotBlank() || audio.prompt != null)
             IconButton(
                 onClick = onSend,
                 enabled = canSend,
@@ -1407,7 +1462,11 @@ private fun ThreadComposerBar(
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.Send,
-                    contentDescription = "Send",
+                    contentDescription = when {
+                        !audio.hasAudio -> "Send"
+                        isLive -> stringResource(R.string.audio_queue)
+                        else -> stringResource(R.string.audio_send)
+                    },
                     tint = if (canSend) Color(0xFF042016) else T3Colors.Subtle,
                     modifier = Modifier.size(20.dp),
                 )
@@ -1421,6 +1480,7 @@ private fun ThreadComposerBar(
 private fun PillButton(
     text: String,
     accent: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Text(
@@ -1433,7 +1493,7 @@ private fun PillButton(
             .clip(RoundedCornerShape(8.dp))
             .background(if (accent) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
             .border(1.dp, if (accent) T3Colors.Accent.copy(alpha = 0.4f) else T3Colors.Border, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
     )
 }

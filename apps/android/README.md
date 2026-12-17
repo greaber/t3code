@@ -26,6 +26,12 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
   ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
+## Audio prompts and updates
+
+Choose an audio-capable Codex model, then tap **Record audio** in a new or existing thread. Stop and play back the clip or discard it before sending. Sent audio stays attached to the conversation.
+
+When you open the app, it checks GitHub for updates at most once per hour while the process stays alive. A dot on the settings icon marks a new release. Open **Servers & settings → App Updates** to install it, check immediately or turn off automatic checks.
+
 ## Pairing a Server
 
 ### Recommended: `t3-link` Mesh (PQ QUIC)

@@ -2,4 +2,22 @@
     <string name="app_name">T3 Code</string>
     <string name="new_thread_reasoning_effort">Reasoning effort</string>
     <string name="new_thread_provider_default_effort">Provider default</string>
+    <string name="audio_record">Record audio</string>
+    <string name="audio_optional_text">Add a message (optional)</string>
+    <string name="audio_permission">Microphone access is required to record audio. You can enable it in app settings.</string>
+    <string name="audio_record_failed">Couldn’t record audio. Check microphone access and try again.</string>
+    <string name="audio_recording">Recording %1$s / 5:00</string>
+    <string name="audio_stop">Stop</string>
+    <string name="audio_play">Play recording</string>
+    <string name="audio_play_failed">Couldn’t play recording</string>
+    <string name="audio_stop_playback">Stop playback</string>
+    <string name="audio_discard">Discard recording</string>
+    <string name="audio_ready">Audio · %1$s</string>
+    <string name="audio_sending">Sending audio…</string>
+    <string name="audio_send">Send audio</string>
+    <string name="audio_queue">Queue audio</string>
+    <string name="audio_queued">Audio queued for delivery when the server reconnects.</string>
+    <string name="audio_send_failed">Couldn’t confirm delivery. Your recording is here. Tap Send to retry.</string>
+    <string name="audio_model_changed">Switch back to the original audio model or discard the recording.</string>
+    <string name="audio_start_thread">Start Thread with Audio</string>
 </resources>

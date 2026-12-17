@@ -7,6 +7,8 @@ import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.protocol.AudioModel
+import codes.t3.android.protocol.AudioPrompt
 import codes.t3.android.protocol.EffectRpcSocket
 import codes.t3.android.protocol.ParsedRuntimeRequest
 import codes.t3.android.protocol.ParsedThreadProjection
@@ -20,6 +22,8 @@ import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.T3RpcMethods
+import codes.t3.android.protocol.audioModels
+import codes.t3.android.protocol.uploadRecording
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +47,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -90,6 +95,9 @@ class EnvironmentSyncSession(
 
     @Volatile
     private var activeSocket: EffectRpcSocket? = null
+
+    @Volatile
+    private var liveAudioModels = emptySet<AudioModel>()
 
     @Volatile
     private var mainLoopJob: Job? = null
@@ -144,6 +152,50 @@ class EnvironmentSyncSession(
         return sock.call(tag, payload)
     }
 
+    internal suspend fun submitAudio(
+        prompt: AudioPrompt,
+        destination: String,
+        method: String,
+        command: (JsonObject) -> JsonObject,
+    ): JsonObject {
+        val socket = activeSocket ?: error("Server is currently offline")
+        fun checkModel() {
+            check(socket === activeSocket && prompt.model in liveAudioModels) {
+                "The connected server must confirm audio support for this model"
+            }
+        }
+        checkModel()
+        val file = prompt.stage(envId, destination) {
+            val env = requireNotNull(db.environments().getById(envId))
+            val base = resolveBaseUrl(env.baseUrl) ?: error("Waiting for the server connection")
+            val ticket = socket.call(T3RpcMethods.CREATE_UPLOAD_URL, prompt.metadata).jsonObject
+            uploadRecording(httpClientForEnv(env), base, ticket, prompt.clip)
+        }
+        fun deletePending() {
+            scope.launch {
+                runCatching {
+                    callRpc(T3RpcMethods.DELETE_ATTACHMENT, buildJsonObject {
+                        put("attachmentId", file.getValue("id"))
+                    })
+                }
+            }
+        }
+        prompt.onDiscard = ::deletePending
+        checkModel()
+        val payload = command(file)
+        // A lost reply or a t3-link offline receipt may leave delivery pending.
+        // Only delete on discard if the server explicitly rejected the command.
+        prompt.onDiscard = null
+        val result = try {
+            socket.call(method, payload).jsonObject
+        } catch (err: RpcFailureException) {
+            prompt.onDiscard = ::deletePending
+            throw err
+        }
+        if (result["queued"]?.jsonPrimitive?.booleanOrNull != true) deletePending()
+        return result
+    }
+
     fun isConnected(): Boolean = activeSocket != null
 
     fun hasCurrentList(): Boolean = isConnected() && shellReady
@@ -192,6 +244,7 @@ class EnvironmentSyncSession(
                 )
                 socket.connect()
                 shellReady = false
+                liveAudioModels = emptySet()
                 activeSocket = socket
                 backoffMs = 500L
 
@@ -288,15 +341,11 @@ class EnvironmentSyncSession(
                     "providerStatuses" -> (obj["payload"] as? JsonObject) ?: obj
                     else -> null
                 }
-                if (providerContainer != null) {
+                if (providerContainer?.get("providers") is JsonArray) {
                     val providers = T3ProtocolParser.parseProvidersFromConfig(providerContainer)
-                    if (providers.isNotEmpty()) {
-                        val encoded = json.encodeToString(
-                            ListSerializer(ProviderOption.serializer()),
-                            providers,
-                        )
-                        db.environments().updateProvidersJson(envId, encoded)
-                    }
+                    liveAudioModels = providers.audioModels().toSet()
+                    val encoded = json.encodeToString(ListSerializer(ProviderOption.serializer()), providers)
+                    db.environments().updateProvidersJson(envId, encoded)
                 }
             }
         }
@@ -724,7 +773,7 @@ class EnvironmentSyncSession(
                 if (payload != null) {
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseMessageAsTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
-                        if (parsed.text.isNotEmpty()) {
+                        if (parsed.text.isNotEmpty() || parsed.title != null) {
                             val row = parsed.toEntity(envId, threadId)
                             if (row.type == "user_message") db.threadItems().saveUserMessage(row, isFallback = true)
                             else db.threadItems().upsert(row)

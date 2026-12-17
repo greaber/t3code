@@ -275,6 +275,7 @@ function Probe(props: {
   readonly showWizard?: boolean;
   readonly ownerKey?: string;
   readonly persistent?: boolean;
+  readonly attachAudio?: (wav: ArrayBuffer) => Promise<void>;
 }) {
   const value = useEnvironmentSpeechInput({
     environmentId: THREAD_ENV as EnvironmentId,
@@ -282,6 +283,7 @@ function Probe(props: {
     projectName: props.projectName,
     cleanup: props.cleanup,
     ownerKey: props.ownerKey ?? "draft",
+    attachAudio: props.attachAudio,
     persistentDraft: props.persistent
       ? {
           readStoredText: () => mocks.storedDraft,
@@ -902,6 +904,92 @@ it("cleans text on a cloud-only draft environment only while cleanup is separate
   await screen.rerender(<Probe />);
   await act(() => mocks.voice.stop());
   expect(mocks.cleanupCalls).toHaveLength(1);
+});
+
+it("sends a WAV with the original text, without a transcription destination or cleanup", async () => {
+  setup();
+  const key = "t3code:voice-raw-audio:v1";
+  localStorage.setItem(key, "true");
+  try {
+    mocks.draft = "Listen to this";
+    const attach = vi.fn(async (_wav: ArrayBuffer) => {});
+    const submit = vi.fn();
+    await using screen = await render(<Probe attachAudio={attach} />);
+    using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array([0.5, -0.5])));
+    await act(() => mocks.voice.start());
+    expect(mocks.voice.state.phase).toBe("recording");
+    await act(() => mocks.voice.submitAfterDictation(submit));
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith(mocks.draft));
+    expect(attach).toHaveBeenCalledBefore(submit);
+    const wav = new DataView(attach.mock.calls[0]![0]);
+    expect(wav.getUint32(0)).toBe(0x52494646);
+    expect(wav.getUint32(8)).toBe(0x57415645);
+    expect(wav.getUint32(24, true)).toBe(16000);
+    expect(wav.getUint32(40, true)).toBe(4);
+    expect(wav.getInt16(44, true)).toBe(16384);
+    expect(wav.getInt16(46, true)).toBe(-16384);
+    expect(mocks.statusRequests).toEqual([]);
+    expect(mocks.transcribeCalls).toEqual([]);
+    expect(mocks.cleanupCalls).toEqual([]);
+    await act(() => mocks.voice.start());
+    await screen.rerender(<Probe ownerKey="other" attachAudio={attach} />);
+    await act(() => mocks.voice.stop());
+    expect(attach).toHaveBeenCalledTimes(1);
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
+it("keeps a raw recording when the transcription connection changes", async () => {
+  setup({ destination: "env-a" });
+  const key = "t3code:voice-raw-audio:v1";
+  localStorage.setItem(key, "true");
+  try {
+    await using screen = await render(<Probe attachAudio={mocks.committed} />);
+    await act(() => mocks.voice.start());
+    expect(mocks.voice.state.phase).toBe("recording");
+    mocks.connected.delete("env-a");
+    await screen.rerender(<Probe attachAudio={mocks.committed} />);
+    expect(mocks.voice.state.phase).toBe("recording");
+    mocks.connected.add("env-a");
+    mocks.prepared.delete("env-a");
+    await screen.rerender(<Probe attachAudio={mocks.committed} />);
+    expect(mocks.voice.state.phase).toBe("recording");
+    using _fetch = stubGlobal("fetch", async () => {
+      throw new Error("Recording unavailable");
+    });
+    await act(() => mocks.voice.stop());
+    expect(mocks.voice.state.errorCode).toBe("finish-failed");
+    expect(mocks.transcribeCalls).toEqual([]);
+    setDestination("env-b");
+    await screen.rerender(<Probe />);
+    expect(mocks.voice.state.phase).toBe("error");
+    await act(() => mocks.voice.start());
+    await act(() => mocks.voice.stop());
+    expect(mocks.transcribeCalls).toEqual(["env-b"]);
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
+it("retries the saved dictation after switching to an audio model", async () => {
+  setup({ destination: "env-a" });
+  mocks.transcripts = [new Error("Offline"), "recovered"];
+  const key = "t3code:voice-raw-audio:v1";
+  localStorage.setItem(key, "true");
+  try {
+    await using screen = await render(<Probe />);
+    await act(() => mocks.voice.start());
+    await act(() => mocks.voice.stop());
+    expect(mocks.voice.state.errorCode).toBe("transcription-failed");
+    await screen.rerender(<Probe attachAudio={mocks.committed} />);
+    await act(() => mocks.voice.start());
+    expect(mocks.microphoneRequests).toHaveLength(1);
+    expect(mocks.committed).toHaveBeenCalledExactlyOnceWith("recovered", expect.anything());
+    expect(mocks.voice.rawAudio).toBe(true);
+  } finally {
+    localStorage.removeItem(key);
+  }
 });
 
 // The settings model test must show what the model heard, not what a provider rewrote.

@@ -21,6 +21,7 @@ internal data class ThreadLaunchDraft(
     val runtimeMode: String,
     val useWorktree: Boolean,
     val prompt: String,
+    val audio: JsonObject? = null,
 )
 
 // A launch can be accepted before its socket reply is lost. The server replays the
@@ -39,6 +40,7 @@ internal class ThreadLaunchAttempt {
             runtimeMode = draft.runtimeMode,
             useWorktree = draft.useWorktree,
             initialPrompt = draft.prompt.ifEmpty { null },
+            audio = draft.audio,
         )
         last = draft to command
         return command
@@ -78,6 +80,7 @@ object T3Commands {
         dispatchMode: String,
         targetRunId: String? = null,
         modelSelectionJson: String? = null,
+        audio: JsonObject? = null,
     ): JsonObject = buildJsonObject {
         put("type", "message.dispatch")
         put("createdBy", "user")
@@ -86,7 +89,7 @@ object T3Commands {
         put("threadId", threadId)
         put("messageId", messageId)
         put("text", text)
-        put("attachments", buildJsonArray {})
+        put("attachments", buildJsonArray { audio?.let { add(it) } })
         if (!modelSelectionJson.isNullOrBlank()) {
             runCatching { json.parseToJsonElement(modelSelectionJson) }
                 .getOrNull()
@@ -261,8 +264,11 @@ object T3Commands {
         useWorktree: Boolean = false,
         baseRef: String? = null,
         initialPrompt: String? = null,
+        audio: JsonObject? = null,
     ): JsonObject = buildJsonObject {
         put("commandId", newCommandId())
+        // The server claims a pending upload into this thread before creating it.
+        if (audio != null) put("threadId", newThreadId())
         put("creationSource", "mobile")
         put("projectId", projectId)
         put("title", title.ifBlank { "New thread" })
@@ -284,13 +290,13 @@ object T3Commands {
                 buildJsonObject { put("type", "root") }
             },
         )
-        if (!initialPrompt.isNullOrBlank()) {
+        if (!initialPrompt.isNullOrBlank() || audio != null) {
             put(
                 "initialMessage",
                 buildJsonObject {
                     put("messageId", newMessageId())
-                    put("text", initialPrompt)
-                    put("attachments", buildJsonArray {})
+                    put("text", initialPrompt.orEmpty())
+                    put("attachments", buildJsonArray { audio?.let { add(it) } })
                 },
             )
         }

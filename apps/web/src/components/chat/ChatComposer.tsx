@@ -2052,7 +2052,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerApprovalState ||
     activePendingIsResponding ||
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
+  const acceptsAudio =
+    !activePendingProgress &&
+    fileStagingLimit !== null &&
+    multipleModelSelections === null &&
+    selectedProviderStatus?.models.some(
+      (model) => model.slug === selectedModel && model.supportsAudioInput,
+    );
   const speechInput = useEnvironmentSpeechInput({
+    attachAudio: acceptsAudio
+      ? async (wav) => {
+          const file = new File([wav], `recording-${Date.now()}.wav`, { type: "audio/wav" });
+          const { staged } = await stageComposerAttachments([file]);
+          if (!staged) throw new Error(gt("Could not finish voice recording."));
+        }
+      : undefined,
     environmentId,
     projectId: activeProjectId,
     projectName,
@@ -4377,10 +4391,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     keepFullHistory={props.keepFullHistory}
                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
                   >
-                    {speechInput.available ? (
+                    {speechInput.available || speechInput.state.phase === "error" ? (
                       <>
                         <ComposerSpeechRecordingPill
                           state={speechInput.state}
+                          rawAudio={speechInput.rawAudio}
                           progress={null}
                           finishShortcutLabel={dictationShortcutLabel}
                           cancelShortcutLabel="Esc"
@@ -4394,6 +4409,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         />
                         <ComposerSpeechButton
                           state={speechInput.state}
+                          rawAudio={speechInput.rawAudio}
                           shortcutLabel={dictationShortcutLabel}
                           disabled={dictationDisabled}
                           onStart={() => void speechInput.start()}

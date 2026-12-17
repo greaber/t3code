@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -23,6 +24,8 @@ object T3RpcMethods {
     const val SYNC_THREADS = "orchestration.syncThreads"
     const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
     const val LAUNCH_THREAD = "orchestration.launchThread"
+    const val CREATE_UPLOAD_URL = "attachments.createUploadUrl"
+    const val DELETE_ATTACHMENT = "attachments.delete"
     const val GET_FULL_THREAD_DIFF = "orchestration.getFullThreadDiff"
     const val GET_ARCHIVED_SHELL_SNAPSHOT = "orchestration.getArchivedShellSnapshot"
     const val PROJECTS_MUTATE = "projects.mutate"
@@ -77,6 +80,7 @@ data class ProviderModelOption(
     val isDefault: Boolean = false,
     val effortValues: List<String> = emptyList(),
     val reasoningEffort: ProviderReasoningEffort? = null,
+    val supportsAudioInput: Boolean = false,
 )
 
 @Serializable
@@ -269,6 +273,7 @@ object T3ProtocolParser {
                     isDefault = isDefault,
                     effortValues = extractEffortValues(capabilities),
                     reasoningEffort = parseReasoningEffort(capabilities),
+                    supportsAudioInput = m["supportsAudioInput"] == JsonPrimitive(true),
                 )
             }
             val skills = parseSkills(p["skills"] as? JsonArray)
@@ -631,6 +636,18 @@ object T3ProtocolParser {
         return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count)
     }
 
+    private fun audioTitle(obj: JsonObject): String? {
+        val files = obj["attachments"] as? JsonArray ?: return null
+        val file = files.firstNotNullOfOrNull { element ->
+            val item = element as? JsonObject ?: return@firstNotNullOfOrNull null
+            if (item["type"]?.jsonPrimitive?.contentOrNull != "file" ||
+                item["mimeType"]?.jsonPrimitive?.contentOrNull?.startsWith("audio/", ignoreCase = true) != true
+            ) return@firstNotNullOfOrNull null
+            item["name"]?.jsonPrimitive?.contentOrNull
+        } ?: return null
+        return "Audio · ${file.take(255)}"
+    }
+
     fun parseTurnItem(
         obj: JsonObject,
         fallbackOrdinal: Int,
@@ -657,7 +674,7 @@ object T3ProtocolParser {
                     ordinal = ordinal,
                     type = type,
                     role = "user",
-                    title = null,
+                    title = audioTitle(obj),
                     text = text,
                     detailJson = null,
                     streaming = false,
@@ -945,7 +962,7 @@ object T3ProtocolParser {
             ordinal = fallbackOrdinal,
             type = if (role == "user") "user_message" else "assistant_message",
             role = role,
-            title = null,
+            title = if (role == "user") audioTitle(obj) else null,
             text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             detailJson = null,
             streaming = obj["streaming"]?.jsonPrimitive?.booleanOrNull == true,

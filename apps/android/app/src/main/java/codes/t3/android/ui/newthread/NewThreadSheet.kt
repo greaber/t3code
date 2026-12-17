@@ -30,6 +30,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -60,9 +61,13 @@ import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.ThreadLaunchAttempt
 import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.WorkspaceCatalog
+import codes.t3.android.protocol.audioModel
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.AudioPreview
 import codes.t3.android.ui.components.ComposerCompletionLogic
 import codes.t3.android.ui.components.ComposerCompletionPanel
+import codes.t3.android.ui.components.RecordAudioButton
+import codes.t3.android.ui.components.rememberComposerAudio
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -178,8 +183,11 @@ fun NewThreadSheet(
     var promptValue by remember { mutableStateOf(TextFieldValue("")) }
     var runtimeMode by remember { mutableStateOf("full-access") }
     var useWorktree by remember { mutableStateOf(false) }
-    val launchAttempt = remember { ThreadLaunchAttempt() }
+    val launchAttempt = remember(selectedEnvId, selectedProjectId) { ThreadLaunchAttempt() }
     var launching by remember { mutableStateOf(false) }
+    val audioModel = providers.audioModel(launchInstanceId, launchModel)
+    val audio = rememberComposerAudio(selectedEnvId, selectedProjectId, audioModel)
+    val canChangeDestination = !launching && !audio.hasAudio
     var showAddProjectDialog by remember { mutableStateOf(false) }
 
     val activeTrigger = remember(promptValue.text, promptValue.selection) {
@@ -206,6 +214,7 @@ fun NewThreadSheet(
     }
 
     ModalBottomSheet(
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         onDismissRequest = onDismiss,
         containerColor = T3Colors.Surface,
     ) {
@@ -227,6 +236,7 @@ fun NewThreadSheet(
                     for (env in environments) {
                         FilterChip(
                             selected = env.id == selectedEnvId,
+                            enabled = canChangeDestination,
                             onClick = { selectedEnvId = env.id },
                             label = { Text(env.label) },
                         )
@@ -250,7 +260,7 @@ fun NewThreadSheet(
                             if (canAddProject) T3Colors.Accent.copy(alpha = 0.4f) else T3Colors.Border,
                             RoundedCornerShape(8.dp),
                         )
-                        .clickable(enabled = selectedEnvId.isNotBlank()) {
+                        .clickable(enabled = canChangeDestination && selectedEnvId.isNotBlank()) {
                             if (!canAddProject) {
                                 Toast.makeText(
                                     context,
@@ -293,6 +303,7 @@ fun NewThreadSheet(
                     for (project in envProjects) {
                         FilterChip(
                             selected = project.projectId == selectedProjectId,
+                            enabled = canChangeDestination,
                             onClick = { selectedProjectId = project.projectId },
                             label = { Text(project.title) },
                         )
@@ -309,6 +320,7 @@ fun NewThreadSheet(
                     for (provider in providers.filter { it.models.isNotEmpty() }) {
                         FilterChip(
                             selected = provider.instanceId == selectedInstanceId,
+                            enabled = !launching && !audio.recording,
                             onClick = {
                                 selectedInstanceId = provider.instanceId
                                 selectedModel = provider.models.firstOrNull { it.isDefault }?.slug
@@ -324,7 +336,7 @@ fun NewThreadSheet(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        for (m in models.take(8)) {
+                        for (m in models.filterIndexed { index, model -> index < 8 || model.supportsAudioInput }) {
                             Text(
                                 text = m.shortName ?: m.name,
                                 style = MaterialTheme.typography.labelSmall,
@@ -334,7 +346,7 @@ fun NewThreadSheet(
                                     .background(
                                         if (m.slug == selectedModel) T3Colors.AccentSurface else T3Colors.SurfaceElevated,
                                     )
-                                    .clickable { selectedModel = m.slug }
+                                    .clickable(enabled = !launching && !audio.recording) { selectedModel = m.slug }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             )
                         }
@@ -401,6 +413,7 @@ fun NewThreadSheet(
                 )) {
                     FilterChip(
                         selected = runtimeMode == value,
+                        enabled = !launching,
                         onClick = { runtimeMode = value },
                         label = { Text(label) },
                     )
@@ -413,10 +426,10 @@ fun NewThreadSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text("Create new git worktree", style = MaterialTheme.typography.bodyMedium)
-                Switch(checked = useWorktree, onCheckedChange = { useWorktree = it })
+                Switch(checked = useWorktree, onCheckedChange = { useWorktree = it }, enabled = !launching)
             }
 
-            if (activeTrigger != null) {
+            if (activeTrigger != null && !launching) {
                 ComposerCompletionPanel(
                     trigger = activeTrigger,
                     skills = mergedCatalog.skills,
@@ -431,15 +444,25 @@ fun NewThreadSheet(
             OutlinedTextField(
                 value = promptValue,
                 onValueChange = { promptValue = it },
-                placeholder = { Text("What should the agent work on? ($ for skills, / for commands)") },
+                readOnly = launching,
+                trailingIcon = if (audioModel != null && selectedProject != null && !audio.hasAudio && !launching) {
+                    { RecordAudioButton(audio, audioModel) }
+                } else null,
+                placeholder = {
+                    Text(if (audio.hasAudio) stringResource(R.string.audio_optional_text)
+                        else "What should the agent work on? ($ for skills, / for commands)")
+                },
                 minLines = 3,
                 maxLines = 6,
                 modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = "Initial message" },
             )
 
+            AudioPreview(audio, audioModel, launching)
             Button(
                 onClick = {
-                    if (launching || selectedEnvId.isBlank() || selectedProjectId.isBlank()) return@Button
+                    if (launching || selectedEnvId.isBlank() || selectedProjectId.isBlank() ||
+                        !audio.canSubmit(audioModel)
+                    ) return@Button
                     if (launchInstanceId.isBlank() || launchModel.isBlank()) {
                         Toast.makeText(context, "Select a provider and model first", Toast.LENGTH_SHORT).show()
                         return@Button
@@ -459,11 +482,12 @@ fun NewThreadSheet(
                         useWorktree = useWorktree,
                         prompt = promptValue.text.trim(),
                     )
-                    val command = launchAttempt.prepare(draft)
+                    audio.stop()
+                    val recording = audio.prompt
                     launching = true
                     scope.launch {
                         runCatching {
-                            syncManager.launchThread(draft.envId, command)
+                            syncManager.launchThread(draft, launchAttempt, recording)
                         }.onSuccess { newId ->
                             onDismiss()
                             onThreadCreated(draft.envId, newId)
@@ -479,14 +503,18 @@ fun NewThreadSheet(
                         }
                     }
                 },
-                enabled = !launching && selectedProjectId.isNotBlank(),
+                enabled = !launching && selectedProjectId.isNotBlank() && audio.canSubmit(audioModel),
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,
                     contentColor = Color(0xFF042016),
                 ),
             ) {
-                Text(if (launching) "Creating…" else "Start Thread")
+                Text(when {
+                    launching -> "Creating…"
+                    audio.hasAudio -> stringResource(R.string.audio_start_thread)
+                    else -> "Start Thread"
+                })
             }
             Spacer(Modifier.height(20.dp))
         }

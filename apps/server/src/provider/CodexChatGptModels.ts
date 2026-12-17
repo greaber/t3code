@@ -65,6 +65,8 @@ export const chatGptModels = Effect.fn("chatGptModels")(function* (
           : null;
       return {
         ...native,
+        // The shared ChatGPT endpoint rejects native Codex audio even when the CLI advertises it.
+        ...(native?.supportsAudioInput ? { supportsAudioInput: false } : {}),
         capabilities: native?.capabilities ?? catalogCapabilities,
         slug: model.slug,
         name: model.display_name,

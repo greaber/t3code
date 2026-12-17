@@ -73,7 +73,6 @@ import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.tailnet.TailnetRuntimeState
 import codes.t3.android.ui.theme.T3Colors
-import codes.t3.android.update.AppReleaseInfo
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -146,7 +145,7 @@ fun SettingsScreen(
     var pairError by remember { mutableStateOf<String?>(null) }
 
     var checkingUpdate by remember { mutableStateOf(false) }
-    var availableRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    val availableRelease by syncManager.appUpdater.checks.available.collectAsStateWithLifecycle()
     var updateStatus by remember { mutableStateOf<String?>(null) }
     var downloadingProgress by remember { mutableFloatStateOf(-1f) }
 
@@ -674,9 +673,26 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = T3Colors.Muted,
                     )
-                    if (updateStatus != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Check automatically", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Check GitHub when the app opens. You choose when to download and install.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = T3Colors.Muted,
+                            )
+                        }
+                        Switch(
+                            checked = prefs.automaticUpdateChecks,
+                            onCheckedChange = { enabled ->
+                                scope.launch { syncManager.preferences.setAutomaticUpdateChecks(enabled) }
+                            },
+                        )
+                    }
+                    val status = updateStatus ?: availableRelease?.let { "Update available: v${it.versionName}" }
+                    if (status != null) {
                         Text(
-                            text = updateStatus.orEmpty(),
+                            text = status,
                             style = MaterialTheme.typography.bodySmall,
                             color = if (availableRelease?.isNewer == true) T3Colors.Accent else T3Colors.Muted,
                         )
@@ -694,9 +710,8 @@ fun SettingsScreen(
                                 checkingUpdate = true
                                 updateStatus = "Checking GitHub Releases…"
                                 scope.launch {
-                                    runCatching { syncManager.appUpdater.checkForUpdate() }
+                                    runCatching { syncManager.appUpdater.checks.check(manual = true) }
                                         .onSuccess { rel ->
-                                            availableRelease = rel
                                             updateStatus = when {
                                                 rel == null -> "No Android releases published yet."
                                                 rel.isNewer -> "Update available: v${rel.versionName}"

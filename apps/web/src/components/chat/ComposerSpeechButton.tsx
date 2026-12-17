@@ -1,7 +1,7 @@
 import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
 import { speechModelDownloadPercent } from "@t3tools/shared/speech";
 import { msg, useGT, useMessages } from "gt-react";
-import { CheckIcon, MicIcon, XIcon } from "lucide-react";
+import { AudioLinesIcon, CheckIcon, MicIcon, XIcon } from "lucide-react";
 import { useEffect, useState, type PointerEvent, type ReactElement } from "react";
 
 import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
@@ -121,6 +121,7 @@ function ShortcutTooltip(props: {
 
 export function ComposerSpeechButton(props: {
   state: VoiceInputState;
+  rawAudio?: boolean;
   shortcutLabel?: string | null;
   disabled?: boolean;
   /** Compact matches the `xs` buttons beside text-field editors. */
@@ -129,7 +130,7 @@ export function ComposerSpeechButton(props: {
 }) {
   const gt = useGT();
   if (props.state.phase !== "idle") return null;
-  const label = gt("Start voice input");
+  const label = props.rawAudio ? gt("Record audio") : gt("Start voice input");
 
   return (
     <ShortcutTooltip label={label} shortcut={props.shortcutLabel}>
@@ -145,7 +146,7 @@ export function ComposerSpeechButton(props: {
         }}
         className="shrink-0"
       >
-        <MicIcon />
+        {props.rawAudio ? <AudioLinesIcon /> : <MicIcon />}
       </Button>
     </ShortcutTooltip>
   );
@@ -153,6 +154,7 @@ export function ComposerSpeechButton(props: {
 
 export function ComposerSpeechRecordingPill(props: {
   state: VoiceInputState;
+  rawAudio?: boolean;
   progress: DownloadProgress;
   finishShortcutLabel?: string | null;
   cancelShortcutLabel?: string | null;
@@ -185,7 +187,10 @@ export function ComposerSpeechRecordingPill(props: {
       />
     );
   }
-  const presentation = resolveSpeechPresentation(props.state, props.progress, m);
+  const presentation =
+    props.rawAudio && phase === "transcribing"
+      ? { status: gt("Stopping…"), active: true }
+      : resolveSpeechPresentation(props.state, props.progress, m);
   if (!presentation.active) return null;
   const recording = phase === "recording";
   const starting = phase === "preparing" && props.progress === null;

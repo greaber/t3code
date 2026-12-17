@@ -8,6 +8,11 @@ import codes.t3.android.protocol.T3AuthClient
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -27,6 +32,26 @@ data class AppReleaseInfo(
     val isNewer: Boolean,
 )
 
+internal class ReleaseChecks(
+    private val now: () -> Long = android.os.SystemClock::elapsedRealtime,
+    private val fetch: suspend () -> AppReleaseInfo?,
+) {
+    private val lock = Mutex()
+    private var lastAttempt: Long? = null
+    private val latest = MutableStateFlow<AppReleaseInfo?>(null)
+    val available = latest.asStateFlow()
+
+    suspend fun check(manual: Boolean): AppReleaseInfo? = lock.withLock {
+        val time = now()
+        val previous = lastAttempt
+        if (!manual && previous != null && time - previous < TimeUnit.HOURS.toMillis(1)) {
+            return@withLock latest.value
+        }
+        lastAttempt = time
+        fetch().also { release -> latest.value = release?.takeIf { it.isNewer } }
+    }
+}
+
 class AppUpdater(
     private val context: Context,
     private val httpClient: OkHttpClient,
@@ -34,7 +59,9 @@ class AppUpdater(
 ) {
     private val json = T3AuthClient.DefaultJson
 
-    suspend fun checkForUpdate(): AppReleaseInfo? = withContext(Dispatchers.IO) {
+    internal val checks = ReleaseChecks(fetch = ::fetchRelease)
+
+    private suspend fun fetchRelease(): AppReleaseInfo? = withContext(Dispatchers.IO) {
         val url = "https://api.github.com/repos/$repoSlug/releases?per_page=10"
         val req = Request.Builder()
             .url(url)
@@ -43,10 +70,9 @@ class AppUpdater(
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@withContext null
+            if (!resp.isSuccessful) throw java.io.IOException("Update check failed (${resp.code})")
             val body = resp.body?.string().orEmpty()
-            val releases = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull()
-                ?: return@withContext null
+            val releases = json.parseToJsonElement(body).jsonArray
 
             for (elem in releases) {
                 val rel = elem as? JsonObject ?: continue
