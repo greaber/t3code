@@ -67,10 +67,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,7 +107,9 @@ import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -143,15 +145,14 @@ fun ThreadScreen(
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
     val timeline by remember(db, envId, threadId) {
-        db.threadItems().observeByThread(envId, threadId)
-            .distinctUntilChanged()
-            .map(::groupTimelineItems)
-            .flowOn(Dispatchers.Default)
+        combine(
+            db.threadItems().observeByThread(envId, threadId).distinctUntilChanged(),
+            db.pendingRequests().observePendingForThread(envId, threadId).distinctUntilChanged(),
+            ::groupTimelineItems,
+        ).flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = ThreadTimeline())
     val displayEntries = timeline.entries
-    val pendingRequests by remember(db, envId, threadId) {
-        db.pendingRequests().observePendingForThread(envId, threadId)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val pendingRequests = timeline.pendingRequests
     val queued by remember(db, envId, threadId) { db.outbox().observeForThread(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val outbox = timeline.unconfirmed(queued)
@@ -186,22 +187,22 @@ fun ThreadScreen(
     var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
 
     val listState = rememberLazyListState()
-    val totalListCount = displayEntries.size + pendingRequests.size + outbox.size
-    var hasInitialScrolled by remember(envId, threadId) { mutableStateOf(false) }
+    val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
+    var loadingHistory by remember(envId, threadId) { mutableStateOf(false) }
+    var historyFailed by remember(envId, threadId, historyCursor) { mutableStateOf(false) }
+    val firstRequestIndex = displayEntries.size + if (historyCursor != null) 1 else 0
+    val request = pendingRequests.firstOrNull()
+    val tail = outbox.lastOrNull()?.commandId ?: pendingRequests.lastOrNull()?.requestId
+        ?: displayEntries.lastOrNull()?.key
+    var initialScroll by remember(envId, threadId) { mutableStateOf(true) }
 
-    // Jump straight to the latest message when opening a thread, then follow new arrivals near the bottom.
-    LaunchedEffect(totalListCount) {
-        if (totalListCount > 0) {
-            val target = (totalListCount - 1).coerceAtLeast(0)
-            if (!hasInitialScrolled) {
-                hasInitialScrolled = true
-                listState.scrollToItem(target)
-            } else {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                if (lastVisible >= totalListCount - 4) {
-                    listState.animateScrollToItem(target)
-                }
-            }
+    // Only a new tail can move the viewport. Prepending history and reading a tall
+    // last card must never yank the reader back to the bottom.
+    LaunchedEffect(envId, threadId, tail) {
+        if (tail != null && !listState.isScrollInProgress && (initialScroll || !listState.canScrollForward)) {
+            val target = firstRequestIndex + pendingRequests.size + outbox.size - 1
+            listState.scrollToItem(target.coerceAtLeast(0))
+            initialScroll = displayEntries.isEmpty()
         }
     }
 
@@ -287,6 +288,15 @@ fun ThreadScreen(
                     }
                 },
                 actions = {
+                    if (request != null) {
+                        TextButton(onClick = { scope.launch { listState.scrollToItem(firstRequestIndex) } }) {
+                            Text(if (request.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
+                        }
+                    } else if (thread?.hasPendingRequest == true) {
+                        TextButton(onClick = { syncManager.reloadThread(envId, threadId) }) {
+                            Text("Reload request", color = T3Colors.Warning)
+                        }
+                    }
                     if (!thread?.linkedPrUrl.isNullOrBlank()) {
                         TextButton(onClick = { showPrSheet = true }) {
                             Text(
@@ -468,7 +478,36 @@ fun ThreadScreen(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (displayEntries.isEmpty() && outbox.isEmpty()) {
+            if (historyCursor != null) {
+                item(key = "older") {
+                    TextButton(
+                        enabled = !loadingHistory,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            if (loadingHistory) return@TextButton
+                            loadingHistory = true
+                            scope.launch {
+                                try {
+                                    syncManager.loadOlder(envId, threadId, historyCursor)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    historyFailed = true
+                                } finally {
+                                    loadingHistory = false
+                                }
+                            }
+                        },
+                    ) {
+                        Text(when {
+                            loadingHistory -> "Loading earlier messages…"
+                            historyFailed -> "Couldn’t load earlier messages · Retry"
+                            else -> "Load earlier messages"
+                        })
+                    }
+                }
+            }
+            if (displayEntries.isEmpty() && pendingRequests.isEmpty() && outbox.isEmpty()) {
                 item(key = "empty") {
                     Box(
                         modifier = Modifier
@@ -495,6 +534,7 @@ fun ThreadScreen(
             items(items = pendingRequests, key = { "req:${it.requestId}" }) { req ->
                 PendingRequestCard(
                     request = req,
+                    onReload = { syncManager.reloadThread(envId, threadId) },
                     onApprove = { decision ->
                         scope.launch {
                             runCatching {
@@ -666,6 +706,7 @@ internal sealed interface TimelineDisplayEntry {
 internal data class ThreadTimeline(
     val entries: List<TimelineDisplayEntry> = emptyList(),
     val userMessageIds: Set<String> = emptySet(),
+    val pendingRequests: List<PendingRequestEntity> = emptyList(),
 ) {
     // The server can echo an accepted message before the command reply removes its outbox card.
     fun unconfirmed(queued: List<OutboxEntity>) = queued.filterNot { it.messageId in userMessageIds }
@@ -679,7 +720,13 @@ private fun ThreadItemEntity.userMessageId(): String? {
     return runCatching { URLDecoder.decode(itemId.removePrefix("turn-item:message:"), "UTF-8") }.getOrNull()
 }
 
-internal fun groupTimelineItems(items: List<ThreadItemEntity>): ThreadTimeline {
+internal fun groupTimelineItems(
+    items: List<ThreadItemEntity>,
+    pendingRequests: List<PendingRequestEntity> = emptyList(),
+): ThreadTimeline {
+    val activeQuestions = pendingRequests.mapNotNullTo(mutableSetOf()) {
+        if (it.kind == "user_input") T3ProtocolParser.questionItemId(it.payloadJson) else null
+    }
     val result = mutableListOf<TimelineDisplayEntry>()
     val userEntries = mutableMapOf<String, Int>()
     val workBuf = mutableListOf<ThreadItemEntity>()
@@ -695,8 +742,11 @@ internal fun groupTimelineItems(items: List<ThreadItemEntity>): ThreadTimeline {
     }
 
     for (item in items) {
+        if (item.type == "user_input_request" && item.itemId in activeQuestions) continue
         if (item.type in WORK_GROUP_TYPES) {
             workBuf.add(item)
+            // Expanded groups compose every step at once. Keep long runs scrollable in chunks.
+            if (workBuf.size == 12) flushWork()
         } else {
             val messageId = item.userMessageId()
             val index = userEntries[messageId]
@@ -711,7 +761,7 @@ internal fun groupTimelineItems(items: List<ThreadItemEntity>): ThreadTimeline {
         }
     }
     flushWork()
-    return ThreadTimeline(result, userEntries.keys)
+    return ThreadTimeline(result, userEntries.keys, pendingRequests)
 }
 
 @Composable
@@ -991,6 +1041,7 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity) {
 @Composable
 private fun PendingRequestCard(
     request: PendingRequestEntity,
+    onReload: () -> Unit,
     onApprove: (decision: String) -> Unit,
     onAnswerQuestions: (Map<String, String>) -> Unit,
 ) {
@@ -1032,7 +1083,12 @@ private fun PendingRequestCard(
             val questions = remember(request.payloadJson) {
                 T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
             }
-            val answers = remember(request.requestId) { mutableStateMapOf<String, String>() }
+            if (questions.isEmpty()) {
+                Text("Question details haven’t arrived yet.", color = T3Colors.Muted)
+                TextButton(onClick = onReload) { Text("Reload question") }
+                return@Column
+            }
+            var answers by rememberSaveable(request.requestId) { mutableStateOf(mapOf<String, String>()) }
             for (q in questions) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(q.question, style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
@@ -1040,7 +1096,7 @@ private fun PendingRequestCard(
                         val value = opt.value ?: opt.label
                         val selected = answers[q.id] == value
                         OutlinedButton(
-                            onClick = { answers[q.id] = value },
+                            onClick = { answers = answers + (q.id to value) },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (selected) T3Colors.AccentSurface else Color.Transparent,
@@ -1058,17 +1114,17 @@ private fun PendingRequestCard(
                     if (q.allowCustomAnswer) {
                         OutlinedTextField(
                             value = answers[q.id].orEmpty(),
-                            onValueChange = { answers[q.id] = it },
+                            onValueChange = { answers = answers + (q.id to it) },
                             placeholder = { Text("Custom answer…") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Custom answer" },
                         )
                     }
                 }
             }
             Button(
                 onClick = { onAnswerQuestions(answers.toMap()) },
-                enabled = answers.isNotEmpty(),
+                enabled = questions.all { !answers[it.id].isNullOrBlank() },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,
                     contentColor = Color(0xFF042016),

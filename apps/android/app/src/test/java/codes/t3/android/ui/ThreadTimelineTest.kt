@@ -1,6 +1,7 @@
 package codes.t3.android.ui
 
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.data.mergeUserMessage
 import codes.t3.android.ui.thread.TimelineDisplayEntry
@@ -24,6 +25,23 @@ class ThreadTimelineTest {
         val revised = expected.copy(text = "Revised")
         assertEquals(revised, revised.mergeUserMessage(expected, isFallback = false))
         assertEquals(revised, fallback.mergeUserMessage(revised, isFallback = true))
+    }
+
+    @Test
+    fun aLongRunIsSplitAndOnlyTheActiveQuestionGetsAForm() {
+        val work = List(75) { fallback.copy(itemId = "work$it", type = "command_execution") }
+        val question = fallback.copy(itemId = "item", type = "user_input_request")
+        val request = PendingRequestEntity(
+            "env", "thread", "req", "user_input", "Question", null, null,
+            """{"id":"item","requestId":"req","questions":[{"id":"q","question":"Which?"}]}""", "pending", 1,
+        )
+        val timeline = groupTimelineItems(work + question, listOf(request))
+        val groups = timeline.entries.filterIsInstance<TimelineDisplayEntry.WorkGroup>()
+        assertEquals(work, groups.flatMap { it.items })
+        assertEquals(7, groups.size)
+        assertEquals(groups, timeline.entries)
+        assertEquals(listOf(request), timeline.pendingRequests)
+        assertEquals(question, (groupTimelineItems(work + question).entries.last() as TimelineDisplayEntry.Single).item)
     }
 
     @Test

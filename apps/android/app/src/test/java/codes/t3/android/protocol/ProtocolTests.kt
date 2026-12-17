@@ -258,6 +258,51 @@ class ProtocolTests {
     }
 
     @Test
+    fun historyPreservesOpaqueCursorsAndResolvesTheServerRoute() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody(
+                """{"items":[{"item":{"id":"older","ordinal":16,"type":"user_message","messageId":"m","text":"Earlier"}}],
+                "hasMoreHistory":false,"nextCursor":null}""",
+            ))
+            val client = OkHttpClient()
+            try {
+                val auth = T3AuthClient({ _, tailnet ->
+                    assertEquals("mesh", tailnet)
+                    client
+                })
+                val page = auth.threadHistory(server.url("/base/").toString(), "test", "mesh", "thread/a", "a+/= &b")
+                val request = server.takeRequest()
+                assertEquals("/base/api/orchestration/threads/thread%2Fa/history", request.requestUrl!!.encodedPath)
+                assertEquals("a+/= &b", request.requestUrl!!.queryParameter("cursor"))
+                assertEquals("2", request.getHeader("x-t3-orchestration-protocol"))
+                assertEquals("Bearer test", request.getHeader("Authorization"))
+                val item = T3ProtocolParser.parseHistoryPage(page).single()
+                assertEquals("msg:m", item.itemId)
+                assertEquals(16, item.ordinal)
+            } finally {
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun liveQuestionUsesTheRuntimeRequestIdAndClosesWhenResolved() {
+        val turn = json.parseToJsonElement(
+            """{"id":"turn:question","type":"user_input_request","requestId":"req:abc","status":"waiting",
+                "questions":[{"id":"q1","question":"Which benchmark?","options":[{"label":"Cold start"}]}]}""",
+        ).jsonObject
+        val opened = T3ProtocolParser.parseRuntimeRequest(turn)!!
+        assertEquals("req:abc", opened.requestId)
+        assertEquals("pending", opened.status)
+        assertEquals("Cold start", T3ProtocolParser.parseQuestionsFromPayload(opened.payloadJson).single().options.single().label)
+        val closed = T3ProtocolParser.parseRuntimeRequest(buildJsonObject {
+            turn.forEach { (key, value) -> put(key, value) }
+            put("status", "completed")
+        })!!
+        assertEquals("resolved", closed.status)
+    }
+
+    @Test
     fun protocolParser_decodesProjectionAndUserQuestions() {
         val projectionJson = json.parseToJsonElement(
             """

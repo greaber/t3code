@@ -88,6 +88,8 @@ data class ThreadEntity(
     val linkedPrState: String?,
     val isSubagent: Boolean = false,
     val lastSyncedSequence: Long? = null,
+    // Null means a pre-upgrade cache with unknown bounds. Empty means the beginning was reached.
+    val historyCursor: String? = null,
     val updatedAt: Long,
     val createdAt: Long,
     val lastVisitedAt: Long?,

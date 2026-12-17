@@ -32,13 +32,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -79,7 +83,8 @@ class EnvironmentSyncSession(
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
     private val batchSyncTrigger = Channel<Unit>(Channel.CONFLATED)
-    private val focusedThreadIdFlow = MutableStateFlow<String?>(null)
+    private class Focus(val id: String, val reload: Boolean = false)
+    private val focus = MutableStateFlow<Focus?>(null)
 
     private val notifiedRequests = ConcurrentHashMap.newKeySet<String>()
 
@@ -123,7 +128,11 @@ class EnvironmentSyncSession(
     }
 
     fun setFocusedThread(threadId: String?) {
-        focusedThreadIdFlow.value = threadId
+        focus.update { if (it?.id == threadId) it else threadId?.let { id -> Focus(id) } }
+    }
+
+    fun reloadThread(threadId: String) {
+        focus.update { if (it?.id == threadId) Focus(threadId, reload = true) else it }
     }
 
     fun notifyOutboxChanged() {
@@ -351,7 +360,7 @@ class EnvironmentSyncSession(
                         removeThread(parsed.threadId)
                     } else {
                         val previous = db.threads().getById(envId, parsed.threadId)
-                        db.threads().upsert(parsed.toEntity(envId, previous?.lastSyncedSequence))
+                        db.threads().upsert(parsed.toEntity(envId, previous?.lastSyncedSequence, previous?.historyCursor))
                         notification = previous to parsed
                     }
                 }
@@ -370,7 +379,7 @@ class EnvironmentSyncSession(
         if (change != null) {
             val (previous, next) = change
             maybeNotifyShellChange(previous, next)
-            if (next.threadId != focusedThreadIdFlow.value && next.archivedAt == null) {
+            if (next.threadId != focus.value?.id && next.archivedAt == null) {
                 batchSyncTrigger.trySend(Unit)
             }
         }
@@ -397,7 +406,10 @@ class EnvironmentSyncSession(
         db.withTransaction {
             val cached = db.threads().getShellCursors(envId).associateBy { it.threadId }
             db.projects().upsertAll(projects)
-            db.threads().upsertAll(threads.map { it.toEntity(envId, cached[it.threadId]?.lastSyncedSequence) })
+            db.threads().upsertAll(threads.map {
+                val previous = cached[it.threadId]
+                it.toEntity(envId, previous?.lastSyncedSequence, previous?.historyCursor)
+            })
             // Active snapshots omit idle subagents. The archive has an independent snapshot
             // and cannot advance the live replay cursor.
             val obsolete = cached.values.filter {
@@ -447,8 +459,8 @@ class EnvironmentSyncSession(
     }
 
     /**
-     * Rex-inspired prioritized batch sync: catches up focused thread first, then top 20 recent/active
-     * threads in one compressed pass so opening ANY conversation is instant from Room SQLite.
+     * Leave the focused thread to its live subscription. A second writer could overwrite
+     * an answer or a newly loaded history page with an older snapshot.
      */
     private suspend fun runBackgroundBatchSyncLoop(socket: EffectRpcSocket) {
         for (ignored in batchSyncTrigger) {
@@ -459,12 +471,13 @@ class EnvironmentSyncSession(
             }
             val env = db.environments().getById(envId) ?: continue
             val cursors = db.threads().getTopCursorsForSync(envId, limit = 20)
+                .filterNot { it.threadId == focus.value?.id }
+                .map { it.threadId to it.lastSyncedSequence }
             if (cursors.isEmpty()) continue
 
-            val priorityId = focusedThreadIdFlow.value
             if (env.supportsBatchSync) {
                 val success = runCatching {
-                    runServerBatchSync(socket, priorityId, cursors.map { it.threadId to it.lastSyncedSequence })
+                    runServerBatchSync(socket, cursors)
                     true
                 }.getOrElse { err ->
                     if (err is RpcFailureException && err.message?.contains("syncThreads", ignoreCase = true) == true) {
@@ -477,23 +490,19 @@ class EnvironmentSyncSession(
                     }
                 }
                 if (!success) {
-                    runFallbackSequentialCatchUp(socket, priorityId, cursors.map { it.threadId to it.lastSyncedSequence })
+                    runFallbackSequentialCatchUp(socket, cursors)
                 }
             } else {
-                runFallbackSequentialCatchUp(socket, priorityId, cursors.map { it.threadId to it.lastSyncedSequence })
+                runFallbackSequentialCatchUp(socket, cursors)
             }
         }
     }
 
     private suspend fun runServerBatchSync(
         socket: EffectRpcSocket,
-        priorityThreadId: String?,
         cursors: List<Pair<String, Long?>>,
     ) {
         val payload = buildJsonObject {
-            if (priorityThreadId != null) {
-                put("priorityThreadId", priorityThreadId)
-            }
             put("acceptBoundedSnapshot", true)
             put(
                 "threads",
@@ -511,6 +520,8 @@ class EnvironmentSyncSession(
         }
         socket.subscribe(T3RpcMethods.SYNC_THREADS, payload).collect { elem ->
             val obj = elem as? JsonObject ?: return@collect
+            val focusedId = focus.value?.id
+            if (focusedId != null && obj["threadId"]?.jsonPrimitive?.contentOrNull == focusedId) return@collect
             when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
                 "thread.up-to-date" -> {
                     val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
@@ -525,7 +536,7 @@ class EnvironmentSyncSession(
                     val proj = obj["projection"] as? JsonObject ?: return@collect
                     val projection = requireNotNull(T3ProtocolParser.parseThreadProjection(proj, seq))
                     check(projection.threadId == tid)
-                    persistThreadProjection(projection)
+                    persistThreadProjection(projection, obj)
                 }
                 "thread.event" -> {
                     val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
@@ -549,21 +560,11 @@ class EnvironmentSyncSession(
      */
     private suspend fun runFallbackSequentialCatchUp(
         socket: EffectRpcSocket,
-        priorityThreadId: String?,
         cursors: List<Pair<String, Long?>>,
     ) {
-        val ordered = buildList {
-            if (priorityThreadId != null) {
-                cursors.firstOrNull { it.first == priorityThreadId }?.let { add(it) }
-            }
-            for (entry in cursors) {
-                if (entry.first != priorityThreadId) add(entry)
-            }
-        }.take(12)
-
-        for ((tid, afterSeq) in ordered) {
+        for ((tid, afterSeq) in cursors.take(12)) {
             // Skip focused thread since `runFocusedThreadLoop` already holds a live subscription for it.
-            if (tid == focusedThreadIdFlow.value) continue
+            if (tid == focus.value?.id) continue
             runCatching {
                 val payload = buildJsonObject {
                     put("threadId", tid)
@@ -593,32 +594,46 @@ class EnvironmentSyncSession(
      * cancelling and switching instantaneously when the user navigates to another thread.
      */
     private suspend fun runFocusedThreadLoop(socket: EffectRpcSocket) {
-        var activeJob: Job? = null
-        coroutineScope {
-            focusedThreadIdFlow.collect { threadId ->
-                activeJob?.cancel()
-                activeJob = null
-                if (threadId == null) return@collect
-                activeJob = launch {
-                    val thread = db.threads().getById(envId, threadId)
-                    val payload = buildJsonObject {
-                        put("threadId", threadId)
-                        if (thread?.lastSyncedSequence != null) {
-                            put("afterSequence", thread.lastSyncedSequence)
-                        }
-                        put("requestCompletionMarker", true)
-                        put("acceptBoundedSnapshot", true)
-                    }
-                    runCatching {
-                        socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).collect { elem ->
-                            val obj = elem as? JsonObject ?: return@collect
-                            handleThreadStreamItem(threadId, obj)
-                        }
-                    }.onFailure { err ->
-                        if (err is CancellationException) throw err
-                    }
+        focus.collectLatest { target ->
+            val threadId = target?.id ?: return@collectLatest
+            val thread = db.threads().getById(envId, threadId)
+            val payload = buildJsonObject {
+                put("threadId", threadId)
+                if (!target.reload && thread?.historyCursor != null && thread.lastSyncedSequence != null) {
+                    put("afterSequence", thread.lastSyncedSequence)
                 }
+                put("requestCompletionMarker", true)
+                put("acceptBoundedSnapshot", true)
             }
+            try {
+                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).collect { elem ->
+                    val obj = elem as? JsonObject ?: return@collect
+                    handleThreadStreamItem(threadId, obj)
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (_: Exception) {
+                // Older servers can reject an individual subscription without closing the socket.
+                // Keep listening for a retry or the next focused thread.
+            }
+        }
+    }
+
+    suspend fun loadOlder(threadId: String, cursor: String) = withContext(Dispatchers.IO) {
+        val env = requireNotNull(db.environments().getById(envId))
+        val base = resolveBaseUrl(env.baseUrl) ?: error("Waiting for the server connection")
+        val tailnet = if (T3LinkNative.isVirtualUrl(env.baseUrl)) null else env.tailnetId
+        val page = authClient.threadHistory(base, env.accessToken, tailnet, threadId, cursor)
+        val items = T3ProtocolParser.parseHistoryPage(page).map { it.toEntity(envId, threadId) }
+        val next = if (page.getValue("hasMoreHistory").jsonPrimitive.boolean) {
+            requireNotNull(page.getValue("nextCursor").jsonPrimitive.contentOrNull)
+                .also { require(it.isNotBlank() && it != cursor) }
+        } else ""
+        db.withTransaction {
+            // A newer snapshot can replace the window while this request is in flight.
+            if (db.threads().getById(envId, threadId)?.historyCursor != cursor) return@withTransaction
+            db.threadItems().insertHistory(items)
+            db.threads().updateHistoryCursor(envId, threadId, next)
         }
     }
 
@@ -628,7 +643,7 @@ class EnvironmentSyncSession(
                 val seq = obj["snapshotSequence"]?.jsonPrimitive?.longOrNull ?: return false
                 val proj = obj["projection"] as? JsonObject ?: return false
                 T3ProtocolParser.parseThreadProjection(proj, seq)?.let {
-                    persistThreadProjection(it)
+                    persistThreadProjection(it, obj)
                 }
                 false
             }
@@ -649,12 +664,14 @@ class EnvironmentSyncSession(
         }
     }
 
-    private suspend fun persistThreadProjection(projection: ParsedThreadProjection) {
+    private suspend fun persistThreadProjection(projection: ParsedThreadProjection, snapshot: JsonObject) {
+        val cursor = snapshot["historyCursor"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val itemEntities = projection.items.map { it.toEntity(envId, projection.threadId) }
         val reqEntities = projection.requests.map { it.toEntity(envId, projection.threadId) }
         db.withTransaction {
             db.threadItems().replaceThreadItems(envId, projection.threadId, itemEntities)
             db.pendingRequests().replaceForThread(envId, projection.threadId, reqEntities)
+            db.threads().updateHistoryCursor(envId, projection.threadId, cursor)
             db.threads().updateSyncedSequence(envId, projection.threadId, projection.snapshotSequence)
             db.threads().updateRuntimeMeta(
                 envId = envId,
@@ -684,6 +701,7 @@ class EnvironmentSyncSession(
                             val existing = db.pendingRequests().getById(envId, threadId, parsedReq.requestId)
                             val merged = if (existing != null) {
                                 existing.copy(
+                                    status = if (existing.status == "pending") parsedReq.status else existing.status,
                                     title = parsedReq.title,
                                     prompt = parsedReq.prompt ?: existing.prompt,
                                     reason = parsedReq.reason ?: existing.reason,
@@ -802,7 +820,7 @@ class EnvironmentSyncSession(
         updatedAt = updatedAt,
     )
 
-    private fun ParsedThreadShell.toEntity(envId: String, existingSyncedSeq: Long?) = ThreadEntity(
+    private fun ParsedThreadShell.toEntity(envId: String, existingSyncedSeq: Long?, historyCursor: String?) = ThreadEntity(
         environmentId = envId,
         threadId = threadId,
         projectId = projectId,
@@ -831,6 +849,7 @@ class EnvironmentSyncSession(
         linkedPrState = linkedPrState,
         isSubagent = isSubagent,
         lastSyncedSequence = existingSyncedSeq,
+        historyCursor = historyCursor,
         updatedAt = updatedAt,
         createdAt = createdAt,
         lastVisitedAt = lastVisitedAt,

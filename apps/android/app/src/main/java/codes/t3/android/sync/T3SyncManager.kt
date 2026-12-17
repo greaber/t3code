@@ -399,6 +399,15 @@ class T3SyncManager(private val appContext: Context) {
         }.awaitAll().filterNotNull()
     }
 
+    suspend fun loadOlder(envId: String, threadId: String, cursor: String) {
+        val session = sessions[envId] ?: error("Server is not connected")
+        session.loadOlder(threadId, cursor)
+    }
+
+    fun reloadThread(envId: String, threadId: String) {
+        sessions[envId]?.reloadThread(threadId)
+    }
+
     fun setFocusedThread(envId: String?, threadId: String?) {
         focusedEnvId = envId
         focusedThreadId = threadId

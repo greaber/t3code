@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.Flow
 data class ShellCursorRow(
     val threadId: String,
     val lastSyncedSequence: Long?,
+    val historyCursor: String?,
     val archivedAt: Long?,
     val isSubagent: Boolean,
 )
@@ -238,7 +239,10 @@ interface ThreadDao {
     @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun delete(envId: String, threadId: String)
 
-    @Query("SELECT threadId, lastSyncedSequence, archivedAt, isSubagent FROM threads WHERE environmentId = :envId")
+    @Query("UPDATE threads SET historyCursor = :cursor WHERE environmentId = :envId AND threadId = :threadId")
+    suspend fun updateHistoryCursor(envId: String, threadId: String, cursor: String)
+
+    @Query("SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent FROM threads WHERE environmentId = :envId")
     suspend fun getShellCursors(envId: String): List<ShellCursorRow>
 
     @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId IN (:ids)")
@@ -264,6 +268,9 @@ interface ThreadItemDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<ThreadItemEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertHistory(items: List<ThreadItemEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: ThreadItemEntity)

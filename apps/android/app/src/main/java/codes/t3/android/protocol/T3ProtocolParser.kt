@@ -608,6 +608,13 @@ object T3ProtocolParser {
         )
     }
 
+    internal fun parseHistoryPage(page: JsonObject): List<ParsedTurnItem> =
+        page.getValue("items").jsonArray.map { element ->
+            val item = element.jsonObject.getValue("item").jsonObject
+            val ordinal = requireNotNull(item.getValue("ordinal").jsonPrimitive.intOrNull)
+            requireNotNull(parseTurnItem(item, ordinal))
+        }
+
     fun parseTurnItem(
         obj: JsonObject,
         fallbackOrdinal: Int,
@@ -936,16 +943,25 @@ object T3ProtocolParser {
         obj: JsonObject,
         linkedItem: JsonObject? = null,
     ): ParsedRuntimeRequest? {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull
-            ?: obj["requestId"]?.jsonPrimitive?.contentOrNull
-            ?: return null
+        // The timeline item and its runtime request have different IDs. Replies and
+        // resolution events use the request ID, while the questions live on the item.
+        val isTurn = obj["type"]?.jsonPrimitive?.contentOrNull in setOf("user_input_request", "approval_request")
+        val id = if (isTurn) {
+            obj["requestId"]?.jsonPrimitive?.contentOrNull ?: return null
+        } else {
+            obj["id"]?.jsonPrimitive?.contentOrNull ?: obj["requestId"]?.jsonPrimitive?.contentOrNull ?: return null
+        }
         val rawKind = obj["kind"]?.jsonPrimitive?.contentOrNull
             ?: when (obj["type"]?.jsonPrimitive?.contentOrNull) {
                 "user_input_request" -> "user_input"
                 "approval_request" -> obj["requestKind"]?.jsonPrimitive?.contentOrNull ?: "approval"
                 else -> "approval"
             }
-        val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "pending"
+        val rawStatus = obj["status"]?.jsonPrimitive?.contentOrNull ?: "pending"
+        val status = if (!isTurn) rawStatus else when (rawStatus) {
+            "waiting", "running", "pending" -> "pending"
+            else -> "resolved"
+        }
         val createdAt = parseIsoToEpochMs(
             obj["createdAt"]?.jsonPrimitive?.contentOrNull
                 ?: linkedItem?.get("createdAt")?.jsonPrimitive?.contentOrNull,
@@ -985,6 +1001,11 @@ object T3ProtocolParser {
             createdAt = createdAt,
         )
     }
+
+    internal fun questionItemId(payloadJson: String): String? = runCatching {
+        val item = json.parseToJsonElement(payloadJson).jsonObject
+        item["id"]?.jsonPrimitive?.contentOrNull?.takeIf { item["questions"] is JsonArray }
+    }.getOrNull()
 
     fun parseQuestionsFromPayload(payloadJson: String): List<UserQuestion> {
         val obj = runCatching { json.parseToJsonElement(payloadJson).jsonObject }.getOrNull()

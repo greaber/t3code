@@ -13,6 +13,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -282,6 +283,31 @@ class T3AuthClient(
             }
         }
         throw lastError ?: T3AuthException("Could not mint WebSocket ticket.")
+    }
+
+    internal suspend fun threadHistory(
+        baseUrl: String,
+        accessToken: String,
+        tailnetId: String?,
+        threadId: String,
+        cursor: String,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addPathSegments("api/orchestration/threads")
+            .addPathSegment(threadId)
+            .addPathSegment("history")
+            .addQueryParameter("cursor", cursor)
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("x-t3-orchestration-protocol", "2")
+            .apply { if (accessToken.isNotBlank()) header("Authorization", "Bearer $accessToken") }
+            .build()
+        httpClientForUrl(baseUrl, tailnetId).newCall(request).execute().use { response ->
+            check(response.isSuccessful) { "Couldn’t load older messages (HTTP ${response.code})" }
+            json.parseToJsonElement(response.body!!.string()).jsonObject
+        }
     }
 
     private data class SessionInfo(val authenticated: Boolean)
