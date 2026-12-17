@@ -22,13 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/**
- * Lightweight Foreground Service that keeps T3SyncManager's WebSocket sessions alive 24/7
- * with a silent IMPORTANCE_MIN notification so conversations are always 0ms up-to-date.
- */
 class T3SyncService : Service() {
     companion object {
         fun start(context: Context) {
@@ -77,9 +72,10 @@ class T3SyncService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        (application as T3Application).syncManager.wakeAll()
-        return START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -90,9 +86,6 @@ class T3SyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 }
 
-/**
- * Periodic WorkManager fallback used when "Always-on background sync" is toggled off.
- */
 class SyncWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -105,6 +98,7 @@ class SyncWorker(
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
             val request = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
+                .setInitialDelay(15, TimeUnit.MINUTES)
                 .setConstraints(constraints)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -120,12 +114,12 @@ class SyncWorker(
     }
 
     override suspend fun doWork(): Result {
-        val app = applicationContext as? T3Application ?: return Result.success()
-        app.syncManager.start()
-        app.syncManager.wakeAll()
-        // Allow brief window for prioritized batch catch-up to land in Room.
-        delay(4_000L)
-        return Result.success()
+        val manager = (applicationContext as T3Application).syncManager
+        return when {
+            manager.refresh().isEmpty() -> Result.success()
+            runAttemptCount == 0 -> Result.retry()
+            else -> Result.failure()
+        }
     }
 }
 

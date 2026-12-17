@@ -1,6 +1,8 @@
 package codes.t3.android
 
 import android.app.Application
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import codes.t3.android.sync.SyncWorker
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.sync.T3SyncService
@@ -8,6 +10,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class T3Application : Application() {
@@ -22,23 +26,23 @@ class T3Application : Application() {
         syncManager = T3SyncManager(this)
         syncManager.start()
 
+        val foreground = ProcessLifecycleOwner.get().lifecycle.currentStateFlow
+            .map { it.isAtLeast(Lifecycle.State.STARTED) }
+            .distinctUntilChanged()
         appScope.launch {
             combine(
                 syncManager.preferences.flow,
-                syncManager.db.environments().observeAll(),
-            ) { prefs, envs ->
-                prefs.alwaysOnSyncEnabled to envs.any { it.enabled }
-            }.collect { (alwaysOn, hasEnvs) ->
-                if (hasEnvs && alwaysOn) {
-                    SyncWorker.cancel(this@T3Application)
-                    T3SyncService.start(this@T3Application)
-                } else {
+                syncManager.db.environments().observeEnabledIds(),
+                foreground,
+            ) { prefs, ids, visible ->
+                Triple(prefs.alwaysOnSyncEnabled, ids.isNotEmpty(), visible)
+            }.distinctUntilChanged().collect { (alwaysOn, hasEnvs, visible) ->
+                // Keep periodic work registered even if Android denies or times out the service.
+                if (hasEnvs) SyncWorker.schedule(this@T3Application) else SyncWorker.cancel(this@T3Application)
+                if (!hasEnvs || !alwaysOn) {
                     T3SyncService.stop(this@T3Application)
-                    if (hasEnvs) {
-                        SyncWorker.schedule(this@T3Application)
-                    } else {
-                        SyncWorker.cancel(this@T3Application)
-                    }
+                } else if (visible) {
+                    T3SyncService.start(this@T3Application)
                 }
             }
         }

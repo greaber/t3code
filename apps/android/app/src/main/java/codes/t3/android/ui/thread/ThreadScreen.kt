@@ -66,7 +66,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -84,7 +83,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import codes.t3.android.data.EnvironmentEntity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
@@ -104,6 +104,10 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -128,29 +132,44 @@ fun ThreadScreen(
         }
     }
 
-    val allEnvironments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
-    val allProjects by syncManager.db.projects().observeAll().collectAsState(initial = emptyList())
-    val env by syncManager.db.environments().observeById(envId).collectAsState(initial = null)
-    val thread by syncManager.db.threads().observeById(envId, threadId).collectAsState(initial = null)
-    val projects by syncManager.db.projects().observeByEnvironment(envId).collectAsState(initial = emptyList())
-    val items by syncManager.db.threadItems().observeByThread(envId, threadId).collectAsState(initial = emptyList())
-    val pendingRequests by syncManager.db.pendingRequests().observePendingForThread(envId, threadId)
-        .collectAsState(initial = emptyList())
-    val outbox by syncManager.db.outbox().observeForThread(envId, threadId).collectAsState(initial = emptyList())
+    val db = syncManager.db
+    val allEnvironments by remember(db) { db.environments().observeSummaries() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val allProjects by remember(db) { db.projects().observeAll() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val displayEntries by remember(db, envId, threadId) {
+        db.threadItems().observeByThread(envId, threadId)
+            .distinctUntilChanged()
+            .map(::groupTimelineItems)
+            .flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val pendingRequests by remember(db, envId, threadId) {
+        db.pendingRequests().observePendingForThread(envId, threadId)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val outbox by remember(db, envId, threadId) { db.outbox().observeForThread(envId, threadId) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
 
+    val env = allEnvironments.firstOrNull { it.id == envId }
     val otherOnlineEnvs = remember(allEnvironments, envId) {
         allEnvironments.filter { it.id != envId && it.connectionState == "connected" }
     }
 
-    val project = remember(projects, thread) {
-        projects.firstOrNull { it.projectId == thread?.projectId }
+    val project = remember(allProjects, envId, thread?.projectId) {
+        allProjects.firstOrNull { it.environmentId == envId && it.projectId == thread?.projectId }
     }
-    val providers = remember(env?.providersJson) {
-        val raw = env?.providersJson ?: return@remember emptyList<ProviderOption>()
-        runCatching {
-            T3AuthClient.DefaultJson.decodeFromString(ListSerializer(ProviderOption.serializer()), raw)
-        }.getOrDefault(emptyList())
-    }
+    val providers by remember(db, envId) {
+        db.environments().observeProvidersJson(envId)
+            .distinctUntilChanged()
+            .map { raw ->
+                if (raw == null) return@map emptyList<ProviderOption>()
+                runCatching {
+                    T3AuthClient.DefaultJson.decodeFromString(ListSerializer(ProviderOption.serializer()), raw)
+                }.getOrDefault(emptyList())
+            }
+            .flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var composerValue by remember { mutableStateOf(TextFieldValue("")) }
     var headerMenuExpanded by remember { mutableStateOf(false) }
@@ -162,7 +181,6 @@ fun ThreadScreen(
     var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
 
     val listState = rememberLazyListState()
-    val displayEntries = remember(items) { groupTimelineItems(items) }
     val totalListCount = displayEntries.size + pendingRequests.size + outbox.size
     var hasInitialScrolled by remember(envId, threadId) { mutableStateOf(false) }
 
@@ -187,21 +205,21 @@ fun ThreadScreen(
     val activeProvider = remember(providers, thread?.providerInstanceId, thread?.model) {
         ComposerCompletionLogic.resolveProvider(providers, thread?.providerInstanceId, thread?.model)
     }
-    var workspaceCatalog by remember(envId, activeProvider?.instanceId, workspaceCwd) {
+    val catalogInstanceId = activeProvider?.instanceId ?: thread?.providerInstanceId?.takeIf { it.isNotBlank() }
+    var workspaceCatalog by remember(envId, catalogInstanceId, workspaceCwd) {
         mutableStateOf<WorkspaceCatalog?>(null)
     }
-    var catalogLoading by remember(envId, activeProvider?.instanceId, workspaceCwd) {
+    var catalogLoading by remember(envId, catalogInstanceId, workspaceCwd) {
         mutableStateOf(false)
     }
-    LaunchedEffect(envId, env?.connectionState, activeProvider?.instanceId, workspaceCwd) {
+    LaunchedEffect(envId, env?.connectionState, catalogInstanceId, workspaceCwd) {
         if (env?.connectionState != "connected") return@LaunchedEffect
-        val instanceId = activeProvider?.instanceId ?: thread?.providerInstanceId?.takeIf { it.isNotBlank() }
-        if (instanceId == null && workspaceCwd.isNullOrBlank()) return@LaunchedEffect
+        if (catalogInstanceId == null && workspaceCwd.isNullOrBlank()) return@LaunchedEffect
         catalogLoading = true
         runCatching {
             syncManager.fetchWorkspaceCatalog(
                 envId = envId,
-                instanceId = instanceId,
+                instanceId = catalogInstanceId,
                 cwd = workspaceCwd,
             )
         }.onSuccess { fetched ->
@@ -445,7 +463,7 @@ fun ThreadScreen(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (items.isEmpty() && outbox.isEmpty()) {
+            if (displayEntries.isEmpty() && outbox.isEmpty()) {
                 item(key = "empty") {
                     Box(
                         modifier = Modifier
@@ -1424,10 +1442,10 @@ private fun ModePickerSheet(
 @Composable
 private fun ResumeFromMirrorDialog(
     sourceLabel: String,
-    candidates: List<EnvironmentEntity>,
+    candidates: List<EnvironmentSummary>,
     allProjects: List<ProjectEntity>,
-    onResume: suspend (targetEnv: EnvironmentEntity, projectId: String?) -> codes.t3.android.sync.MirrorResumeResult,
-    onSuccess: (targetEnv: EnvironmentEntity, result: codes.t3.android.sync.MirrorResumeResult) -> Unit,
+    onResume: suspend (targetEnv: EnvironmentSummary, projectId: String?) -> codes.t3.android.sync.MirrorResumeResult,
+    onSuccess: (targetEnv: EnvironmentSummary, result: codes.t3.android.sync.MirrorResumeResult) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()

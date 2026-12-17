@@ -64,7 +64,7 @@ class T3Notifier(private val context: Context) {
         )
         val statusText = when {
             totalCount == 0 -> "No servers configured"
-            connectedCount == totalCount -> "Synced with $connectedCount server${if (connectedCount == 1) "" else "s"}"
+            connectedCount == totalCount -> "Connected to $connectedCount server${if (connectedCount == 1) "" else "s"}"
             connectedCount > 0 -> "$connectedCount/$totalCount servers connected"
             else -> "Waiting for network…"
         }

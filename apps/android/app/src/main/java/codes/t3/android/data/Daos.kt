@@ -7,9 +7,41 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+data class ShellCursorRow(
+    val threadId: String,
+    val lastSyncedSequence: Long?,
+    val archivedAt: Long?,
+    val isSubagent: Boolean,
+)
+
 data class ThreadCursorRow(
     val threadId: String,
     val lastSyncedSequence: Long?,
+    val updatedAt: Long,
+)
+
+data class EnvironmentSummary(
+    val id: String,
+    val label: String,
+    val connectionState: String,
+)
+
+data class ThreadListRow(
+    val environmentId: String,
+    val threadId: String,
+    val projectId: String,
+    val title: String,
+    val status: String,
+    val branch: String?,
+    val latestVisibleMessageText: String?,
+    val hasPendingRequest: Boolean,
+    val pendingRequestKind: String?,
+    val hasActionablePlan: Boolean,
+    val pinnedAt: Long?,
+    val archivedAt: Long?,
+    val settledOverride: String?,
+    val linkedPrNumber: Int?,
+    val isSubagent: Boolean,
     val updatedAt: Long,
 )
 
@@ -53,14 +85,20 @@ interface EnvironmentDao {
     @Query("SELECT * FROM environments ORDER BY createdAt ASC")
     fun observeAll(): Flow<List<EnvironmentEntity>>
 
+    @Query("SELECT id FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
+    fun observeEnabledIds(): Flow<List<String>>
+
     @Query("SELECT * FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
     suspend fun getEnabled(): List<EnvironmentEntity>
 
     @Query("SELECT * FROM environments WHERE id = :id")
     suspend fun getById(id: String): EnvironmentEntity?
 
-    @Query("SELECT * FROM environments WHERE id = :id")
-    fun observeById(id: String): Flow<EnvironmentEntity?>
+    @Query("SELECT id, label, connectionState FROM environments ORDER BY createdAt ASC")
+    fun observeSummaries(): Flow<List<EnvironmentSummary>>
+
+    @Query("SELECT providersJson FROM environments WHERE id = :id")
+    fun observeProvidersJson(id: String): Flow<String?>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: EnvironmentEntity)
@@ -81,10 +119,10 @@ interface EnvironmentDao {
         connectedAt: Long? = null,
     )
 
-    @Query("UPDATE environments SET lastShellSequence = :sequence WHERE id = :id")
+    @Query("UPDATE environments SET lastShellSequence = :sequence WHERE id = :id AND lastShellSequence IS NOT :sequence")
     suspend fun updateShellSequence(id: String, sequence: Long?)
 
-    @Query("UPDATE environments SET providersJson = :providersJson WHERE id = :id")
+    @Query("UPDATE environments SET providersJson = :providersJson WHERE id = :id AND providersJson IS NOT :providersJson")
     suspend fun updateProvidersJson(id: String, providersJson: String)
 
     @Query("UPDATE environments SET supportsBatchSync = :supported WHERE id = :id")
@@ -101,9 +139,6 @@ interface EnvironmentDao {
 interface ProjectDao {
     @Query("SELECT * FROM projects ORDER BY pinnedAt DESC, title ASC")
     fun observeAll(): Flow<List<ProjectEntity>>
-
-    @Query("SELECT * FROM projects WHERE environmentId = :envId ORDER BY pinnedAt DESC, title ASC")
-    fun observeByEnvironment(envId: String): Flow<List<ProjectEntity>>
 
     @Query("SELECT * FROM projects WHERE environmentId = :envId AND projectId = :projectId")
     suspend fun getById(envId: String, projectId: String): ProjectEntity?
@@ -123,8 +158,15 @@ interface ProjectDao {
 
 @Dao
 interface ThreadDao {
-    @Query("SELECT * FROM threads ORDER BY pinnedAt DESC, updatedAt DESC")
-    fun observeAll(): Flow<List<ThreadEntity>>
+    @Query(
+        """
+        SELECT environmentId, threadId, projectId, title, status, branch, latestVisibleMessageText,
+               hasPendingRequest, pendingRequestKind, hasActionablePlan, pinnedAt, archivedAt,
+               settledOverride, linkedPrNumber, isSubagent, updatedAt
+        FROM threads ORDER BY pinnedAt DESC, updatedAt DESC
+        """,
+    )
+    fun observeList(): Flow<List<ThreadListRow>>
 
     @Query("SELECT * FROM threads WHERE environmentId = :envId AND threadId = :threadId")
     fun observeById(envId: String, threadId: String): Flow<ThreadEntity?>
@@ -168,7 +210,7 @@ interface ThreadDao {
         """
         UPDATE threads
         SET lastSyncedSequence = :sequence
-        WHERE environmentId = :envId AND threadId = :threadId
+        WHERE environmentId = :envId AND threadId = :threadId AND lastSyncedSequence IS NOT :sequence
         """,
     )
     suspend fun updateSyncedSequence(envId: String, threadId: String, sequence: Long)
@@ -193,8 +235,11 @@ interface ThreadDao {
     @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun delete(envId: String, threadId: String)
 
-    @Query("DELETE FROM threads WHERE environmentId = :envId AND archivedAt IS NULL AND threadId NOT IN (:keepIds)")
-    suspend fun pruneActiveThreadsNotIn(envId: String, keepIds: List<String>)
+    @Query("SELECT threadId, lastSyncedSequence, archivedAt, isSubagent FROM threads WHERE environmentId = :envId")
+    suspend fun getShellCursors(envId: String): List<ShellCursorRow>
+
+    @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId IN (:ids)")
+    suspend fun removeShellRows(envId: String, ids: List<String>)
 
     @Query("DELETE FROM threads WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)

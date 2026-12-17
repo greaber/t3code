@@ -21,7 +21,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import codes.t3.android.data.EnvironmentSummary
+import codes.t3.android.data.ThreadListRow
 import codes.t3.android.sync.ClusterMirrorSearchHit
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.formatRelativeTime
@@ -41,18 +42,16 @@ import kotlinx.coroutines.delay
 @Composable
 fun CommandPaletteSheet(
     syncManager: T3SyncManager,
+    threads: List<ThreadListRow>,
+    envById: Map<String, EnvironmentSummary>,
     onOpenThread: (envId: String, threadId: String) -> Unit,
     onNewThread: () -> Unit,
     onOpenSettings: () -> Unit,
     onSyncNow: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val threads by syncManager.db.threads().observeAll().collectAsState(initial = emptyList())
-    val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
     var query by remember { mutableStateOf("") }
     var mirrorHits by remember { mutableStateOf<List<ClusterMirrorSearchHit>>(emptyList()) }
-
-    val envById = remember(environments) { environments.associateBy { it.id } }
 
     LaunchedEffect(query) {
         val trimmed = query.trim()
@@ -68,12 +67,12 @@ fun CommandPaletteSheet(
     val matchingThreads = remember(threads, query) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) threads.take(15)
-        else threads.filter {
+        else threads.asSequence().filter {
             it.title.lowercase().contains(q) ||
                 it.threadId.lowercase().contains(q) ||
                 (it.branch?.lowercase()?.contains(q) == true) ||
                 (it.latestVisibleMessageText?.lowercase()?.contains(q) == true)
-        }.take(25)
+        }.take(25).toList()
     }
 
     val uniqueMirrorHits = remember(mirrorHits, matchingThreads) {

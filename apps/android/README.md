@@ -1,6 +1,6 @@
 # T3 Code for Android (Native)
 
-Local-first native Android client (Kotlin, Jetpack Compose, Room SQLite, OkHttp) built for instant launch, zero-lag conversation switching, and continuous background sync over direct / Tailscale connections.
+Local-first native Android client (Kotlin, Jetpack Compose, Room SQLite, OkHttp) that caches conversations and syncs over direct and Tailscale connections.
 
 ## Build & Install
 
@@ -31,7 +31,7 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 ### Recommended: `t3-link` Mesh (PQ QUIC)
 
 1. Mint a single-use, 5-minute invite on the hub with `t3-link pair-invite --id phone` (renders a short `t3code://link-pair?...` link small enough for a standard QR code).
-2. Scan the QR code with Android's camera (opens T3 Code directly) or paste the link into **Servers & Sync → t3-link Mesh (PQ QUIC)** and tap **Pair & Connect**. *(Importing/pasting `phone.json` directly is also supported.)*
+2. Scan the QR code with Android's camera (opens T3 Code directly) or paste the link into **Servers & Sync → t3-link Mesh (PQ QUIC)** and tap **Pair & Connect**. _(Importing/pasting `phone.json` directly is also supported.)_
 3. The app redeems and burns the one-time code over cert-pinned PQ QUIC, stores its freshly minted key privately, auto-discovers every authorized cluster host as a stable `t3link://<node_id>` entry, and migrates QUIC sockets seamlessly across Wi-Fi ↔ cellular handoffs.
 
 ### Direct / Tailscale pairing
@@ -41,4 +41,6 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
    t3 pair
    ```
 2. Open **Servers & Sync** (gear icon) in T3 Code on Android and paste either the full pairing URL (`https://<host>:<port>/?token=...`) or the server URL and token separately.
-3. Keep **Always-on background sync** enabled (and allow Unrestricted battery) for 0ms catch-up and instant local notifications without Firebase or T3 Cloud.
+3. Enable **Live background sync** to keep connections open while Android permits it. Android can limit [foreground service time](https://developer.android.com/develop/background-work/services/fgs/timeout). Periodic checks continue when the service stops or is off, subject to network and battery constraints.
+
+Pull down on Home or choose **Sync now** in the quick switcher to check the thread list. The list stays readable while each server responds. If a server fails to confirm the refresh, tap **Retry**. Open **Archived** to fetch archived threads. Recent conversations download separately in the background.

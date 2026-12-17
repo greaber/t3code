@@ -31,7 +31,6 @@ import codes.t3.android.sync.T3Notifier
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.home.HomeScreen
 import codes.t3.android.ui.newthread.NewThreadSheet
-import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.review.DiffScreen
 import codes.t3.android.ui.review.FilesScreen
 import codes.t3.android.ui.settings.SettingsScreen
@@ -66,10 +65,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        // Trigger immediate prioritized catch-up & outbox flush on every foreground resume.
-        (application as T3Application).syncManager.wakeAll()
+    override fun onRestart() {
+        super.onRestart()
+        lifecycleScope.launch { (application as T3Application).syncManager.refresh() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -144,7 +142,6 @@ private fun T3NavApp(
     pendingThreadTarget: MutableStateFlow<Pair<String, String>?>,
 ) {
     val navController = rememberNavController()
-    var showCommandPalette by remember { mutableStateOf(false) }
     var showNewThread by remember { mutableStateOf(false) }
 
     fun openThread(envId: String, threadId: String) {
@@ -166,7 +163,6 @@ private fun T3NavApp(
                 syncManager = syncManager,
                 onOpenThread = ::openThread,
                 onOpenSettings = { navController.navigate("settings") },
-                onOpenCommandPalette = { showCommandPalette = true },
                 onOpenNewThread = { showNewThread = true },
             )
         }
@@ -240,17 +236,6 @@ private fun T3NavApp(
                 onBack = { navController.popBackStack() },
             )
         }
-    }
-
-    if (showCommandPalette) {
-        CommandPaletteSheet(
-            syncManager = syncManager,
-            onOpenThread = ::openThread,
-            onNewThread = { showNewThread = true },
-            onOpenSettings = { navController.navigate("settings") },
-            onSyncNow = { syncManager.wakeAll() },
-            onDismiss = { showCommandPalette = false },
-        )
     }
 
     if (showNewThread) {

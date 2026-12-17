@@ -50,7 +50,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.BuildConfig
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.T3UserPreferences
@@ -84,14 +84,17 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
-    val tailnets by syncManager.db.tailnets().observeAll().collectAsState(initial = emptyList())
-    val tailnetRuntimes by syncManager.tsnet.runtimeStates.collectAsState()
-    val tsnetHelperError by syncManager.tsnet.helperError.collectAsState()
-    val prefs by syncManager.preferences.flow.collectAsState(initial = T3UserPreferences())
-    val t3LinkBaseUrl by syncManager.t3LinkBaseUrl.collectAsState()
-    val t3LinkStatus by syncManager.t3LinkStatus.collectAsState()
-    val t3LinkError by syncManager.t3LinkError.collectAsState()
+    val db = syncManager.db
+    val environments by remember(db) { db.environments().observeAll() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val tailnets by remember(db) { db.tailnets().observeAll() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val tailnetRuntimes by syncManager.tsnet.runtimeStates.collectAsStateWithLifecycle()
+    val tsnetHelperError by syncManager.tsnet.helperError.collectAsStateWithLifecycle()
+    val prefs by syncManager.preferences.flow.collectAsStateWithLifecycle(initialValue = T3UserPreferences())
+    val t3LinkBaseUrl by syncManager.t3LinkBaseUrl.collectAsStateWithLifecycle()
+    val t3LinkStatus by syncManager.t3LinkStatus.collectAsStateWithLifecycle()
+    val t3LinkError by syncManager.t3LinkError.collectAsStateWithLifecycle()
 
     var linkConfigInput by remember { mutableStateOf("") }
     var applyingLink by remember { mutableStateOf(false) }
@@ -595,9 +598,9 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Always-on background sync", style = MaterialTheme.typography.bodyMedium)
+                            Text("Live background sync", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "Keeps a live compressed WebSocket in a silent foreground service for 0ms open and instant notifications.",
+                                "Keep servers connected while Android allows it. Periodic checks continue when live sync stops or is off.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = T3Colors.Muted,
                             )
@@ -641,11 +644,11 @@ fun SettingsScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Allow Unrestricted Battery for 24/7 Sync", color = T3Colors.Accent)
+                            Text("Allow unrestricted battery use", color = T3Colors.Accent)
                         }
                     } else {
                         Text(
-                            "Battery optimization: Unrestricted (ideal for 24/7 sync)",
+                            "Battery use is unrestricted",
                             style = MaterialTheme.typography.labelSmall,
                             color = T3Colors.Accent,
                         )

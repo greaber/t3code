@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,17 +50,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,13 +69,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import codes.t3.android.data.EnvironmentEntity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ProjectEntity
-import codes.t3.android.data.ThreadEntity
+import codes.t3.android.data.ThreadListRow
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.formatRelativeTime
+import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 
 enum class ThreadFilter(val label: String) {
@@ -93,26 +98,63 @@ fun HomeScreen(
     syncManager: T3SyncManager,
     onOpenThread: (envId: String, threadId: String) -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenCommandPalette: () -> Unit,
     onOpenNewThread: () -> Unit,
 ) {
-    val environmentsState by syncManager.db.environments().observeAll().collectAsState(initial = null)
+    val db = syncManager.db
+    val environmentsState by remember(db) { db.environments().observeSummaries() }
+        .collectAsStateWithLifecycle(initialValue = null)
     val environments = environmentsState.orEmpty()
-    val projects by syncManager.db.projects().observeAll().collectAsState(initial = emptyList())
-    val threads by syncManager.db.threads().observeAll().collectAsState(initial = emptyList())
+    val projects by remember(db) { db.projects().observeAll() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val threads by remember(db) {
+        db.threads().observeList().distinctUntilChanged().flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
     var selectedFilter by remember { mutableStateOf(ThreadFilter.All) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var showCommandPalette by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
+    var failedServers by remember { mutableStateOf(emptyList<String>()) }
+
+    fun refresh() {
+        if (isRefreshing) return
+        isRefreshing = true
+        scope.launch {
+            try {
+                val archive = selectedFilter == ThreadFilter.Archived
+                val failures = syncManager.refresh(includeArchived = archive)
+                failedServers = if (!archive && selectedFilter == ThreadFilter.Archived) {
+                    syncManager.refresh(includeArchived = true)
+                } else {
+                    failures
+                }
+            } finally {
+                isRefreshing = false
+            }
+        }
+    }
 
     val projectByKey = remember(projects) {
         projects.associateBy { "${it.environmentId}:${it.projectId}" }
     }
     val envById = remember(environments) {
         environments.associateBy { it.id }
+    }
+
+    if (showCommandPalette) {
+        CommandPaletteSheet(
+            syncManager = syncManager,
+            threads = threads,
+            envById = envById,
+            onOpenThread = onOpenThread,
+            onNewThread = onOpenNewThread,
+            onOpenSettings = onOpenSettings,
+            onSyncNow = ::refresh,
+            onDismiss = { showCommandPalette = false },
+        )
     }
 
     val attentionCount = remember(threads) {
@@ -151,7 +193,8 @@ fun HomeScreen(
         }.filter { it.second.isNotEmpty() }
     }
 
-    val connectedCount = environments.count { it.connectionState == "connected" }
+    val connection by syncManager.connectionSummary.collectAsStateWithLifecycle()
+    val currentLists by syncManager.currentListCount.collectAsStateWithLifecycle()
     val hasAuthError = environments.any { it.connectionState == "auth_error" }
 
     Scaffold(
@@ -174,8 +217,10 @@ fun HomeScreen(
                         )
                         if (environments.isNotEmpty()) {
                             ConnectionDot(
-                                connected = connectedCount,
-                                total = environments.size,
+                                connected = connection.first,
+                                total = connection.second,
+                                refreshing = isRefreshing,
+                                stale = failedServers.isNotEmpty() || currentLists < connection.first,
                                 hasAuthError = hasAuthError,
                             )
                         }
@@ -192,7 +237,7 @@ fun HomeScreen(
                             tint = T3Colors.Muted,
                         )
                     }
-                    IconButton(onClick = onOpenCommandPalette) {
+                    IconButton(onClick = { showCommandPalette = true }) {
                         Icon(
                             imageVector = Icons.Outlined.Terminal,
                             contentDescription = "Quick switcher",
@@ -268,7 +313,10 @@ fun HomeScreen(
                     }
                     FilterChip(
                         selected = selectedFilter == filter,
-                        onClick = { selectedFilter = filter },
+                        onClick = {
+                            selectedFilter = filter
+                            if (filter == ThreadFilter.Archived) refresh()
+                        },
                         label = { Text(label, style = MaterialTheme.typography.labelMedium) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = if (filter == ThreadFilter.Attention && attentionCount > 0) {
@@ -294,27 +342,47 @@ fun HomeScreen(
                 }
             }
 
+            if (failedServers.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (failedServers.size == 1) {
+                            "Couldn’t refresh ${failedServers.first()}. Showing saved threads."
+                        } else {
+                            "Couldn’t refresh ${failedServers.size} servers. Some threads may be out of date."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = T3Colors.Warning,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = ::refresh, enabled = !isRefreshing) { Text("Retry") }
+                }
+            }
+
+            // Retract the drag affordance on release. The header stays on Checking
+            // without animating over the first row for the whole network wait.
             PullToRefreshBox(
-                isRefreshing = isRefreshing,
-                onRefresh = {
-                    isRefreshing = true
-                    syncManager.wakeAll()
-                    scope.launch {
-                        delay(500L)
-                        isRefreshing = false
-                    }
-                },
+                isRefreshing = false,
+                onRefresh = ::refresh,
                 modifier = Modifier.fillMaxSize(),
             ) {
             if (filteredThreads.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
                         .padding(32.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (searchQuery.isNotBlank()) "No matching threads" else "No threads in ${selectedFilter.label}",
+                        text = when {
+                            isRefreshing -> "Checking for threads…"
+                            failedServers.isNotEmpty() -> "No saved threads in ${selectedFilter.label}"
+                            searchQuery.isNotBlank() -> "No matching threads"
+                            else -> "No threads in ${selectedFilter.label}"
+                        },
                         color = T3Colors.Muted,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -392,9 +460,11 @@ fun HomeScreen(
 }
 
 @Composable
-private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean) {
+private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean, refreshing: Boolean, stale: Boolean) {
     val (dotColor, text) = when {
+        refreshing -> T3Colors.Info to "Checking…"
         hasAuthError -> T3Colors.Destructive to "Auth"
+        stale -> T3Colors.Warning to "Cached"
         connected == total && total > 0 -> T3Colors.Accent to if (total > 1) "$connected/$total" else ""
         connected > 0 -> T3Colors.Warning to "$connected/$total"
         else -> T3Colors.Warning to "Reconnecting"
@@ -422,9 +492,9 @@ private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ThreadRowCard(
-    thread: ThreadEntity,
+    thread: ThreadListRow,
     project: ProjectEntity?,
-    env: EnvironmentEntity?,
+    env: EnvironmentSummary?,
     showEnvBadge: Boolean,
     onClick: () -> Unit,
     onCopyId: () -> Unit,

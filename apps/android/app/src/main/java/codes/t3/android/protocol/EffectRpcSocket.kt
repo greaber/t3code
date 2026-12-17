@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -89,10 +90,14 @@ class EffectRpcSocket(
             .build()
 
         webSocket = httpClient.newWebSocket(request, Listener())
-        withTimeout(timeoutMs) {
-            openDeferred.await()
+        try {
+            withTimeoutOrNull(timeoutMs) { openDeferred.await() }
+                ?: throw java.net.SocketTimeoutException("WebSocket connection timed out")
+            startHeartbeat()
+        } catch (error: Throwable) {
+            webSocket?.cancel()
+            throw error
         }
-        startHeartbeat()
     }
 
     suspend fun awaitClosed(): Throwable? = closedDeferred.await()

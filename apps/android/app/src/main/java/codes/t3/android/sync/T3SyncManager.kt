@@ -25,13 +25,18 @@ import codes.t3.android.update.AppUpdater
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -110,6 +115,7 @@ class T3SyncManager(private val appContext: Context) {
     val appUpdater: AppUpdater = AppUpdater(appContext, httpClient)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionsReady = CompletableDeferred<Unit>()
     private val sessions = ConcurrentHashMap<String, EnvironmentSyncSession>()
 
     private data class CachedWorkspaceCatalog(
@@ -124,6 +130,9 @@ class T3SyncManager(private val appContext: Context) {
 
     @Volatile
     private var focusedThreadId: String? = null
+
+    private val _currentListCount = MutableStateFlow(0)
+    val currentListCount = _currentListCount.asStateFlow()
 
     private val _connectionSummary = MutableStateFlow(0 to 0)
     val connectionSummary: StateFlow<Pair<Int, Int>> = _connectionSummary.asStateFlow()
@@ -163,8 +172,9 @@ class T3SyncManager(private val appContext: Context) {
             }
         }
         scope.launch {
-            db.environments().observeAll().collect { environments ->
-                reconcileSessions(environments)
+            db.environments().observeEnabledIds().distinctUntilChanged().collect { ids ->
+                reconcileSessions(ids.toSet())
+                sessionsReady.complete(Unit)
             }
         }
     }
@@ -329,9 +339,7 @@ class T3SyncManager(private val appContext: Context) {
         }
     }
 
-    private fun reconcileSessions(environments: List<EnvironmentEntity>) {
-        val enabledIds = environments.filter { it.enabled }.map { it.id }.toSet()
-
+    private fun reconcileSessions(enabledIds: Set<String>) {
         // Stop removed or disabled sessions
         for ((id, session) in sessions.entries.toList()) {
             if (id !in enabledIds) {
@@ -341,9 +349,8 @@ class T3SyncManager(private val appContext: Context) {
         }
 
         // Start newly added environments immediately
-        for (env in environments) {
-            if (!env.enabled) continue
-            sessions.computeIfAbsent(env.id) { id ->
+        for (envId in enabledIds) {
+            sessions.computeIfAbsent(envId) { id ->
                 EnvironmentSyncSession(
                     envId = id,
                     db = db,
@@ -372,10 +379,20 @@ class T3SyncManager(private val appContext: Context) {
         val total = sessions.size
         val connected = sessions.values.count { it.isConnected() }
         _connectionSummary.value = connected to total
+        _currentListCount.value = sessions.values.count { it.hasCurrentList() }
     }
 
     fun wakeAll() {
         sessions.values.forEach { it.wakeNow() }
+    }
+
+    suspend fun refresh(includeArchived: Boolean = false): List<String> = coroutineScope {
+        sessionsReady.await()
+        db.environments().getEnabled().map { env ->
+            async {
+                if (sessions[env.id]?.refresh(includeArchived) == true) null else env.label
+            }
+        }.awaitAll().filterNotNull()
     }
 
     fun setFocusedThread(envId: String?, threadId: String?) {
