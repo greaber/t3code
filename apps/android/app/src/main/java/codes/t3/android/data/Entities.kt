@@ -114,6 +114,15 @@ data class ThreadItemEntity(
     val updatedAt: Long,
 )
 
+// The turn owns ordering and metadata. Its text can be omitted when the message event
+// already supplied it, and replay can deliver that message again after the turn.
+internal fun ThreadItemEntity.mergeUserMessage(existing: ThreadItemEntity?, isFallback: Boolean): ThreadItemEntity {
+    if (existing == null) return this
+    val turn = if (isFallback) existing else this
+    val message = if (isFallback) this else existing
+    return if (turn.text.isEmpty() && message.text.isNotEmpty()) turn.copy(text = message.text) else turn
+}
+
 @Entity(
     tableName = "pending_requests",
     primaryKeys = ["environmentId", "threadId", "requestId"],

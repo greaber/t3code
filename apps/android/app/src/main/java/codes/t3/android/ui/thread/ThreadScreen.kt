@@ -77,6 +77,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -104,6 +106,7 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
+import java.net.URLDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -139,17 +142,19 @@ fun ThreadScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
-    val displayEntries by remember(db, envId, threadId) {
+    val timeline by remember(db, envId, threadId) {
         db.threadItems().observeByThread(envId, threadId)
             .distinctUntilChanged()
             .map(::groupTimelineItems)
             .flowOn(Dispatchers.Default)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }.collectAsStateWithLifecycle(initialValue = ThreadTimeline())
+    val displayEntries = timeline.entries
     val pendingRequests by remember(db, envId, threadId) {
         db.pendingRequests().observePendingForThread(envId, threadId)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
-    val outbox by remember(db, envId, threadId) { db.outbox().observeForThread(envId, threadId) }
+    val queued by remember(db, envId, threadId) { db.outbox().observeForThread(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val outbox = timeline.unconfirmed(queued)
 
     val env = allEnvironments.firstOrNull { it.id == envId }
     val otherOnlineEnvs = remember(allEnvironments, envId) {
@@ -646,7 +651,7 @@ private val WORK_GROUP_TYPES = setOf(
     "checkpoint",
 )
 
-private sealed interface TimelineDisplayEntry {
+internal sealed interface TimelineDisplayEntry {
     val key: String
 
     data class Single(val item: ThreadItemEntity) : TimelineDisplayEntry {
@@ -658,8 +663,25 @@ private sealed interface TimelineDisplayEntry {
     }
 }
 
-private fun groupTimelineItems(items: List<ThreadItemEntity>): List<TimelineDisplayEntry> {
+internal data class ThreadTimeline(
+    val entries: List<TimelineDisplayEntry> = emptyList(),
+    val userMessageIds: Set<String> = emptySet(),
+) {
+    // The server can echo an accepted message before the command reply removes its outbox card.
+    fun unconfirmed(queued: List<OutboxEntity>) = queued.filterNot { it.messageId in userMessageIds }
+}
+
+private fun ThreadItemEntity.userMessageId(): String? {
+    if (type != "user_message") return null
+    if (itemId.startsWith("msg:")) return itemId.removePrefix("msg:")
+    // Older Android caches used the server's URI-escaped turn item ID for the second copy.
+    if (!itemId.startsWith("turn-item:message:")) return null
+    return runCatching { URLDecoder.decode(itemId.removePrefix("turn-item:message:"), "UTF-8") }.getOrNull()
+}
+
+internal fun groupTimelineItems(items: List<ThreadItemEntity>): ThreadTimeline {
     val result = mutableListOf<TimelineDisplayEntry>()
+    val userEntries = mutableMapOf<String, Int>()
     val workBuf = mutableListOf<ThreadItemEntity>()
 
     fun flushWork() {
@@ -676,12 +698,20 @@ private fun groupTimelineItems(items: List<ThreadItemEntity>): List<TimelineDisp
         if (item.type in WORK_GROUP_TYPES) {
             workBuf.add(item)
         } else {
+            val messageId = item.userMessageId()
+            val index = userEntries[messageId]
+            if (index != null) {
+                val previous = (result[index] as TimelineDisplayEntry.Single).item
+                if (previous.text.isEmpty()) result[index] = TimelineDisplayEntry.Single(item)
+                continue
+            }
             flushWork()
+            if (messageId != null) userEntries[messageId] = result.size
             result.add(TimelineDisplayEntry.Single(item))
         }
     }
     flushWork()
-    return result
+    return ThreadTimeline(result, userEntries.keys)
 }
 
 @Composable
@@ -1234,7 +1264,7 @@ private fun ThreadComposerBar(
                     )
                 },
                 maxLines = 5,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).semantics { contentDescription = "Message agent" },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = T3Colors.Accent,
                     unfocusedBorderColor = T3Colors.Border,

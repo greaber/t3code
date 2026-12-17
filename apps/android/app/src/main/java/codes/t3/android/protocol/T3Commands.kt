@@ -12,6 +12,39 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+internal data class ThreadLaunchDraft(
+    val envId: String,
+    val projectId: String,
+    val instanceId: String,
+    val model: String,
+    val effort: ProviderOptionSelection?,
+    val runtimeMode: String,
+    val useWorktree: Boolean,
+    val prompt: String,
+)
+
+// A launch can be accepted before its socket reply is lost. The server replays the
+// original receipt only when Retry sends the same command and initial message IDs.
+internal class ThreadLaunchAttempt {
+    private var last: Pair<ThreadLaunchDraft, JsonObject>? = null
+
+    fun prepare(draft: ThreadLaunchDraft): JsonObject {
+        last?.let { (previous, command) -> if (previous == draft) return command }
+        val command = T3Commands.launchThread(
+            projectId = draft.projectId,
+            title = draft.prompt.lineSequence().first().take(60),
+            instanceId = draft.instanceId,
+            model = draft.model,
+            effort = draft.effort,
+            runtimeMode = draft.runtimeMode,
+            useWorktree = draft.useWorktree,
+            initialPrompt = draft.prompt.ifEmpty { null },
+        )
+        last = draft to command
+        return command
+    }
+}
+
 object T3Commands {
     private val json: Json = T3AuthClient.DefaultJson
 

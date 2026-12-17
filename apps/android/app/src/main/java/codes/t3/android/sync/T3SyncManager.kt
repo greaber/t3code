@@ -549,31 +549,7 @@ class T3SyncManager(private val appContext: Context) {
         dispatchCommand(envId, T3Commands.setInteractionMode(threadId, interactionMode))
     }
 
-    suspend fun launchThread(
-        envId: String,
-        projectId: String,
-        title: String,
-        instanceId: String,
-        model: String,
-        effort: ProviderOptionSelection? = null,
-        runtimeMode: String = "full-access",
-        interactionMode: String = "default",
-        useWorktree: Boolean = false,
-        baseRef: String? = null,
-        initialPrompt: String? = null,
-    ): String {
-        val payload = T3Commands.launchThread(
-            projectId = projectId,
-            title = title,
-            instanceId = instanceId,
-            model = model,
-            effort = effort,
-            runtimeMode = runtimeMode,
-            interactionMode = interactionMode,
-            useWorktree = useWorktree,
-            baseRef = baseRef,
-            initialPrompt = initialPrompt,
-        )
+    suspend fun launchThread(envId: String, payload: JsonObject): String {
         val result = callRpc(envId, T3RpcMethods.LAUNCH_THREAD, payload)
         return result.jsonObject["threadId"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalStateException("Server did not return a threadId")

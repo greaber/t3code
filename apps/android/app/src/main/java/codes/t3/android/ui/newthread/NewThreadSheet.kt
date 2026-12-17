@@ -36,7 +36,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,17 +47,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.R
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
+import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
+import codes.t3.android.protocol.ThreadLaunchAttempt
+import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.ComposerCompletionLogic
 import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -71,8 +77,11 @@ fun NewThreadSheet(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val environments by syncManager.db.environments().observeAll().collectAsState(initial = emptyList())
-    val projects by syncManager.db.projects().observeAll().collectAsState(initial = emptyList())
+    val db = syncManager.db
+    val environments by remember(db) { db.environments().observeAll() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val projects by remember(db) { db.projects().observeAll() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
 
     var selectedEnvId by remember { mutableStateOf("") }
     LaunchedEffect(environments) {
@@ -169,6 +178,7 @@ fun NewThreadSheet(
     var promptValue by remember { mutableStateOf(TextFieldValue("")) }
     var runtimeMode by remember { mutableStateOf("full-access") }
     var useWorktree by remember { mutableStateOf(false) }
+    val launchAttempt = remember { ThreadLaunchAttempt() }
     var launching by remember { mutableStateOf(false) }
     var showAddProjectDialog by remember { mutableStateOf(false) }
 
@@ -424,12 +434,12 @@ fun NewThreadSheet(
                 placeholder = { Text("What should the agent work on? ($ for skills, / for commands)") },
                 minLines = 3,
                 maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Initial message" },
             )
 
             Button(
                 onClick = {
-                    if (selectedEnvId.isBlank() || selectedProjectId.isBlank()) return@Button
+                    if (launching || selectedEnvId.isBlank() || selectedProjectId.isBlank()) return@Button
                     if (launchInstanceId.isBlank() || launchModel.isBlank()) {
                         Toast.makeText(context, "Select a provider and model first", Toast.LENGTH_SHORT).show()
                         return@Button
@@ -439,27 +449,33 @@ fun NewThreadSheet(
                     } else {
                         null
                     }
+                    val draft = ThreadLaunchDraft(
+                        envId = selectedEnvId,
+                        projectId = selectedProjectId,
+                        instanceId = launchInstanceId,
+                        model = launchModel,
+                        effort = effortSelection,
+                        runtimeMode = runtimeMode,
+                        useWorktree = useWorktree,
+                        prompt = promptValue.text.trim(),
+                    )
+                    val command = launchAttempt.prepare(draft)
                     launching = true
-                    val trimmedPrompt = promptValue.text.trim()
                     scope.launch {
                         runCatching {
-                            syncManager.launchThread(
-                                envId = selectedEnvId,
-                                projectId = selectedProjectId,
-                                title = trimmedPrompt.lines().firstOrNull()?.take(60) ?: "New thread",
-                                instanceId = launchInstanceId,
-                                model = launchModel,
-                                effort = effortSelection,
-                                runtimeMode = runtimeMode,
-                                useWorktree = useWorktree,
-                                initialPrompt = trimmedPrompt.ifEmpty { null },
-                            )
+                            syncManager.launchThread(draft.envId, command)
                         }.onSuccess { newId ->
                             onDismiss()
-                            onThreadCreated(selectedEnvId, newId)
+                            onThreadCreated(draft.envId, newId)
                         }.onFailure { err ->
+                            ensureActive()
                             launching = false
-                            Toast.makeText(context, err.message ?: "Failed to create thread", Toast.LENGTH_LONG).show()
+                            val message = if (err is RpcFailureException) {
+                                err.message ?: "Couldn’t create thread"
+                            } else {
+                                "Couldn’t confirm creation. Tap Start Thread again to retry this request."
+                            }
+                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                         }
                     }
                 },

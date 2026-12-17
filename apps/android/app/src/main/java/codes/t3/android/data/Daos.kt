@@ -268,6 +268,16 @@ interface ThreadItemDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: ThreadItemEntity)
 
+    @Query("SELECT * FROM thread_items WHERE environmentId = :envId AND threadId = :threadId AND itemId = :itemId")
+    suspend fun getById(envId: String, threadId: String, itemId: String): ThreadItemEntity?
+
+    @Transaction
+    suspend fun saveUserMessage(item: ThreadItemEntity, isFallback: Boolean) {
+        val existing = getById(item.environmentId, item.threadId, item.itemId)
+        val merged = item.mergeUserMessage(existing, isFallback)
+        if (existing != merged) upsert(merged)
+    }
+
     @Query("DELETE FROM thread_items WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun deleteByThread(envId: String, threadId: String)
 

@@ -624,11 +624,13 @@ object T3ProtocolParser {
 
         return when (type) {
             "user_message" -> {
-                val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull
+                val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     .ifEmpty { msgId?.let { messageTextById[it] }.orEmpty() }
                 ParsedTurnItem(
-                    itemId = id,
+                    // Match message.updated and the queued send even if the server gives
+                    // the turn item a different ID.
+                    itemId = msgId?.let { "msg:$it" } ?: id,
                     ordinal = ordinal,
                     type = type,
                     role = "user",

@@ -224,6 +224,40 @@ class ProtocolTests {
     }
 
     @Test
+    fun anInterruptedThreadLaunchRetriesTheSameCommandOnlyForTheSameDraft() {
+        val draft = ThreadLaunchDraft("one", "project", "replay", "test", null, "full-access", false, "Go")
+        val attempt = ThreadLaunchAttempt()
+        val sent = attempt.prepare(draft)
+        val retry = attempt.prepare(draft.copy())
+        assertEquals(sent, retry)
+        val edited = attempt.prepare(draft.copy(prompt = "Go again"))
+        assertTrue(sent["commandId"] != edited["commandId"])
+        assertTrue(sent["initialMessage"]!!.jsonObject["messageId"] != edited["initialMessage"]!!.jsonObject["messageId"])
+        val otherServer = attempt.prepare(draft.copy(prompt = "Go again", envId = "two"))
+        assertTrue(edited["commandId"] != otherServer["commandId"])
+        assertTrue(sent["commandId"] != ThreadLaunchAttempt().prepare(draft)["commandId"])
+    }
+
+    @Test
+    fun liveMessageAndTurnItemUseOneRowButRepeatedTextHasDistinctIds() {
+        val message = json.parseToJsonElement(
+            """{"id":"msg:123","role":"user","text":"please continue"}""",
+        ).jsonObject
+        val turn = json.parseToJsonElement(
+            """{"id":"turn-item:message:msg%3A123","type":"user_message","messageId":"msg:123","text":"please continue","ordinal":6}""",
+        ).jsonObject
+        val repeat = json.parseToJsonElement(
+            """{"id":"msg:456","role":"user","text":"please continue"}""",
+        ).jsonObject
+        val fallback = T3ProtocolParser.parseMessageAsTurnItem(message, 1)!!
+        val confirmed = T3ProtocolParser.parseTurnItem(turn, 2)!!
+        val other = T3ProtocolParser.parseMessageAsTurnItem(repeat, 3)!!
+        assertEquals(fallback.itemId, confirmed.itemId)
+        assertTrue(other.itemId != confirmed.itemId)
+        assertEquals(6, confirmed.ordinal)
+    }
+
+    @Test
     fun protocolParser_decodesProjectionAndUserQuestions() {
         val projectionJson = json.parseToJsonElement(
             """

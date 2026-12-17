@@ -674,7 +674,9 @@ class EnvironmentSyncSession(
                 if (payload != null) {
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
-                        db.threadItems().upsert(parsed.toEntity(envId, threadId))
+                        val row = parsed.toEntity(envId, threadId)
+                        if (row.type == "user_message") db.threadItems().saveUserMessage(row, isFallback = false)
+                        else db.threadItems().upsert(row)
                     }
                     val itemType = payload["type"]?.jsonPrimitive?.contentOrNull
                     if (itemType == "approval_request" || itemType == "user_input_request") {
@@ -700,9 +702,10 @@ class EnvironmentSyncSession(
                 if (payload != null) {
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseMessageAsTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
-                        // Keep message stream smooth when server sends message.updated deltas.
                         if (parsed.text.isNotEmpty()) {
-                            db.threadItems().upsert(parsed.toEntity(envId, threadId))
+                            val row = parsed.toEntity(envId, threadId)
+                            if (row.type == "user_message") db.threadItems().saveUserMessage(row, isFallback = true)
+                            else db.threadItems().upsert(row)
                         }
                     }
                 }
