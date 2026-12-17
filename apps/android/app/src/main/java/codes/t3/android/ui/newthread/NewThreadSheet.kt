@@ -43,7 +43,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,6 +75,7 @@ import codes.t3.android.ui.components.BindComposerAudio
 import codes.t3.android.ui.components.ComposerAudio
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -220,12 +223,20 @@ fun NewThreadSheet(
         )
     }
 
+    val sendingAudio = rememberUpdatedState(launching && audio.hasAudio)
+    // Changing the confirmation callback or expansion policy would reopen the sheet on a model switch.
+    val sheetState = rememberModalBottomSheetState(
+        confirmValueChange = remember { { next -> next != SheetValue.Hidden || !sendingAudio.value } },
+    )
+    LaunchedEffect(sheetState, audioModel != null, audio.hasAudio) {
+        if (audioModel != null || audio.hasAudio) {
+            snapshotFlow { sheetState.currentValue }.first { it != SheetValue.Hidden }
+            sheetState.expand()
+        }
+    }
     ModalBottomSheet(
-        sheetState = rememberModalBottomSheetState(
-            skipPartiallyExpanded = audioModel != null || audio.hasAudio,
-            confirmValueChange = { it != SheetValue.Hidden || !launching || !audio.hasAudio },
-        ),
-        onDismissRequest = { if (!launching || !audio.hasAudio) onDismiss() },
+        sheetState = sheetState,
+        onDismissRequest = { if (!sendingAudio.value) onDismiss() },
         containerColor = T3Colors.Surface,
     ) {
         Column(

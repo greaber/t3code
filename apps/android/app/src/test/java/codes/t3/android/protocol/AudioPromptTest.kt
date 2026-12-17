@@ -114,11 +114,29 @@ class AudioPromptTest {
         val file = prompt.stage("env", "thread") { "recording" }
         val original = prompt.message("", null)
         assertEquals(original, prompt.message("", null))
-        prompt.rejected()
+        val cause = json.parseToJsonElement("""[{"_tag":"Fail","error":{"message":"Rejected"}}]""")
+        prompt.commandFailed(RpcFailureException("1", "Rejected", cause)) {}
         val retry = prompt.message("", null)
         assertNotEquals(original["commandId"], retry["commandId"])
         assertNotEquals(original["messageId"], retry["messageId"])
         assertEquals(file, retry.getValue("attachments").jsonArray.single())
+    }
+
+    @Test
+    fun interruptedOrUnconfirmedDispatchKeepsTheOriginalIdsAndUpload() = runTest {
+        val prompt = AudioPrompt("env", "thread", model, shortClip())
+        prompt.stage("env", "thread") { "recording" }
+        val original = prompt.message("", null)
+        for (cause in listOf(
+            """[{"_tag":"Interrupt","fiberId":null}]""",
+            """[{"_tag":"Die","defect":{}}]""",
+            """[{"_tag":"Fail"},{"_tag":"Interrupt"}]""",
+            "[]",
+        )) {
+            prompt.commandFailed(RpcFailureException("1", "Unknown", json.parseToJsonElement(cause))) {}
+            assertEquals(original, prompt.message("", null))
+            assertEquals(null, prompt.onDiscard)
+        }
     }
 
     @Test

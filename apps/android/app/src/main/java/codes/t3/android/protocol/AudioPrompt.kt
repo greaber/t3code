@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -55,8 +56,17 @@ internal class AudioPrompt(
         return JsonObject(metadata + ("id" to JsonPrimitive(id))).also { staged = it }
     }
 
-    fun rejected() {
+    fun commandFailed(failure: RpcFailureException, deletePending: () -> Unit) {
+        // An interrupt or defect can arrive after acceptance. Only a typed failure rules out delivery.
+        if (failure.tag == "defect") return
+        val causes = when (val cause = failure.rawCause) {
+            is JsonArray -> cause
+            is JsonObject -> listOf(cause)
+            else -> return
+        }
+        if (causes.isEmpty() || causes.any { (it as? JsonObject)?.get("_tag") != JsonPrimitive("Fail") }) return
         lastMessage = null
+        onDiscard = deletePending
     }
 
     fun message(text: String, optionsJson: String?): JsonObject {

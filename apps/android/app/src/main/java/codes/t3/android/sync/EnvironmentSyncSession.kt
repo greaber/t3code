@@ -189,11 +189,7 @@ class EnvironmentSyncSession(
         val result = try {
             socket.call(method, payload).jsonObject
         } catch (err: RpcFailureException) {
-            // A socket-wide defect leaves delivery uncertain. Only a command rejection is final.
-            if (err.tag != "defect") {
-                prompt.rejected()
-                prompt.onDiscard = ::deletePending
-            }
+            prompt.commandFailed(err, ::deletePending)
             throw err
         }
         if (result["queued"]?.jsonPrimitive?.booleanOrNull != true) deletePending()
