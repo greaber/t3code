@@ -293,6 +293,10 @@ export function LinkedThreadView(props: {
   const previousOffset = useRef(0);
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);
+  const loadEarlier = () => {
+    atEnd.current = false;
+    view?.loadEarlier();
+  };
   const showHistoryError =
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
@@ -346,7 +350,10 @@ export function LinkedThreadView(props: {
             const offset = contentOffset.y + contentInset.top;
             const movingUp = offset < previousOffset.current;
             previousOffset.current = offset;
-            atEnd.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
+            atEnd.current =
+              !movingUp &&
+              !view?.history.loading &&
+              contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
             if (
               movingUp &&
               offset <= layoutMeasurement.height &&
@@ -354,8 +361,7 @@ export function LinkedThreadView(props: {
               !view.history.loading &&
               !view.history.failed
             ) {
-              atEnd.current = false;
-              view.loadEarlier();
+              loadEarlier();
             }
           }}
           onContentSizeChange={() => {
@@ -388,7 +394,7 @@ export function LinkedThreadView(props: {
                     label={gt("Load earlier")}
                     loading={view.history.loading}
                     disabled={view.history.loading}
-                    onPress={view.loadEarlier}
+                    onPress={loadEarlier}
                   />
                   {showHistoryError ? (
                     <Text

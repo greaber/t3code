@@ -12,13 +12,16 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { act, type ReactNode } from "react";
+import { act, type ReactNode, type Ref, useImperativeHandle } from "react";
 import { createRoot } from "react-dom/client";
 import { vi } from "vite-plus/test";
 
 import { v2Projection } from "../../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures";
 import { useLinkedThreadView } from "../../state/linkedThread";
 import { LinkedThreadView } from "./LinkedThreadSheet";
+
+const scrollToEnd = vi.fn();
+let resize: () => void;
 
 vi.mock("@react-navigation/native", () => ({
   StackActions: {},
@@ -38,26 +41,34 @@ vi.mock("react-native", () => {
     ScrollView: ({
       children,
       onScroll,
+      onContentSizeChange,
+      ref,
     }: {
       children: ReactNode;
       onScroll: (event: unknown) => void;
-    }) => (
-      <div
-        data-scroll
-        onScroll={(event) =>
-          onScroll({
-            nativeEvent: {
-              contentOffset: { y: event.currentTarget.scrollTop },
-              contentInset: { top: 0 },
-              contentSize: { height: 2400 },
-              layoutMeasurement: { height: 400 },
-            },
-          })
-        }
-      >
-        {children}
-      </div>
-    ),
+      onContentSizeChange: () => void;
+      ref: Ref<{ scrollToEnd: typeof scrollToEnd }>;
+    }) => {
+      useImperativeHandle(ref, () => ({ scrollToEnd }));
+      resize = onContentSizeChange;
+      return (
+        <div
+          data-scroll
+          onScroll={(event) =>
+            onScroll({
+              nativeEvent: {
+                contentOffset: { y: event.currentTarget.scrollTop },
+                contentInset: { top: 0 },
+                contentSize: { height: Number(event.currentTarget.dataset.height ?? 2400) },
+                layoutMeasurement: { height: 400 },
+              },
+            })
+          }
+        >
+          {children}
+        </div>
+      );
+    },
     Text: Container,
     View: Container,
   };
@@ -156,13 +167,19 @@ it.effect(
           });
         };
         scroll(2000);
+        resize();
+        expect(scrollToEnd).toHaveBeenCalled();
         scroll(600);
         expect(loadPage).not.toHaveBeenCalled();
-        scroll(300);
+        viewport.dataset.height = "740";
+        scrollToEnd.mockClear();
+        scroll(340);
         expect(loadPage).toHaveBeenCalledOnce();
         const whileLoading = yield* renderNext;
-        scroll(200);
+        scroll(300);
         expect(whileLoading).not.toHaveBeenCalled();
+        resize();
+        expect(scrollToEnd).not.toHaveBeenCalled();
         yield* Queue.offer(pages, Effect.fail(unavailable));
         const retry = yield* renderNext;
         expect(loadEarlier().parentElement?.textContent).toContain(pageError);

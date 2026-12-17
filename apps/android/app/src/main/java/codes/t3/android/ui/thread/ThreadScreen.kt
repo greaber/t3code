@@ -196,13 +196,12 @@ fun ThreadScreen(
     var historyPage by remember(envId, threadId, historyCursor) { mutableStateOf(HistoryPage.Ready) }
     fun loadHistory() {
         val cursor = historyCursor ?: return
-        if (historyPage == HistoryPage.Loading || historyPage == HistoryPage.Loaded) return
+        if (historyPage == HistoryPage.Loading) return
         historyPage = HistoryPage.Loading
         scope.launch {
             historyPage = try {
                 syncManager.loadOlder(envId, threadId, cursor)
-                // Room can deliver the new cursor after loadOlder returns.
-                HistoryPage.Loaded
+                HistoryPage.Ready
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -235,8 +234,8 @@ fun ThreadScreen(
         if (tail != null && !listState.isScrollInProgress && (initialScroll || !listState.canScrollForward)) {
             val target = firstRequestIndex + pendingRequests.size + outbox.size - 1
             listState.scrollToItem(target.coerceAtLeast(0))
-            initialScroll = displayEntries.isEmpty()
         }
+        if (displayEntries.isNotEmpty()) initialScroll = false
     }
 
     // Observe the scroll edge, not the cursor. A short page of folded work can
@@ -532,12 +531,12 @@ fun ThreadScreen(
             if (historyCursor != null) {
                 item(key = "older") {
                     TextButton(
-                        enabled = historyPage == HistoryPage.Ready || historyPage == HistoryPage.Failed,
+                        enabled = historyPage != HistoryPage.Loading,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = ::loadHistory,
                     ) {
                         Text(when (historyPage) {
-                            HistoryPage.Loading, HistoryPage.Loaded -> "Loading earlier messages…"
+                            HistoryPage.Loading -> "Loading earlier messages…"
                             HistoryPage.Failed -> "Couldn’t load earlier messages · Retry"
                             else -> "Load earlier messages"
                         })
@@ -717,7 +716,7 @@ fun ThreadScreen(
     }
 }
 
-private enum class HistoryPage { Ready, Loading, Loaded, Failed }
+private enum class HistoryPage { Ready, Loading, Failed }
 
 private val WORK_GROUP_TYPES = setOf(
     "reasoning",
