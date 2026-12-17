@@ -70,8 +70,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -190,8 +192,23 @@ fun ThreadScreen(
 
     val listState = rememberLazyListState()
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
-    var loadingHistory by remember(envId, threadId) { mutableStateOf(false) }
-    var historyFailed by remember(envId, threadId, historyCursor) { mutableStateOf(false) }
+    var historyPage by remember(envId, threadId, historyCursor) { mutableStateOf(HistoryPage.Ready) }
+    fun loadHistory() {
+        val cursor = historyCursor ?: return
+        if (historyPage == HistoryPage.Loading || historyPage == HistoryPage.Loaded) return
+        historyPage = HistoryPage.Loading
+        scope.launch {
+            historyPage = try {
+                syncManager.loadOlder(envId, threadId, cursor)
+                // Room can deliver the new cursor after loadOlder returns.
+                HistoryPage.Loaded
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                HistoryPage.Failed
+            }
+        }
+    }
     val firstRequestIndex = displayEntries.size + if (historyCursor != null) 1 else 0
     val request = pendingRequests.firstOrNull()
     val tail = outbox.lastOrNull()?.commandId ?: pendingRequests.lastOrNull()?.requestId
@@ -205,6 +222,24 @@ fun ThreadScreen(
             val target = firstRequestIndex + pendingRequests.size + outbox.size - 1
             listState.scrollToItem(target.coerceAtLeast(0))
             initialScroll = displayEntries.isEmpty()
+        }
+    }
+
+    // Observe the scroll edge, not the cursor. A short page of folded work can
+    // leave the reader inside the threshold after the cursor advances.
+    val prefetchHistory by rememberUpdatedState {
+        if (historyPage == HistoryPage.Ready) loadHistory()
+    }
+    if (!initialScroll && historyCursor != null) {
+        LaunchedEffect(envId, threadId) {
+            snapshotFlow {
+                val visible = listState.layoutInfo.visibleItemsInfo.size
+                visible > 0 && (
+                    (!listState.canScrollForward && !listState.canScrollBackward) ||
+                        (listState.isScrollInProgress && listState.lastScrolledBackward &&
+                            listState.firstVisibleItemIndex <= visible)
+                )
+            }.collect { nearStart -> if (nearStart) prefetchHistory() }
         }
     }
 
@@ -483,27 +518,13 @@ fun ThreadScreen(
             if (historyCursor != null) {
                 item(key = "older") {
                     TextButton(
-                        enabled = !loadingHistory,
+                        enabled = historyPage == HistoryPage.Ready || historyPage == HistoryPage.Failed,
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            if (loadingHistory) return@TextButton
-                            loadingHistory = true
-                            scope.launch {
-                                try {
-                                    syncManager.loadOlder(envId, threadId, historyCursor)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    historyFailed = true
-                                } finally {
-                                    loadingHistory = false
-                                }
-                            }
-                        },
+                        onClick = ::loadHistory,
                     ) {
-                        Text(when {
-                            loadingHistory -> "Loading earlier messages…"
-                            historyFailed -> "Couldn’t load earlier messages · Retry"
+                        Text(when (historyPage) {
+                            HistoryPage.Loading, HistoryPage.Loaded -> "Loading earlier messages…"
+                            HistoryPage.Failed -> "Couldn’t load earlier messages · Retry"
                             else -> "Load earlier messages"
                         })
                     }
@@ -681,6 +702,8 @@ fun ThreadScreen(
         )
     }
 }
+
+private enum class HistoryPage { Ready, Loading, Loaded, Failed }
 
 private val WORK_GROUP_TYPES = setOf(
     "reasoning",

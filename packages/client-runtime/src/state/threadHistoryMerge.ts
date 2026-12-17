@@ -395,3 +395,30 @@ export function historyGapSeamsByRow<Row extends { readonly id: string }>(
 export function shouldShowLoadEarlierControl(history: ThreadHistoryMeta): boolean {
   return history.hasMoreHistory || history.error !== null;
 }
+
+type HistoryControls = Pick<ThreadHistoryMeta, "hasMoreHistory" | "loading" | "error"> & {
+  readonly onLoadEarlier: () => void;
+};
+
+// LegendList can report the start again after every prepend. If folded work keeps
+// the list inside the threshold, wait for a new gesture or a trip out and back.
+export function createHistoryPrefetch() {
+  let requestedFor: string | null = null;
+  return {
+    reset() {
+      requestedFor = null;
+    },
+    onStartReached(threadKey: string, history: HistoryControls | undefined) {
+      if (
+        requestedFor === threadKey ||
+        !history?.hasMoreHistory ||
+        history.loading ||
+        history.error !== null
+      ) {
+        return;
+      }
+      requestedFor = threadKey;
+      history.onLoadEarlier();
+    },
+  };
+}

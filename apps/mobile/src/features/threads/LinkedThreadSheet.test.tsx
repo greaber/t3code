@@ -35,7 +35,29 @@ vi.mock("react-native", () => {
         {children}
       </div>
     ),
-    ScrollView: Container,
+    ScrollView: ({
+      children,
+      onScroll,
+    }: {
+      children: ReactNode;
+      onScroll: (event: unknown) => void;
+    }) => (
+      <div
+        data-scroll
+        onScroll={(event) =>
+          onScroll({
+            nativeEvent: {
+              contentOffset: { y: event.currentTarget.scrollTop },
+              contentInset: { top: 0 },
+              contentSize: { height: 2400 },
+              layoutMeasurement: { height: 400 },
+            },
+          })
+        }
+      >
+        {children}
+      </div>
+    ),
     Text: Container,
     View: Container,
   };
@@ -68,7 +90,7 @@ vi.mock("./thread-inspector-header", () => ({ ThreadInspectorHeader: () => null 
 vi.mock("./useOpenLinkedThread", () => ({ useOpenLinkedThread: () => undefined }));
 
 it.effect(
-  "shows a page error after Load earlier fails on an already disconnected linked chat",
+  "loads earlier on scrolling up in a disconnected linked chat and leaves retries to the reader",
   () =>
     Effect.gen(function* () {
       vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -111,26 +133,43 @@ it.effect(
 
         const renderNext = Effect.gen(function* () {
           const view = yield* Queue.take(views);
+          const loadEarlier = vi.fn(view.loadEarlier);
           vi.mocked(useLinkedThreadView).mockReturnValue({
-            view,
+            view: { ...view, loadEarlier },
             error: view.error ?? null,
             retry() {},
           });
           act(() => root.render(<LinkedThreadView target={target} />));
+          return loadEarlier;
         });
 
         yield* renderNext; // Initial snapshot.
-        yield* renderNext; // Connection warning.
+        const loadPage = yield* renderNext; // Connection warning.
         expect(container.textContent).toContain(warning);
         expect(container.textContent).not.toContain(pageError);
 
-        act(() => loadEarlier().click());
-        yield* renderNext;
+        const viewport = container.querySelector<HTMLElement>("[data-scroll]")!;
+        const scroll = (offset: number) => {
+          viewport.scrollTop = offset;
+          act(() => {
+            viewport.dispatchEvent(new Event("scroll"));
+          });
+        };
+        scroll(2000);
+        scroll(600);
+        expect(loadPage).not.toHaveBeenCalled();
+        scroll(300);
+        expect(loadPage).toHaveBeenCalledOnce();
+        const whileLoading = yield* renderNext;
+        scroll(200);
+        expect(whileLoading).not.toHaveBeenCalled();
         yield* Queue.offer(pages, Effect.fail(unavailable));
-        yield* renderNext;
+        const retry = yield* renderNext;
         expect(loadEarlier().parentElement?.textContent).toContain(pageError);
         expect(container.textContent).toContain(warning);
 
+        scroll(100);
+        expect(retry).not.toHaveBeenCalled();
         act(() => loadEarlier().click());
         yield* renderNext;
         expect(container.textContent).not.toContain(pageError);

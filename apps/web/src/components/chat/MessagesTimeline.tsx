@@ -2,6 +2,7 @@ import { T, useGT, useMessages, Var } from "gt-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
 import {
+  createHistoryPrefetch,
   historyGapSeamsByRow,
   threadErrorText,
   type ThreadHistoryGapSeam,
@@ -452,6 +453,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const canvas = useChatCanvas();
   const contentInsetEndAdjustment = resolveTimelineEndInset(composerInsetEnd, canvas);
   const listIdentityKey = displayThreadKey ?? routeThreadKey;
+  const [historyPrefetch] = useState(createHistoryPrefetch);
   // Snapshot restore positions on identity changes; ongoing scroll writes must not move them.
   // Find open at the opening is part of the snapshot: opening find later
   // announces its own navigation (threadFindStore's announceOpening).
@@ -1254,9 +1256,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const stopListeningToContentSize = list
       ?.getState()
       .listen("totalSize", () => scheduleContentSizeChanged());
+    const stopListeningToStart = list?.getState().listen("isNearStart", historyPrefetch.reset);
     scheduleContentSizeChanged();
     return () => {
       stopListeningToContentSize?.();
+      stopListeningToStart?.();
       stopPreservingReadingPosition?.();
       stopRememberingRelease?.();
       if (contentSizeFrame !== null) cancelAnimationFrame(contentSizeFrame);
@@ -1469,6 +1473,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
                   : maintainVisibleContentPosition
               }
               maintainScrollAtEndThreshold={1}
+              onStartReachedThreshold={1}
+              {...(historyControls ? { onUserScroll: historyPrefetch.reset } : {})}
+              onStartReached={
+                !historyControls || restoringThreadPosition || findActive || citationPositioning
+                  ? undefined
+                  : () => historyPrefetch.onStartReached(listIdentityKey, historyControls)
+              }
               onScroll={handleScroll}
               onItemSizeChanged={scheduleMinimapRefresh}
               onMetricsChange={scheduleMinimapRefresh}

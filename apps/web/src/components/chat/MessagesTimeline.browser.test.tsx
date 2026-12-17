@@ -1359,6 +1359,75 @@ describe("MessagesTimeline messages", () => {
     });
   });
 
+  it("loads earlier turns before reaching the top and keeps the visible message in place", async () => {
+    setup();
+    const base = baseProps();
+    const entries = Array.from({ length: 60 }, (_, i) => message(`Message ${i}`, {}, `turn-${i}`));
+    const onLoadEarlier = vi.fn();
+    const timeline = (start: number, loading = false, error: string | null = null) => (
+      <div style={{ height: 420 }}>
+        <MessagesTimeline
+          {...base}
+          liveFollowEnabled={false}
+          timelineEntries={entries.slice(start)}
+          historyControls={{ hasMoreHistory: start > 0, loading, error, onLoadEarlier }}
+        />
+      </div>
+    );
+    await using screen = await renderElement(timeline(30));
+    const viewport = base.listRef.current!.getScrollableNode()!;
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(viewport.clientHeight);
+      expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeLessThan(2);
+    });
+    expect(onLoadEarlier).not.toHaveBeenCalled();
+
+    viewport.scrollTop = viewport.clientHeight / 2;
+    await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(1));
+    expect(onLoadEarlier).toHaveBeenCalledWith();
+    await screen.rerender(timeline(30, true));
+    viewport.scrollTop = 100;
+    const row = screen.getByText("Message 32", { exact: true });
+    await expect.element(row).toBeVisible();
+    await vi.waitFor(() => expect(base.listRef.current!.getState().scroll).toBeCloseTo(100, 0));
+    const top = row.element().getBoundingClientRect().top;
+    await screen.rerender(timeline(15));
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(viewport.clientHeight);
+      expect(Math.abs(row.element().getBoundingClientRect().top - top)).toBeLessThan(2);
+    });
+    expect(onLoadEarlier).toHaveBeenCalledTimes(1);
+
+    // The same wheel gesture can continue into the next page.
+    viewport.scrollTop = 0;
+    await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(2));
+    await screen.rerender(timeline(15, false, "Could not load history"));
+    await expect.element(screen.getByText("Could not load history")).toBeVisible();
+    expect(onLoadEarlier).toHaveBeenCalledTimes(2);
+    await click(screen.button("Load earlier turns"));
+    expect(onLoadEarlier).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not keep requesting history when pages collapse into a short feed", async () => {
+    setup();
+    const base = baseProps();
+    const onLoadEarlier = vi.fn();
+    const timeline = (start: number) => (
+      <MessagesTimeline
+        {...base}
+        timelineEntries={Array.from({ length: 4 - start }, (_, i) =>
+          message(`Turn ${i + start}`, {}, `turn-${i + start}`),
+        )}
+        historyControls={{ hasMoreHistory: true, loading: false, error: null, onLoadEarlier }}
+      />
+    );
+    await using screen = await renderElement(timeline(3));
+    await vi.waitFor(() => expect(onLoadEarlier).toHaveBeenCalledTimes(1));
+    await screen.rerender(timeline(2));
+    await expect.element(screen.getByText("Turn 2", { exact: true })).toBeVisible();
+    expect(onLoadEarlier).toHaveBeenCalledTimes(1);
+  });
+
   it("wraps long history errors inside the chat lane without horizontal timeline overflow", async () => {
     setup();
     const props = baseProps();
@@ -3131,6 +3200,7 @@ describe("MessagesTimeline thread find", () => {
   it("reveals find's match, not the remembered row, on a thread it switches to", async () => {
     setup();
     const base = baseProps();
+    const onLoadEarlier = vi.fn();
     const other = "environment-local:thread-find-open-match";
     const replies = Array.from({ length: 40 }, (_, index) =>
       message(
@@ -3157,6 +3227,7 @@ describe("MessagesTimeline thread find", () => {
         findExpanded
         findQuery="Needle"
         activeFindMatch={{ entryId: "entry-r-5", runId: null, occurrence: 0 }}
+        historyControls={{ hasMoreHistory: true, loading: false, error: null, onLoadEarlier }}
       />,
     );
     const viewport = base.listRef.current!.getScrollableNode()!;
@@ -3168,6 +3239,7 @@ describe("MessagesTimeline thread find", () => {
       expect(top).toBeGreaterThanOrEqual(bounds.top);
       expect(top).toBeLessThan(bounds.bottom);
     });
+    expect(onLoadEarlier).not.toHaveBeenCalled();
   });
 });
 
