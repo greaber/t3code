@@ -400,25 +400,43 @@ type HistoryControls = Pick<ThreadHistoryMeta, "hasMoreHistory" | "loading" | "e
   readonly onLoadEarlier: () => void;
 };
 
-// LegendList can report the start again after every prepend. If folded work keeps
-// the list inside the threshold, wait for a new gesture or a trip out and back.
+type ScrollPosition = { readonly isNearStart: boolean; readonly scroll: number };
+
+// LegendList can report the start on each prepend, then skip the next gesture
+// entirely if a short page leaves us inside the threshold.
 export function createHistoryPrefetch() {
   let requestedFor: string | null = null;
+  let gesture: { threadKey: string; offset: number } | null = null;
+  function onStartReached(threadKey: string, history: HistoryControls | undefined) {
+    if (
+      requestedFor === threadKey ||
+      !history?.hasMoreHistory ||
+      history.loading ||
+      history.error !== null
+    ) {
+      return;
+    }
+    requestedFor = threadKey;
+    gesture = null;
+    history.onLoadEarlier();
+  }
   return {
+    onStartReached,
     reset() {
       requestedFor = null;
+      gesture = null;
     },
-    onStartReached(threadKey: string, history: HistoryControls | undefined) {
-      if (
-        requestedFor === threadKey ||
-        !history?.hasMoreHistory ||
-        history.loading ||
-        history.error !== null
-      ) {
-        return;
+    onUserScroll(threadKey: string, position: ScrollPosition | undefined) {
+      gesture = position?.isNearStart ? { threadKey, offset: position.scroll } : null;
+    },
+    onScroll(threadKey: string, history: HistoryControls | undefined, offset: number) {
+      if (gesture?.threadKey !== threadKey || offset === gesture.offset) return;
+      const movingUp = offset < gesture.offset;
+      gesture = null;
+      if (movingUp) {
+        requestedFor = null;
+        onStartReached(threadKey, history);
       }
-      requestedFor = threadKey;
-      history.onLoadEarlier();
     },
   };
 }

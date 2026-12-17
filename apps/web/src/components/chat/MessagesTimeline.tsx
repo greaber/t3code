@@ -1003,8 +1003,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
     }
   };
 
+  const scrollHistory =
+    restoringThreadPosition || findActive || citationPositioning ? undefined : historyControls;
   const handleScroll = () => {
-    if (restoringThreadPosition || listRef.current?.getState?.().data !== rows) return;
+    const state = listRef.current?.getState?.();
+    if (restoringThreadPosition || state?.data !== rows) return;
+    historyPrefetch.onScroll(listIdentityKey, scrollHistory, state.scroll);
     const isAtEnd = rememberPosition(liveFollowEnabled && !anchoredEndSpace);
     if (isAtEnd !== undefined && !citationPositioning) {
       onIsAtEndChange(isAtEnd);
@@ -1474,12 +1478,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
               }
               maintainScrollAtEndThreshold={1}
               onStartReachedThreshold={1}
-              {...(historyControls ? { onUserScroll: historyPrefetch.reset } : {})}
-              onStartReached={
-                !historyControls || restoringThreadPosition || findActive || citationPositioning
-                  ? undefined
-                  : () => historyPrefetch.onStartReached(listIdentityKey, historyControls)
-              }
+              {...(scrollHistory
+                ? {
+                    onUserScroll: () =>
+                      historyPrefetch.onUserScroll(listIdentityKey, listRef.current?.getState()),
+                    onStartReached: () =>
+                      historyPrefetch.onStartReached(listIdentityKey, scrollHistory),
+                  }
+                : {})}
               onScroll={handleScroll}
               onItemSizeChanged={scheduleMinimapRefresh}
               onMetricsChange={scheduleMinimapRefresh}

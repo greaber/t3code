@@ -3897,7 +3897,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     onIsAtEndChange?.(settling || state.isAtEnd || state.isFollowingEnd);
   };
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
+  const scrollHistory = props.jumpToMessageId ? undefined : props.historyControls;
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const offset = listRef.current?.getState().scroll;
+    if (offset !== undefined) historyPrefetch.onScroll(feedThreadKey, scrollHistory, offset);
     reportHeaderMaterialVisibility(
       event.nativeEvent.contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
     );
@@ -4515,12 +4518,14 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             onLayout={handleMetricsChange}
             onItemSizeChanged={handleItemSizeChanged}
             onStartReachedThreshold={1}
-            {...(props.historyControls ? { onUserScroll: historyPrefetch.reset } : {})}
-            onStartReached={
-              !props.historyControls || props.jumpToMessageId
-                ? undefined
-                : () => historyPrefetch.onStartReached(feedThreadKey, props.historyControls)
-            }
+            {...(scrollHistory
+              ? {
+                  onUserScroll: () =>
+                    historyPrefetch.onUserScroll(feedThreadKey, listRef.current?.getState()),
+                  onStartReached: () =>
+                    historyPrefetch.onStartReached(feedThreadKey, scrollHistory),
+                }
+              : {})}
             onScroll={handleScroll}
             scrollEventThrottle={16}
             ListHeaderComponent={

@@ -66,6 +66,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -209,6 +210,19 @@ fun ThreadScreen(
             }
         }
     }
+    // A fling can reach the history button before the page arrives. Compose
+    // would keep that button pinned, skipping the whole page beneath it.
+    SideEffect {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        if (visible.firstOrNull()?.key != "older") return@SideEffect
+        val anchor = visible.getOrNull(1) ?: return@SideEffect
+        val newIndex = displayEntries.indexOfFirst { it.key == anchor.key }
+        if (newIndex > 0) {
+            val headerSize = if (historyCursor != null) 1 else 0
+            listState.requestScrollToItem(newIndex + headerSize, -anchor.offset)
+        }
+    }
+
     val firstRequestIndex = displayEntries.size + if (historyCursor != null) 1 else 0
     val request = pendingRequests.firstOrNull()
     val tail = outbox.lastOrNull()?.commandId ?: pendingRequests.lastOrNull()?.requestId
