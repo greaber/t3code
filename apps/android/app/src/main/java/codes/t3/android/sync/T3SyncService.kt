@@ -116,7 +116,7 @@ class SyncWorker(
     override suspend fun doWork(): Result {
         val manager = (applicationContext as T3Application).syncManager
         return when {
-            manager.refresh().isEmpty() -> Result.success()
+            manager.refresh(skipCurrent = true).isEmpty() -> Result.success()
             runAttemptCount == 0 -> Result.retry()
             else -> Result.failure()
         }
@@ -131,7 +131,7 @@ class BootReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val prefs = app.syncManager.preferences.current()
-                if (prefs.alwaysOnSyncEnabled && app.syncManager.db.environments().getEnabled().isNotEmpty()) {
+                if (prefs.alwaysOnSyncEnabled && app.syncManager.db.environments().getEnabledIds().isNotEmpty()) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                         SyncWorker.schedule(context)
                     } else {

@@ -2,9 +2,11 @@ package codes.t3.android.sync
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -17,6 +19,9 @@ class ShellRefreshTest {
     private val marker = Json.parseToJsonElement("""{"kind":"synchronized"}""")
     private val delta = Json.parseToJsonElement("""{"kind":"thread.removed","sequence":42,"threadId":"t"}""")
 
+    private suspend fun Channel<Channel<JsonElement>>.open() =
+        Channel<JsonElement>(Channel.UNLIMITED).also { send(it) }.receiveAsFlow()
+
     @Test
     fun aPullNeedsItsOwnMarkerAfterTheLastWriteAndSharesItWithConcurrentPulls() = runTest {
         val refresh = ShellRefresh()
@@ -25,11 +30,7 @@ class ShellRefreshTest {
         val commit = CompletableDeferred<Unit>()
         backgroundScope.launch {
             refresh.collect(
-                subscribe = {
-                    val stream = Channel<JsonElement>(Channel.UNLIMITED)
-                    subscriptions.send(stream)
-                    stream.receiveAsFlow()
-                },
+                subscribe = { subscriptions.open() },
                 persist = {
                     assertEquals(delta, it)
                     writeStarted.complete(Unit)
@@ -61,6 +62,32 @@ class ShellRefreshTest {
     }
 
     @Test
+    fun aFailedWriteStopsTheStreamBeforeAnAlreadyQueuedMarker() = runTest {
+        val refresh = ShellRefresh()
+        val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
+        val collector = backgroundScope.async {
+            try {
+                refresh.collect(
+                    subscribe = { subscriptions.open() },
+                    persist = { error("Disk full") },
+                    loadArchive = { error("Unexpected archive fetch") },
+                    onSynchronized = { throw AssertionError("Acknowledged a failed write") },
+                )
+            } catch (failure: IllegalStateException) {
+                refresh.fail()
+                assertEquals("Disk full", failure.message)
+            }
+        }
+        subscriptions.receive()
+        val pull = async { refresh.request() }
+        val stream = subscriptions.receive()
+        stream.send(delta)
+        stream.send(marker)
+        collector.await()
+        assertFalse(pull.await())
+    }
+
+    @Test
     fun openingArchivedDuringAnAutomaticRefreshWaitsForArchivePersistence() = runTest {
         val refresh = ShellRefresh()
         val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
@@ -68,11 +95,7 @@ class ShellRefreshTest {
         val commit = CompletableDeferred<Unit>()
         backgroundScope.launch {
             refresh.collect(
-                subscribe = {
-                    val stream = Channel<JsonElement>(Channel.UNLIMITED)
-                    subscriptions.send(stream)
-                    stream.receiveAsFlow()
-                },
+                subscribe = { subscriptions.open() },
                 persist = { error("Unexpected data") },
                 loadArchive = {
                     loaded.complete(Unit)
@@ -94,16 +117,38 @@ class ShellRefreshTest {
     }
 
     @Test
+    fun leavingTheScreenRetiresOnlyAnUnobservedRequest() = runTest {
+        val refresh = ShellRefresh()
+        val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
+        backgroundScope.launch {
+            refresh.collect(
+                subscribe = { subscriptions.open() },
+                persist = { error("Unexpected data") },
+                loadArchive = { error("Unexpected archive fetch") },
+            )
+        }
+        subscriptions.receive()
+        val abandoned = async { refresh.request() }
+        val original = subscriptions.receive()
+        abandoned.cancelAndJoin()
+        val retry = async { refresh.request() }
+        val worker = async { refresh.request() }
+        val resumed = withTimeout(1_000L) { subscriptions.receive() }
+        original.trySend(marker)
+        retry.cancelAndJoin()
+        assertFalse(worker.isCompleted)
+        resumed.send(marker)
+        assertTrue(worker.await())
+        assertTrue(subscriptions.tryReceive().isFailure)
+    }
+
+    @Test
     fun timeoutAndDisconnectCannotSatisfyTheNextPull() = runTest {
         val refresh = ShellRefresh()
         val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
         backgroundScope.launch {
             refresh.collect(
-                subscribe = {
-                    val stream = Channel<JsonElement>(Channel.UNLIMITED)
-                    subscriptions.send(stream)
-                    stream.receiveAsFlow()
-                },
+                subscribe = { subscriptions.open() },
                 persist = { error("Unexpected data") },
                 loadArchive = { error("Archive unavailable") },
             )

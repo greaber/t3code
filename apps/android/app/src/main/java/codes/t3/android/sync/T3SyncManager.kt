@@ -131,8 +131,8 @@ class T3SyncManager(private val appContext: Context) {
     @Volatile
     private var focusedThreadId: String? = null
 
-    private val _currentListCount = MutableStateFlow(0)
-    val currentListCount = _currentListCount.asStateFlow()
+    private val _currentLists = MutableStateFlow(emptySet<String>())
+    val currentLists = _currentLists.asStateFlow()
 
     private val _connectionSummary = MutableStateFlow(0 to 0)
     val connectionSummary: StateFlow<Pair<Int, Int>> = _connectionSummary.asStateFlow()
@@ -375,22 +375,26 @@ class T3SyncManager(private val appContext: Context) {
         updateConnectionSummary()
     }
 
+    @Synchronized
     private fun updateConnectionSummary() {
         val total = sessions.size
         val connected = sessions.values.count { it.isConnected() }
         _connectionSummary.value = connected to total
-        _currentListCount.value = sessions.values.count { it.hasCurrentList() }
+        _currentLists.value = sessions.filterValues { it.hasCurrentList() }.keys
     }
 
     fun wakeAll() {
         sessions.values.forEach { it.wakeNow() }
     }
 
-    suspend fun refresh(includeArchived: Boolean = false): List<String> = coroutineScope {
+    /** Return the IDs of servers that could not confirm their list. */
+    suspend fun refresh(includeArchived: Boolean = false, skipCurrent: Boolean = false): List<String> = coroutineScope {
         sessionsReady.await()
-        db.environments().getEnabled().map { env ->
+        db.environments().getEnabledIds().map { id ->
             async {
-                if (sessions[env.id]?.refresh(includeArchived) == true) null else env.label
+                val session = sessions[id] ?: return@async id
+                if (skipCurrent && !includeArchived && session.hasCurrentList()) return@async null
+                if (session.refresh(includeArchived)) null else id
             }
         }.awaitAll().filterNotNull()
     }

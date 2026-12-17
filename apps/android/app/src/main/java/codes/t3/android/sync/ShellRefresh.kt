@@ -6,7 +6,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -14,22 +13,33 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-internal class ShellRefresh(private val onSynchronized: () -> Unit = {}) {
+internal class ShellRefresh {
     private class Request(val includeArchived: Boolean) {
         val result = CompletableDeferred<Boolean>()
+        var waiters = 0
     }
 
     private val requests = MutableStateFlow<Request?>(null)
 
     suspend fun request(includeArchived: Boolean = false, wake: () -> Unit = {}): Boolean {
         val next = Request(includeArchived)
-        val pending = checkNotNull(requests.updateAndGet { current ->
-            current?.takeIf { it.result.isActive } ?: next
-        })
-        if (pending === next) wake()
-        val success = withTimeoutOrNull(12_000L) { pending.result.await() } ?: run {
-            pending.result.complete(false)
-            false
+        val pending = synchronized(requests) {
+            val request = requests.value?.takeIf { it.result.isActive }
+                ?: next.also { requests.value = it }
+            request.waiters++
+            request
+        }
+        val success = try {
+            if (pending === next) wake()
+            withTimeoutOrNull(12_000L) { pending.result.await() } ?: run {
+                pending.result.complete(false)
+                false
+            }
+        } finally {
+            // Leaving Home must neither abandon a pending pull nor cancel a worker sharing it.
+            synchronized(requests) {
+                if (--pending.waiters == 0) pending.result.complete(false)
+            }
         }
         // An automatic refresh can already be in progress when the user opens Archived.
         return if (success && includeArchived && !pending.includeArchived) request(true, wake) else success
@@ -43,6 +53,7 @@ internal class ShellRefresh(private val onSynchronized: () -> Unit = {}) {
         subscribe: suspend () -> Flow<JsonElement>,
         persist: suspend (JsonObject) -> Unit,
         loadArchive: suspend () -> Unit,
+        onSynchronized: () -> Unit = {},
     ) {
         // Cancel and join the previous reader before resuming from its last committed cursor.
         // Each marker belongs only to the subscription that produced it.

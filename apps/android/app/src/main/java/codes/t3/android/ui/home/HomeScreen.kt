@@ -4,7 +4,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Archive
@@ -54,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +66,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,7 +121,8 @@ fun HomeScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showCommandPalette by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
-    var failedServers by remember { mutableStateOf(emptyList<String>()) }
+    var failedIds by remember { mutableStateOf(emptyList<String>()) }
+    var checkedArchive by remember { mutableStateOf(false) }
 
     fun refresh() {
         if (isRefreshing) return
@@ -125,12 +130,10 @@ fun HomeScreen(
         scope.launch {
             try {
                 val archive = selectedFilter == ThreadFilter.Archived
-                val failures = syncManager.refresh(includeArchived = archive)
-                failedServers = if (!archive && selectedFilter == ThreadFilter.Archived) {
-                    syncManager.refresh(includeArchived = true)
-                } else {
-                    failures
-                }
+                var failures = syncManager.refresh(includeArchived = archive)
+                checkedArchive = archive || selectedFilter == ThreadFilter.Archived
+                if (!archive && checkedArchive) failures = syncManager.refresh(includeArchived = true)
+                failedIds = failures
             } finally {
                 isRefreshing = false
             }
@@ -194,7 +197,12 @@ fun HomeScreen(
     }
 
     val connection by syncManager.connectionSummary.collectAsStateWithLifecycle()
-    val currentLists by syncManager.currentListCount.collectAsStateWithLifecycle()
+    val currentLists by syncManager.currentLists.collectAsStateWithLifecycle()
+    // A late live response can repair the active list, but cannot confirm the archive.
+    val archiveFailure = checkedArchive && selectedFilter == ThreadFilter.Archived
+    val failedServers = failedIds.mapNotNull { id ->
+        if (!archiveFailure && id in currentLists) null else envById[id]?.label
+    }
     val hasAuthError = environments.any { it.connectionState == "auth_error" }
 
     Scaffold(
@@ -220,7 +228,7 @@ fun HomeScreen(
                                 connected = connection.first,
                                 total = connection.second,
                                 refreshing = isRefreshing,
-                                stale = failedServers.isNotEmpty() || currentLists < connection.first,
+                                stale = failedServers.isNotEmpty() || currentLists.size < connection.first,
                                 hasAuthError = hasAuthError,
                             )
                         }
@@ -349,7 +357,7 @@ fun HomeScreen(
                 ) {
                     Text(
                         text = if (failedServers.size == 1) {
-                            "Couldn’t refresh ${failedServers.first()}. Showing saved threads."
+                            "Couldn’t refresh ${failedServers.first()}. Threads may be out of date."
                         } else {
                             "Couldn’t refresh ${failedServers.size} servers. Some threads may be out of date."
                         },
@@ -363,97 +371,102 @@ fun HomeScreen(
 
             // Retract the drag affordance on release. The header stays on Checking
             // without animating over the first row for the whole network wait.
+            val pullState = rememberPullToRefreshState()
             PullToRefreshBox(
+                state = pullState,
                 isRefreshing = false,
-                onRefresh = ::refresh,
+                onRefresh = {
+                    scope.launch { pullState.animateToHidden() }
+                    refresh()
+                },
                 modifier = Modifier.fillMaxSize(),
             ) {
-            if (filteredThreads.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = when {
-                            isRefreshing -> "Checking for threads…"
-                            failedServers.isNotEmpty() -> "No saved threads in ${selectedFilter.label}"
-                            searchQuery.isNotBlank() -> "No matching threads"
-                            else -> "No threads in ${selectedFilter.label}"
-                        },
-                        color = T3Colors.Muted,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = 4.dp,
-                        bottom = 88.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    for ((section, sectionThreads) in threadSections) {
-                        item(key = "section:$section") {
-                            Text(
-                                text = "$section (${sectionThreads.size})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = T3Colors.Muted,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-                            )
-                        }
-                        items(
-                            items = sectionThreads,
-                            key = { "${it.environmentId}:${it.threadId}" },
-                        ) { thread ->
-                            val project = projectByKey["${thread.environmentId}:${thread.projectId}"]
-                            val env = envById[thread.environmentId]
-                            ThreadRowCard(
-                                thread = thread,
-                                project = project,
-                                env = env,
-                                showEnvBadge = environments.size > 1,
-                                onClick = { onOpenThread(thread.environmentId, thread.threadId) },
-                                onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
-                                onTogglePin = {
-                                    scope.launch {
-                                        runCatching {
-                                            syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
+                if (filteredThreads.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = when {
+                                isRefreshing -> "Checking for threads…"
+                                failedServers.isNotEmpty() -> "No saved threads in ${selectedFilter.label}"
+                                searchQuery.isNotBlank() -> "No matching threads"
+                                else -> "No threads in ${selectedFilter.label}"
+                            },
+                            color = T3Colors.Muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 4.dp,
+                            bottom = 88.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for ((section, sectionThreads) in threadSections) {
+                            item(key = "section:$section") {
+                                Text(
+                                    text = "$section (${sectionThreads.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = T3Colors.Muted,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                                )
+                            }
+                            items(
+                                items = sectionThreads,
+                                key = { "${it.environmentId}:${it.threadId}" },
+                            ) { thread ->
+                                val project = projectByKey["${thread.environmentId}:${thread.projectId}"]
+                                val env = envById[thread.environmentId]
+                                ThreadRowCard(
+                                    thread = thread,
+                                    project = project,
+                                    env = env,
+                                    showEnvBadge = environments.size > 1,
+                                    onClick = { onOpenThread(thread.environmentId, thread.threadId) },
+                                    onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
+                                    onTogglePin = {
+                                        scope.launch {
+                                            runCatching {
+                                                syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
+                                            }
                                         }
-                                    }
-                                },
-                                onToggleSettle = {
-                                    scope.launch {
-                                        runCatching {
-                                            syncManager.toggleSettle(
-                                                thread.environmentId,
-                                                thread.threadId,
-                                                thread.settledOverride != "settled",
-                                            )
+                                    },
+                                    onToggleSettle = {
+                                        scope.launch {
+                                            runCatching {
+                                                syncManager.toggleSettle(
+                                                    thread.environmentId,
+                                                    thread.threadId,
+                                                    thread.settledOverride != "settled",
+                                                )
+                                            }
                                         }
-                                    }
-                                },
-                                onToggleArchive = {
-                                    scope.launch {
-                                        runCatching {
-                                            syncManager.toggleArchive(
-                                                thread.environmentId,
-                                                thread.threadId,
-                                                thread.archivedAt == null,
-                                            )
+                                    },
+                                    onToggleArchive = {
+                                        scope.launch {
+                                            runCatching {
+                                                syncManager.toggleArchive(
+                                                    thread.environmentId,
+                                                    thread.threadId,
+                                                    thread.archivedAt == null,
+                                                )
+                                            }
                                         }
-                                    }
-                                },
-                            )
+                                    },
+                                )
+                            }
                         }
                     }
                 }
-            }
             }
         }
     }
@@ -465,12 +478,13 @@ private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean, ref
         refreshing -> T3Colors.Info to "Checking…"
         hasAuthError -> T3Colors.Destructive to "Auth"
         stale -> T3Colors.Warning to "Cached"
-        connected == total && total > 0 -> T3Colors.Accent to if (total > 1) "$connected/$total" else ""
+        connected == total && total > 0 -> T3Colors.Accent to if (total > 1) "$connected/$total" else "Live"
         connected > 0 -> T3Colors.Warning to "$connected/$total"
         else -> T3Colors.Warning to "Reconnecting"
     }
     Row(
         modifier = Modifier
+            .semantics { liveRegion = LiveRegionMode.Polite }
             .clip(RoundedCornerShape(999.dp))
             .background(T3Colors.SurfaceElevated)
             .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -483,9 +497,7 @@ private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean, ref
                 .clip(CircleShape)
                 .background(dotColor),
         )
-        if (text.isNotEmpty()) {
-            Text(text = text, style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
-        }
+        Text(text = text, style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
     }
 }
 

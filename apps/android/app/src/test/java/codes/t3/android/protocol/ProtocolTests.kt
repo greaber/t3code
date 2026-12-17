@@ -143,6 +143,22 @@ class ProtocolTests {
     }
 
     @Test
+    fun webSocketUpgradeTimeoutIsARetryableTransportError() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+            val url = server.url("/ws").toString().replaceFirst("http://", "ws://")
+            val client = OkHttpClient()
+            try {
+                val socket = EffectRpcSocket(client, url, this)
+                val failure = runCatching { socket.connect(timeoutMs = 0) }.exceptionOrNull()
+                assertTrue(failure is java.net.SocketTimeoutException)
+            } finally {
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+    }
+
+    @Test
     fun effectRpcSocket_handlesStreamsAcksAndSplitFrameParts() = runBlocking {
         val server = MockWebServer()
         val receivedAcks = mutableListOf<String>()

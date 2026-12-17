@@ -2,6 +2,7 @@ package codes.t3.android.protocol
 
 import java.net.URI
 import java.net.URLDecoder
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -257,7 +258,10 @@ class T3AuthClient(
                 .header("Accept", "application/json")
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            // The shared WebSocket client has no read timeout. Bound the HTTP handshake separately.
+            val call = client.newCall(request)
+            call.timeout().timeout(15, TimeUnit.SECONDS)
+            call.execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
                     val obj = json.parseToJsonElement(bodyText).jsonObject

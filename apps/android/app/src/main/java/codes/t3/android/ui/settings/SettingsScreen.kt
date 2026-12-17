@@ -87,6 +87,7 @@ fun SettingsScreen(
     val db = syncManager.db
     val environments by remember(db) { db.environments().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val currentLists by syncManager.currentLists.collectAsStateWithLifecycle()
     val tailnets by remember(db) { db.tailnets().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val tailnetRuntimes by syncManager.tsnet.runtimeStates.collectAsStateWithLifecycle()
@@ -567,6 +568,7 @@ fun SettingsScreen(
                     }
                     ServerStatusCard(
                         env = env,
+                        currentList = env.id in currentLists && env.lastShellSequence != null,
                         routeLabel = routeLabel,
                         onForceResync = {
                             scope.launch { syncManager.forceResync(env.id) }
@@ -852,12 +854,13 @@ private fun TailnetRow(
 @Composable
 private fun ServerStatusCard(
     env: EnvironmentEntity,
+    currentList: Boolean,
     routeLabel: String?,
     onForceResync: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val stateColor = when (env.connectionState) {
-        "connected" -> T3Colors.Accent
+        "connected" -> if (currentList) T3Colors.Accent else T3Colors.Warning
         "auth_error" -> T3Colors.Destructive
         "asleep" -> T3Colors.Muted
         else -> T3Colors.Warning
@@ -897,6 +900,7 @@ private fun ServerStatusCard(
         Text(
             text = buildString {
                 append(env.connectionState.replace('_', ' ').replaceFirstChar { it.uppercase() })
+                if (env.connectionState == "connected" && !currentList) append(" · cached list")
                 if (!routeLabel.isNullOrBlank()) append(" · via $routeLabel")
                 env.lastShellSequence?.let { append(" · seq #$it") }
                 append(if (env.supportsBatchSync) " · batch sync" else " · compat sync")

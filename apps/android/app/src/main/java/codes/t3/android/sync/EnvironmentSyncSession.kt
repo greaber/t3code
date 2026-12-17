@@ -75,10 +75,7 @@ class EnvironmentSyncSession(
     @Volatile
     private var shellReady = false
 
-    private val shellRefresh = ShellRefresh {
-        shellReady = true
-        onConnectionCountChanged()
-    }
+    private val shellRefresh = ShellRefresh()
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
     private val batchSyncTrigger = Channel<Unit>(Channel.CONFLATED)
@@ -295,6 +292,7 @@ class EnvironmentSyncSession(
     }
 
     private suspend fun runShellStream(socket: EffectRpcSocket) {
+        var needsCatchUp = true
         shellRefresh.collect(
             subscribe = {
                 shellReady = false
@@ -307,7 +305,17 @@ class EnvironmentSyncSession(
                 }
                 socket.subscribe(T3RpcMethods.SUBSCRIBE_SHELL, payload)
             },
-            persist = ::applyShellItem,
+            persist = { item ->
+                applyShellItem(item)
+                if (item["kind"]?.jsonPrimitive?.content == "snapshot") needsCatchUp = false
+            },
+            onSynchronized = {
+                // A previous connection may have dropped between saving the list and loading details.
+                if (needsCatchUp) batchSyncTrigger.trySend(Unit)
+                needsCatchUp = false
+                shellReady = true
+                onConnectionCountChanged()
+            },
             loadArchive = {
                 val snapshot = socket.call(T3RpcMethods.GET_ARCHIVED_SHELL_SNAPSHOT, timeoutMs = 10_000L)
                 applyShellSnapshot(snapshot.jsonObject, archiveOnly = true)
@@ -345,7 +353,13 @@ class EnvironmentSyncSession(
                         notification = previous to parsed
                     }
                 }
-                "thread.removed" -> removeThread(obj.getValue("threadId").jsonPrimitive.content)
+                "thread.removed" -> {
+                    // Visiting an archived thread emits an active-list removal for that same ID.
+                    val id = obj.getValue("threadId").jsonPrimitive.content
+                    val archived = obj["location"]?.jsonPrimitive?.contentOrNull == "archive"
+                    val cached = db.threads().getById(envId, id)
+                    if (cached != null && (cached.archivedAt != null) == archived) removeThread(id)
+                }
                 else -> error("Unsupported thread list update")
             }
             db.environments().updateShellSequence(envId, sequence)

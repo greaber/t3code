@@ -88,6 +88,9 @@ interface EnvironmentDao {
     @Query("SELECT id FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
     fun observeEnabledIds(): Flow<List<String>>
 
+    @Query("SELECT id FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
+    suspend fun getEnabledIds(): List<String>
+
     @Query("SELECT * FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
     suspend fun getEnabled(): List<EnvironmentEntity>
 
