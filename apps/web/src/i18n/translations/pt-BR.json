@@ -12027,7 +12027,7 @@
   "e10c96adbf6581f7": "Entrada",
   "4993d154ece9c92f": "A entrada de voz usa o primeiro microfone conectado desta lista.",
   "8b5e518181b1038d": "Áudio original",
-  "5ab9f86403015ae3": "Anexe a gravação sem transcrevê-la quando o modelo aceitar áudio.",
+  "19ebc597318fc7c6": "Nos modelos compatíveis, o microfone grava áudio em vez de ditar texto. Ao terminar, a gravação é carregada no ambiente da conversa. Ao enviar a mensagem, você a compartilha com o modelo.",
   "501bce0d4bd2b113": "Atalho de ditado",
   "877732dd747fb0ba": "Modo do atalho de ditado",
   "bcbfce11658ca106": "Transcrição",

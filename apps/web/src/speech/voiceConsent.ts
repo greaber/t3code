@@ -15,12 +15,18 @@ const AUDIO_KEY = "t3code:voice-audio-grant:v1";
 const CLEANUP_KEY = "t3code:voice-cleanup-grant:v1";
 const RAW_AUDIO_KEY = "t3code:voice-raw-audio:v1";
 
-export function useRawAudioChoice() {
-  return useLocalStorage(RAW_AUDIO_KEY, false, Schema.Boolean);
+const RawAudioGrant = Schema.NullOr(Schema.String);
+
+export function useRawAudioGrant() {
+  return useLocalStorage(RAW_AUDIO_KEY, null, RawAudioGrant)[0];
 }
-export function readRawAudioChoice() {
-  return readLocalStorageValue(RAW_AUDIO_KEY, false, Schema.Boolean);
+export function readRawAudioGrant() {
+  return readLocalStorageValue(RAW_AUDIO_KEY, null, RawAudioGrant);
 }
+export function chooseRawAudio(enabled: boolean) {
+  writeLocalStorageValue(RAW_AUDIO_KEY, enabled ? randomUUID() : null, null, RawAudioGrant);
+}
+
 // "device" is Apple Speech in the macOS desktop app. Audio stays on this device, so it stays out of the shared contract.
 const AudioDestination = Schema.Union([
   VoiceTranscriptionDestination,

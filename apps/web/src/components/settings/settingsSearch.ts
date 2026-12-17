@@ -625,7 +625,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Raw audio"),
     to: "/settings/voice",
     searchTerms: [
-      msg("Attach a recording instead of transcribing it when the model supports audio."),
+      msg(
+        "For supported models, the microphone records audio instead of dictating text. Finishing uploads it to the thread’s environment. Sending shares it with the model.",
+      ),
     ],
   },
   {

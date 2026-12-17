@@ -1,6 +1,37 @@
 import { expect, it } from "vite-plus/test";
 
-import { compactionBlocksSteering, composerRunsDraftLocally } from "./composerDispatch.ts";
+import {
+  audioBlocksSteering,
+  compactionBlocksSteering,
+  composerRunsDraftLocally,
+  resolveComposerDispatchMode,
+} from "./composerDispatch.ts";
+
+it("queues a recording or WAV for the next model on the same Codex instance", () => {
+  const running = { instanceId: "codex", model: "text-only" };
+  const selection = { instanceId: "codex", model: "astra" };
+  const input = {
+    runs: [{ id: "run", modelSelection: running }],
+    activeRunId: "run",
+    selection,
+    files: [{ name: "note.WAV" }],
+    recording: false,
+  };
+  for (const draft of [input, { ...input, files: [], recording: true }]) {
+    expect(
+      resolveComposerDispatchMode({
+        running: true,
+        alternateModifier: false,
+        canSteer: !audioBlocksSteering(draft),
+      }),
+    ).toBe("queue");
+  }
+  expect(audioBlocksSteering({ ...input, activeRunId: undefined })).toBe(true);
+  expect(audioBlocksSteering({ ...input, runs: [{ id: "run", modelSelection: selection }] })).toBe(
+    false,
+  );
+  expect(audioBlocksSteering({ ...input, files: [{ name: "note.txt" }] })).toBe(false);
+});
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {
   const during = (

@@ -12036,7 +12036,7 @@
   "e10c96adbf6581f7": "Input",
   "4993d154ece9c92f": "Voice input uses the first connected microphone in this list.",
   "8b5e518181b1038d": "Raw audio",
-  "5ab9f86403015ae3": "Attach a recording instead of transcribing it when the model supports audio.",
+  "19ebc597318fc7c6": "For supported models, the microphone records audio instead of dictating text. Finishing uploads it to the thread’s environment. Sending shares it with the model.",
   "501bce0d4bd2b113": "Dictation shortcut",
   "877732dd747fb0ba": "Dictation shortcut mode",
   "bcbfce11658ca106": "Transcription",

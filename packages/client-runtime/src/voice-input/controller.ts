@@ -337,6 +337,10 @@ export class VoiceInputController {
     return this.resolve(message);
   }
 
+  get hasSavedDictation(): boolean {
+    return this.retryRecording !== null;
+  }
+
   get currentState(): VoiceInputState {
     return this.state;
   }
@@ -378,11 +382,7 @@ export class VoiceInputController {
       const abortController = new AbortController();
       this.transcriptionAbortController = abortController;
 
-      this.recordingHandler = this.dependencies.getRecordingHandler?.() ?? null;
-      if (
-        this.retryRecording &&
-        (this.recordingHandler || this.retryRecording.ownerKey !== initiatingDraft.ownerKey)
-      ) {
+      if (this.retryRecording && this.retryRecording.ownerKey !== initiatingDraft.ownerKey) {
         this.retryRecording = null;
         this.deleteOwnedRecordings();
       }
@@ -394,6 +394,7 @@ export class VoiceInputController {
         await this.finishRecording(true, this.recordingUri);
         return;
       }
+      this.recordingHandler = this.dependencies.getRecordingHandler?.() ?? null;
       const transcriber = this.recordingHandler ? null : this.dependencies.getTranscriber();
       if (!transcriber && !this.recordingHandler) {
         this.setError(this.text(msg("Voice transcription is not available.")), null, "unavailable");

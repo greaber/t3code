@@ -12028,7 +12028,7 @@
   "e10c96adbf6581f7": "Eingabe",
   "4993d154ece9c92f": "Die Spracheingabe verwendet das erste verbundene Mikrofon in dieser Liste.",
   "8b5e518181b1038d": "Originalaudio",
-  "5ab9f86403015ae3": "Wenn das Modell Audio unterstützt, wird die Aufnahme angehängt statt transkribiert.",
+  "19ebc597318fc7c6": "Bei unterstützten Modellen nimmt das Mikrofon Audio auf, statt Text zu diktieren. Beim Beenden wird die Aufnahme in die Umgebung des Threads hochgeladen. Beim Senden erhält das Modell die Aufnahme.",
   "501bce0d4bd2b113": "Tastenkürzel zum Diktieren",
   "877732dd747fb0ba": "Modus des Tastenkürzels zum Diktieren",
   "bcbfce11658ca106": "Transkription",

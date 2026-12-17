@@ -214,7 +214,9 @@ fun NewThreadSheet(
     }
 
     ModalBottomSheet(
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = audioModel != null || audio.hasAudio,
+        ),
         onDismissRequest = onDismiss,
         containerColor = T3Colors.Surface,
     ) {

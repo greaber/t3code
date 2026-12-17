@@ -37,7 +37,7 @@ import { useEnvironmentScope, usePreparedConnection } from "../state/session";
 import { useAppleSpeechLocales } from "./appleSpeech";
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
-import { readRawAudioChoice, useAudioChoice, useRawAudioChoice } from "./voiceConsent";
+import { readRawAudioGrant, useAudioChoice, useRawAudioGrant } from "./voiceConsent";
 import {
   IDLE_VOICE_STATE,
   presentVoiceOwner,
@@ -164,7 +164,7 @@ export function useVoiceTranscriptionDestination() {
 
 export function useEnvironmentSpeechInput(input: HookInput) {
   const navigate = useNavigate();
-  const [rawAudioChoice] = useRawAudioChoice();
+  const rawAudioGrant = useRawAudioGrant();
   const destination = useVoiceTranscriptionDestination();
   const prepared = destination.prepared;
   const onDevice = destination.onDevice === true;
@@ -216,13 +216,21 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   const owns = snapshot.target?.ownerKey === input.ownerKey;
   const activity = useVoiceInputSessionActivity(session, input.ownerKey);
   const state = owns ? snapshot.state : IDLE_VOICE_STATE;
-  const retryingDictation =
-    state.phase === "error" &&
-    state.errorCode === "transcription-failed" &&
-    !snapshot.target?.attachRecording;
+  const recording = owns ? snapshot.target?.recording : null;
   const rawAudio = voiceInputBlocksSubmission(state)
-    ? Boolean(snapshot.target?.attachRecording)
-    : !retryingDictation && rawAudioChoice && input.attachAudio !== undefined;
+    ? Boolean(recording)
+    : !(owns && session?.hasSavedDictation) &&
+      rawAudioGrant !== null &&
+      input.attachAudio !== undefined;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stop capture on a draft move or revocation before another editor can adopt the recording
+  useLayoutEffect(() => {
+    if (
+      recording &&
+      (recording.environmentId !== input.environmentId || recording.grantId !== rawAudioGrant)
+    ) {
+      session?.cancel();
+    }
+  }, [input.environmentId, rawAudioGrant, recording, session]);
   // One microphone: another draft's recording leaves this editor without voice input until it ends.
   const busyElsewhere = !owns && voiceInputBlocksSubmission(snapshot.state);
 
@@ -336,21 +344,32 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     const live = () => mountedRef.current && latestRef.current.input.ownerKey === owner;
     return {
       ownerKey: owner,
-      attachRecording: rawAudio
-        ? async (uri, { signal }) => {
-            const response = await fetch(uri, { signal });
-            const samples = new Float32Array(await response.arrayBuffer());
-            signal.throwIfAborted();
-            const current = latestRef.current.input;
-            if (!live() || current.disabled || !current.attachAudio || !readRawAudioChoice()) {
-              throw new VoiceTranscriptionError({
-                code: "unavailable",
-                message: m(msg("This draft is no longer available.")),
-              });
+      recording:
+        rawAudio && rawAudioGrant !== null
+          ? {
+              environmentId: startContext.environmentId,
+              grantId: rawAudioGrant,
+              attach: async (uri, { signal }) => {
+                const response = await fetch(uri, { signal });
+                const samples = new Float32Array(await response.arrayBuffer());
+                signal.throwIfAborted();
+                const current = latestRef.current.input;
+                if (
+                  !live() ||
+                  current.disabled ||
+                  current.environmentId !== startContext.environmentId ||
+                  !current.attachAudio ||
+                  readRawAudioGrant() !== rawAudioGrant
+                ) {
+                  throw new VoiceTranscriptionError({
+                    code: "unavailable",
+                    message: m(msg("This draft is no longer available.")),
+                  });
+                }
+                await current.attachAudio(encodeSpeechWav(samples));
+              },
             }
-            await current.attachAudio(encodeSpeechWav(samples));
-          }
-        : null,
+          : null,
       label: latestRef.current.input.label ?? null,
       persistent: !rawAudio && persistent !== null,
       open: persistent?.open ?? null,

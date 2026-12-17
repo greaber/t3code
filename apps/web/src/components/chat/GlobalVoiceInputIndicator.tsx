@@ -39,7 +39,7 @@ export function GlobalVoiceInputIndicator({ hidden = false }: { hidden?: boolean
         </Button>
         <ComposerSpeechRecordingPill
           state={state}
-          rawAudio={Boolean(target.attachRecording)}
+          rawAudio={Boolean(target.recording)}
           progress={null}
           level={level}
           recordingStartedAt={recordingStartedAt}

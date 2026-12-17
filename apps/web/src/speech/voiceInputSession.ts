@@ -35,8 +35,8 @@ import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
 import {
   bindAudioGrant,
   readCleanupGrant,
-  readRawAudioChoice,
-  useRawAudioChoice,
+  readRawAudioGrant,
+  useRawAudioGrant,
 } from "./voiceConsent";
 import { msg } from "gt-react";
 import { m } from "../i18n/messages";
@@ -61,7 +61,11 @@ export type VoiceRecordingContext = {
 };
 
 export type VoiceInputTarget = {
-  readonly attachRecording?: VoiceRecordingHandler | null;
+  readonly recording?: {
+    readonly grantId: string;
+    readonly environmentId: EnvironmentId;
+    readonly attach: VoiceRecordingHandler;
+  } | null;
   readonly ownerKey: string;
   /** Names the draft in the indicator shown while its editor is off screen. */
   readonly label: string | null;
@@ -231,7 +235,7 @@ export class VoiceInputSession {
       recorder: platform.recorder,
       getRecordingHandler: () => {
         const target = this.target;
-        const attach = target?.attachRecording;
+        const attach = target?.recording?.attach;
         if (!target || !attach) return null;
         return async (uri, options) => {
           await attach(uri, options);
@@ -273,7 +277,7 @@ export class VoiceInputSession {
         const recordingStartedAt =
           state.phase !== "recording" ? null : (this.snapshot.recordingStartedAt ?? Date.now());
         this.publish({ ...this.snapshot, state, recordingStartedAt });
-        if (this.target?.attachRecording) {
+        if (this.target?.recording) {
           for (const listener of registryListeners) listener();
         }
         if (state.phase !== "recording" && state.phase !== "transcribing")
@@ -289,6 +293,10 @@ export class VoiceInputSession {
         }
       },
     });
+  }
+
+  get hasSavedDictation(): boolean {
+    return this.controller.hasSavedDictation;
   }
 
   get state(): VoiceInputState {
@@ -318,7 +326,7 @@ export class VoiceInputSession {
     target: VoiceInputTarget,
     onSpeechStatus?: (status: EnvironmentSpeechStatus) => void,
   ): Promise<void> {
-    if (this.disposed || (target.attachRecording && !readRawAudioChoice()))
+    if (this.disposed || (target.recording && target.recording.grantId !== readRawAudioGrant()))
       return Promise.resolve();
     const busyElsewhere =
       voiceInputBlocksSubmission(this.controller.currentState) &&
@@ -442,8 +450,7 @@ function subscribeRegistry(listener: () => void): () => void {
 // A raw recording and its error belong to the draft until it finishes or is dismissed.
 function activeRecording() {
   for (const session of sessions.keys()) {
-    if (session.getSnapshot().target?.attachRecording && session.state.phase !== "idle")
-      return session;
+    if (session.getSnapshot().target?.recording && session.state.phase !== "idle") return session;
   }
   return null;
 }
@@ -455,7 +462,7 @@ export function useRetainedVoiceInputSession(input: {
   readonly cloudProvider?: CloudSpeechProvider | undefined;
   readonly cloudModel?: CloudSpeechModelId | undefined;
 }) {
-  const [rawAudio] = useRawAudioChoice();
+  const rawAudio = useRawAudioGrant() !== null;
   const recording = useSyncExternalStore(subscribeRegistry, activeRecording);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retain raw capture independently of changes to the transcription destination
   useEffect(() => (recording ? retainVoiceInputSession(recording.key) : undefined), [recording]);

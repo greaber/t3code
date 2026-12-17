@@ -78,7 +78,8 @@ import {
   chooseAudioDestination,
   chooseTranscriptCleanup,
   useCleanupGrant,
-  useRawAudioChoice,
+  chooseRawAudio,
+  useRawAudioGrant,
 } from "../../speech/voiceConsent";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
@@ -1346,7 +1347,7 @@ function TranscriptionTest(props: {
 }
 
 export function VoiceSettingsPanel() {
-  const [rawAudio, setRawAudio] = useRawAudioChoice();
+  const rawAudio = useRawAudioGrant() !== null;
   const messages = useMessages();
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -1504,10 +1505,14 @@ export function VoiceSettingsPanel() {
           {...setting("voice-raw-audio")}
           title={gt("Raw audio")}
           description={gt(
-            "Attach a recording instead of transcribing it when the model supports audio.",
+            "For supported models, the microphone records audio instead of dictating text. Finishing uploads it to the thread’s environment. Sending shares it with the model.",
           )}
           control={
-            <Switch aria-label={gt("Raw audio")} checked={rawAudio} onCheckedChange={setRawAudio} />
+            <Switch
+              aria-label={gt("Raw audio")}
+              checked={rawAudio}
+              onCheckedChange={chooseRawAudio}
+            />
           }
         />
         <SettingsRow

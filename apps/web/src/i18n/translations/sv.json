@@ -12035,7 +12035,7 @@
   "e10c96adbf6581f7": "Inmatning",
   "4993d154ece9c92f": "Röstinmatning använder den första anslutna mikrofonen i listan.",
   "8b5e518181b1038d": "Originalljud",
-  "5ab9f86403015ae3": "Bifoga inspelningen utan att transkribera den när modellen stöder ljud.",
+  "19ebc597318fc7c6": "För modeller som stöder ljud spelar mikrofonen in ljud i stället för att diktera text. När du avslutar inspelningen laddas den upp till trådens miljö. När du skickar meddelandet får modellen inspelningen.",
   "501bce0d4bd2b113": "Kortkommando för diktering",
   "877732dd747fb0ba": "Läge för dikteringskortkommando",
   "bcbfce11658ca106": "Transkribering",

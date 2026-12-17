@@ -6,7 +6,9 @@ Dictate into the composer, citation comments, diff/file annotations, PR comments
 
 On desktop or web, turn on **Settings → Voice → Raw audio** on each device where you want it. Choose a model that accepts audio, such as GPT-6.3 Astra. Use **Record audio** or the dictation shortcut to record, then select the checkmark to attach a WAV file. You can listen to it, remove it or type more before sending. Press **Esc** to discard a recording or **Send** to finish and submit it immediately.
 
-The recording goes to the thread’s environment and model as an attachment and stays in the conversation. You can also attach an existing WAV file. Other models and text fields keep using your dictation settings. Turn off **Raw audio** to use dictation in the composer again.
+Finishing uploads the recording to the thread’s environment. Sending shares it with the model and saves it in the conversation. If a different model is still working, your audio waits for the next turn.
+
+**Raw audio** controls the microphone. Turning it off cancels an active raw recording and restores dictation. Other models and text fields keep using your dictation settings. An existing WAV file you attach yourself goes to a supported model as audio even when the switch is off.
 
 In the native Kotlin Android app, use the microphone in a new or existing thread with an audio-capable model. Allow microphone access when prompted, stop recording and send the clip with or without text.
 

@@ -281,6 +281,7 @@ import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
 import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
 import {
+  audioBlocksSteering,
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
   type ComposerDispatchMode,
@@ -602,7 +603,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isRevertingCheckpoint = false,
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
-    canSteer,
+    canSteer: threadCanSteer,
     environmentUnavailable,
     environmentQueuesSends = false,
     activePendingApproval: incomingPendingApproval,
@@ -2118,6 +2119,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
   });
   const { blocksSubmission: voiceInputActive, submitAfterDictation } = speechInput;
+  const canSteer =
+    threadCanSteer &&
+    !(
+      acceptsAudio &&
+      (phase === "running" || phase === "connecting") &&
+      audioBlocksSteering({
+        recording: speechInput.rawAudio && voiceInputActive,
+        files: composerFiles,
+        runs: activeThreadRuns,
+        activeRunId: activeThread?.runtime?.activeRunId,
+        selection: { instanceId: selectedInstanceId, model: selectedModel },
+      })
+    );
   // A compact footer gives the dictation capsule the whole row beside the send button.
   const dictationTakesFooter = isComposerFooterCompact && speechInput.state.phase !== "idle";
   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
