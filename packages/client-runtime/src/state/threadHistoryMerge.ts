@@ -395,3 +395,56 @@ export function historyGapSeamsByRow<Row extends { readonly id: string }>(
 export function shouldShowLoadEarlierControl(history: ThreadHistoryMeta): boolean {
   return history.hasMoreHistory || history.error !== null;
 }
+
+type HistoryControls = Pick<ThreadHistoryMeta, "hasMoreHistory" | "loading" | "error"> & {
+  readonly onLoadEarlier: () => void;
+};
+
+type ScrollPosition = {
+  readonly isNearStart: boolean;
+  readonly isAtStart: boolean;
+  readonly scroll: number;
+};
+
+// LegendList can report the start on each prepend, then skip the next gesture
+// entirely if a short page leaves us inside the threshold.
+export function createHistoryPrefetch() {
+  let requestedFor: string | null = null;
+  let wasAtStart = true;
+  let gesture: { threadKey: string; offset: number } | null = null;
+  function onStartReached(threadKey: string, history: HistoryControls | undefined) {
+    if (
+      requestedFor === threadKey ||
+      !history?.hasMoreHistory ||
+      history.loading ||
+      history.error !== null
+    ) {
+      return;
+    }
+    requestedFor = threadKey;
+    wasAtStart = true;
+    gesture = null;
+    history.onLoadEarlier();
+  }
+  return {
+    onStartReached,
+    reset() {
+      requestedFor = null;
+      gesture = null;
+    },
+    onUserScroll(threadKey: string, position: ScrollPosition | undefined) {
+      gesture = position?.isNearStart ? { threadKey, offset: position.scroll } : null;
+    },
+    onScroll(threadKey: string, history: HistoryControls | undefined, position: ScrollPosition) {
+      // Momentum can reach the top after a short prepend, with no new gesture.
+      const reachedTop = requestedFor === threadKey && !wasAtStart && position.isAtStart;
+      wasAtStart = position.isAtStart;
+      const movingUp = gesture?.threadKey === threadKey && position.scroll < gesture.offset;
+      if (gesture && position.scroll !== gesture.offset) gesture = null;
+      if ((movingUp || reachedTop) && !history?.loading) {
+        requestedFor = null;
+        onStartReached(threadKey, history);
+      }
+    },
+  };
+}

@@ -6,6 +6,7 @@ import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.data.mergeUserMessage
 import codes.t3.android.ui.thread.TimelineDisplayEntry
 import codes.t3.android.ui.thread.groupTimelineItems
+import codes.t3.android.ui.thread.indexOfHistoryAnchor
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -51,6 +52,15 @@ class ThreadTimelineTest {
         assertEquals(groups, timeline.entries)
         assertEquals(listOf(request), timeline.pendingRequests)
         assertEquals(question, (groupTimelineItems(work + question).entries.last() as TimelineDisplayEntry.Single).item)
+    }
+
+    @Test
+    fun keepsTheVisibleWorkStepWhenAPrependChangesTheGroupBoundaries() {
+        val work = List(100) { fallback.copy(itemId = "cmd-$it", type = "command_execution") }
+        val anchor = groupTimelineItems(work.drop(75)).entries.first().key
+        val entries = groupTimelineItems(work).entries
+        assertEquals(6, entries.indexOfHistoryAnchor(anchor))
+        assertEquals(-1, entries.indexOfHistoryAnchor("missing"))
     }
 
     @Test

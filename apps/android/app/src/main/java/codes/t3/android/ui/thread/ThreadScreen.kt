@@ -66,12 +66,15 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -190,8 +193,35 @@ fun ThreadScreen(
 
     val listState = rememberLazyListState()
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
-    var loadingHistory by remember(envId, threadId) { mutableStateOf(false) }
-    var historyFailed by remember(envId, threadId, historyCursor) { mutableStateOf(false) }
+    var historyPage by remember(envId, threadId, historyCursor) { mutableStateOf(HistoryPage.Ready) }
+    fun loadHistory() {
+        val cursor = historyCursor ?: return
+        if (historyPage == HistoryPage.Loading) return
+        historyPage = HistoryPage.Loading
+        scope.launch {
+            historyPage = try {
+                syncManager.loadOlder(envId, threadId, cursor)
+                HistoryPage.Ready
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                HistoryPage.Failed
+            }
+        }
+    }
+    // A fling can reach the history button before the page arrives. Compose
+    // would keep that button pinned, skipping the whole page beneath it.
+    SideEffect {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        if (visible.firstOrNull()?.key != "older") return@SideEffect
+        val anchor = visible.getOrNull(1) ?: return@SideEffect
+        val newIndex = displayEntries.indexOfHistoryAnchor(anchor.key)
+        if (newIndex > 0) {
+            val headerSize = if (historyCursor != null) 1 else 0
+            listState.requestScrollToItem(newIndex + headerSize, -anchor.offset)
+        }
+    }
+
     val firstRequestIndex = displayEntries.size + if (historyCursor != null) 1 else 0
     val request = pendingRequests.firstOrNull()
     val tail = outbox.lastOrNull()?.commandId ?: pendingRequests.lastOrNull()?.requestId
@@ -204,7 +234,25 @@ fun ThreadScreen(
         if (tail != null && !listState.isScrollInProgress && (initialScroll || !listState.canScrollForward)) {
             val target = firstRequestIndex + pendingRequests.size + outbox.size - 1
             listState.scrollToItem(target.coerceAtLeast(0))
-            initialScroll = displayEntries.isEmpty()
+        }
+        if (displayEntries.isNotEmpty()) initialScroll = false
+    }
+
+    // Observe the scroll edge, not the cursor. A short page of folded work can
+    // leave the reader inside the threshold after the cursor advances.
+    val prefetchHistory by rememberUpdatedState {
+        if (historyPage == HistoryPage.Ready) loadHistory()
+    }
+    if (!initialScroll && historyCursor != null) {
+        LaunchedEffect(envId, threadId) {
+            snapshotFlow {
+                val visible = listState.layoutInfo.visibleItemsInfo.size
+                visible > 0 && (
+                    (!listState.canScrollForward && !listState.canScrollBackward) ||
+                        (listState.isScrollInProgress && listState.lastScrolledBackward &&
+                            listState.firstVisibleItemIndex <= visible)
+                )
+            }.collect { nearStart -> if (nearStart) prefetchHistory() }
         }
     }
 
@@ -483,27 +531,13 @@ fun ThreadScreen(
             if (historyCursor != null) {
                 item(key = "older") {
                     TextButton(
-                        enabled = !loadingHistory,
+                        enabled = historyPage != HistoryPage.Loading,
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            if (loadingHistory) return@TextButton
-                            loadingHistory = true
-                            scope.launch {
-                                try {
-                                    syncManager.loadOlder(envId, threadId, historyCursor)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    historyFailed = true
-                                } finally {
-                                    loadingHistory = false
-                                }
-                            }
-                        },
+                        onClick = ::loadHistory,
                     ) {
-                        Text(when {
-                            loadingHistory -> "Loading earlier messages…"
-                            historyFailed -> "Couldn’t load earlier messages · Retry"
+                        Text(when (historyPage) {
+                            HistoryPage.Loading -> "Loading earlier messages…"
+                            HistoryPage.Failed -> "Couldn’t load earlier messages · Retry"
                             else -> "Load earlier messages"
                         })
                     }
@@ -682,6 +716,8 @@ fun ThreadScreen(
     }
 }
 
+private enum class HistoryPage { Ready, Loading, Failed }
+
 private val WORK_GROUP_TYPES = setOf(
     "reasoning",
     "command_execution",
@@ -702,6 +738,17 @@ internal sealed interface TimelineDisplayEntry {
 
     data class WorkGroup(val items: List<ThreadItemEntity>) : TimelineDisplayEntry {
         override val key: String get() = "work:${items.first().itemId}"
+    }
+}
+
+// Prepending tool calls can put the first visible step inside a different group.
+internal fun List<TimelineDisplayEntry>.indexOfHistoryAnchor(key: Any): Int {
+    val stepId = (key as? String)?.removePrefix("work:") ?: return -1
+    return indexOfFirst { entry ->
+        entry.key == key || when (entry) {
+            is TimelineDisplayEntry.Single -> entry.item.itemId == stepId
+            is TimelineDisplayEntry.WorkGroup -> entry.items.any { it.itemId == stepId }
+        }
     }
 }
 

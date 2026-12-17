@@ -30,6 +30,8 @@ These rules govern work on `greaber/t3code`. They take precedence over inherited
 
 ### Fork releases
 
+- **Deploy every requested T3 Code change or revert unless Grant opts out.** Grant authorizes separate release and deployment steps for his fork after review and merge. Never automate production releases or deployments on merge. Keep the approval gates above.
+- Ship to every affected target. Update servers when idle without interrupting active runs. For web or desktop changes, build the matching Mac app, back up the installed app, install and restart it, then verify the running version and reconnection. For native Android, verify the signed APK and update feed, then tell Grant to use **Check for Updates**. Report what is live, what is pending and any blocker. Follow through on pending updates.
 - Follow [fork-release.md](docs/operations/fork-release.md). Land the reviewed commit on `origin/grant/main` before installing live binaries or cutting tags.
 - For native Kotlin/Compose [Android](apps/android/README.md) changes, bump `versionCode` and `versionName` in `apps/android/app/build.gradle.kts` and run `./gradlew :app:testDebugUnitTest` from `apps/android`. After landing, push the matching `android-v<versionName>` tag to the fork so `fork-android-apk.yml` builds, signs and publishes the OTA APK.
 
