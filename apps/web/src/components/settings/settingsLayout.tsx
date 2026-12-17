@@ -1,5 +1,5 @@
 import { SettingsGroup } from "./SettingsGroup";
-import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import { AuthSettingsWriteScope, type AuthEnvironmentScope } from "@t3tools/contracts";
 import { usePrimaryEnvironmentId, usePrimaryEnvironment } from "../../state/environments";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useServerConfigs } from "../../state/entities";
@@ -338,6 +338,8 @@ export function SettingsRow({
   mixed: mixedOverride,
   managed,
   preferenceStatus = true,
+  writeScope = AuthSettingsWriteScope,
+  perServer = false,
   children,
   className,
   ...rowProps
@@ -359,6 +361,10 @@ export function SettingsRow({
   managed?: string | undefined;
   /** False on a row that repeats another row's setting, so its all-environments status shows once. */
   preferenceStatus?: boolean;
+  /** The scope a connection needs to save this row, when it is more than writing settings. */
+  writeScope?: AuthEnvironmentScope;
+  /** A setting each server acts on by itself, so one change must not reach several servers. */
+  perServer?: boolean;
   children?: ReactNode;
 }) {
   const gt = useGT();
@@ -367,11 +373,8 @@ export function SettingsRow({
   const context = useOptionalSettingsScope();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryEnvironment = usePrimaryEnvironment();
-  const primaryCanWrite = useEnvironmentScope(primaryEnvironmentId, AuthSettingsWriteScope);
-  const writableIds = useEnvironmentsWithScope(
-    context?.connectedEnvironments ?? [],
-    AuthSettingsWriteScope,
-  );
+  const primaryCanWrite = useEnvironmentScope(primaryEnvironmentId, writeScope);
+  const writableIds = useEnvironmentsWithScope(context?.connectedEnvironments ?? [], writeScope);
   // Under All environments a covered setting saves where it can and lists the rest with reasons.
   const coveredUnderAll =
     context?.scope.kind === "all" &&
@@ -506,15 +509,17 @@ export function SettingsRow({
             )
           : environmentWide && control
             ? inertControl(gt("Environment-wide setting. Select an environment to change it."))
-            : deviceReadOnly && control
-              ? inertControl(gt("Saved on this device. Select All projects to change it."))
-              : environmentScopeFollows && control
-                ? inertControl(
-                    gt(
-                      "This app applies this setting to every environment. Change it under All environments.",
-                    ),
-                  )
-                : control;
+            : perServer && control && (context?.connectedEnvironments.length ?? 0) > 1
+              ? inertControl(gt("Choose one server to change this."))
+              : deviceReadOnly && control
+                ? inertControl(gt("Saved on this device. Select All projects to change it."))
+                : environmentScopeFollows && control
+                  ? inertControl(
+                      gt(
+                        "This app applies this setting to every environment. Change it under All environments.",
+                      ),
+                    )
+                  : control;
   const customized =
     context !== null &&
     settingKeys.some((key) =>

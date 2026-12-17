@@ -24,11 +24,12 @@ import {
   exhaustedUsageWindow,
   paceOf,
   paceRemainingPercent,
+  latestAutoReset,
   recentAutoResets,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
 } from "./usageLimits.ts";
-import { collectLimitNotices } from "./usageLimitsCopy.ts";
+import { collectLimitNotices, resetCreditChoices } from "./usageLimitsCopy.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
 
@@ -208,6 +209,40 @@ describe("new thread model fallback", () => {
       ).toEqual(usesFallback ? fallback : defaultSelection);
     },
   );
+});
+
+describe("automatic reset notices", () => {
+  const codex = ProviderDriverKind.make("codex");
+  const record = (workspaceId?: string) => ({
+    driver: codex,
+    email: "Me@example.com",
+    ...(workspaceId ? { workspaceId } : {}),
+    at: "2026-09-03T10:00:00.000Z",
+  });
+
+  it("matches a record only to the verified login it was spent on", () => {
+    const report = (workspaceId?: string, email = "me@example.com") => ({
+      driver: codex,
+      email,
+      ...(workspaceId ? { workspaceId } : {}),
+    });
+    expect(latestAutoReset([record("ws-1")], report("ws-1"))).toBeDefined();
+    expect(latestAutoReset([record("ws-1")], report("ws-2"))).toBeUndefined();
+    expect(latestAutoReset([record("ws-1")], report("ws-1", "you@example.com"))).toBeUndefined();
+    expect(latestAutoReset([record("ws-1")], { driver: codex })).toBeUndefined();
+    // Saved without a workspace, it could be any of the login's workspaces.
+    expect(latestAutoReset([record()], report("ws-1"))).toBeUndefined();
+    expect(latestAutoReset([record()], report())).toBeDefined();
+  });
+
+  it("has Use reset confirm the credit it showed", () => {
+    const [choice] = resetCreditChoices(
+      { availableCount: 2, nextCreditId: "credit-1" },
+      { instanceId: ProviderInstanceId.make("codex") },
+      now,
+    );
+    expect(choice?.input).toEqual({ instanceId: "codex", creditId: "credit-1" });
+  });
 });
 
 describe("pace", () => {

@@ -4089,6 +4089,8 @@
   "38c965e1ad2d00d6": "Nästa körning i morgon kl. {time}",
   "50dc37ba45598799": "{day, select, sunday {Nästa körning nästa söndag kl. {time}} monday {Nästa körning nästa måndag kl. {time}} tuesday {Nästa körning nästa tisdag kl. {time}} wednesday {Nästa körning nästa onsdag kl. {time}} thursday {Nästa körning nästa torsdag kl. {time}} friday {Nästa körning nästa fredag kl. {time}} other {Nästa körning nästa lördag kl. {time}}}",
   "204a43e0aa3ca097": "Nästa körning {date} kl. {time}",
+  "1277950415b9ab96": "Välj en enda server för att ändra detta.",
+  "9f8f62deefc50100": "Den här anslutningen kan inte hantera leverantörskonton.",
   "e427c2eba283ae7a": "logga in",
   "15c460075aa85046": "logga ut",
   "efdf390676958128": "inloggning",

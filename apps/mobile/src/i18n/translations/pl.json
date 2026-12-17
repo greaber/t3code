@@ -4090,6 +4090,8 @@
   "38c965e1ad2d00d6": "Następne uruchomienie jutro o {time}",
   "50dc37ba45598799": "{day, select, sunday {Następne uruchomienie w przyszłą niedzielę o {time}} monday {Następne uruchomienie w przyszły poniedziałek o {time}} tuesday {Następne uruchomienie w przyszły wtorek o {time}} wednesday {Następne uruchomienie w przyszłą środę o {time}} thursday {Następne uruchomienie w przyszły czwartek o {time}} friday {Następne uruchomienie w przyszły piątek o {time}} other {Następne uruchomienie w przyszłą sobotę o {time}}}",
   "204a43e0aa3ca097": "Następne uruchomienie {date} o {time}",
+  "1277950415b9ab96": "Wybierz jeden serwer, aby to zmienić.",
+  "9f8f62deefc50100": "To połączenie nie może zarządzać kontami dostawców.",
   "e427c2eba283ae7a": "zaloguj się",
   "15c460075aa85046": "wyloguj się",
   "efdf390676958128": "logowanie",

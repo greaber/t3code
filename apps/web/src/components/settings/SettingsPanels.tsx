@@ -8,6 +8,7 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import {
+  AuthProvidersManageScope,
   type DesktopUpdateChannel,
   IDLE_COMPACTION_MODES,
   type IdleCompactionMode,
@@ -2101,6 +2102,8 @@ export function ThreadsSettingsPanel() {
         />
         <SettingsRow
           serverScoped
+          perServer
+          writeScope={AuthProvidersManageScope}
           {...setting("auto-use-reset-credits")}
           description={gt(
             "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",

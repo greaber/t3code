@@ -367,72 +367,75 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
   );
 });
 
+const watchHubs = (clientAttached: boolean, asleepAtMinute: number | null) => {
+  const start = Date.parse("2026-11-13T12:00:00.000Z");
+  let suspended = false;
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(start);
+    const listed = yield* Queue.unbounded<number>();
+    yield* UsageLimitSources.make.pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.gen(function* () {
+            if (new URL(request.url).pathname.endsWith("/auth-files")) {
+              yield* Queue.offer(listed, DateTime.toEpochMillis(yield* DateTime.now) - start);
+            }
+            return HttpClientResponse.fromWeb(request, Response.json({ files: [] }));
+          }),
+        ),
+      ),
+    );
+    const reads = [yield* Queue.take(listed)];
+    for (const minute of [5, 10, 15]) {
+      suspended = minute === asleepAtMinute;
+      yield* TestClock.adjust("5 minutes");
+      if (minute !== asleepAtMinute || clientAttached) reads.push(yield* Queue.take(listed));
+    }
+    assert.equal(yield* Queue.size(listed), 0);
+    return reads.map((at) => at / 60_000);
+  }).pipe(
+    Effect.provide([
+      ServerSettings.layerTest({
+        autoUseResetCredits: true,
+        usageLimitSources: {
+          [UsageLimitSourceId.make("hub")]: {
+            kind: "cliproxy",
+            url: "http://hub.test:8317",
+            managementKey: "management-secret",
+            enabled: true,
+          },
+        },
+      }),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(clientAttached),
+        snapshot: Effect.sync(
+          () => ({ hostPower: { locked: "true", suspended, stale: false } }) as never,
+        ),
+      }),
+      Layer.succeed(SecretResolver.SecretResolver, {
+        label: (provider) => Effect.succeed(provider),
+        read: (references) => Effect.succeed(references.map(() => undefined)),
+        invalidate: () => Effect.void,
+      }),
+      NodeCrypto.layer,
+    ]),
+  );
+};
+
 it.effect(
   "armed auto-use keeps reading hubs with no client attached, except while the host sleeps",
-  () => {
-    const start = Date.parse("2026-11-13T12:00:00.000Z");
-    const reads: Array<number> = [];
-    let suspended = false;
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(start);
-      const listed = yield* Queue.unbounded<number>();
-      yield* UsageLimitSources.make.pipe(
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            Effect.gen(function* () {
-              if (new URL(request.url).pathname.endsWith("/auth-files")) {
-                const at = DateTime.toEpochMillis(yield* DateTime.now) - start;
-                reads.push(at);
-                yield* Queue.offer(listed, at);
-              }
-              return HttpClientResponse.fromWeb(request, Response.json({ files: [] }));
-            }),
-          ),
-        ),
-      );
-      assert.equal(yield* Queue.take(listed), 0);
-      // A locked screen and no client lease still read every five minutes.
-      yield* TestClock.adjust("5 minutes");
-      assert.equal(yield* Queue.take(listed), 5 * 60_000);
-      suspended = true;
-      yield* TestClock.adjust("5 minutes");
-      suspended = false;
-      yield* TestClock.adjust("5 minutes");
-      // Nothing was read while the host slept.
-      assert.equal(yield* Queue.take(listed), 15 * 60_000);
-      assert.deepEqual(reads, [0, 5 * 60_000, 15 * 60_000]);
-    }).pipe(
-      Effect.provide([
-        ServerSettings.layerTest({
-          autoUseResetCredits: true,
-          usageLimitSources: {
-            [UsageLimitSourceId.make("hub")]: {
-              kind: "cliproxy",
-              url: "http://hub.test:8317",
-              managementKey: "management-secret",
-              enabled: true,
-            },
-          },
-        }),
-        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-          shouldRunScopeWork: () => Effect.succeed(false),
-          snapshot: Effect.sync(
-            () =>
-              ({
-                hostPower: { locked: "true", suspended, stale: false },
-              }) as never,
-          ),
-        }),
-        Layer.succeed(SecretResolver.SecretResolver, {
-          label: (provider) => Effect.succeed(provider),
-          read: (references) => Effect.succeed(references.map(() => undefined)),
-          invalidate: () => Effect.void,
-        }),
-        NodeCrypto.layer,
-      ]),
-    );
-  },
+  () =>
+    Effect.gen(function* () {
+      // A locked screen still reads every five minutes; the host asleep at 10 minutes does not.
+      assert.deepEqual(yield* watchHubs(false, 10), [0, 5, 15]);
+    }),
+);
+
+it.effect("reads hubs once per interval when a client and armed auto-use both want them", () =>
+  Effect.gen(function* () {
+    assert.deepEqual(yield* watchHubs(true, null), [0, 5, 10, 15]);
+  }),
 );
 
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");
@@ -591,7 +594,7 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
           Layer.provide(
             Layer.mock(UsageLimitSources.UsageLimitSources)({
               current: Effect.sync(() => current),
-              refresh: Effect.suspend(() => refresh),
+              refreshHubs: Effect.suspend(() => refresh),
             }),
           ),
         ),
@@ -631,7 +634,7 @@ it.effect(
             Layer.provide(
               Layer.mock(UsageLimitSources.UsageLimitSources)({
                 current: Effect.sync(() => current),
-                refresh: Effect.void,
+                refreshHubs: Effect.void,
               }),
             ),
           ),

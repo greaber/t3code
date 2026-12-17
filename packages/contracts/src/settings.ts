@@ -2152,7 +2152,9 @@ export function requiredScopesForServerSettingsPatch(
       key === "textGenerators" ||
       key === "secretProviders" ||
       // A server is a command T3 runs for every agent, like a provider binary.
-      key === "mcpServers"
+      key === "mcpServers" ||
+      // Arming it spends reset credits, which Use reset already needs this scope for.
+      key === "autoUseResetCredits"
     ) {
       changesProviders = true;
     } else {

@@ -15,6 +15,7 @@ import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgro
 import { hubRoutes, latestAutoReset, type AutoResetRecord } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -68,9 +69,16 @@ export class UsageLimitSources extends Context.Service<
     readonly current: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly streamChanges: Stream.Stream<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly refresh: Effect.Effect<void>;
+    /** Re-reads CLIProxyAPI hubs only, joining a read already in flight that covers them. */
+    readonly refreshHubs: Effect.Effect<void>;
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
+    /** Asks `stillWanted` right before the hub call, under the lock redemptions and reads share. */
+    readonly consumeResetCreditIf: (
+      input: UsageLimitSourceConsumeResetCreditInput,
+      stillWanted: Effect.Effect<boolean>,
+    ) => Effect.Effect<ProviderConsumeResetCreditResult | undefined, UsageLimitSourceError>;
     /** Shows each login's latest automatic reset on the hub accounts signed in to it. */
     readonly setAutoResetRecords: (records: ReadonlyArray<AutoResetRecord>) => Effect.Effect<void>;
     /** A run stopped at a usage limit: with auto-use armed, re-read the hubs now, in the background. */
@@ -261,26 +269,61 @@ export const make = Effect.gen(function* () {
 
   // Serialize refreshes so slow old-settings reads cannot resurrect removed sources after newer refreshes.
   const refreshLock = yield* Semaphore.make(1);
-  const lastRefreshAtRef = yield* Ref.make(Number.NEGATIVE_INFINITY);
-  const refresh = Effect.gen(function* () {
-    yield* Ref.set(lastRefreshAtRef, DateTime.toEpochMillis(yield* DateTime.now));
+  const readSources = Effect.fn("UsageLimitSources.readSources")(function* (hubsOnly: boolean) {
     const settings = yield* settingsService.getSettings.pipe(
       Effect.orElseSucceed((): ServerSettings | null => null),
     );
+    const previous = yield* Ref.get(stateRef);
     const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
       ([, config]) => config.enabled,
     );
     const snapshots = yield* Effect.forEach(
       entries,
-      ([id, config]) => readSource(id as UsageLimitSourceId, config),
+      ([id, config]) =>
+        // A hubs-only read keeps the display-only sources' last readings.
+        hubsOnly && config.kind !== "cliproxy"
+          ? Effect.succeed(previous.find((source) => source.id === id))
+          : readSource(id as UsageLimitSourceId, config),
       { concurrency: "unbounded" },
     );
-    yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), snapshots));
-  }).pipe(refreshLock.withPermits(1), Effect.ignoreCause({ log: true }));
+    yield* publish(
+      keepLastGoodReadings(
+        previous,
+        snapshots.filter((source) => source !== undefined),
+      ),
+    );
+  });
+
+  // One read at a time; a request joins the read in flight or queued when that read covers it.
+  const pendingReadRef = yield* Ref.make<{
+    readonly hubsOnly: boolean;
+    readonly done: Deferred.Deferred<void>;
+  } | null>(null);
+  const refreshSources = Effect.fn("UsageLimitSources.refresh")(function* (hubsOnly: boolean) {
+    const done = yield* Deferred.make<void>();
+    const joined = yield* Ref.modify(pendingReadRef, (pending) =>
+      pending !== null && (!pending.hubsOnly || hubsOnly)
+        ? ([pending.done, pending] as const)
+        : ([null, { hubsOnly, done }] as const),
+    );
+    if (joined) return yield* Deferred.await(joined);
+    yield* readSources(hubsOnly).pipe(
+      refreshLock.withPermits(1),
+      Effect.ignoreCause({ log: true }),
+      Effect.ensuring(
+        Ref.update(pendingReadRef, (pending) => (pending?.done === done ? null : pending)).pipe(
+          Effect.andThen(Deferred.succeed(done, undefined)),
+        ),
+      ),
+    );
+  });
+  const refresh = refreshSources(false);
+  const refreshHubs = refreshSources(true);
 
   // Shares the refresh lock so a stale in-flight read cannot overwrite a redemption.
-  const consumeResetCredit = Effect.fn("UsageLimitSources.consumeResetCredit")(function* (
+  const redeem = Effect.fn("UsageLimitSources.redeem")(function* (
     input: UsageLimitSourceConsumeResetCreditInput,
+    stillWanted: Effect.Effect<boolean>,
   ) {
     const settings = yield* settingsService.getSettings.pipe(
       Effect.mapError(() => new UsageLimitSourceError({ detail: "Could not read hub settings." })),
@@ -295,6 +338,7 @@ export const make = Effect.gen(function* () {
     if (managementKey.length === 0) {
       return yield* new UsageLimitSourceError({ detail: missingManagementKey(config) });
     }
+    if (!(yield* stillWanted)) return undefined;
     const result = yield* api.consume(
       { url: config.url, managementKey },
       input.accountId,
@@ -306,6 +350,13 @@ export const make = Effect.gen(function* () {
     yield* publish(previous.map((source) => (source.id === input.sourceId ? snapshot : source)));
     return result;
   }, refreshLock.withPermits(1));
+  const consumeResetCredit = (input: UsageLimitSourceConsumeResetCreditInput) =>
+    redeem(input, Effect.succeed(true)).pipe(
+      Effect.filterOrElse(
+        (result) => result !== undefined,
+        () => Effect.die(new Error("An unconditional hub redemption was skipped.")),
+      ),
+    );
 
   yield* settingsService.streamChanges.pipe(
     Stream.map((settings) => settings.usageLimitSources),
@@ -320,65 +371,52 @@ export const make = Effect.gen(function* () {
     ),
     Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
   );
-  yield* Effect.forever(
-    interval.pipe(
-      Effect.flatMap((wait) => Effect.sleep(Duration.isPositive(wait) ? wait : "60 seconds")),
-      Effect.andThen(interval),
-      Effect.flatMap((current) =>
-        Duration.isPositive(current)
-          ? backgroundPolicy.shouldRunScopeWork({ type: "provider-status" })
-          : Effect.succeed(false),
-      ),
-      Effect.flatMap((shouldRun) => (shouldRun ? refresh : Effect.void)),
-      Effect.ignoreCause({ log: true }),
-    ),
-  ).pipe(Effect.forkScoped);
-
-  // Armed auto-use watches hub-only logins with no client attached and the screen locked; it
-  // skips only a sleeping host, and only a read the client-driven poll has not just made.
-  const armedAndAwake = settingsService.getSettings.pipe(
+  const armed = settingsService.getSettings.pipe(
     Effect.map((settings) => settings.autoUseResetCredits),
     Effect.orElseSucceed(() => false),
-    Effect.flatMap((armed) =>
-      armed
-        ? Effect.map(
-            backgroundPolicy.snapshot,
-            ({ hostPower }) => hostPower.stale || !hostPower.suspended,
-          )
-        : Effect.succeed(false),
-    ),
+  );
+  // Armed auto-use reads hubs with no client attached and the screen locked; only a sleeping
+  // host skips them.
+  const armedAndAwake = Effect.flatMap(armed, (on) =>
+    on
+      ? Effect.map(
+          backgroundPolicy.snapshot,
+          ({ hostPower }) => hostPower.stale || !hostPower.suspended,
+        )
+      : Effect.succeed(false),
   );
   yield* Effect.forever(
     Effect.gen(function* () {
-      const configured = yield* interval;
-      const wait = Duration.isPositive(configured)
-        ? configured
-        : DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL;
-      yield* Effect.sleep(wait);
-      if (!(yield* armedAndAwake)) return;
-      const sinceLastMs =
-        DateTime.toEpochMillis(yield* DateTime.now) - (yield* Ref.get(lastRefreshAtRef));
-      if (sinceLastMs >= Duration.toMillis(wait) / 2) yield* refresh;
+      const wait = yield* interval;
+      yield* Effect.sleep(
+        Duration.isPositive(wait) ? wait : DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
+      );
+      const current = yield* interval;
+      if (
+        Duration.isPositive(current) &&
+        (yield* backgroundPolicy.shouldRunScopeWork({ type: "provider-status" }))
+      ) {
+        return yield* refresh;
+      }
+      if (yield* armedAndAwake) yield* refreshHubs;
     }).pipe(Effect.ignoreCause({ log: true })),
   ).pipe(Effect.forkScoped);
 
   yield* refresh.pipe(Effect.forkScoped);
 
   const scope = yield* Effect.scope;
-  const limitReached = settingsService.getSettings.pipe(
-    Effect.map((settings) => settings.autoUseResetCredits),
-    Effect.orElseSucceed(() => false),
-    Effect.flatMap((armed) =>
-      armed ? refresh.pipe(Effect.forkIn(scope), Effect.asVoid) : Effect.void,
-    ),
+  const limitReached = Effect.flatMap(armed, (on) =>
+    on ? refreshHubs.pipe(Effect.forkIn(scope), Effect.asVoid) : Effect.void,
   );
 
   return {
     current: Ref.get(stateRef),
     consumeResetCredit,
+    consumeResetCreditIf: redeem,
     setAutoResetRecords,
     limitReached,
     refresh,
+    refreshHubs,
     get streamChanges() {
       return Stream.unwrap(
         Effect.gen(function* () {
@@ -466,7 +504,7 @@ export const layerResetFallback = Layer.effect(
         );
         if ((yield* matched).length === 0) return null;
         // The pool usually ran out after the last poll, so the cached accounts still show room.
-        yield* sources.refresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
+        yield* sources.refreshHubs.pipe(Effect.timeout("5 seconds"), Effect.ignore);
         return hubPoolResetAt(
           yield* matched,
           driver,

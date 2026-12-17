@@ -445,27 +445,24 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     readCurrentSnapshot = snapshot.getSnapshot;
 
     // Same rules as Codex: serialised on the config directory that holds the
-    // login and keyed by the grant and how many resets it had left, then a re-probe.
+    // login, one request id kept until Claude answers (a cooldown or rate
+    // limit is an answer), then a re-probe.
     const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = Effect.fn(
       "ClaudeDriver.consumeResetCredit",
     )(
       function* (creditId) {
         const current = yield* snapshot.getSnapshot;
         const credits = current.usageLimits?.resetCredits;
-        const grantId =
-          creditId === undefined
-            ? credits?.nextCreditId
-            : credits?.options?.some((option) => option.creditId === creditId)
-              ? creditId
-              : undefined;
+        // A confirmation of a grant no longer offered came from a stale view.
+        if (
+          creditId !== undefined &&
+          !credits?.options?.some((option) => option.creditId === creditId)
+        ) {
+          return { outcome: "alreadyRedeemed" as const };
+        }
+        const grantId = creditId ?? credits?.nextCreditId;
         if (!grantId || !current.version) return { outcome: "noCredit" as const };
         const version = current.version;
-        // A grant can hold several resets; the count left tells one redemption of it from the next.
-        const left =
-          credits?.options?.find((option) => option.creditId === grantId)?.availableCount ??
-          credits?.availableCount ??
-          0;
-        const organization = yield* ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath);
         const outcome = yield* resetCreditCoordinator.redeem(
           configDir,
           (requestId) =>
@@ -477,7 +474,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               requestId,
             }),
           ClaudeResetCredits.isSettledClaudeResetCreditFailure,
-          organization ? { account: organization, credit: `${grantId}:${left}` } : undefined,
         );
         const confirmed = yield* ResetCreditCoordinator.refreshAfterRedemption({
           outcome,

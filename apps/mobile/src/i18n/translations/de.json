@@ -4088,6 +4088,8 @@
   "38c965e1ad2d00d6": "Nächste Ausführung morgen um {time}",
   "50dc37ba45598799": "{day, select, sunday {Nächste Ausführung am nächsten Sonntag um {time}} monday {Nächste Ausführung am nächsten Montag um {time}} tuesday {Nächste Ausführung am nächsten Dienstag um {time}} wednesday {Nächste Ausführung am nächsten Mittwoch um {time}} thursday {Nächste Ausführung am nächsten Donnerstag um {time}} friday {Nächste Ausführung am nächsten Freitag um {time}} other {Nächste Ausführung am nächsten Samstag um {time}}}",
   "204a43e0aa3ca097": "Nächste Ausführung am {date} um {time}",
+  "1277950415b9ab96": "Wähle einen einzelnen Server, um dies zu ändern.",
+  "9f8f62deefc50100": "Diese Verbindung kann keine Anbieterkonten verwalten.",
   "e427c2eba283ae7a": "anmelden",
   "15c460075aa85046": "abmelden",
   "efdf390676958128": "login",

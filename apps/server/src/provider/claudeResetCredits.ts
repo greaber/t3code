@@ -127,31 +127,6 @@ const grantKind = (grant: typeof Grant.Type): ResetKind => {
   return session && !other ? "session" : other && !session ? "weekly" : "full";
 };
 
-// A model-scoped allowance other than Fable's has no reset known to refill it, and a Fable reset
-// gives back only part of the week.
-const kindsRefilling = (windowId: string): ReadonlyArray<ResetKind> => {
-  if (windowId === "five_hour") return ["session", "full"];
-  if (windowId === "seven_day") return ["weekly", "full"];
-  if (windowId.startsWith("seven_day_") && windowId.split("_").includes("fable")) return ["fable"];
-  return [];
-};
-
-/** The soonest-expiring banked reset that refills `windowId`, read from `claudeResetCreditsToContract`. */
-export function claudeResetCreditRefilling(
-  credits: ServerProviderResetCredits,
-  windowId: string,
-): ServerProviderResetCreditOption | undefined {
-  const kinds = kindsRefilling(windowId);
-  const expiry = (option: ServerProviderResetCreditOption) =>
-    option.expiresAt === undefined ? Infinity : Date.parse(option.expiresAt);
-  return (credits.options ?? [])
-    .filter(
-      (option) =>
-        option.availableCount > 0 && kinds.some((kind) => RESET_KINDS[kind].label === option.label),
-    )
-    .toSorted((left, right) => expiry(left) - expiry(right))[0];
-}
-
 export function claudeResetCreditsToContract(
   block: unknown,
   nowMs: number,

@@ -4085,6 +4085,8 @@
   "38c965e1ad2d00d6": "明天 {time} 运行",
   "50dc37ba45598799": "{day, select, sunday {下次运行：下周日 {time}} monday {下次运行：下周一 {time}} tuesday {下次运行：下周二 {time}} wednesday {下次运行：下周三 {time}} thursday {下次运行：下周四 {time}} friday {下次运行：下周五 {time}} other {下次运行：下周六 {time}}}",
   "204a43e0aa3ca097": "{date}{time} 运行",
+  "1277950415b9ab96": "请只选择一台服务器来更改此项。",
+  "9f8f62deefc50100": "此连接无法管理提供方账户。",
   "e427c2eba283ae7a": "登录",
   "15c460075aa85046": "退出登录",
   "efdf390676958128": "登录",

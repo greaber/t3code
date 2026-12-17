@@ -488,9 +488,10 @@ export function latestAutoReset(
       (record) =>
         record.driver === report.driver &&
         record.email.trim().toLowerCase() === email &&
-        (record.workspaceId === undefined ||
-          report.workspaceId === undefined ||
-          record.workspaceId === report.workspaceId),
+        // A record saved without a workspace could be any of the login's workspaces.
+        (record.workspaceId === undefined
+          ? report.workspaceId === undefined
+          : report.workspaceId === undefined || record.workspaceId === report.workspaceId),
     )
     .reduce<AutoResetRecord | undefined>(
       (latest, record) =>

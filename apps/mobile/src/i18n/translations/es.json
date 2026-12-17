@@ -4083,6 +4083,8 @@
   "38c965e1ad2d00d6": "Próxima ejecución mañana a las {time}",
   "50dc37ba45598799": "{day, select, sunday {Próxima ejecución el próximo domingo a las {time}} monday {Próxima ejecución el próximo lunes a las {time}} tuesday {Próxima ejecución el próximo martes a las {time}} wednesday {Próxima ejecución el próximo miércoles a las {time}} thursday {Próxima ejecución el próximo jueves a las {time}} friday {Próxima ejecución el próximo viernes a las {time}} other {Próxima ejecución el próximo sábado a las {time}}}",
   "204a43e0aa3ca097": "Próxima ejecución el {date} a las {time}",
+  "1277950415b9ab96": "Elige un solo servidor para cambiar esto.",
+  "9f8f62deefc50100": "Esta conexión no puede gestionar las cuentas de proveedores.",
   "e427c2eba283ae7a": "iniciar sesión",
   "15c460075aa85046": "cerrar sesión",
   "efdf390676958128": "login",

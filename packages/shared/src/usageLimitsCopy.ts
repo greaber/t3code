@@ -186,6 +186,11 @@ export function resetCreditChoices(
   }
   const count = credits.availableCount;
   const expires = expiresIn(credits.nextExpiresAt);
+  // The server redeems the credit shown, so a confirmation from a stale view spends nothing.
+  const nextInput =
+    "instanceId" in input && credits.nextCreditId
+      ? { ...input, creditId: credits.nextCreditId }
+      : input;
   return [
     {
       key: "next",
@@ -216,7 +221,7 @@ export function resetCreditChoices(
         ),
       ),
       availableCount: count,
-      input,
+      input: nextInput,
     },
   ];
 }

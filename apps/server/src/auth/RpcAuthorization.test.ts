@@ -578,6 +578,12 @@ describe("settings mutation authorization", () => {
             patch: { secretProviders: { [SecretProviderId.make("personal")]: null } },
           }).pipe(Effect.flip),
         ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+        // Arming auto-use spends reset credits, which Use reset needs provider access for.
+        expect(
+          yield* client[WS_METHODS.serverUpdateSettings]({
+            patch: { autoUseResetCredits: true },
+          }).pipe(Effect.flip),
+        ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
         expect(
           yield* client[WS_METHODS.serverUpdateSettings]({
             patch: { requireConnectDeviceApproval: false },

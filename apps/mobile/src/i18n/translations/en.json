@@ -4090,6 +4090,8 @@
   "38c965e1ad2d00d6": "Next run tomorrow at {time}",
   "50dc37ba45598799": "{day, select, sunday {Next run next Sunday at {time}} monday {Next run next Monday at {time}} tuesday {Next run next Tuesday at {time}} wednesday {Next run next Wednesday at {time}} thursday {Next run next Thursday at {time}} friday {Next run next Friday at {time}} other {Next run next Saturday at {time}}}",
   "204a43e0aa3ca097": "Next run {date} at {time}",
+  "1277950415b9ab96": "Choose one server to change this.",
+  "9f8f62deefc50100": "This connection cannot manage provider accounts.",
   "e427c2eba283ae7a": "sign in",
   "15c460075aa85046": "sign out",
   "efdf390676958128": "login",

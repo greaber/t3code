@@ -858,7 +858,10 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       return { registry, mutator, instanceId, entry, usageReads: () => usageReads };
     });
 
-  const redeemClaudeReset = (claim: { result: string; usageFailsAfterClaim: boolean }) =>
+  const redeemClaudeReset = (
+    claim: { result: string; usageFailsAfterClaim: boolean },
+    creditId?: string,
+  ) =>
     Effect.gen(function* () {
       const { registry, instanceId } = yield* makeClaudeResetRegistry(claim, "allowed");
       const instance = yield* registry.getInstance(instanceId);
@@ -866,7 +869,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const before = yield* instance!.snapshot.refresh;
       expect(before.usageLimits?.windows[0]?.usedPercent).toBe(100);
       expect(before.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
-      const outcome = yield* instance!.consumeResetCredit!(undefined).pipe(Effect.result);
+      const outcome = yield* instance!.consumeResetCredit!(creditId).pipe(Effect.result);
       return { outcome, after: yield* instance!.snapshot.getSnapshot };
     }).pipe(
       // macOS logins live in the Keychain, where resets are never read.
@@ -915,6 +918,19 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       expect(outcome._tag === "Success" ? outcome.success.warning : "failed").toBeUndefined();
       expect(after.usageLimits?.windows[0]?.usedPercent).toBe(0);
     }),
+  );
+
+  it.live.skipIf(windowsHost)(
+    "answers a confirmation of a grant no longer offered without claiming another",
+    () =>
+      Effect.gen(function* () {
+        const { outcome, after } = yield* redeemClaudeReset(
+          { result: "reset", usageFailsAfterClaim: false },
+          "grant_gone",
+        );
+        expect(outcome).toMatchObject({ _tag: "Success", success: { outcome: "alreadyRedeemed" } });
+        expect(after.usageLimits?.windows[0]?.usedPercent).toBe(100);
+      }),
   );
 
   it.live.skipIf(windowsHost)(

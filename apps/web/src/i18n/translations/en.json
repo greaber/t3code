@@ -12207,6 +12207,7 @@
   "386e2a06d51a833b": "This connection lacks permission to change settings on the primary environment.",
   "685224e7178f4db7": "Reconnect the selected environment to change this setting.",
   "cf4b285ffd971f80": "Environment-wide setting. Select an environment to change it.",
+  "1277950415b9ab96": "Choose one server to change this.",
   "dfd5b72fe7308d9e": "Saved on this device. Select All projects to change it.",
   "3f422c3ac528c1c1": "This app applies this setting to every environment. Change it under All environments.",
   "091be13f50490708": "Mixed across selected environments",

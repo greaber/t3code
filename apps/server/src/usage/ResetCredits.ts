@@ -5,17 +5,20 @@
 import {
   ProviderSetupError,
   type ProviderConsumeResetCreditInput,
+  type ProviderConsumeResetCreditOutcome,
   type ProviderConsumeResetCreditResult,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderUsageLimits,
+  type UsageLimitSourceConsumeResetCreditInput,
   type UsageLimitSourceError,
   type UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { accountKeyResolver } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -55,7 +58,7 @@ export function resetCreditReadings(
     driver === CodexDriver.driverKind || driver === ClaudeDriver.driverKind;
   const enabled = providers.filter((provider) => provider.enabled);
   const hubSources = sources.filter((source) => source.kind === "cliproxy" && !source.error);
-  const resolveKey = accountKeyResolver([
+  const reports = [
     ...enabled.map((provider) => ({
       driver: provider.driver,
       email: provider.auth.email,
@@ -63,7 +66,24 @@ export function resetCreditReadings(
       usageLimits: provider.usageLimits,
     })),
     ...hubSources.flatMap((source) => source.accounts),
-  ]);
+  ];
+  const resolveKey = accountKeyResolver(reports);
+  // A report without a workspace belongs to its login's workspace when only one is known.
+  const workspaceOf = (report: (typeof reports)[number]) => {
+    if (report.workspaceId) return report.workspaceId;
+    const email = report.email?.trim().toLowerCase();
+    const known = new Set(
+      reports
+        .filter(
+          (other) =>
+            other.driver === report.driver &&
+            other.workspaceId &&
+            other.email?.trim().toLowerCase() === email,
+        )
+        .map((other) => other.workspaceId),
+    );
+    return email && known.size === 1 ? [...known][0] : undefined;
+  };
   const hub = hubSources.flatMap((source) =>
     source.accounts.flatMap((account): ReadonlyArray<ResetCreditReading> =>
       banks(account.driver)
@@ -72,7 +92,7 @@ export function resetCreditReadings(
               account: resolveKey(account) ?? `${account.driver}:hub:${source.id}:${account.id}`,
               driver: account.driver,
               email: account.email,
-              workspaceId: account.workspaceId,
+              workspaceId: workspaceOf(account),
               label: `${source.label} (${account.driver})`,
               target: { sourceId: source.id, accountId: account.id },
               canRedeem: account.driver === CodexDriver.driverKind,
@@ -99,7 +119,7 @@ export function resetCreditReadings(
         account: resolveKey(report) ?? `${provider.driver}:home:${home}`,
         driver: provider.driver,
         email: provider.auth.email,
-        workspaceId: provider.auth.workspaceId,
+        workspaceId: workspaceOf(report),
         label: provider.displayName ?? provider.instanceId,
         target: { instanceId: provider.instanceId },
         canRedeem: true,
@@ -124,10 +144,13 @@ export class ResetCredits extends Context.Service<
     readonly consume: (
       input: ProviderConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, ResetCreditError>;
-    /** Redeems only if `stillWanted` holds once earlier redemptions for the login have finished. */
+    /**
+     * Redeems through a hub only if `stillWanted` holds right before the hub call. It is passed
+     * when the login last spent a credit through here; readings from before then predate it.
+     */
     readonly consumeIf: (
-      input: ProviderConsumeResetCreditInput,
-      stillWanted: Effect.Effect<boolean>,
+      input: UsageLimitSourceConsumeResetCreditInput,
+      stillWanted: (settledAtMs: number | undefined) => Effect.Effect<boolean>,
     ) => Effect.Effect<ProviderConsumeResetCreditResult | undefined, ResetCreditError>;
   }
 >()("t3/usage/ResetCredits") {}
@@ -137,6 +160,8 @@ const make = Effect.gen(function* () {
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const sources = yield* UsageLimitSources.UsageLimitSources;
   const locksRef = yield* Ref.make<ReadonlyMap<string, Semaphore.Semaphore>>(new Map());
+  // When each login last spent or was told its credit was spent, written under its lock.
+  const settledAt = new Map<string, number>();
 
   const readings = Effect.all([providers.getProviders, sources.current]).pipe(
     Effect.map(([current, hubs]) => resetCreditReadings(current, hubs)),
@@ -146,16 +171,23 @@ const make = Effect.gen(function* () {
   const lockFor = Effect.fn("ResetCredits.lockFor")(function* (
     input: ProviderConsumeResetCreditInput,
   ) {
+    const reading = (yield* readings).find((candidate) => sameTarget(candidate.target, input));
     const account =
-      (yield* readings).find((reading) => sameTarget(reading.target, input))?.account ??
+      reading?.account ??
       ("sourceId" in input ? `hub:${input.sourceId}:${input.accountId}` : input.instanceId);
     const candidate = yield* Semaphore.make(1);
-    return yield* Ref.modify(locksRef, (locks) => {
+    const lock = yield* Ref.modify(locksRef, (locks) => {
       const current = locks.get(account);
       if (current) return [current, locks] as const;
       return [candidate, new Map(locks).set(account, candidate)] as const;
     });
+    return { account, lock };
   });
+
+  const settle = (account: string, outcome: ProviderConsumeResetCreditOutcome, atMs: number) =>
+    Effect.sync(() => {
+      if (outcome === "reset" || outcome === "alreadyRedeemed") settledAt.set(account, atMs);
+    });
 
   const dispatch = Effect.fn("ResetCredits.dispatch")(function* (
     input: ProviderConsumeResetCreditInput,
@@ -192,17 +224,49 @@ const make = Effect.gen(function* () {
   const consume = Effect.fn("ResetCredits.consume")(function* (
     input: ProviderConsumeResetCreditInput,
   ) {
-    const lock = yield* lockFor(input);
-    return yield* lock.withPermits(1)(dispatch(input));
+    const { account, lock } = yield* lockFor(input);
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        // A confirmation from a view taken before the login's last redemption spends nothing.
+        const spentAt = settledAt.get(account);
+        const reading = (yield* readings).find((candidate) => sameTarget(candidate.target, input));
+        if (
+          spentAt !== undefined &&
+          (reading === undefined || Date.parse(reading.limits.checkedAt) <= spentAt)
+        ) {
+          return { outcome: "alreadyRedeemed" as const };
+        }
+        const startedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const result = yield* dispatch(input);
+        yield* settle(account, result.outcome, startedAtMs);
+        return result;
+      }),
+    );
   });
 
   const consumeIf = Effect.fn("ResetCredits.consumeIf")(function* (
-    input: ProviderConsumeResetCreditInput,
-    stillWanted: Effect.Effect<boolean>,
+    input: UsageLimitSourceConsumeResetCreditInput,
+    stillWanted: (settledAtMs: number | undefined) => Effect.Effect<boolean>,
   ) {
-    const lock = yield* lockFor(input);
+    const { account, lock } = yield* lockFor(input);
     return yield* lock.withPermits(1)(
-      Effect.flatMap(stillWanted, (wanted) => (wanted ? dispatch(input) : Effect.undefined)),
+      Effect.gen(function* () {
+        let startedAtMs = 0;
+        const result = yield* sources.consumeResetCreditIf(
+          input,
+          stillWanted(settledAt.get(account)).pipe(
+            Effect.tap(() =>
+              DateTime.now.pipe(
+                Effect.map((now) => {
+                  startedAtMs = DateTime.toEpochMillis(now);
+                }),
+              ),
+            ),
+          ),
+        );
+        if (result) yield* settle(account, result.outcome, startedAtMs);
+        return result;
+      }),
     );
   });
 

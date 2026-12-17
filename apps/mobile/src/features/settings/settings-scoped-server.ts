@@ -42,6 +42,22 @@ export function managedSettingReason(
     : resolve(msg("Managed by {organization}.", { organization: policy.organization }));
 }
 
+/**
+ * Why the auto-use switch cannot change this selection. Each armed server spends credits on its
+ * own, so the switch changes one server at a time, with the access Use reset needs there.
+ */
+export function perServerSettingReason(
+  targets: readonly Pick<ScopedMobileSettingsTarget, "environment">[],
+  canManageProviders: ReadonlySet<EnvironmentId>,
+  resolve: MessageResolver = m,
+): string | undefined {
+  const [target] = targets;
+  if (!target || targets.length > 1) return resolve(msg("Choose one server to change this."));
+  return canManageProviders.has(target.environment.environmentId)
+    ? undefined
+    : resolve(msg("This connection cannot manage provider accounts."));
+}
+
 export function resolveMobileSettingsTargets(
   environments: readonly SettingsTarget[],
   members: readonly { readonly environmentId: EnvironmentId; readonly id: ProjectId }[] | null,

@@ -2,6 +2,7 @@ import { T, useGT, msg, useMessages } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
 import {
   type AgentFeedbackMode,
+  AuthProvidersManageScope,
   AuthSettingsWriteScope,
   isManagedSettingPath,
   type ServerSettingsPatch,
@@ -30,6 +31,7 @@ import { planAutoSettleSettingsSync, type AutoSettleSettings } from "./autoSettl
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import {
   managedSettingReason,
+  perServerSettingReason,
   resolveMobileSettingsTargets,
   uniformMobileSetting,
 } from "./settings-scoped-server";
@@ -85,6 +87,8 @@ export function AutoSettleSettingsRows(props: {
   const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
+  const providerManagers = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
+  const messages = useMessages();
   const projectSelected = selectedProjectKey !== null;
 
   const projectMembers = projectSelected
@@ -130,6 +134,7 @@ export function AutoSettleSettingsRows(props: {
   );
 
   const disabled = !canWriteSettings || props.pending;
+  const autoUseBlocked = perServerSettingReason(displayTargets, providerManagers, messages);
   const disabledFor = (...keys: string[]) =>
     disabled || managedSettingReason(displayTargets, keys) !== undefined;
   const afterDays = referenceSettings.sidebarAutoSettleAfterDays;
@@ -151,11 +156,14 @@ export function AutoSettleSettingsRows(props: {
           <SettingsSwitchRow
             icon="ticket"
             label={gt("Auto-use reset credits")}
-            subtitle={gt(
-              "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
-            )}
+            subtitle={
+              autoUseBlocked ??
+              gt(
+                "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
+              )
+            }
             value={uniformMobileSetting(displayTargets, "autoUseResetCredits")}
-            disabled={disabledFor("autoUseResetCredits")}
+            disabled={disabledFor("autoUseResetCredits") || autoUseBlocked !== undefined}
             onValueChange={(value) => writeToAll({ autoUseResetCredits: value })}
           />
           <SettingsSwitchRow

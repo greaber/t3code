@@ -372,7 +372,12 @@ export const CodexDriver: ProviderDriver<
       "CodexDriver.consumeResetCredit",
     )(function* (requestedCreditId) {
       const current = yield* snapshot.getSnapshot;
-      const creditId = requestedCreditId ?? current.usageLimits?.resetCredits?.nextCreditId;
+      const nextCreditId = current.usageLimits?.resetCredits?.nextCreditId;
+      // A confirmation of a credit that is no longer next came from a stale view.
+      if (requestedCreditId !== undefined && requestedCreditId !== nextCreditId) {
+        return { outcome: "alreadyRedeemed" as const };
+      }
+      const creditId = nextCreditId;
       const account = current.auth.workspaceId;
       const outcome = yield* resetCreditCoordinator
         .redeem(
