@@ -10,7 +10,7 @@ Finishing uploads the recording to the thread’s environment. Sending shares it
 
 **Raw audio** controls the microphone. Turning it off cancels an active raw recording and restores dictation. Other models and text fields keep using your dictation settings. An existing WAV file you attach yourself goes to a supported model as audio even when the switch is off.
 
-In the native Kotlin Android app, use the microphone in a new or existing thread with an audio-capable model. Allow microphone access when prompted, stop recording and send the clip with or without text.
+In the Android app installed from this fork’s releases, use the microphone in a new or existing thread with an audio-capable model. Allow microphone access when prompted, stop recording and send the clip with or without text.
 
 ## Choose where dictation audio goes
 
@@ -18,7 +18,7 @@ In the native Kotlin Android app, use the microphone in a new or existing thread
   - **On this Mac (Apple Speech)** (macOS 26+ desktop): Transcribes locally on your Mac (silence filtering and filler removal unavailable; dictionary applies only with cleanup enabled).
   - **A connected environment**: Sends audio over your authenticated connection to transcribe locally on that host and discards the audio. Never silently fails over to another host.
   - **Cloud providers (OpenAI, Grok Voice Transcribe, OpenRouter)**: Configure an API key (or [secret reference](./secrets.md)) on an environment to forward recordings to that provider. OpenRouter lets each user pick a model from its live STT catalog and requests zero data retention.
-- **React Native app (iOS and Android)**: Transcribes on-device by default (iOS 26+ or Android 12+ with compatible Google speech services; first use may download a speech model, then works offline). To transcribe on a paired environment or cloud provider instead, configure **Settings → Voice → Transcribe on**. Keep T3 Code open while dictating on Android.
+- **Mobile app from the App Store or Google Play**: Transcribes on-device by default (iOS 26+ or Android 12+ with compatible Google speech services; first use may download a speech model, then works offline). To transcribe on a paired environment or cloud provider instead, configure **Settings → Voice → Transcribe on**. Keep T3 Code open while dictating on Android.
 
 ## Set up a local transcription model
 

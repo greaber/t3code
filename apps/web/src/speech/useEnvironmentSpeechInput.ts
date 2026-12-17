@@ -79,6 +79,7 @@ type DraftInput = {
 };
 
 type HookInput = {
+  readonly canRecordAudio?: boolean | undefined;
   readonly attachAudio?: ((wav: ArrayBuffer) => Promise<void>) | undefined;
   /** The draft's own environment. Optional transcript cleanup runs there, never on the audio destination. */
   readonly environmentId: EnvironmentId;
@@ -221,6 +222,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     ? Boolean(recording)
     : !(owns && session?.hasSavedDictation) &&
       rawAudioGrant !== null &&
+      input.canRecordAudio !== false &&
       input.attachAudio !== undefined;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stop capture on a draft move or revocation before another editor can adopt the recording
   useLayoutEffect(() => {
@@ -349,6 +351,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
           ? {
               environmentId: startContext.environmentId,
               grantId: rawAudioGrant,
+              canSubmit: () => live() && latestRef.current.input.canRecordAudio !== false,
               attach: async (uri, { signal }) => {
                 const response = await fetch(uri, { signal });
                 const samples = new Float32Array(await response.arrayBuffer());
@@ -432,7 +435,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   );
 
   const start = useStableCallback(async () => {
-    if (latestRef.current.input.disabled || (setup.open && setup.downloading)) return;
+    if (latestRef.current.input.disabled || (!rawAudio && setup.open && setup.downloading)) return;
     if (session && voiceInputBlocksSubmission(session.state)) return;
     if (session !== destinationSession && session?.state.phase === "error") session.cancel();
     if (rawAudio) {

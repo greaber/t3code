@@ -280,6 +280,7 @@ function Probe(props: {
   readonly showWizard?: boolean;
   readonly ownerKey?: string;
   readonly persistent?: boolean;
+  readonly canRecordAudio?: boolean;
   readonly attachAudio?: (wav: ArrayBuffer) => Promise<void>;
 }) {
   const value = useEnvironmentSpeechInput({
@@ -288,6 +289,7 @@ function Probe(props: {
     projectName: props.projectName,
     cleanup: props.cleanup,
     ownerKey: props.ownerKey ?? "draft",
+    canRecordAudio: props.canRecordAudio,
     attachAudio: props.attachAudio,
     persistentDraft: props.persistent
       ? {
@@ -970,6 +972,26 @@ it("keeps a raw recording when the transcription connection changes", async () =
     await act(() => mocks.voice.start());
     await act(() => mocks.voice.stop());
     expect(mocks.transcribeCalls).toEqual(["env-b"]);
+  } finally {
+    chooseRawAudio(false);
+  }
+});
+
+it("keeps the WAV in the draft without submitting if the model loses audio support", async () => {
+  setup();
+  chooseRawAudio(true);
+  try {
+    const attachAudio = vi.fn(async () => {});
+    const submit = vi.fn();
+    await using screen = await render(<Probe attachAudio={attachAudio} />);
+    using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array([0.5])));
+    await act(() => mocks.voice.start());
+    await screen.rerender(<Probe attachAudio={attachAudio} canRecordAudio={false} />);
+    await act(() => mocks.voice.submitAfterDictation(submit));
+    await vi.waitFor(() => expect(mocks.voice.state.phase).toBe("idle"));
+    expect(attachAudio).toHaveBeenCalledOnce();
+    expect(submit).not.toHaveBeenCalled();
+    expect(mocks.voice.rawAudio).toBe(false);
   } finally {
     chooseRawAudio(false);
   }

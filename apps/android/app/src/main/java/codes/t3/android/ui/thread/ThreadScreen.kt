@@ -1,6 +1,7 @@
 package codes.t3.android.ui.thread
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -77,6 +78,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -89,7 +91,10 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.R
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.OutboxEntity
@@ -116,7 +121,7 @@ import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
-import codes.t3.android.ui.components.rememberComposerAudio
+import codes.t3.android.ui.components.BindComposerAudio
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
@@ -130,6 +135,17 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
+
+// A files or diff screen removes the composer from composition while its navigation entry stays alive.
+private class ThreadComposerDraft(envId: String, threadId: String) : ViewModel() {
+    val value = mutableStateOf(TextFieldValue(""))
+    val audio = ComposerAudio(viewModelScope, envId, threadId)
+    val sendingAudio = mutableStateOf(false)
+
+    override fun onCleared() {
+        audio.discard()
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -192,10 +208,17 @@ fun ThreadScreen(
             .flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    var composerValue by remember(envId, threadId) { mutableStateOf(TextFieldValue("")) }
+    val draft = viewModel<ThreadComposerDraft>(key = "${envId.length}:$envId:$threadId") {
+        ThreadComposerDraft(envId, threadId)
+    }
+    var composerValue by draft.value
     val audioModel = providers.audioModel(thread?.providerInstanceId, thread?.model)
-    val audio = rememberComposerAudio(envId, threadId, audioModel)
-    var sendingAudio by remember(envId, threadId) { mutableStateOf(false) }
+    val audio = draft.audio
+    BindComposerAudio(audio, audioModel)
+    var sendingAudio by draft.sendingAudio
+    BackHandler(enabled = sendingAudio) {
+        Toast.makeText(context, R.string.audio_sending, Toast.LENGTH_SHORT).show()
+    }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showResumeMirrorDialog by remember { mutableStateOf(false) }
@@ -309,7 +332,7 @@ fun ThreadScreen(
                     titleContentColor = T3Colors.Foreground,
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, enabled = !sendingAudio) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -526,17 +549,18 @@ fun ThreadScreen(
                         audio.stop()
                         sendingAudio = true
                         val options = thread?.modelOptionsJson
-                        scope.launch {
+                        val appContext = context.applicationContext
+                        draft.viewModelScope.launch {
                             try {
                                 val queuedOffline = syncManager.sendAudio(envId, threadId, textToSend, options, recording)
-                                if (queuedOffline) Toast.makeText(context, R.string.audio_queued, Toast.LENGTH_LONG).show()
+                                if (queuedOffline) Toast.makeText(appContext, R.string.audio_queued, Toast.LENGTH_LONG).show()
                                 composerValue = TextFieldValue("")
                                 audio.discard()
                             } catch (err: Exception) {
                                 ensureActive()
                                 val message = (err as? RpcFailureException)?.message
-                                    ?: context.getString(R.string.audio_send_failed)
-                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                    ?: appContext.getString(R.string.audio_send_failed)
+                                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
                             } finally {
                                 sendingAudio = false
                             }
@@ -1490,6 +1514,7 @@ private fun PillButton(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
+            .alpha(if (enabled) 1f else 0.5f)
             .clip(RoundedCornerShape(8.dp))
             .background(if (accent) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
             .border(1.dp, if (accent) T3Colors.Accent.copy(alpha = 0.4f) else T3Colors.Border, RoundedCornerShape(8.dp))

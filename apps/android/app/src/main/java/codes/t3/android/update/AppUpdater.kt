@@ -37,18 +37,18 @@ internal class ReleaseChecks(
     private val fetch: suspend () -> AppReleaseInfo?,
 ) {
     private val lock = Mutex()
-    private var lastAttempt: Long? = null
+    private var nextCheck = 0L
     private val latest = MutableStateFlow<AppReleaseInfo?>(null)
     val available = latest.asStateFlow()
 
     suspend fun check(manual: Boolean): AppReleaseInfo? = lock.withLock {
         val time = now()
-        val previous = lastAttempt
-        if (!manual && previous != null && time - previous < TimeUnit.HOURS.toMillis(1)) {
-            return@withLock latest.value
+        if (!manual && time < nextCheck) return@withLock latest.value
+        nextCheck = time + TimeUnit.MINUTES.toMillis(5)
+        fetch().also { release ->
+            nextCheck = time + TimeUnit.HOURS.toMillis(1)
+            latest.value = release?.takeIf { it.isNewer }
         }
-        lastAttempt = time
-        fetch().also { release -> latest.value = release?.takeIf { it.isNewer } }
     }
 }
 

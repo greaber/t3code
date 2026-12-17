@@ -6,8 +6,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
-// Keep just one bounded buffer, including the header. Playback and HTTP must read
-// only sizeBytes. The microphone never writes a file or contributes to saved state.
+// Playback and HTTP read only sizeBytes. Audio never goes to disk or into saved state.
 internal class WavClip private constructor(val bytes: ByteArray, val sizeBytes: Int) {
     val durationSeconds = (sizeBytes - HEADER_BYTES + BYTE_RATE - 1) / BYTE_RATE
 
@@ -30,7 +29,7 @@ internal class WavClip private constructor(val bytes: ByteArray, val sizeBytes: 
             while (pcm.hasRemaining() && !stopped()) {
                 currentCoroutineContext().ensureActive()
                 val count = read(samples, minOf(samples.size, pcm.remaining()))
-                check(count >= 0 && emptyReads < 150) { "Microphone stopped responding" }
+                if (count < 0 || (count == 0 && emptyReads >= 150)) break
                 if (count == 0) {
                     emptyReads++
                     delay(20)
@@ -48,7 +47,10 @@ internal class WavClip private constructor(val bytes: ByteArray, val sizeBytes: 
             wav.put("RIFF".toByteArray()).putInt(36 + length).put("WAVEfmt ".toByteArray())
             wav.putInt(16).putShort(1).putShort(1).putInt(SAMPLE_RATE).putInt(BYTE_RATE)
             wav.putShort(2).putShort(16).put("data".toByteArray()).putInt(length)
-            return WavClip(wav.array(), HEADER_BYTES + length)
+            val size = HEADER_BYTES + length
+            // A short clip can stay in the navigation stack. Avoid keeping a five-minute buffer for it.
+            val bytes = if (size < wav.capacity() / 2) wav.array().copyOf(size) else wav.array()
+            return WavClip(bytes, size)
         }
     }
 }

@@ -74,6 +74,7 @@ class AudioPromptTest {
             .writeShortLe(2).writeShortLe(16).writeUtf8("data").writeIntLe(4)
             .writeShortLe(0x1234).writeShortLe(-2)
         assertArrayEquals(expected.readByteArray(), clip.bytes.copyOf(clip.sizeBytes))
+        assertEquals(clip.sizeBytes, clip.bytes.size)
         val elapsed = mutableListOf<Int>()
         val full = WavClip.capture({ false }, { elapsed.add(it) }) { _, count -> count }
         assertEquals((1..300).toList(), elapsed)
@@ -89,6 +90,46 @@ class AudioPromptTest {
             val failure = runCatching { WavClip.capture({ false }, {}) { _, _ -> result } }
             assertTrue(failure.exceptionOrNull() is IllegalStateException)
         }
+    }
+
+    @Test
+    fun keepsAudioAlreadyRecordedWhenTheMicrophoneFailsOrStalls() = runTest {
+        for (result in listOf(0, -3)) {
+            var first = true
+            val clip = WavClip.capture({ false }, {}) { samples, _ ->
+                if (first) {
+                    first = false
+                    samples[0] = 123
+                    1
+                } else result
+            }
+            assertEquals(46, clip.sizeBytes)
+            assertEquals(123, clip.bytes[44].toInt())
+        }
+    }
+
+    @Test
+    fun explicitRejectionAllowsANewCommandWithTheSameRecording() = runTest {
+        val prompt = AudioPrompt("env", "thread", model, shortClip())
+        val file = prompt.stage("env", "thread") { "recording" }
+        val original = prompt.message("", null)
+        assertEquals(original, prompt.message("", null))
+        prompt.rejected()
+        val retry = prompt.message("", null)
+        assertNotEquals(original["commandId"], retry["commandId"])
+        assertNotEquals(original["messageId"], retry["messageId"])
+        assertEquals(file, retry.getValue("attachments").jsonArray.single())
+    }
+
+    @Test
+    fun recognizesWavByNameWhenTheDesktopReportsAGenericMimeType() {
+        val row = json.parseToJsonElement(
+            """{"id":"message","role":"user","type":"user_message","text":"","attachments":[
+                {"type":"file","mimeType":"application/octet-stream","name":"memo.WAV","sizeBytes":48,"id":"file"}
+            ]}""",
+        ).jsonObject
+        assertEquals("Audio · memo.WAV", T3ProtocolParser.parseTurnItem(row, 0)!!.title)
+        assertEquals("Audio · memo.WAV", T3ProtocolParser.parseMessageAsTurnItem(row, 0)!!.title)
     }
 
     private fun ticket(path: String) = buildJsonObject {

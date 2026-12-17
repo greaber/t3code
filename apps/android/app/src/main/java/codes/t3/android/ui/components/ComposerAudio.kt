@@ -35,7 +35,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -149,15 +148,11 @@ internal class ComposerAudio(
 }
 
 @Composable
-internal fun rememberComposerAudio(envId: String, destination: String, model: AudioModel?): ComposerAudio =
-    key(envId, destination) {
-        val scope = rememberCoroutineScope()
-        val audio = remember { ComposerAudio(scope, envId, destination) }
-        LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { audio.stop() }
-        LaunchedEffect(model) { audio.stopIfChanged(model) }
-        DisposableEffect(audio) { onDispose { audio.discard() } }
-        audio
-    }
+internal fun BindComposerAudio(audio: ComposerAudio, model: AudioModel?) {
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { audio.stop() }
+    LaunchedEffect(audio, model) { audio.stopIfChanged(model) }
+    DisposableEffect(audio) { onDispose { audio.stop() } }
+}
 
 @Composable
 internal fun RecordAudioButton(audio: ComposerAudio, model: AudioModel) = key(audio, model) {
@@ -177,7 +172,7 @@ internal fun RecordAudioButton(audio: ComposerAudio, model: AudioModel) = key(au
     }
     LaunchedEffect(granted) {
         if (granted) lifecycle.withResumed {
-            audio.start(context, model)
+            audio.start(context.applicationContext, model)
             requested = false
             granted = false
         }

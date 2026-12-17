@@ -28,9 +28,9 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 
 ## Audio prompts and updates
 
-Choose an audio-capable Codex model, then tap **Record audio** in a new or existing thread. Stop and play back the clip or discard it before sending. Sent audio stays attached to the conversation.
+Choose an audio-capable Codex model, then tap **Record audio** in a new or existing thread. Stop and play back the clip or discard it before sending. Sent audio stays attached to the conversation. Unsent audio stays in memory while you visit Files or Diff. Leaving the thread, dismissing the new-thread sheet or closing the app can discard it.
 
-When you open the app, it checks GitHub for updates at most once per hour while the process stays alive. A dot on the settings icon marks a new release. Open **Servers & settings → App Updates** to install it, check immediately or turn off automatic checks.
+When you open the app, it checks GitHub for updates. After a successful check it waits one hour before checking again in the same session. If the check failed it can retry after five minutes. A dot on the settings icon marks a new release. Open **Servers & settings → App Updates** to install it, check immediately or turn off automatic checks.
 
 ## Pairing a Server
 

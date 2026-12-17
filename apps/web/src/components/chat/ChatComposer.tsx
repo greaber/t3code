@@ -2053,15 +2053,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerApprovalState ||
     activePendingIsResponding ||
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
+  const canAttachAudio =
+    !activePendingProgress && fileStagingLimit !== null && multipleModelSelections === null;
   const acceptsAudio =
-    !activePendingProgress &&
-    fileStagingLimit !== null &&
-    multipleModelSelections === null &&
+    canAttachAudio &&
     selectedProviderStatus?.models.some(
       (model) => model.slug === selectedModel && model.supportsAudioInput,
-    );
+    ) === true;
   const speechInput = useEnvironmentSpeechInput({
-    attachAudio: acceptsAudio
+    canRecordAudio: acceptsAudio,
+    attachAudio: canAttachAudio
       ? async (wav) => {
           const file = new File([wav], `recording-${Date.now()}.wav`, { type: "audio/wav" });
           const { staged } = await stageComposerAttachments([file]);
@@ -3756,7 +3757,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           .filter((requestId) => !heldRequestIds.has(requestId)),
         prompt: promptRef.current,
         images: composerImagesRef.current,
-        files: composerFilesRef.current,
+        // Finishing a recording can submit before the effect that mirrors the draft into refs.
+        files: getComposerDraft(attachmentDraftTarget)?.files ?? [],
         terminalContexts: composerTerminalContextsRef.current,
         previewAnnotations: composerPreviewAnnotations,
         reviewComments: composerReviewComments,
@@ -3817,7 +3819,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       insertComposerTextAtEndStable,
       promptRef,
       composerImagesRef,
-      composerFilesRef,
+      attachmentDraftTarget,
+      getComposerDraft,
       composerTerminalContextsRef,
       composerPreviewAnnotations,
       composerReviewComments,

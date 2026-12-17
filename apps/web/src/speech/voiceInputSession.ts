@@ -65,6 +65,7 @@ export type VoiceInputTarget = {
     readonly grantId: string;
     readonly environmentId: EnvironmentId;
     readonly attach: VoiceRecordingHandler;
+    readonly canSubmit: () => boolean;
   } | null;
   readonly ownerKey: string;
   /** Names the draft in the indicator shown while its editor is off screen. */
@@ -239,7 +240,11 @@ export class VoiceInputSession {
         if (!target || !attach) return null;
         return async (uri, options) => {
           await attach(uri, options);
-          if (!options.signal.aborted && this.pendingSubmission?.ownerKey === target.ownerKey) {
+          if (
+            !options.signal.aborted &&
+            target.recording?.canSubmit() &&
+            this.pendingSubmission?.ownerKey === target.ownerKey
+          ) {
             const draft = target.readDraft();
             if (draft) this.pendingSubmission.text = draft.text;
           }

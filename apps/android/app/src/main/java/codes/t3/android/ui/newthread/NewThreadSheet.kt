@@ -30,12 +30,14 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +69,8 @@ import codes.t3.android.ui.components.AudioPreview
 import codes.t3.android.ui.components.ComposerCompletionLogic
 import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.components.RecordAudioButton
-import codes.t3.android.ui.components.rememberComposerAudio
+import codes.t3.android.ui.components.BindComposerAudio
+import codes.t3.android.ui.components.ComposerAudio
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -186,7 +189,11 @@ fun NewThreadSheet(
     val launchAttempt = remember(selectedEnvId, selectedProjectId) { ThreadLaunchAttempt() }
     var launching by remember { mutableStateOf(false) }
     val audioModel = providers.audioModel(launchInstanceId, launchModel)
-    val audio = rememberComposerAudio(selectedEnvId, selectedProjectId, audioModel)
+    val audio = remember(selectedEnvId, selectedProjectId) {
+        ComposerAudio(scope, selectedEnvId, selectedProjectId)
+    }
+    BindComposerAudio(audio, audioModel)
+    DisposableEffect(audio) { onDispose { audio.discard() } }
     val canChangeDestination = !launching && !audio.hasAudio
     var showAddProjectDialog by remember { mutableStateOf(false) }
 
@@ -216,8 +223,9 @@ fun NewThreadSheet(
     ModalBottomSheet(
         sheetState = rememberModalBottomSheetState(
             skipPartiallyExpanded = audioModel != null || audio.hasAudio,
+            confirmValueChange = { it != SheetValue.Hidden || !launching || !audio.hasAudio },
         ),
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!launching || !audio.hasAudio) onDismiss() },
         containerColor = T3Colors.Surface,
     ) {
         Column(

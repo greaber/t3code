@@ -694,7 +694,7 @@ fun SettingsScreen(
                         Text(
                             text = status,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (availableRelease?.isNewer == true) T3Colors.Accent else T3Colors.Muted,
+                            color = if (updateStatus == null && availableRelease != null) T3Colors.Accent else T3Colors.Muted,
                         )
                     }
                     if (downloadingProgress >= 0f) {
@@ -714,7 +714,7 @@ fun SettingsScreen(
                                         .onSuccess { rel ->
                                             updateStatus = when {
                                                 rel == null -> "No Android releases published yet."
-                                                rel.isNewer -> "Update available: v${rel.versionName}"
+                                                rel.isNewer -> null
                                                 else -> "You're up to date (v${rel.versionName})."
                                             }
                                             checkingUpdate = false

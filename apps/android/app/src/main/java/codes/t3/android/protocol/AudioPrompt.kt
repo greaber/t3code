@@ -55,6 +55,10 @@ internal class AudioPrompt(
         return JsonObject(metadata + ("id" to JsonPrimitive(id))).also { staged = it }
     }
 
+    fun rejected() {
+        lastMessage = null
+    }
+
     fun message(text: String, optionsJson: String?): JsonObject {
         val selection = buildJsonObject {
             put("instanceId", model.instanceId)

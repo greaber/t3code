@@ -640,10 +640,12 @@ object T3ProtocolParser {
         val files = obj["attachments"] as? JsonArray ?: return null
         val file = files.firstNotNullOfOrNull { element ->
             val item = element as? JsonObject ?: return@firstNotNullOfOrNull null
-            if (item["type"]?.jsonPrimitive?.contentOrNull != "file" ||
-                item["mimeType"]?.jsonPrimitive?.contentOrNull?.startsWith("audio/", ignoreCase = true) != true
-            ) return@firstNotNullOfOrNull null
-            item["name"]?.jsonPrimitive?.contentOrNull
+            if (item["type"]?.jsonPrimitive?.contentOrNull != "file") return@firstNotNullOfOrNull null
+            val name = item["name"]?.jsonPrimitive?.contentOrNull ?: return@firstNotNullOfOrNull null
+            name.takeIf {
+                it.endsWith(".wav", ignoreCase = true) ||
+                    item["mimeType"]?.jsonPrimitive?.contentOrNull?.startsWith("audio/", ignoreCase = true) == true
+            }
         } ?: return null
         return "Audio · ${file.take(255)}"
     }
