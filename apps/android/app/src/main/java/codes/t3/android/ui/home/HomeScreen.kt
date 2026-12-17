@@ -43,6 +43,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -197,6 +199,7 @@ fun HomeScreen(
         }.filter { it.second.isNotEmpty() }
     }
 
+    val update by syncManager.appUpdater.checks.available.collectAsStateWithLifecycle()
     val connection by syncManager.connectionSummary.collectAsStateWithLifecycle()
     val currentLists by syncManager.currentLists.collectAsStateWithLifecycle()
     // A late live response can repair the active list, but cannot confirm the archive.
@@ -255,11 +258,15 @@ fun HomeScreen(
                         )
                     }
                     IconButton(onClick = onOpenSettings) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "Servers & settings",
-                            tint = T3Colors.Muted,
-                        )
+                        BadgedBox(badge = {
+                            if (update != null) Badge(containerColor = T3Colors.Accent)
+                        }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = if (update == null) "Servers & settings" else "Servers & settings, update available",
+                                tint = T3Colors.Muted,
+                            )
+                        }
                     }
                 },
             )

@@ -11,6 +11,7 @@ import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
+import codes.t3.android.protocol.AudioPrompt
 import codes.t3.android.protocol.FilesystemBrowseResult
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.T3AuthClient
@@ -19,6 +20,8 @@ import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.protocol.T3LinkStatus
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.T3RpcMethods
+import codes.t3.android.protocol.ThreadLaunchAttempt
+import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
@@ -558,8 +561,30 @@ class T3SyncManager(private val appContext: Context) {
         dispatchCommand(envId, T3Commands.setInteractionMode(threadId, interactionMode))
     }
 
-    suspend fun launchThread(envId: String, payload: JsonObject): String {
-        val result = callRpc(envId, T3RpcMethods.LAUNCH_THREAD, payload)
+    internal suspend fun sendAudio(
+        envId: String,
+        threadId: String,
+        text: String,
+        optionsJson: String?,
+        audio: AudioPrompt,
+    ): Boolean {
+        val session = sessions[envId] ?: error("Server is not connected")
+        val result = session.submitAudio(audio, threadId, T3RpcMethods.DISPATCH_COMMAND) {
+            audio.message(text, optionsJson)
+        }
+        return result["queued"]?.jsonPrimitive?.booleanOrNull == true
+    }
+
+    internal suspend fun launchThread(draft: ThreadLaunchDraft, attempt: ThreadLaunchAttempt, audio: AudioPrompt?): String {
+        val session = sessions[draft.envId] ?: error("Server is not connected")
+        val result = if (audio == null) {
+            session.callRpc(T3RpcMethods.LAUNCH_THREAD, attempt.prepare(draft))
+        } else {
+            require(audio.model.instanceId == draft.instanceId && audio.model.model == draft.model)
+            session.submitAudio(audio, draft.projectId, T3RpcMethods.LAUNCH_THREAD) { file ->
+                attempt.prepare(draft.copy(audio = file))
+            }
+        }
         return result.jsonObject["threadId"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalStateException("Server did not return a threadId")
     }

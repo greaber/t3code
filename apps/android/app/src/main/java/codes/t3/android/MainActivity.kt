@@ -65,6 +65,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val sync = (application as T3Application).syncManager
+        lifecycleScope.launch {
+            try {
+                if (sync.preferences.current().automaticUpdateChecks) {
+                    sync.appUpdater.checks.check(manual = false)
+                }
+            } catch (_: java.io.IOException) {
+                // A manual check in Settings reports connection errors.
+            } catch (_: IllegalArgumentException) {
+                // Ignore malformed release data during a foreground check.
+            }
+        }
+    }
+
     override fun onRestart() {
         super.onRestart()
         lifecycleScope.launch { (application as T3Application).syncManager.refresh() }

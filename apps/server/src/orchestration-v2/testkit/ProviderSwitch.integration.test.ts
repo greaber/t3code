@@ -1739,10 +1739,11 @@ describe("orchestration v2 provider switching", () => {
     "live",
     "legacy",
     "raw-error",
+    "audio-too-long",
     "other-error",
     "repaired-native",
     "background",
-  ] as const)("recovers invalid encrypted Codex history on the next prompt: %s", (scenario) =>
+  ] as const)("recovers rejected Codex inputs on the next prompt: %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("codex-rejected-history");
@@ -1752,11 +1753,13 @@ describe("orchestration v2 provider switching", () => {
         const rejectedNativeThreads = yield* Ref.make<ReadonlySet<string>>(new Set());
         const pendingBackgroundWork = yield* Ref.make(false);
         const code =
-          scenario === "raw-error"
-            ? "other"
-            : scenario === "other-error"
-              ? "serverOverloaded"
-              : "invalid_encrypted_content";
+          scenario === "audio-too-long"
+            ? "badRequest"
+            : scenario === "raw-error"
+              ? "other"
+              : scenario === "other-error"
+                ? "serverOverloaded"
+                : "invalid_encrypted_content";
         const registry = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
             instanceId: CODEX_MODEL_SELECTION.instanceId,
@@ -1773,14 +1776,16 @@ describe("orchestration v2 provider switching", () => {
             failure: makeProviderFailure({
               code,
               message:
-                scenario === "raw-error"
-                  ? JSON.stringify({
-                      error: {
-                        code: "invalid_encrypted_content",
-                        message: "Encrypted content could not be verified",
-                      },
-                    })
-                  : "Encrypted content could not be verified",
+                scenario === "audio-too-long"
+                  ? "The audio input is too long. Please remove or replace the affected audio attachment and try again."
+                  : scenario === "raw-error"
+                    ? JSON.stringify({
+                        error: {
+                          code: "invalid_encrypted_content",
+                          message: "Encrypted content could not be verified",
+                        },
+                      })
+                    : "Encrypted content could not be verified",
               class: "provider_error",
             }),
             responseByRunOrdinal: { 1: "BASELINE_OK", 3: "RECOVERY_OK", 4: "FOLLOWUP_OK" },

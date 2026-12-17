@@ -14,12 +14,14 @@ private val Context.t3DataStore by preferencesDataStore(name = "t3_android_prefs
 data class T3UserPreferences(
     val alwaysOnSyncEnabled: Boolean = true,
     val notificationsEnabled: Boolean = true,
+    val automaticUpdateChecks: Boolean = true,
     val t3LinkConfigJson: String = "",
 )
 
 class T3Preferences(private val context: Context) {
     private object Keys {
         val ALWAYS_ON_SYNC = booleanPreferencesKey("always_on_sync")
+        val AUTOMATIC_UPDATE_CHECKS = booleanPreferencesKey("automatic_update_checks")
         val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
         val T3_LINK_CONFIG_JSON = stringPreferencesKey("t3_link_config_json")
     }
@@ -27,6 +29,7 @@ class T3Preferences(private val context: Context) {
     val flow: Flow<T3UserPreferences> = context.t3DataStore.data.map { prefs ->
         T3UserPreferences(
             alwaysOnSyncEnabled = prefs[Keys.ALWAYS_ON_SYNC] ?: true,
+            automaticUpdateChecks = prefs[Keys.AUTOMATIC_UPDATE_CHECKS] ?: true,
             notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
             t3LinkConfigJson = prefs[Keys.T3_LINK_CONFIG_JSON] ?: "",
         )
@@ -36,6 +39,10 @@ class T3Preferences(private val context: Context) {
 
     suspend fun setAlwaysOnSync(enabled: Boolean) {
         context.t3DataStore.edit { it[Keys.ALWAYS_ON_SYNC] = enabled }
+    }
+
+    suspend fun setAutomaticUpdateChecks(enabled: Boolean) {
+        context.t3DataStore.edit { it[Keys.AUTOMATIC_UPDATE_CHECKS] = enabled }
     }
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {

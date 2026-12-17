@@ -333,6 +333,7 @@ it("tests the selected model after download and preserves its transcript across 
           preparing: false,
           blocksSubmission: false,
           freezesEditor: false,
+          rawAudio: false,
           start: async () => {
             input.commitDraft(transcript, { start: transcript.length, end: transcript.length });
           },
