@@ -56,6 +56,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -200,9 +201,10 @@ fun HomeScreen(
     val currentLists by syncManager.currentLists.collectAsStateWithLifecycle()
     // A late live response can repair the active list, but cannot confirm the archive.
     val archiveFailure = checkedArchive && selectedFilter == ThreadFilter.Archived
-    val failedServers = failedIds.mapNotNull { id ->
-        if (!archiveFailure && id in currentLists) null else envById[id]?.label
+    LaunchedEffect(currentLists, failedIds, archiveFailure) {
+        if (!archiveFailure) failedIds = failedIds - currentLists
     }
+    val failedServers = failedIds.mapNotNull { envById[it]?.label }
     val hasAuthError = environments.any { it.connectionState == "auth_error" }
 
     Scaffold(
