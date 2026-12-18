@@ -50,7 +50,7 @@ host. Only a planned service restart or launcher update can leave that host runn
 or unexpected loss of the server closes the host. Existing stdio sessions cannot be converted in
 place. The setting does not schedule an update or override an operator's idle checks.
 
-On managed Linux hosts the [idle watcher](../../scripts/ops/t3-restart-when-idle) can also request
+On managed Linux hosts the [idle watcher](../../infra/t3-restart/t3-restart-when-idle) can also request
 a handoff when both `T3CODE_DURABLE_CODEX=1` and `T3CODE_RESTART_READINESS=1` were loaded from
 `service.env`. The watcher accounts for work outside the provider, including terminals and upcoming
 jobs. Only the serving process knows whether it can preserve every live turn and tool connection.

@@ -413,7 +413,17 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
   }
 }
 
+export class OrchestratorRestartPendingError extends Schema.TaggedError<OrchestratorRestartPendingError>()(
+  "OrchestratorRestartPendingError",
+  { commandId: CommandId },
+) {
+  override get message(): string {
+    return "A server update is starting. Retry the command after reconnecting.";
+  }
+}
+
 export const OrchestratorV2Error = Schema.Union([
+  OrchestratorRestartPendingError,
   OrchestratorDispatchError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
@@ -17463,11 +17473,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       effectOutbox.restartAdmission?.track(
         work,
         Effect.failSync(
-          () =>
-            new OrchestratorProjectionError({
-              threadId: commandThreadId(command),
-              cause: "A server update is starting. Retry when reconnected.",
-            }),
+          () => new OrchestratorRestartPendingError({ commandId: command.commandId }),
         ),
       ) ?? work;
     if (command.type !== "thread.stop") return dispatch;

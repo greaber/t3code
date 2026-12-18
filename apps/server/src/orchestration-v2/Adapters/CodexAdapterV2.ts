@@ -9622,6 +9622,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         const restartSnapshot = Effect.fn("CodexAdapterV2.restartSnapshot")(function* (
           turns: readonly ProviderAdapter.RunningProviderTurn[],
+          automated = false,
         ) {
           const active = yield* Ref.get(activeTurns);
           if (
@@ -9668,6 +9669,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (
               !ctx ||
               ctx.subagent ||
+              (automated &&
+                (ctx.runningWebSearchItems.size ||
+                  ctx.runningCompactionItemIds.size ||
+                  (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId)?.size ||
+                  (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)) ||
               ctx.turnRetryPending ||
               ctx.promptPending ||
               ctx.input.runId !== turn.runId ||
@@ -9711,14 +9717,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 reserve: Effect.fn("CodexAdapterV2.reserveRestart")(function* (
                   turns: readonly ProviderAdapter.RunningProviderTurn[],
                 ) {
-                  if (!(yield* restartSnapshot(turns))) return false;
+                  if (!(yield* restartSnapshot(turns, true))) return false;
                   yield* intake.close;
                   return yield* Effect.promise(() => host.reserveRestart()).pipe(
                     Effect.catchCause(() => Effect.succeed(false)),
                   );
                 }),
                 confirm: (turns: readonly ProviderAdapter.ReservableProviderTurn[]) =>
-                  restartSnapshot(turns).pipe(
+                  restartSnapshot(turns, true).pipe(
                     Effect.flatMap((snapshot) =>
                       !snapshot ||
                       !snapshot.every((saved, index) => {

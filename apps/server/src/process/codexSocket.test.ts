@@ -100,6 +100,34 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("connectCodexSo
     }),
   );
 
+  it.live("holds socket intake during reservation and drains in order on cancellation", () =>
+    Effect.gen(function* () {
+      const { path, peer } = yield* fixture();
+      const entered = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const client = yield* connectCodexSocket(
+        path,
+        {},
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume))),
+      );
+      const socket = yield* peer;
+      const received: unknown[] = [];
+      yield* client.handleUnknownServerNotification((_method, payload) =>
+        Effect.sync(() => {
+          received.push(payload);
+        }),
+      );
+      const sent = [{ index: 1 }, { index: 2 }];
+      for (const params of sent) socket.send(JSON.stringify({ method: "fixture/delta", params }));
+      yield* Deferred.await(entered);
+      expect(received).toEqual([]);
+      yield* Deferred.succeed(resume, undefined);
+      socket.close();
+      yield* Effect.flip(client.awaitTermination);
+      expect(received).toEqual(sent);
+    }),
+  );
+
   it.live("drains a burst of messages in order before reporting a clean close", () =>
     Effect.gen(function* () {
       const { path, peer } = yield* fixture();

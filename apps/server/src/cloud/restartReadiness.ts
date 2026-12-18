@@ -63,7 +63,9 @@ export async function listenForRestart(
   const stamp = async () => {
     const file = await NodeFSP.lstat(environment, { bigint: true });
     if (!file.isFile() || file.uid !== BigInt(dir.uid) || file.mode & 0o022n)
-      throw new Error("Untrusted service configuration");
+      throw new Error(
+        "service.env must be an owned regular file without group or public write access. Use chmod 600.",
+      );
     return [file.dev, file.ino, file.ctimeNs].join(":");
   };
   const initial = await stamp();
@@ -115,16 +117,12 @@ export async function listenForRestart(
           socket.write("ready\n");
           continue;
         }
-        if (
-          text !== "commit\n" ||
-          !target ||
-          !release ||
-          !(await selected(target)) ||
-          !(await run(hold.confirm)) ||
-          closing ||
-          socket.destroyed
-        )
+        if (text !== "commit\n" || !target || !release || closing || socket.destroyed) return;
+        if (!(await selected(target)) || !(await run(hold.confirm))) {
+          socket.end("declined\n");
           return;
+        }
+        if (closing || socket.destroyed) return;
         const reservation = hold;
         const unlock = release;
         // Only this server's supervising launcher can stop it. Give the launcher
@@ -133,8 +131,13 @@ export async function listenForRestart(
         options.restart(target, expiresAtMs);
         const timer = NodeTimers.setTimeout(() => {
           committed = undefined;
-          unlock();
-          void run(reservation.cancel);
+          try {
+            unlock();
+          } catch {
+            void run(Effect.logWarning("Could not release the update selection lock."));
+          } finally {
+            void run(reservation.cancel);
+          }
         }, leaseMs);
         committed = { timer, release: unlock };
         socket.end("requested\n");
@@ -165,7 +168,11 @@ export async function listenForRestart(
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(path, resolve);
+    server.listen(path, () => {
+      server.off("error", reject);
+      server.on("error", () => current?.destroy());
+      resolve();
+    });
   });
   return () => {
     closing = true;

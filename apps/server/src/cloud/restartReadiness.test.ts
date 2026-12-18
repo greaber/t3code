@@ -106,7 +106,10 @@ it
         await NodeFSP.writeFile(fixture.environment, "T3CODE_DURABLE_CODEX=0\n");
       if (operation === "busy") fixture.invalidate();
       channel.socket.write("commit\n");
-      assert.strictEqual(await channel.read(), operation === "accept" ? "requested\n" : undefined);
+      assert.strictEqual(
+        await channel.read(),
+        operation === "accept" ? "requested\n" : "declined\n",
+      );
     }
     await fixture.cancelled;
     assert.deepEqual(

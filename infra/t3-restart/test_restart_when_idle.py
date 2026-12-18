@@ -22,7 +22,7 @@ loader.exec_module(watcher)
 # Only the columns read by the watcher. A named Codex instance can serve
 # multiple app threads in one session.
 SCHEMA = """
-CREATE TABLE orchestration_v2_projection_threads (thread_id, payload_json);
+CREATE TABLE orchestration_v2_projection_threads (thread_id, payload_json, deleted_at, archived_at);
 CREATE TABLE orchestration_v2_projection_runs
     (thread_id, run_id, provider_instance_id, provider_thread_id, status, requested_at, completed_at, payload_json);
 CREATE TABLE orchestration_v2_projection_run_attempts
@@ -48,6 +48,7 @@ INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('session','cus
 """
 
 TURN = """
+INSERT INTO orchestration_v2_projection_threads VALUES ('t@','{}',NULL,NULL);
 INSERT INTO orchestration_v2_projection_runs VALUES
     ('t@','r@','custom','p@','running','2025-01-01',NULL,'{"activeAttemptId":"a@","rootNodeId":"n@"}');
 INSERT INTO orchestration_v2_projection_run_attempts VALUES
@@ -308,6 +309,13 @@ class WatcherTest(unittest.TestCase):
         self.assertIsNone(watcher.disposition(self.key))
         self.assertFalse(self.activated)
 
+    def test_explicit_refusal_permits_a_later_attempt(self):
+        self.turns()
+        self.assertEqual(b"commit\n", self.guarded(accepted=b"declined\n"))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+        self.assertFalse(self.activated)
+
     def test_lost_commit_ack_never_retries_this_staging(self):
         self.turns()
         self.assertEqual(b"commit\n", self.guarded(1000, accepted=b""))
@@ -345,6 +353,8 @@ class WatcherTest(unittest.TestCase):
             cmdline = proc / "cmdline"
             cmdline.write_bytes(b"t3\0__codex-host\0")
             self.assertTrue(watcher.continuing_host(proc, exe, scope))
+            self.assertTrue(watcher.continuing_host(proc, exe.with_name("t3 (deleted)"), scope))
+            self.assertFalse(watcher.continuing_host(proc, exe.with_name("other (deleted)"), scope))
             self.assertFalse(watcher.continuing_host(proc, exe, proc))
             self.assertFalse(watcher.continuing_host(proc, proc / "t3", scope))
             cmdline.write_bytes(b"t3\0serve\0")
@@ -390,6 +400,13 @@ class WatcherTest(unittest.TestCase):
             "INSERT INTO orchestration_v2_projection_subagents (status) VALUES ('running')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('dynamic_tool','pending')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('command_execution','waiting')",
+            "UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_threads SET deleted_at='now' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('snoozedUntil','later')",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('settledAt','now')",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('creationSource','provider','lineage',json_object('relationshipToParent','subagent'))",
+            "INSERT INTO orchestration_v2_projection_turn_items (thread_id, run_id, type, status) VALUES ('t2','r2','run_interrupt_request','completed')",
+            "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('compaction','running')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('web_search','running')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('approval_request','waiting')",
             "INSERT INTO orchestration_v2_thread_launch_workflows VALUES ('running')",

@@ -730,14 +730,16 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
                   },
                   run,
                 ),
-              catch: () => "unavailable" as const,
+              catch: (cause) => (cause instanceof Error ? cause.message : "Unavailable"),
             }),
             () => Effect.never,
             (close) => Effect.sync(close),
           ),
         ),
-        Effect.catch(() =>
-          Effect.logWarning("Guarded restart unavailable. Waiting for ordinary idle activation."),
+        Effect.catch((reason) =>
+          Effect.logWarning("Guarded restart unavailable. Waiting for ordinary idle activation.", {
+            reason,
+          }),
         ),
       ),
     );

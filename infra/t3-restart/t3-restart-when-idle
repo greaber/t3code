@@ -176,6 +176,12 @@ def handoff(db, busy):
                json_extract(a.payload_json,'$.nativeThreadId'),
                json_extract(t.payload_json,'$.nativeTurnRef.nativeId'), t.started_at
         FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_threads th
+          ON th.thread_id=r.thread_id AND th.deleted_at IS NULL AND th.archived_at IS NULL
+         AND json_extract(th.payload_json,'$.snoozedUntil') IS NULL
+         AND json_extract(th.payload_json,'$.settledAt') IS NULL
+         AND NOT (json_extract(th.payload_json,'$.creationSource') IS 'provider'
+              AND json_extract(th.payload_json,'$.lineage.relationshipToParent') IS 'subagent')
         JOIN orchestration_v2_projection_run_attempts a
           ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
          AND a.root_node_id=json_extract(r.payload_json,'$.rootNodeId')
@@ -199,6 +205,11 @@ def handoff(db, busy):
          AND json_extract(t.payload_json,'$.nativeTurnRef.driver')='codex'
          AND json_extract(t.payload_json,'$.promptDropped') IS NOT 1
         WHERE r.status='running' AND r.completed_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items i
+            WHERE i.thread_id=r.thread_id AND i.run_id=r.run_id
+              AND i.type='run_interrupt_request' AND i.status <> 'cancelled'
+          )
           -- SQLite needs the exact predicate to use the partial recovery index.
           AND r.status IN ('queued','preparing','starting','running','waiting')
         ORDER BY r.run_id
@@ -209,7 +220,7 @@ def handoff(db, busy):
     if db.execute("""
         SELECT 1 FROM orchestration_v2_projection_turn_items i
         WHERE i.status IN ('pending','running','waiting') AND (
-            i.type IN ('file_change','file_search','web_search','run_interrupt_request',
+            i.type IN ('file_change','file_search','web_search','compaction',
                        'secret_request','link_request','handoff_request','feedback_request')
             OR (i.type IN ('user_input_request','approval_request') AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runtime_requests q
@@ -241,7 +252,8 @@ def handoff(db, busy):
 
 def continuing_host(proc, exe, scope):
     # A rejoined helper still runs its original binary after an upgrade.
-    if (exe.name != "t3" or exe.parent.parent != RT / "versions"
+    # Linux adds the suffix when the installer prunes the old runtime.
+    if (exe.name not in ("t3", "t3 (deleted)") or exe.parent.parent != RT / "versions"
             or not grant_version(exe.parent.name)
             or scope.parent.name != "app-t3code-agents.slice"
             or not re.fullmatch(r"t3code-codex-[0-9a-f]{8}\.scope", scope.name)):
@@ -402,16 +414,18 @@ def guarded_claim(identity, candidate, key, inspect, clock):
         return seconds
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-        def exchange(message, expected):
+        def exchange(message, *expected):
             peer.settimeout(remaining())
             peer.sendall(message)
             reply = b""
-            while reply != expected:
+            while reply not in expected:
                 peer.settimeout(remaining())
                 part = peer.recv(32)
                 reply += part
-                require(part and expected.startswith(reply), "Server declined guarded restart.")
+                require(part and any(line.startswith(reply) for line in expected),
+                        "Server declined guarded restart.")
             remaining()
+            return reply
 
         peer.settimeout(2)
         peer.connect(str(path))
@@ -429,7 +443,11 @@ def guarded_claim(identity, candidate, key, inspect, clock):
                 "The staged runtime changed. No restart.")
         remaining()
         record(key, "attempted")
-        exchange(b"commit\n", b"requested\n")
+        if exchange(b"commit\n", b"requested\n", b"declined\n") == b"declined\n":
+            # Only an explicit pre-launch refusal allows another quiet window.
+            # An ambiguous disconnect must keep the one-attempt protection.
+            record(key, "declined")
+            raise Cancel("Reservation declined at commit. Waiting for a fresh quiet window.")
     remaining()
 
 
@@ -442,15 +460,11 @@ def restart(identity):
     # Allow a managed restart to finish even if the watcher is stopped.
     previous = signal.signal(signal.SIGTERM, lambda *_: None)
     try:
-        restart_and_verify(command, target, identity[1], env)
+        subprocess.run([command, "service", "restart", "--base-dir", BASE],
+                       check=True, stdin=subprocess.DEVNULL, env=env)
+        verify_restart(identity)
     finally:
         signal.signal(signal.SIGTERM, previous)
-
-
-def restart_and_verify(command, target, old_pid, env):
-    subprocess.run([command, "service", "restart", "--base-dir", BASE],
-                   check=True, stdin=subprocess.DEVNULL, env=env)
-    verify_restart((None, old_pid, None, target))
 
 
 def verify_restart(identity):
@@ -537,6 +551,10 @@ def record(key, action):
         fcntl.flock(lock, fcntl.LOCK_EX)
         require(key == generation(), "The staged update changed.")
         prior = disposition(key)
+        if action == "declined":
+            require(prior == "attempted", "Missing guarded restart claim.")
+            (STATE / "last").unlink()
+            return
         if action == "arm":
             require(prior != "attempted", "Already attempted. Check the service before staging again.")
             if prior == "skipped":
@@ -565,7 +583,7 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
                 return probe(expected) if probe else check(expected, allow_handoff=True)
 
             def once(expected, candidate=None):
-                # Claim this exact staging before the CLI call. Even if the service
+                # Claim this staging before requesting activation. Even if the service
                 # fails to start or this process dies there must be no restart loop.
                 if candidate:
                     print(f"Requesting guarded activation of {expected[3]}.", flush=True)

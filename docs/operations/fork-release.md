@@ -83,3 +83,22 @@ this repository, or install the service:
 curl -fsSL https://raw.githubusercontent.com/greaber/t3code/v<version>/scripts/install.sh | sh
 ~/.local/bin/t3 service install
 ```
+
+## Guarded activation on Grant’s Linux hosts
+
+The [watcher](../../infra/t3-restart/t3-restart-when-idle) runs independently of the server
+and the checkout, under the existing systemd user path unit. It needs the system Python 3
+and its standard library. Run its tests separately with
+`python3 -B infra/t3-restart/test_restart_when_idle.py`.
+
+After publication, back up the installed watcher and `~/.t3/service.env` privately. Install the
+watcher at `~/.local/bin/t3-restart-when-idle` and set both `T3CODE_DURABLE_CODEX=1` and
+`T3CODE_RESTART_READINESS=1` in the owner-only service environment file (mode `0600`).
+Stage the release normally. Let the old watcher finish its current cycle and the server start
+at ordinary idle. Verify the running version, the private `restart-<pid>.sock` in the state
+directory and the active `t3-restart-when-idle.path` unit.
+
+Only subsequent updates can reserve eligible live turns. Check the user journal for
+`t3-restart-when-idle.service`. An explicit refusal starts another five-minute window.
+If the launch outcome is unknown, check the running server and staging before restaging.
+To return to idle-only updates, remove the readiness flag and let the next update activate at idle.
