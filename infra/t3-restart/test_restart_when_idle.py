@@ -416,13 +416,12 @@ class WatcherTest(unittest.TestCase):
                 self.db.executescript("""UPDATE orchestration_v2_projection_turn_items
                     SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','cmd3')
                     WHERE turn_item_id='item1'""")
-            if self.now == 330:
-                self.assertNotIn("Waiting for a gap", self.log.getvalue())
 
         def progress():
             self.db.executescript("UPDATE orchestration_v2_projection_turn_items SET updated_at='later'")
 
         self.assertEqual(b"commit\n", self.guarded(300, step, before_ready=progress))
+        self.assertNotIn("Waiting for a gap", self.log.getvalue())
         self.assertEqual([300], self.verified)
         self.assertFalse(self.activated)
 

@@ -1835,6 +1835,7 @@ describe("CodexAdapterV2 session initialize", () => {
     "live retry",
     "recovered during paging",
     "overlapping commentary",
+    "commentary completion only",
     "old preview stop",
   ] as const;
   it.effect.each(recoveryCases)("reserves only the current command after retry (%s)", (scenario) =>
@@ -2082,7 +2083,8 @@ describe("CodexAdapterV2 session initialize", () => {
           },
         );
       const recovered = scenario === "recovered during paging";
-      const commentary = scenario === "overlapping commentary";
+      const completionOnly = scenario === "commentary completion only";
+      const commentary = scenario === "overlapping commentary" || completionOnly;
       const next = { ...command, id: "next", processId: "18" };
       const target = { threadId: nativeThreadId, turnId: "retry" };
       const note = {
@@ -2107,24 +2109,23 @@ describe("CodexAdapterV2 session initialize", () => {
             },
           },
         });
+      if (commentary && !completionOnly)
+        replay.push({
+          type: "emit_inbound",
+          frame: {
+            method: "item/started",
+            params: { ...target, item: note, startedAtMs: 1782622442000 },
+          },
+        });
       if (commentary)
-        replay.push(
-          {
-            type: "emit_inbound",
-            frame: {
-              method: "item/started",
-              params: { ...target, item: note, startedAtMs: 1782622442000 },
-            },
+        replay.push({
+          type: "emit_inbound",
+          frame: {
+            method: "item/completed",
+            params: { ...target, item: note, completedAtMs: 1782622442200 },
           },
-          {
-            type: "emit_inbound",
-            frame: {
-              method: "item/completed",
-              params: { ...target, item: note, completedAtMs: 1782622442200 },
-            },
-          },
-        );
-      if (recovered || commentary)
+        });
+      if (recovered || (commentary && !completionOnly))
         replay.push({
           type: "emit_inbound",
           frame: {

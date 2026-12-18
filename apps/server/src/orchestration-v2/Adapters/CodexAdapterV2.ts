@@ -10383,7 +10383,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (finished.has(item.id)) continue;
               // A statusless page entry may only be the prefix of a live message.
               // Prefer the ordered stream when both sources describe the same item.
-              if (!("status" in item) && restoring.liveItems.has(item.id)) continue;
+              if (!("status" in item) && restoring.liveItems.has(item.id)) {
+                // A message started during the gap can have only live deltas or a
+                // completion. Keep its place before replaying the next command.
+                if (item.type === "agentMessage")
+                  yield* resolveItemPosition(
+                    context,
+                    item.id,
+                    DateTime.makeUnsafe(startedAtMs ?? now),
+                  );
+                continue;
+              }
               if ("status" in item && item.status === "inProgress") {
                 if (
                   item.type === "commandExecution" ||
