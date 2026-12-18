@@ -20,6 +20,7 @@ import {
   lockHost,
   openCodexHost,
   readFrames,
+  removeHostDirectory,
   retireParkedCodexHost,
   type CodexHostConnection,
 } from "./codexHostClient.ts";
@@ -234,6 +235,27 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
       }
     }
     await (await test.open()).close();
+  });
+
+  it("cleans up when the listener unlinks between the socket check and the probe", async () => {
+    await using test = await fixture();
+    const { directory, native } = test.paths;
+    await NodeFSP.mkdir(directory, { mode: 0o700 });
+    try {
+      await using listener = NodeNet.createServer((socket) => socket.destroy());
+      listener.listen(native);
+      await NodeEvents.EventEmitter.once(listener, "listening");
+      const inode = (await NodeFSP.lstat(native)).ino;
+      using dial = vi.spyOn(NodeNet.Socket.prototype, "connect");
+      dial.mockImplementationOnce(function (this: NodeNet.Socket) {
+        listener.close();
+        return this.connect(native);
+      });
+      await removeHostDirectory(test.paths, inode);
+      await expect(NodeFSP.stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("leaves a surviving native listener and untrusted socket entries intact", async () => {

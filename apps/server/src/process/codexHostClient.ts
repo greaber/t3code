@@ -143,7 +143,8 @@ function socketIsLive(path: string) {
     const probe = NodeNet.createConnection(path);
     probe.setTimeout(5_000, () => probe.destroy(new Error("Codex host probe timed out.")));
     probe.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ECONNREFUSED") resolve(false);
+      // A listener may have removed its socket after the inode check.
+      if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve(false);
       else reject(error);
     });
     probe.once("connect", () => {
