@@ -4,6 +4,7 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeTimers from "node:timers";
 import * as NodeUtil from "node:util";
+import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type { RestartHold } from "../orchestration-v2/RestartAdmission.ts";
 import {
@@ -74,7 +75,15 @@ export async function listenForRestart(
     throw new Error("Service restart reservations are disabled");
   const runtime = NodePath.join(options.baseDir, "runtime");
   const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
+  const restartMarker = NodePath.join(runtime, DESKTOP_UPDATE_RESTART_MARKER_FILE);
   const selected = async (version: string) => {
+    // The launcher needs exclusive creation. Even a stale marker must leave the
+    // normal idle path available without overwriting another restart's intent.
+    const available = await NodeFSP.lstat(restartMarker).then(
+      () => false,
+      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+    );
+    if (!available) return false;
     const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
     return (
       state?.activeVersion === version &&
@@ -118,7 +127,15 @@ export async function listenForRestart(
           continue;
         }
         if (text !== "commit\n" || !target || !release || closing || socket.destroyed) return;
-        if (!(await selected(target)) || !(await run(hold.confirm))) {
+        // An explicit refusal lets the watcher retry. Once launcher dispatch is
+        // attempted its outcome may be unknown, so keep it outside this catch.
+        let confirmed = false;
+        try {
+          confirmed = (await run(hold.confirm)) && (await selected(target));
+        } catch {
+          confirmed = false;
+        }
+        if (!confirmed) {
           socket.end("declined\n");
           return;
         }

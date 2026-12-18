@@ -60,6 +60,7 @@ async function setup() {
   };
   return {
     marker,
+    restartMarker: NodePath.join(runtime, "desktop-update-restart"),
     environment,
     calls,
     connect,
@@ -91,30 +92,53 @@ it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   },
 );
 
-it
-  .skipIf(HostProcess.Platform.defaultValue() !== "linux")
-  .each(["abandon", "restage", "disable", "busy", "accept"] as const)(
-  "rechecks a staged update and bounds the reservation on %s",
-  async (operation) => {
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "leaves a pre-existing restart marker alone without reserving the host",
+  async () => {
     await using fixture = await setup();
+    await NodeFSP.writeFile(fixture.restartMarker, "");
+    await NodeFSP.utimes(fixture.restartMarker, 1, 1);
     const channel = fixture.connect();
-    assert.equal(await channel.read(), "ready\n");
-    if (operation === "abandon") channel.socket.end();
-    else {
-      if (operation === "restage") await NodeFSP.writeFile(fixture.marker, "0.1.13-grant.20");
-      if (operation === "disable")
-        await NodeFSP.writeFile(fixture.environment, "T3CODE_DURABLE_CODEX=0\n");
-      if (operation === "busy") fixture.invalidate();
-      channel.socket.write("commit\n");
-      assert.strictEqual(
-        await channel.read(),
-        operation === "accept" ? "requested\n" : "declined\n",
-      );
+    try {
+      assert.isUndefined(await channel.read());
+      assert.deepEqual(fixture.calls, []);
+      assert.equal((await NodeFSP.stat(fixture.restartMarker)).mtimeMs, 1000);
+    } finally {
+      channel.socket.destroy();
     }
-    await fixture.cancelled;
-    assert.deepEqual(
-      fixture.calls,
-      operation === "accept" ? ["run", "requested", "cancelled"] : ["run", "cancelled"],
-    );
   },
 );
+
+it
+  .skipIf(HostProcess.Platform.defaultValue() !== "linux")
+  .each([
+    "abandon",
+    "restage",
+    "disable",
+    "remove",
+    "permissions",
+    "marker",
+    "busy",
+    "accept",
+  ] as const)("rechecks a staged update and bounds the reservation on %s", async (operation) => {
+  await using fixture = await setup();
+  const channel = fixture.connect();
+  assert.equal(await channel.read(), "ready\n");
+  if (operation === "abandon") channel.socket.end();
+  else {
+    if (operation === "restage") await NodeFSP.writeFile(fixture.marker, "0.1.13-grant.20");
+    if (operation === "disable")
+      await NodeFSP.writeFile(fixture.environment, "T3CODE_DURABLE_CODEX=0\n");
+    if (operation === "remove") await NodeFSP.unlink(fixture.environment);
+    if (operation === "permissions") await NodeFSP.chmod(fixture.environment, 0o660);
+    if (operation === "marker") await NodeFSP.writeFile(fixture.restartMarker, "");
+    if (operation === "busy") fixture.invalidate();
+    channel.socket.write("commit\n");
+    assert.strictEqual(await channel.read(), operation === "accept" ? "requested\n" : "declined\n");
+  }
+  await fixture.cancelled;
+  assert.deepEqual(
+    fixture.calls,
+    operation === "accept" ? ["run", "requested", "cancelled"] : ["run", "cancelled"],
+  );
+});
