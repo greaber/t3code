@@ -10,6 +10,7 @@ type CodexCumulativeTokenUsage = {
 };
 
 interface CodexTurnTokenUsageAccumulator {
+  rejoined?: true;
   inputTokens: number;
   cachedInputTokens: number;
   cacheCreationTokens: number | undefined;
@@ -142,7 +143,11 @@ export function completeCodexTurnTokenUsage(
 ): TurnTokenUsage {
   const usage = state.byTurnId.get(turnId);
   state.byTurnId.delete(turnId);
-  if (state.activeTurnId === turnId) state.activeTurnId = undefined;
+  if (state.activeTurnId === turnId) {
+    state.activeTurnId = undefined;
+    // A final sample missed while disconnected must not be attributed to the next turn.
+    if (usage?.rejoined) state.baseline = undefined;
+  }
   const models = model === undefined ? {} : { models: [model] };
   if (!usage?.observed) {
     return {
@@ -155,7 +160,7 @@ export function completeCodexTurnTokenUsage(
 
   // Codex counts cache reads and writes inside inputTokens.
   return {
-    usageStatus: completed ? "complete" : "partial",
+    usageStatus: completed && !usage.rejoined ? "complete" : "partial",
     usageScope: "main_agent",
     inputTokens: usage.inputTokens,
     cachedInputTokens: Math.min(usage.inputTokens, usage.cachedInputTokens),

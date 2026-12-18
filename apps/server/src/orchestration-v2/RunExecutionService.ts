@@ -1190,7 +1190,7 @@ export const layer: Layer.Layer<
         }).pipe(
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
-              if (Cause.hasInterruptsOnly(cause)) {
+              if (input.rejoin !== undefined || Cause.hasInterruptsOnly(cause)) {
                 return yield* Effect.failCause(cause);
               }
               yield* Effect.logError("orchestration V2 run preparation failed", {

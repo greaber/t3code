@@ -243,6 +243,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
   function* (input: {
     readonly threadId: ThreadId;
     readonly sourceRunId: RunId;
+    readonly retirementPending?: (instanceId: OrchestrationV2Run["providerInstanceId"]) => boolean;
     readonly processLossCount?: number;
     readonly cause?: BackgroundWorkLossCause;
   }) {
@@ -288,6 +289,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     )
       return;
     if (projection.thread.providerInstanceId !== source.providerInstanceId) return;
+    if (input.retirementPending?.(source.providerInstanceId)) return;
     // A turn that keeps crashing the server would otherwise restart it forever.
     let chainLength = 0;
     const loopWindowStart =

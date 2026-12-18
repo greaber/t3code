@@ -1650,7 +1650,6 @@ const matchesParkedValue = (saved: unknown, current: unknown) =>
   Equal.equals(saved, JSON.parse(JSON.stringify(current)) as unknown);
 
 interface ActiveCodexTurnContext {
-  rejoined?: true;
   promptPending?: boolean;
   /** Set when an earlier continuation started before the initial user prompt was recorded. */
   unrecordedUserPrompt?: boolean;
@@ -3086,6 +3085,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             answer?: { readonly id: string; readonly text: string; readonly interrupted?: boolean };
           }
         >();
+        const hasImageWork = () => {
+          for (const state of imageTurns.values()) {
+            if (state.running.size > 0 || state.saved.size > 0) return true;
+          }
+          return false;
+        };
         const imageTurn = (nativeTurnId: string) => {
           let state = imageTurns.get(nativeTurnId);
           if (state === undefined) {
@@ -8348,7 +8353,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       String(input.context.providerThread.id),
                   ),
                   input.nativeTurnId,
-                  input.status === "completed" && !input.context.rejoined,
+                  input.status === "completed",
                   executedModel,
                 ),
                 ...(executedModel === undefined ? {} : { model: executedModel }),
@@ -9618,7 +9623,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             goalActivations.size ||
             continuedRuns.size ||
             [...goalsByNativeThread.values()].some((goal) => goal?.status === "active") ||
-            imageTurns.size ||
+            hasImageWork() ||
             (yield* Ref.get(pendingRootTurns)).size ||
             (yield* Ref.get(deferredRootTerminals)).size ||
             (yield* Ref.get(pendingMcpAppCaptures)).size ||
@@ -9723,12 +9728,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             });
             if (context.providerTurnId !== turn.id)
               return yield* toProtocolError("Unexpected provider turn identity");
-            // The final sample may have been emitted while offline. Retain known counts as partial.
-            context.rejoined = true;
             const usage = usageStateForThread(nativeThreadId);
             usage.baseline = snapshot.baseline;
-            if (snapshot.usage)
-              Object.assign(getCodexTurnAccumulator(usage, nativeTurnId), snapshot.usage);
+            Object.assign(getCodexTurnAccumulator(usage, nativeTurnId), snapshot.usage, {
+              rejoined: true,
+              // JSON omits unavailable cache writes. The accumulator defaults to a known zero.
+              cacheCreationTokens: snapshot.usage?.cacheCreationTokens,
+            });
             for (const { id, changes } of snapshot.fileChanges ?? [])
               context.fileChangeKindsByItem.set(id, changes);
             const finished = new Set(target.completedItems);
@@ -9846,9 +9852,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
               return true;
             }
-            for (const state of imageTurns.values()) {
-              if (state.running.size > 0 || state.saved.size > 0) return true;
-            }
+            if (hasImageWork()) return true;
             for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
               if (subagent.task.status === "running") {
                 return true;

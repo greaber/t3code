@@ -1234,6 +1234,43 @@ it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", ()
   }),
 );
 
+it.effect("a failed host retirement blocks only its session until a retry confirms shutdown", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const instanceId = modelSelection.instanceId;
+      const providerSessionId = ids.derive.providerSession({ providerInstanceId: instanceId });
+      const threadId = ThreadId.make("pending-retirement");
+      const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      let stopped = false;
+      assert.isDefined(manager.retireHost);
+      yield* manager.retireHost(
+        providerSessionId,
+        Effect.suspend(() =>
+          stopped
+            ? Effect.void
+            : Effect.fail(
+                new ProviderSessionManager.ProviderSessionCloseError({
+                  providerSessionId,
+                  cause: "still running",
+                }),
+              ),
+        ),
+      );
+      assert.isTrue(manager.retirementPending?.(instanceId));
+      assert.isFalse(manager.retirementPending?.(ProviderInstanceId.make("unrelated")));
+      assert.instanceOf(yield* Effect.flip(open), ProviderSessionManager.ProviderSessionOpenError);
+      assert.equal((yield* Ref.get(state)).openCount, 0);
+      stopped = true;
+      yield* open;
+      assert.isFalse(manager.retirementPending?.(instanceId));
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }),
+);
+
 it.effect("rejects a persisted native thread when its instance now uses a different driver", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

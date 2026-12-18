@@ -277,6 +277,11 @@ export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error
 
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
+  readonly retireHost?: (
+    id: ProviderSessionId,
+    stop: Effect.Effect<void, ProviderSessionCloseError>,
+  ) => Effect.Effect<void>;
+  readonly retirementPending?: (instanceId: ProviderInstanceId) => boolean;
   readonly hasParkedSession?: (
     instanceId: ProviderInstanceId,
     sessionId: ProviderSessionId,
@@ -700,6 +705,10 @@ export const layerWithOptions = (
       const nextSubscriberId = yield* Ref.make(0);
       const sessionOpen = yield* KeyedLock.make<ProviderSessionId>();
       const openGenerations = yield* Ref.make(0);
+      const pendingRetirements = new Map<
+        ProviderSessionId,
+        Effect.Effect<void, ProviderSessionCloseError>
+      >();
       /** Kept until the latest open records its release, so an older release still sees it was replaced. */
       const latestOpenGeneration = new Map<string, number>();
       const threadAttachment = yield* KeyedLock.make<string>();
@@ -3570,6 +3579,18 @@ export const layerWithOptions = (
 
       return ProviderSessionManagerV2.of({
         shutdown,
+        retireHost: (id, stop) =>
+          stop.pipe(
+            Effect.catch((cause) => {
+              pendingRetirements.set(id, stop);
+              return Effect.logWarning("Holding provider session until its previous host stops", {
+                providerSessionId: id,
+                cause,
+              });
+            }),
+          ),
+        retirementPending: (providerInstanceId) =>
+          pendingRetirements.has(idAllocator.derive.providerSession({ providerInstanceId })),
         hasParkedSession: (instanceId, providerSessionId) =>
           lookupAdapter({ instanceId, providerSessionId }).pipe(
             Effect.flatMap(
@@ -3578,6 +3599,11 @@ export const layerWithOptions = (
             Effect.orElseSucceed(() => false),
           ),
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
+          if (pendingRetirements.has(input.providerSessionId))
+            return yield* new ProviderSessionOpenError({
+              ...input,
+              cause: "Previous provider host may still be running.",
+            });
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
           yield* checkDriver(input, live?.runtime.driver ?? (yield* lookupAdapter(input)).driver);
         }),
@@ -3585,6 +3611,21 @@ export const layerWithOptions = (
           sessionOpen.withLock(
             input.providerSessionId,
             Effect.gen(function* () {
+              // Retry an uncertain retirement under the same lock as replacement creation.
+              const retire = pendingRetirements.get(input.providerSessionId);
+              if (retire) {
+                yield* retire.pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSessionOpenError({
+                        instanceId: input.modelSelection.instanceId,
+                        providerSessionId: input.providerSessionId,
+                        cause,
+                      }),
+                  ),
+                );
+                pendingRetirements.delete(input.providerSessionId);
+              }
               const cwd = input.runtimePolicy.cwd;
               if (cwd !== null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(

@@ -88,6 +88,7 @@ import {
   NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
 } from "@t3tools/contracts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import {
@@ -885,6 +886,10 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  readonly getCodexSessionIds: () => Effect.Effect<
+    ReadonlyArray<ProviderSessionId>,
+    ProjectionStoreV2Error
+  >;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
@@ -5267,6 +5272,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    // A replacement may have recorded the session as stopped and then exited before retiring
+    // the host. Include stopped sessions even when no thread is eligible for recovery anymore.
+    const getCodexSessionIds = Effect.fn("ProjectionStore.getCodexSessionIds")(
+      function* () {
+        const rows = yield* sql<{ provider_session_id: string }>`
+          SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions WHERE driver = 'codex'
+        `;
+        return rows.map((row) => ProviderSessionId.make(row.provider_session_id));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
     const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
       function* (
         kind: ProjectionRecoveryKind,
@@ -6185,9 +6202,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     ) =>
       sql<{ nativeId: string | null }>`
       SELECT json_extract(payload_json, '$.nativeItemRef.nativeId') AS nativeId
-      FROM orchestration_v2_projection_turn_items
+      FROM orchestration_v2_projection_turn_items AS item
       WHERE thread_id = ${threadId} AND provider_turn_id = ${providerTurnId}
-        AND status IN ('completed','failed','cancelled','interrupted')
+        AND type <> 'approval_request'
+        AND (
+          status IN ('completed','failed','cancelled','interrupted')
+          -- Codex finished delivering an async question even though the user can still answer it.
+          OR (type = 'user_input_request' AND status = 'waiting'
+            AND json_extract(payload_json, '$.responseMode') = 'message'
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+              WHERE request.runtime_request_id = json_extract(item.payload_json, '$.requestId')
+                AND request.thread_id = item.thread_id
+                AND request.provider_turn_id = item.provider_turn_id
+            ))
+        )
     `.pipe(
         Effect.map((rows) => new Set(rows.flatMap(({ nativeId }) => (nativeId ? [nativeId] : [])))),
         Effect.mapError(controlReadError(threadId)),
@@ -10510,6 +10539,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getProviderControlContext: readOnReader(getProviderControlContext),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
+      getCodexSessionIds: readOnReader(getCodexSessionIds),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),

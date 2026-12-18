@@ -62,6 +62,26 @@ describe("billable native turn usage", () => {
     });
   });
 
+  it("leaves missed Codex usage with the rejoined turn", () => {
+    const state = makeCodexTurnTokenUsageState();
+    state.activeTurnId = "rejoined";
+    accumulateCodexTurnTokenUsage(state, "rejoined", update(breakdown(1000, 0, 10)));
+    getCodexTurnAccumulator(state, "rejoined").rejoined = true;
+    const original = completeCodexTurnTokenUsage(state, "rejoined", true);
+    state.activeTurnId = "next";
+    accumulateCodexTurnTokenUsage(
+      state,
+      "next",
+      update(breakdown(1600, 0, 21), breakdown(100, 0, 1)),
+    );
+    expect(completeCodexTurnTokenUsage(state, "next", true)).toMatchObject({
+      usageStatus: "complete",
+      inputTokens: 100,
+      outputTokens: 1,
+    });
+    expect(original).toMatchObject({ usageStatus: "partial", inputTokens: 1000 });
+  });
+
   it("does not bill late Codex updates against the next active turn", () => {
     const state = makeCodexTurnTokenUsageState();
     state.activeTurnId = "next";

@@ -1752,7 +1752,10 @@ describe("CodexAdapterV2 session initialize", () => {
       assert.deepEqual(seen, ["finished while disconnected"]);
       assert.isDefined(usage);
       assert.equal(usage.usageStatus, "partial");
-      if (usage.usageStatus === "partial") assert.equal(usage.inputTokens, 1000);
+      if (usage.usageStatus === "partial") {
+        assert.equal(usage.inputTokens, 1000);
+        assert.isUndefined(usage.cacheCreationTokens);
+      }
     }).pipe(
       Effect.scoped,
       Effect.provide(

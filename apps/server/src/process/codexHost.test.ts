@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -294,6 +295,49 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     await expect(test.open({ adopt: true, env: { TEST_VALUE: "changed" } })).rejects.toThrow();
     expect(await test.parked()).toBe(false);
     await expect(NodeFSP.stat(host.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps Codex alive for orderly shutdown when a tool call prevents parking", async () => {
+    await using test = await fixture();
+    const host = await test.open();
+    const original = await identify(host);
+    const arrived = Promise.withResolvers<NodeHttp.ServerResponse>();
+    await using server = NodeHttp.createServer((_request, reply) => arrived.resolve(reply));
+    server.listen(0, "127.0.0.1");
+    await NodeEvents.EventEmitter.once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test address");
+    const relay = await host.register({
+      ...target,
+      endpoint: "http://127.0.0.1:" + address.port + "/mcp",
+    });
+    const response = new Promise<number | undefined>((resolve) => {
+      NodeHttp.request(
+        relay.endpoint,
+        {
+          method: "POST",
+          headers: { authorization: relay.authorizationHeader, "content-type": "application/json" },
+        },
+        (reply) => {
+          reply.resume();
+          resolve(reply.statusCode);
+        },
+      )
+        .once("error", () => resolve(undefined))
+        .end(JSON.stringify({ jsonrpc: "2.0", method: "tools/call", id: 1 }));
+    });
+    const reply = await arrived.promise;
+    try {
+      expect(await host.park({})).toBe(false);
+      expect(await identify(host)).toEqual(original);
+      expect(await test.parked()).toBe(false);
+      reply.writeHead(204).end();
+      expect(await response).toBe(204);
+      await host.close();
+      await expect(NodeFSP.stat(host.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      server.closeAllConnections();
+    }
   });
 
   it("releases ownership after spawn failure, failed park and native process exit", async () => {

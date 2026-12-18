@@ -161,7 +161,9 @@ export async function runCodexHost(parkMs = 120_000) {
         relay.unregister(command.threadId);
         return socket.write("true\n");
       case "park":
-        if (!("metadata" in command) || !ownsNativeSocket() || !relay.park()) return stop();
+        // The server still needs the controller while it prepares ordinary shutdown recovery.
+        if (!("metadata" in command) || !ownsNativeSocket() || !relay.park())
+          return socket.write("false\n");
         parked = { metadata: command.metadata };
         deadline = NodeTimers.setTimeout(stop, parkMs);
         return socket.write("true\n");

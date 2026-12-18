@@ -495,6 +495,12 @@ it.effect("does not duplicate delivery and yields to newer user work or opt-out"
       layerThreads,
       ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
     );
+    yield* continueRestartedRun({
+      threadId,
+      sourceRunId: runId,
+      retirementPending: (id) => id === instanceId,
+    }).pipe(Effect.provide(layerEnabled));
+    assert.isEmpty(commands);
     yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
       Effect.provide(layerEnabled),
     );

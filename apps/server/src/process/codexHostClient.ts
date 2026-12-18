@@ -62,18 +62,26 @@ export async function hostKey(stateDir: string, sessionId: string) {
 }
 
 // Linux sockaddr_un has just 108 bytes, and the environment's state directory can exceed that.
-export function hostPaths(key: string) {
+function socketPaths(key: string) {
   const uid = process.geteuid?.();
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Shared with the standalone Node helper.
   if (process.platform !== "linux" || uid === undefined || !/^[a-f0-9]{64}$/.test(key)) {
     throw new Error("Invalid Codex host key or platform.");
   }
+  const directory = `/tmp/t3-codex-${uid}-${key.slice(0, 40)}`;
+  return { directory, control: `${directory}/control.sock`, native: `${directory}/codex.sock` };
+}
+
+function checkSocketRoot() {
   const tmp = NodeFS.lstatSync("/tmp");
   if (!tmp.isDirectory() || tmp.uid !== 0 || !(tmp.mode & 0o1000)) {
     throw new Error("Unsafe Codex host socket root.");
   }
-  const directory = `/tmp/t3-codex-${uid}-${key.slice(0, 40)}`;
-  return { directory, control: `${directory}/control.sock`, native: `${directory}/codex.sock` };
+}
+
+export function hostPaths(key: string) {
+  checkSocketRoot();
+  return socketPaths(key);
 }
 
 function privateDirectory(path: string) {
@@ -273,16 +281,21 @@ export async function hasParkedCodexHost(stateDir: string, sessionId: string): P
 }
 
 export async function retireParkedCodexHost(stateDir: string, sessionId: string): Promise<void> {
-  const paths = hostPaths(await hostKey(stateDir, sessionId));
+  const paths = socketPaths(await hostKey(stateDir, sessionId));
   const lock = await lockHost(paths);
   if (lock) {
     try {
+      // Opted-out installations can have a nonstandard /tmp. No host ever needs to be
+      // contacted or cleaned up when both the lock and the private directory are absent.
+      if (!NodeFS.lstatSync(paths.directory, { throwIfNoEntry: false })) return;
+      checkSocketRoot();
       await removeHostDirectory(paths);
     } finally {
       lock.close();
     }
     return;
   }
+  checkSocketRoot();
   const channel = connect(paths);
   try {
     if ((await channel.request({ type: "retire" })) !== true) {
@@ -372,12 +385,11 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
       },
       async park(metadata) {
         try {
-          if ((await request({ type: "park", metadata })) === true) return true;
+          return (await request({ type: "park", metadata })) === true;
         } catch {
-          // A failed handoff must release the current controller too.
+          await close();
+          return false;
         }
-        await close();
-        return false;
       },
       close,
     };

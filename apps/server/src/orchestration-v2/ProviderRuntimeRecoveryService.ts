@@ -201,14 +201,19 @@ export const make = Effect.gen(function* () {
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const preserved = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
   const kept = new Set<ThreadId>();
-  const retire = new Set<HandoffTurn["sessionId"]>();
-  const closeParkedHost = (id: HandoffTurn["sessionId"]) =>
-    linux && config
-      ? Effect.tryPromise({
-          try: () => retireParkedCodexHost(config.stateDir, id),
-          catch: (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
-        })
-      : Effect.void;
+  const closeParkedHost = (id: HandoffTurn["sessionId"]) => {
+    if (!linux || !config) return Effect.void;
+    const stop = Effect.tryPromise({
+      try: () => retireParkedCodexHost(config.stateDir, id),
+      catch: (cause) =>
+        new ProviderSessionManager.ProviderSessionCloseError({ providerSessionId: id, cause }),
+    });
+    return (manager?.retireHost?.(id, stop) ?? stop).pipe(
+      Effect.mapError(
+        (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+      ),
+    );
+  };
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {
       if (
@@ -1240,11 +1245,6 @@ export const make = Effect.gen(function* () {
                 }),
             ),
           );
-          if (linux && trigger === "startup" && !failedHandoff) {
-            for (const session of projection.providerSessions) {
-              if (session.driver === "codex" && !preserved.has(session.id)) retire.add(session.id);
-            }
-          }
           const enabled =
             !failedHandoff?.some(
               (turn) => turn.threadId === threadId && turn.requests.length > 0,
@@ -1382,8 +1382,20 @@ export const make = Effect.gen(function* () {
   const activateHandoffs = Effect.gen(function* () {
     // A replacement may have opted out or changed policy. Retire the last owner before
     // opening the worker gate, even if this server will only run ordinary continuations.
-    yield* Effect.forEach(retire, closeParkedHost, { concurrency: 4, discard: true });
-    retire.clear();
+    if (linux && config) {
+      const sessionIds = yield* projections
+        .getCodexSessionIds()
+        .pipe(
+          Effect.mapError(
+            (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
+          ),
+        );
+      yield* Effect.forEach(
+        sessionIds.filter((id) => !preserved.has(id)),
+        closeParkedHost,
+        { concurrency: 4, discard: true },
+      );
+    }
     const rejoin = starter?.rejoin;
     if (!manager || !rejoin) return;
     const deadline = (yield* Clock.currentTimeMillis) + 25_000;
@@ -1407,9 +1419,12 @@ export const make = Effect.gen(function* () {
       for (const turn of turns) kept.delete(turn.threadId);
       preserved.delete(id);
       if (!ok) {
-        yield* manager.close(id).pipe(Effect.ignore);
+        // Preserve live questions for reconciliation as answerable messages.
+        yield* manager
+          .release({ providerSessionId: id, reason: "server_shutdown" })
+          .pipe(Effect.ignore);
         yield* closeParkedHost(id);
-        // Only a confirmed stop allows the normal project continuation policy to run.
+        // The worker withholds automatic continuation while this host may still be running.
         yield* reconcile("startup", turns);
       }
     }
