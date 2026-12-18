@@ -23,7 +23,8 @@ internal class ApkDownloads(
         val apkFile = File(updatesDir, "t3-android-${release.versionName}.apk")
         if (release.apkDigest != null && apkFile.matches(release)) return apkFile
 
-        val partial = File.createTempFile("update-", ".part", updatesDir)
+        // A single writer can overwrite any partial download left by a process restart.
+        val partial = File(updatesDir, "update.part")
         try {
             download(release, partial, onProgress)
             if (!partial.matches(release)) {
