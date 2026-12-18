@@ -92,6 +92,32 @@ describe("planned provider handoff", () => {
     assert.deepEqual(turn?.requests, projection.runtimeRequests);
     assert.equal(turn?.providerTurn.id, "turn-a");
   });
+  it("matches foreground commands only to their own running native turn", () => {
+    const command = {
+      type: "command_execution",
+      status: "running",
+      runId: "run-a",
+      threadId: "a",
+      providerThreadId: "provider-thread-a",
+      providerTurnId: "turn-a",
+      nativeItemRef: { driver: "codex", nativeId: "command-a" },
+    };
+    const identify = (turnItems: unknown[]) =>
+      handoffTurn(running("a", { turnItems }))?.runningCommandIds;
+    assert.deepEqual(identify([command]), ["command-a"]);
+    for (const override of [
+      { status: "waiting" },
+      { runId: "run-b" },
+      { threadId: "b" },
+      { providerThreadId: "provider-thread-b" },
+      { providerTurnId: "turn-b" },
+      { nativeItemRef: null },
+      { nativeItemRef: { driver: "other", nativeId: "command-a" } },
+    ])
+      assert.isUndefined(identify([{ ...command, ...override }]));
+    assert.isUndefined(identify([command, command]));
+  });
+
   it("rejects ambiguous turns, wrong owners, unsupported requests and stopped work", () => {
     const a = running("a");
     const b = running("b");

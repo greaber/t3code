@@ -11,6 +11,7 @@ import {
   CommandId,
   ContextHandoffId,
   ContextTransferId,
+  EventId,
   GitCommandError,
   MessageId,
   NodeId,
@@ -44,6 +45,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -71,6 +73,7 @@ import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as EventSink from "./EventSink.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -476,6 +479,7 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly projectionStore?: ProjectionStore.ProjectionStoreV2Shape;
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -1434,6 +1438,7 @@ function makeLocalCommandHarness(input: {
                     cause: input.historyReadFailureAfterFallback,
                   }),
                 ),
+          ...input.projectionStore,
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
@@ -3549,6 +3554,125 @@ effectIt.effect("does not overwrite a run interrupted while its provider session
     expect(projection.turnItems).toEqual([]);
     expect(harness.events).toEqual([]);
   }),
+);
+
+effectIt.effect("reserves and rejoins a live turn without loading its output or history", () =>
+  Effect.gen(function* () {
+    const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const harness = makeLocalCommandHarness({ text: "Run the benchmark", projectionStore });
+    const projection = harness.projection();
+    const { thread, updatedAt } = projection;
+    const threadId = thread.id;
+    const run = { ...projection.runs[0]!, status: "running" as const, startedAt: updatedAt };
+    const providerThread = projection.providerThreads[0]!;
+    const providerTurn = {
+      id: ProviderTurnId.make("turn:rejoin"),
+      providerThreadId: providerThread.id,
+      nodeId: projection.nodes[0]!.id,
+      runAttemptId: projection.attempts[0]!.id,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "running" as const,
+      startedAt: updatedAt,
+      completedAt: null,
+    };
+    const attempt = {
+      ...projection.attempts[0]!,
+      status: "running" as const,
+      startedAt: updatedAt,
+      providerTurnId: providerTurn.id,
+    };
+    const target = { threadId, runId: run.id, providerThread, providerTurn, requests: [] };
+    for (const event of [
+      {
+        type: "thread.created",
+        payload: {
+          ...thread,
+          createdBy: "user",
+          creationSource: "web",
+          title: "Benchmark",
+          modelSelection: run.modelSelection,
+          providerInstanceId: run.providerInstanceId,
+          forkedFrom: null,
+          createdAt: updatedAt,
+          updatedAt,
+          archivedAt: null,
+          settledAt: null,
+          settledOverride: null,
+          deletedAt: null,
+          lastVisitedAt: null,
+        },
+      },
+      { type: "run.created", payload: run },
+      { type: "run-attempt.created", payload: attempt },
+      {
+        type: "node.updated",
+        payload: { ...projection.nodes[0]!, status: "running", startedAt: updatedAt },
+      },
+      { type: "message.updated", payload: projection.messages[0]! },
+      { type: "checkpoint-scope.created", payload: projection.checkpointScopes[0]! },
+    ] as const) {
+      yield* projectionStore.apply({
+        ...event,
+        threadId,
+        id: EventId.make(`event:rejoin:${event.type}`),
+        occurredAt: updatedAt,
+      });
+    }
+    // Adoption needs the completed native ID, but must never decode the command body.
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_turn_items (
+        turn_item_id, thread_id, run_id, provider_turn_id, ordinal, type, status, updated_at, payload_json
+      ) VALUES (
+        'item:rejoin', ${threadId}, ${run.id}, ${providerTurn.id}, 1, 'command_execution',
+        'completed', ${DateTime.formatIso(updatedAt)}, '{"nativeItemRef":{"nativeId":"finished"}}'
+      )
+    `;
+    harness.open.mockReturnValue(Effect.succeed({ rejoinTurn: () => Effect.void } as never));
+    harness.startRootRun.mockReturnValue(Effect.void);
+    const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2.pipe(
+      Effect.provide(harness.layer),
+    );
+    const { queries, trace } = traceSqlRouting();
+    const reservation = yield* trace(service.prepareReservation!(target));
+    expect(reservation?.modelSelection).toEqual(run.modelSelection);
+    expect(queries).toHaveLength(1);
+    const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${queries[0]!.query}`, [
+      threadId,
+      run.id,
+    ]);
+    const lookups = plan.map(({ detail }) => detail);
+    for (const key of ["thread_id", "run_id", "attempt_id", "node_id", "message_id", "scope_id"]) {
+      expect(
+        lookups.some((step) => step.includes(`(${key}=?)`)),
+        lookups.join("\n"),
+      ).toBe(true);
+    }
+    expect(lookups).toHaveLength(6);
+    expect(yield* service.rejoin!(target, Effect.succeed(true))).toBe(true);
+    const input = harness.startRootRun.mock.calls[0]![0];
+    expect(input.message.text).toBe(projection.messages[0]!.text);
+    expect(input.rejoin?.completedItems).toEqual(new Set(["finished"]));
+
+    yield* projectionStore.apply({
+      type: "run-attempt.updated",
+      id: EventId.make("event:rejoin:superseded"),
+      threadId,
+      occurredAt: updatedAt,
+      payload: { ...attempt, status: "superseded", completedAt: updatedAt },
+    });
+    expect(yield* service.prepareReservation!(target)).toBeUndefined();
+    expect(yield* service.rejoin!(target, Effect.succeed(true))).toBe(false);
+    expect(harness.open).toHaveBeenCalledOnce();
+  }).pipe(
+    Effect.provide(
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+      ),
+    ),
+  ),
 );
 
 effectIt.effect("checks the run's status without loading the thread's history", () =>

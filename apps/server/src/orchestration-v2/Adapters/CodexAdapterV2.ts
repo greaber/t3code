@@ -1667,6 +1667,9 @@ const ParkedTurns = Schema.Array(
     nativeTurnId: Schema.String,
     policy: Schema.Unknown,
     selection: Schema.Unknown,
+    priorNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
+    turnRetryAttempt: Schema.optional(Schema.Number),
+    recoveredProviderRetries: Schema.optional(Schema.Number),
     fileChanges: Schema.optional(
       Schema.Array(
         Schema.Struct({
@@ -1716,6 +1719,7 @@ interface ActiveCodexTurnContext {
   pendingRepromptText?: string | undefined;
   hookStopReason?: string;
   appliedServiceTier?: string;
+  priorNativeTurnIds?: readonly string[];
   turnRetryAttempt?: number;
   cyberPolicyConsecutiveRetryAttempt?: number;
   cyberPolicyTotalRetryAttempt?: number;
@@ -8096,11 +8100,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             yield* Ref.update(
               terminalizedNonCompletedNativeTurns,
               (nativeTurns) =>
-                new Set([...nativeTurns, ...continued.map((turn) => turn.nativeTurnId)]),
+                new Set([
+                  ...nativeTurns,
+                  ...continued.flatMap((turn) => [
+                    ...(turn.priorNativeTurnIds ?? []),
+                    turn.nativeTurnId,
+                  ]),
+                ]),
             );
           }
           for (const turn of continued) {
             continuedRuns.delete(turn.providerTurnId);
+            for (const nativeTurnId of turn.priorNativeTurnIds ?? []) {
+              continuedRuns.delete(
+                idAllocator.derive.providerTurn({ driver: CODEX_PROVIDER, nativeTurnId }),
+              );
+            }
           }
           const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
           const rootProviderThread =
@@ -8446,8 +8461,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   const updated = new Set(current);
                   for (const turn of continuedRuns.get(input.context.providerTurnId) ?? [
                     input.context,
-                  ])
+                  ]) {
+                    for (const id of turn.priorNativeTurnIds ?? []) updated.add(id);
                     updated.add(turn.nativeTurnId);
+                  }
                   return updated;
                 });
               }
@@ -9948,7 +9965,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             orphanTurns.size ||
             goalHolds.size ||
             goalActivations.size ||
-            continuedRuns.size ||
+            [...continuedRuns.values()].some((chain) => {
+              const latest = chain.at(-1);
+              return (
+                !latest || active.get(latest.nativeTurnId) !== latest || !latest.turnRetryAttempt
+              );
+            }) ||
             [...goalsByNativeThread.values()].some((goal) => goal?.status === "active") ||
             hasImageWork() ||
             (yield* Ref.get(pendingRootTurns)).size ||
@@ -9981,16 +10003,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const nativeThreadId = turn.providerThread.nativeThreadRef?.nativeId;
             if (!nativeTurnId || !nativeThreadId) return undefined;
             const ctx = active.get(nativeTurnId);
+            const commands = (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId);
+            const expectedCommands = turn.runningCommandIds ?? [];
             if (
               !ctx ||
               ctx.subagent ||
               (automated &&
                 (ctx.runningWebSearchItems.size ||
                   ctx.runningCompactionItemIds.size ||
-                  (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId)?.size ||
+                  (commands?.size ?? 0) !== expectedCommands.length ||
+                  expectedCommands.some((id) => !commands?.has(id)) ||
+                  (yield* Ref.get(userStoppedCommandItemIds)).size ||
                   (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)) ||
               ctx.turnRetryPending ||
               ctx.promptPending ||
+              ctx.unrecordedUserPrompt ||
+              ctx.pendingRepromptText !== undefined ||
+              ctx.cyberPolicyTotalRetryAttempt ||
+              ctx.retriedFinalAnswers?.size ||
+              (yield* Ref.get(providerRetries)).has(ctx.providerTurnId) ||
               ctx.input.runId !== turn.runId ||
               ctx.input.threadId !== turn.threadId ||
               ctx.input.attemptId !== turn.providerTurn.runAttemptId ||
@@ -10000,7 +10031,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             )
               return undefined;
             const usage = usageStateForThread(nativeThreadId);
+            // Only completed transport retries may move. Do not treat a goal rollover
+            // or a retry still starting its replacement as a settled predecessor.
+            const chain = continuedRuns.get(ctx.providerTurnId) ?? [ctx];
+            const priorNativeTurnIds = [
+              ...(chain[0]?.priorNativeTurnIds ?? []),
+              ...chain.slice(0, -1).map((ancestor) => ancestor.nativeTurnId),
+            ];
+            if (
+              chain.at(-1) !== ctx ||
+              priorNativeTurnIds.length !== (ctx.turnRetryAttempt ?? 0) ||
+              chain.slice(0, -1).some((ancestor) => !ancestor.turnRetryPending)
+            )
+              return undefined;
             snapshots.push({
+              ...(priorNativeTurnIds.length ? { priorNativeTurnIds } : {}),
+              turnRetryAttempt: ctx.turnRetryAttempt,
+              recoveredProviderRetries: ctx.recoveredProviderRetries,
               fileChanges: Array.from(ctx.fileChangeKindsByItem, ([id, changes]) => ({
                 id,
                 changes,
@@ -10022,7 +10069,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               })),
             });
           }
-          return snapshots;
+          return CodexHost.canParkCodexSnapshot(snapshots) ? snapshots : undefined;
         });
 
         const intake = client.intake;
@@ -10103,6 +10150,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             });
             if (context.providerTurnId !== turn.id)
               return yield* toProtocolError("Unexpected provider turn identity");
+            if (snapshot.turnRetryAttempt !== undefined)
+              context.turnRetryAttempt = snapshot.turnRetryAttempt;
+            if (snapshot.recoveredProviderRetries !== undefined)
+              context.recoveredProviderRetries = snapshot.recoveredProviderRetries;
+            if (snapshot.priorNativeTurnIds?.length) {
+              // Stop and steer may still address the first native turn in this run.
+              context.priorNativeTurnIds = snapshot.priorNativeTurnIds;
+              const chain = [context];
+              continuedRuns.set(context.providerTurnId, chain);
+              for (const id of snapshot.priorNativeTurnIds) {
+                continuedRuns.set(
+                  idAllocator.derive.providerTurn({ driver: CODEX_PROVIDER, nativeTurnId: id }),
+                  chain,
+                );
+              }
+            }
             const usage = usageStateForThread(nativeThreadId);
             usage.baseline = snapshot.baseline;
             Object.assign(getCodexTurnAccumulator(usage, nativeTurnId), snapshot.usage, {
@@ -10135,7 +10198,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const page = yield* client
               .request("thread/turns/list", {
                 threadId: nativeThreadId,
-                itemsView: "full",
+                itemsView: "notLoaded",
                 limit: 1,
                 sortDirection: "desc",
               })
@@ -10144,9 +10207,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (thread.id !== nativeThreadId || current?.id !== nativeTurnId)
               return yield* toProtocolError("The live Codex turn is unavailable");
             // Resume reissues pending requests and open items. Completed work in the gap is only in the snapshot.
+            // One multi-day turn can exceed the socket frame limit. Walk backwards from a fixed
+            // end, retaining only missing items, then replay them in their native order.
+            const missing: CodexSchema.V2ThreadItemsListResponse__ThreadItemEntry[] = [];
+            const visited = new Set<string>();
+            let cursor: string | null = null;
+            do {
+              const items: CodexSchema.V2ThreadItemsListResponse = yield* client
+                .request("thread/items/list", {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  cursor,
+                  limit: 64,
+                  sortDirection: "desc",
+                })
+                .pipe(withAppServerDeadline("thread/items/list"));
+              for (const entry of items.data) {
+                if (entry.turnId !== nativeTurnId)
+                  return yield* toProtocolError("Unexpected turn in Codex history");
+                if (!finished.has(entry.item.id) && entry.item.type !== "userMessage")
+                  missing.push(entry);
+              }
+              cursor = items.nextCursor ?? null;
+              if (cursor !== null) {
+                if (visited.has(cursor))
+                  return yield* toProtocolError("Repeated Codex item cursor");
+                visited.add(cursor);
+              }
+            } while (cursor !== null);
             const now = DateTime.toEpochMillis(yield* DateTime.now);
-            for (const item of current.items) {
-              if (item.type === "userMessage" || finished.has(item.id)) continue;
+            for (const { item, startedAtMs, completedAtMs } of missing.reverse()) {
+              if (finished.has(item.id)) continue;
               if ("status" in item && item.status === "inProgress") {
                 if (
                   item.type === "commandExecution" ||
@@ -10157,7 +10248,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadId: nativeThreadId,
                     turnId: nativeTurnId,
                     item,
-                    startedAtMs: now,
+                    startedAtMs: startedAtMs ?? now,
                   });
                 }
                 continue;
@@ -10168,7 +10259,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 threadId: nativeThreadId,
                 turnId: nativeTurnId,
                 item,
-                completedAtMs: now,
+                completedAtMs: completedAtMs ?? now,
               });
             }
             yield* turnTerminalizationPermit.withPermits(1)(

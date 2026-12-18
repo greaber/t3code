@@ -784,6 +784,7 @@ export type ProviderAdapterV2SubagentOutcome = {
 };
 
 export interface RunningProviderTurn {
+  readonly runningCommandIds?: readonly string[];
   readonly requests: readonly OrchestrationV2RuntimeRequest[];
   readonly threadId: ThreadId;
   readonly runId: RunId;

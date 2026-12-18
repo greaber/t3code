@@ -7,6 +7,7 @@ import * as NodeSea from "node:sea";
 import * as NodeTimers from "node:timers";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
+import * as NodeZlib from "node:zlib";
 
 interface Launch {
   binaryPath: string;
@@ -188,18 +189,60 @@ export async function removeHostDirectory(paths: HostPaths, stoppingInode?: numb
   NodeFS.rmdirSync(paths.directory);
 }
 
-// A frame carries a single command or response, including the parked session snapshot.
+const frameLimit = 16 * 1024 * 1024;
+const expandedLimit = 128 * 1024 * 1024;
+
+// Hosts carry opaque JSON in both directions. Keep small and legacy snapshots
+// unchanged, and leave room for both the park and the adoption envelopes.
+function packSnapshot(metadata: unknown): unknown {
+  const json = JSON.stringify(metadata);
+  const bytes = Buffer.byteLength(json);
+  if (bytes < 1024 * 1024) return metadata;
+  if (bytes > expandedLimit) throw new Error("Codex snapshot exceeds expansion limit.");
+  const compressed = NodeZlib.deflateRawSync(json, { level: 1 }).toString("base64");
+  if (compressed.length > frameLimit - 1024) throw new Error("Codex snapshot exceeds frame limit.");
+  return { codexSnapshotDeflate: compressed };
+}
+
+export function canParkCodexSnapshot(metadata: unknown) {
+  try {
+    packSnapshot(metadata);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function unpackSnapshot(metadata: unknown): unknown {
+  if (
+    typeof metadata !== "object" ||
+    metadata === null ||
+    !("codexSnapshotDeflate" in metadata) ||
+    typeof metadata.codexSnapshotDeflate !== "string"
+  )
+    return metadata;
+  const bytes = NodeZlib.inflateRawSync(Buffer.from(metadata.codexSnapshotDeflate, "base64"), {
+    maxOutputLength: expandedLimit,
+  });
+  return JSON.parse(bytes.toString("utf8"));
+}
+
 export function readFrames(socket: NodeNet.Socket, receive: (frame: unknown) => void) {
   let buffer = "";
   socket.setEncoding("utf8").on("data", (chunk: string) => {
     try {
-      buffer += chunk;
-      if (buffer.length > 16 * 1024 * 1024) return socket.destroy();
-      for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
-        const frame: unknown = JSON.parse(buffer.slice(0, end));
-        buffer = buffer.slice(end + 1);
+      // Scan new data only. Searching the accumulated multi-day snapshot on
+      // every read can consume the launcher's entire shutdown grace period.
+      let start = 0;
+      for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+        if (buffer.length + end - start > frameLimit) return socket.destroy();
+        const frame: unknown = JSON.parse(buffer + chunk.slice(start, end));
+        start = end + 1;
+        buffer = "";
         receive(frame);
       }
+      buffer += chunk.slice(start);
+      if (buffer.length > frameLimit) return socket.destroy();
     } catch {
       socket.destroy();
     }
@@ -405,7 +448,7 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
     let cancelling: Promise<boolean> | undefined;
     return {
       socketPath: paths.native,
-      metadata: response.metadata,
+      metadata: unpackSnapshot(response.metadata),
       async register(input) {
         const result = await request({ type: "register", input });
         if (
@@ -448,7 +491,7 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
       },
       async park(metadata) {
         try {
-          return (await request({ type: "park", metadata })) === true;
+          return (await request({ type: "park", metadata: packSnapshot(metadata) })) === true;
         } catch {
           await close();
           return false;

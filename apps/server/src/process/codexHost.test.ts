@@ -289,6 +289,16 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     }
   });
 
+  it("parks and reclaims position data that would exceed one control frame", async () => {
+    await using test = await fixture();
+    const host = await test.open();
+    const metadata = [{ positions: "command-position".repeat(1_100_000) }];
+    expect(await host.park(metadata)).toBe(true);
+    await host.close();
+    const next = await test.open({ adopt: true });
+    expect(next.metadata).toEqual(metadata);
+  });
+
   it("only lets one controller reclaim a parked native process and its relay", async () => {
     await using test = await fixture();
     const host = await test.open();

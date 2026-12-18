@@ -50,6 +50,7 @@ import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp"
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
@@ -1518,6 +1519,7 @@ describe("CodexAdapterV2 session initialize", () => {
         beforeEmitInbound === undefined ? {} : { beforeEmitInbound },
       );
       let initializeRequests = 0;
+      const intake = yield* Latch.make(true);
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CODEX_SETTINGS,
@@ -1535,6 +1537,7 @@ describe("CodexAdapterV2 session initialize", () => {
                     ...client,
                     ...(parked
                       ? {
+                          intake,
                           host: {
                             socketPath: "test.sock",
                             metadata: parked,
@@ -1542,9 +1545,13 @@ describe("CodexAdapterV2 session initialize", () => {
                               Promise.reject(new Error("Unexpected MCP registration")),
                             unregister: () => Promise.resolve(),
                             close: () => Promise.resolve(),
-                            reserveRestart: () => Promise.resolve(false),
+                            reserveRestart: () => Promise.resolve(true),
                             cancelRestart: () => Promise.resolve(),
-                            park: () => Promise.resolve(true),
+                            park: (metadata: unknown) => {
+                              if (!Array.isArray(metadata)) return Promise.resolve(false);
+                              parked.splice(0, parked.length, ...metadata);
+                              return Promise.resolve(true);
+                            },
                           },
                         }
                       : {}),
@@ -1771,6 +1778,239 @@ describe("CodexAdapterV2 session initialize", () => {
     ),
   );
 
+  const resumePages = (
+    nativeThreadId: string,
+    turn: ReturnType<typeof makeCodexReplayTurn>,
+  ): CodexReplay.CodexAppServerReplayEntry[] => [
+    ...withConfigReadBeforeTurnStart(replayPreamble(nativeThreadId).slice(0, 5)),
+    {
+      type: "expect_outbound",
+      frame: {
+        id: 4,
+        method: "thread/resume",
+        params: { threadId: nativeThreadId, excludeTurns: true },
+      },
+    },
+    {
+      type: "emit_inbound",
+      frame: {
+        id: 4,
+        result: codexReplayThreadResult({ nativeThreadId, forkedFromId: null }),
+      },
+    },
+    {
+      type: "expect_outbound",
+      frame: {
+        id: 5,
+        method: "thread/turns/list",
+        params: {
+          threadId: nativeThreadId,
+          itemsView: "notLoaded",
+          limit: 1,
+          sortDirection: "desc",
+        },
+      },
+    },
+    {
+      type: "emit_inbound",
+      frame: {
+        id: 5,
+        result: { nextCursor: null, data: [turn] },
+      },
+    },
+  ];
+
+  it.effect("reserves only the current command after a recovered transport retry", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("persistent");
+      const nativeThreadId = "persistent-thread";
+      const parked: unknown[] = [];
+      const retry = makeCodexReplayTurn({ id: "retry", status: "inProgress" });
+      const command = {
+        type: "commandExecution",
+        id: "exec-live",
+        command: "benchmark",
+        cwd: "/workspace",
+        status: "inProgress",
+        processId: "17",
+        commandActions: [],
+      };
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "recovered-host",
+          entries: withConfigReadBeforeTurnStart([
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "first",
+              prompt: "work",
+              ...replayContext,
+            }),
+            recordedPrompt(nativeThreadId, "first", "work"),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: {
+                    ...makeCodexReplayTurn({ id: "first", status: "failed" }),
+                    error: {
+                      message: "Stream disconnected.",
+                      codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+                    },
+                  },
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 4,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [],
+                  cwd: "/workspace",
+                  model: "gpt-5.4",
+                  ...replayContext,
+                  approvalPolicy: fullAccessApprovalPolicy,
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                },
+              },
+            },
+            { type: "emit_inbound", frame: { id: 4, result: { turn: retry } } },
+            {
+              type: "emit_inbound",
+              frame: { method: "turn/started", params: { threadId: nativeThreadId, turn: retry } },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "item/started",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: "retry",
+                  startedAtMs: 1782622441000,
+                  item: command,
+                },
+              },
+            },
+          ]),
+        }),
+        undefined,
+        undefined,
+        parked,
+      );
+      const providerThread = yield* session.ensureThread(threadId);
+      const input = makeCodexTestTurnInput({
+        threadId,
+        providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("active-attempt"),
+        text: "work",
+      });
+      const retryScheduled = yield* Deferred.make<number>();
+      const active = yield* Deferred.make<OrchestrationV2ProviderTurn>();
+      const started = yield* Deferred.make<void>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => {
+          if (
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === "retry"
+          )
+            return Deferred.succeed(active, event.providerTurn);
+          if (event.type === "turn_item.updated") {
+            if (event.turnItem.type === "error" && event.turnItem.retry?.retryDelayMs != null)
+              return Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs);
+            if (event.turnItem.type === "command_execution")
+              return Deferred.succeed(started, undefined);
+          }
+          return Effect.void;
+        }),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* session.runtime.startTurn(input);
+      yield* TestClock.adjust(yield* Deferred.await(retryScheduled));
+      const providerTurn = yield* Deferred.await(active);
+      yield* Deferred.await(started);
+      const reservation = session.runtime.restartReservation;
+      assert.isDefined(reservation);
+      const turn = {
+        threadId,
+        runId: input.runId,
+        providerThread,
+        providerTurn,
+        requests: [],
+        runningCommandIds: ["exec-live"],
+      };
+      assert.isFalse(yield* reservation.reserve([{ ...turn, runningCommandIds: ["other"] }]));
+      assert.isTrue(yield* reservation.reserve([turn]));
+      assert.isTrue(
+        yield* reservation.confirm([
+          { ...turn, runtimePolicy: input.runtimePolicy, modelSelection: input.modelSelection },
+        ]),
+      );
+      assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
+      const resumed = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "recovered-host",
+          entries: [
+            ...resumePages(nativeThreadId, retry),
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 6,
+                method: "thread/items/list",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: "retry",
+                  cursor: null,
+                  limit: 64,
+                  sortDirection: "desc",
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 6,
+                result: { nextCursor: null, data: [{ turnId: "retry", item: command }] },
+              },
+            },
+          ],
+        }),
+        undefined,
+        undefined,
+        parked,
+      );
+      yield* resumed.ensureThread(threadId);
+      yield* resumed.runtime.rejoinTurn!(
+        { ...input, providerTurnOrdinal: providerTurn.ordinal },
+        { ...turn, completedItems: new Set() },
+      );
+      assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([turn]));
+      assert.isTrue(yield* resumed.runtime.parkForRestart!([turn]));
+      assert.include(parked[0], { turnRetryAttempt: 1, recoveredProviderRetries: 1 });
+      assert.deepEqual(
+        parked.map((entry) => (entry as { priorNativeTurnIds: string[] }).priorNativeTurnIds),
+        [["first"]],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("restores unpersisted assistant text before a concurrent live terminal", () =>
     Effect.gen(function* () {
       const nativeThreadId = "resume-during-output";
@@ -1782,72 +2022,53 @@ describe("CodexAdapterV2 session initialize", () => {
         makeCodexReplayTranscript({
           scenario: "live-output",
           entries: [
-            ...withConfigReadBeforeTurnStart(replayPreamble(nativeThreadId).slice(0, 5)),
-            {
-              type: "expect_outbound",
-              frame: {
-                id: 4,
-                method: "thread/resume",
-                params: { threadId: nativeThreadId, excludeTurns: true },
-              },
-            },
-            {
-              type: "emit_inbound",
-              frame: {
-                id: 4,
-                result: codexReplayThreadResult({ nativeThreadId, forkedFromId: null }),
-              },
-            },
-            {
-              type: "expect_outbound",
-              frame: {
-                id: 5,
-                method: "thread/turns/list",
-                params: {
-                  threadId: nativeThreadId,
-                  itemsView: "full",
-                  limit: 1,
-                  sortDirection: "desc",
+            ...resumePages(nativeThreadId, terminal),
+            ...[
+              [{ id: "streaming", text: "finished while disconnected", phase: "final_answer" }],
+              [
+                { id: "earlier", text: "earlier output", phase: "commentary" },
+                { id: "saved", text: "already projected", phase: "commentary" },
+              ],
+            ].flatMap((items, index) => [
+              {
+                type: "expect_outbound" as const,
+                frame: {
+                  id: 6 + index,
+                  method: "thread/items/list",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: nativeTurnId,
+                    cursor: index === 0 ? null : "older",
+                    limit: 64,
+                    sortDirection: "desc",
+                  },
                 },
               },
-            },
-            {
-              type: "emit_inbound",
-              frame: {
-                method: "turn/completed",
-                params: { threadId: nativeThreadId, turn: terminal },
-              },
-            },
-            {
-              type: "emit_inbound",
-              frame: {
-                id: 5,
-                result: {
-                  nextCursor: null,
-                  prevCursor: null,
-                  data: [
+              ...(index === 1
+                ? [
                     {
-                      ...terminal,
-                      itemsView: "full",
-                      items: [
-                        {
-                          type: "agentMessage",
-                          id: "saved",
-                          text: "already projected",
-                          phase: "commentary",
-                        },
-                        {
-                          type: "agentMessage",
-                          id: "streaming",
-                          text: "finished while disconnected",
-                          phase: "final_answer",
-                        },
-                      ],
+                      type: "emit_inbound" as const,
+                      frame: {
+                        method: "turn/completed",
+                        params: { threadId: nativeThreadId, turn: terminal },
+                      },
                     },
-                  ],
+                  ]
+                : []),
+              {
+                type: "emit_inbound" as const,
+                frame: {
+                  id: 6 + index,
+                  result: {
+                    nextCursor: index === 0 ? "older" : null,
+                    data: items.map((item) => ({
+                      turnId: nativeTurnId,
+                      item: { type: "agentMessage", ...item },
+                    })),
+                  },
                 },
               },
-            },
+            ]),
           ],
         }),
         undefined,
@@ -1929,7 +2150,7 @@ describe("CodexAdapterV2 session initialize", () => {
         completedItems: new Set(["saved"]),
       });
       yield* Fiber.join(reader);
-      assert.deepEqual(seen, ["finished while disconnected"]);
+      assert.deepEqual(seen, ["earlier output", "finished while disconnected"]);
       assert.isDefined(usage);
       assert.equal(usage.usageStatus, "partial");
       if (usage.usageStatus === "partial") {

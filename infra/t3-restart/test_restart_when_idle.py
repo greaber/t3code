@@ -1,6 +1,6 @@
 """Linux watcher tests. Only temporary files and in-process Unix sockets are used."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import hashlib
@@ -39,7 +39,8 @@ CREATE TABLE orchestration_v2_projection_subagents
 CREATE TABLE orchestration_v2_projection_runtime_requests
     (runtime_request_id, thread_id, provider_turn_id, kind, status, resolved_at, payload_json);
 CREATE TABLE orchestration_v2_projection_turn_items
-    (thread_id, run_id, type, status, updated_at, provider_thread_id, provider_turn_id, payload_json);
+    (thread_id, run_id, type, status, updated_at, provider_thread_id, provider_turn_id, payload_json,
+     turn_item_id TEXT PRIMARY KEY);
 CREATE TABLE orchestration_v2_effect_outbox (effect_id, thread_id, effect_type, status, payload_json);
 CREATE TABLE orchestration_v2_thread_launch_workflows (status);
 CREATE TABLE workflow_runs (status);
@@ -67,11 +68,18 @@ INSERT INTO orchestration_v2_projection_runtime_requests VALUES
 
 
 RUNNING = TURN.replace("@", "2") + TURN.replace("@", "1") + EXTRAS
+COMMAND = """
+INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('t1','r1','command_execution','running',NULL,'p1','turn1',
+     '{"nativeItemRef":{"driver":"codex","nativeId":"cmd1"}}','item1');
+"""
 
 
 class WatcherTest(unittest.TestCase):
     def setUp(self):
-        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.base = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         data = self.base / "userdata"
         data.mkdir(mode=0o700)
         self.db = sqlite3.connect(data / "statev2.sqlite", check_same_thread=False)
@@ -84,25 +92,25 @@ class WatcherTest(unittest.TestCase):
         self.command.parent.mkdir(parents=True)
         self.command.touch()
         self.address = data / f"restart-{os.getpid()}.sock"
-        self.enterContext(patch.multiple(watcher, DATA=data, RT=self.base, STATE=self.base / "state",
+        self.stack.enter_context(patch.multiple(watcher, DATA=data, RT=self.base, STATE=self.base / "state",
                                          MARKER=self.marker, BASE=self.base))
-        self.snapshot = self.enterContext(patch.object(watcher, "snapshot", return_value=(self.identity, None, 1)))
+        self.snapshot = self.stack.enter_context(patch.object(watcher, "snapshot", return_value=(self.identity, None, 1)))
         self.lookup = watcher.session_host
-        self.host = self.enterContext(patch.object(
+        self.host = self.stack.enter_context(patch.object(
             watcher, "session_host", return_value=watcher.Host(self.base / "scope", 42, "100")))
-        self.activity = self.enterContext(patch.object(watcher, "local_activity", return_value={}))
-        self.log = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.activity = self.stack.enter_context(patch.object(watcher, "local_activity", return_value={}))
+        self.log = self.stack.enter_context(patch("sys.stdout", new_callable=io.StringIO))
         self.key = watcher.generation()
         self.now = 0
         self.activated = []
         self.verified = []
-        self.preflight = self.enterContext(patch.object(watcher, "output", return_value=json.dumps({
+        self.preflight = self.stack.enter_context(patch.object(watcher, "output", return_value=json.dumps({
             "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 1,
         })))
 
     def turns(self):
         self.db.executescript(RUNNING)
-        self.listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.listener = self.stack.enter_context(socket.socket(socket.AF_UNIX))
         self.listener.bind(str(self.address))
         self.listener.listen()
         self.listener.settimeout(3)
@@ -152,6 +160,17 @@ class WatcherTest(unittest.TestCase):
     def test_idle_without_socket_still_rechecks_and_claims_once(self):
         self.follow(2 * watcher.WINDOW)
         self.assertEqual([300], self.activated)
+        self.preflight.assert_not_called()
+
+    def test_native_command_without_a_live_owner_still_blocks_ordinary_idle(self):
+        self.db.executescript(COMMAND)
+
+        def step():
+            if self.now == 360:
+                self.db.executescript("UPDATE orchestration_v2_projection_turn_items SET status='completed'")
+
+        self.follow(660, step)
+        self.assertEqual([660], self.activated)
         self.preflight.assert_not_called()
 
     def test_cli_can_cancel_and_resume_but_cannot_rearm_an_attempt(self):
@@ -367,7 +386,7 @@ class WatcherTest(unittest.TestCase):
     def test_frequent_commands_wait_for_a_gap_without_resetting_a_stable_turn(self):
         self.turns()
         self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
-            ('t1','r1','command_execution','running',NULL,'p1','turn1','{}')""")
+            ('t1','r1','command_execution','running',NULL,'p1','turn1','{}','item1')""")
         self.db.commit()
 
         def step():
@@ -382,6 +401,99 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual([360], self.verified)
         self.assertFalse(self.activated)
         self.assertEqual(1, self.log.getvalue().count("Waiting for a gap between commands."))
+
+    def test_native_commands_can_change_until_reservation_and_keep_running(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.18", self.identity[3])
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.db.executescript(COMMAND)
+        self.assertEqual(1, watcher.check(self.identity)["unfinished tools"])
+
+        def step():
+            if self.now == 270:
+                self.db.executescript(COMMAND.replace("cmd1", "cmd2").replace("item1", "item2"))
+            if self.now == 300:
+                self.db.executescript("""UPDATE orchestration_v2_projection_turn_items
+                    SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','cmd3')
+                    WHERE turn_item_id='item1'""")
+            if self.now == 330:
+                self.assertNotIn("Waiting for a gap", self.log.getvalue())
+
+        def progress():
+            self.db.executescript("UPDATE orchestration_v2_projection_turn_items SET updated_at='later'")
+
+        self.assertEqual(b"commit\n", self.guarded(300, step, before_ready=progress))
+        self.assertEqual([300], self.verified)
+        self.assertFalse(self.activated)
+
+    def test_older_server_can_reserve_at_the_first_gap(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.17", self.identity[3])
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.db.executescript(COMMAND)
+
+        def step():
+            if self.now == 360:
+                self.preflight.assert_not_called()
+                self.db.executescript("UPDATE orchestration_v2_projection_turn_items SET status='completed'")
+
+        self.assertEqual(b"commit\n", self.guarded(360, step))
+        self.assertEqual([360], self.verified)
+
+    def test_server_can_still_decline_running_commands(self):
+        self.turns()
+        self.db.executescript(COMMAND)
+        self.assertEqual(b"", self.guarded(600, ready=b"busy\n"))
+        self.preflight.assert_called_once()
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+        self.assertFalse(self.activated)
+
+    def test_same_owner_mcp_tool_needs_a_gap_even_alongside_a_native_command(self):
+        self.turns()
+        self.db.executescript(COMMAND + """
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('t1','r1','dynamic_tool','running',NULL,'p1','turn1',
+                 '{"nativeItemRef":{"driver":"codex","nativeId":"mcp"}}','tool');
+        """)
+
+        def step():
+            if self.now == 360:
+                self.activity.return_value = {"terminal": 1}
+            if self.now == 390:
+                self.activity.return_value = {}
+            if self.now == 750:
+                self.preflight.assert_not_called()
+                self.db.executescript("""UPDATE orchestration_v2_projection_turn_items
+                    SET status='completed' WHERE type='dynamic_tool'""")
+
+        self.assertEqual(b"commit\n", self.guarded(750, step))
+        self.assertEqual([750], self.verified)
+        self.assertEqual(2, self.log.getvalue().count("Waiting for a gap between commands."))
+
+    def test_unidentified_and_ambiguous_commands_do_not_reserve(self):
+        self.turns()
+        self.preflight.side_effect = AssertionError("Unexpected reservation")
+        change_id = """UPDATE orchestration_v2_projection_turn_items
+            SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId',{})"""
+        for change in (
+            "UPDATE orchestration_v2_projection_turn_items SET payload_json='{}'",
+            """UPDATE orchestration_v2_projection_turn_items SET payload_json=
+                json_set(payload_json,'$.nativeItemRef.driver','other')""",
+            *(change_id.format(value) for value in ("NULL", "''", "'  '", "42", "json('[]')")),
+            COMMAND.replace("item1", "duplicate"),
+            "UPDATE orchestration_v2_projection_turn_items SET provider_thread_id='p2'",
+            "UPDATE orchestration_v2_projection_turn_items SET provider_turn_id='turn2'",
+            "UPDATE orchestration_v2_projection_turn_items SET run_id='r2'",
+            "UPDATE orchestration_v2_projection_turn_items SET thread_id='t2'",
+        ):
+            with self.subTest(change=change):
+                self.now = 0
+                self.marker.write_text(self.identity[3])
+                self.db.executescript("DELETE FROM orchestration_v2_projection_turn_items;" + COMMAND + change)
+                self.follow(330)
+                self.preflight.assert_not_called()
+                self.assertFalse(self.activated)
 
     def test_unsupported_host_logs_once_and_recovery_requires_a_fresh_window(self):
         self.turns()
@@ -414,12 +526,35 @@ class WatcherTest(unittest.TestCase):
 
         def command():
             self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
-                ('t1','r1','command_execution','running',NULL,'p1','turn1','{}')""")
+                ('t1','r1','command_execution','running',NULL,'p1','turn1','{}','item1')""")
             self.db.commit()
 
         self.assertEqual(b"", self.guarded(before_ready=command))
         self.assertIsNone(watcher.disposition(self.key))
         self.assertFalse(self.verified)
+
+    def test_native_command_identities_are_pinned_until_commit(self):
+        self.turns()
+        for initial, change in (
+            ("", COMMAND),
+            (COMMAND, COMMAND.replace("cmd1", "cmd2").replace("item1", "item2")),
+            (COMMAND, "UPDATE orchestration_v2_projection_turn_items SET status='completed'"),
+            (COMMAND, "UPDATE orchestration_v2_projection_turn_items SET turn_item_id='replacement'"),
+            (COMMAND, """UPDATE orchestration_v2_projection_turn_items
+                SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','replacement')"""),
+            (COMMAND, """UPDATE orchestration_v2_projection_turn_items
+                SET thread_id='t2',run_id='r2',provider_thread_id='p2',provider_turn_id='turn2'"""),
+            (COMMAND, "UPDATE orchestration_v2_projection_turn_items SET type='dynamic_tool'"),
+        ):
+            with self.subTest(change=change):
+                self.now = 0
+                self.marker.write_text(self.identity[3])
+                self.key = watcher.generation()
+                self.db.executescript("DELETE FROM orchestration_v2_projection_turn_items;" + initial)
+                self.assertEqual(b"", self.guarded(before_ready=lambda: self.db.executescript(change)))
+                self.assertIsNone(watcher.disposition(self.key))
+                self.assertFalse(self.verified)
+                self.assertFalse(self.activated)
 
     def test_only_verified_durable_scope_can_carry_terminal_workers(self):
         service = self.base / "t3code.service"
@@ -447,7 +582,7 @@ class WatcherTest(unittest.TestCase):
         scope = service.parent / "app-t3code.slice/app-t3code-agents.slice/t3code-codex-deadbeef.scope"
         session = "provider-session:custom:shared"
         key = hashlib.sha256(f'["{watcher.DATA.resolve()}","{session}"]'.encode()).hexdigest()
-        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener = self.stack.enter_context(socket.socket(socket.AF_UNIX))
         listener.bind(f"\0/tmp/t3-codex-{os.getuid()}-{key[:40]}")
         listener.listen(8)
         proc = self.base / str(os.getpid())
@@ -491,7 +626,7 @@ class WatcherTest(unittest.TestCase):
             self.db.commit()
             self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
         self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
-            ('t1','r1','approval_request','waiting',NULL,'p1','turn1','{"requestId":"q"}')""")
+            ('t1','r1','approval_request','waiting',NULL,'p1','turn1','{"requestId":"q"}','item1')""")
         self.db.commit()
         self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
         self.db.execute("DELETE FROM orchestration_v2_projection_turn_items")
@@ -509,6 +644,8 @@ class WatcherTest(unittest.TestCase):
             "UPDATE orchestration_v2_projection_provider_turns SET payload_json='{}'",
             "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(payload_json,'$.promptDropped',1)",
             "UPDATE orchestration_v2_projection_provider_turns SET run_attempt_id='a1' WHERE thread_id='t2'",
+            COMMAND + """UPDATE orchestration_v2_projection_provider_turns SET payload_json=
+                json_set(payload_json,'$.nativeTurnRef.nativeId','turn-1') WHERE thread_id='t2'""",
             "UPDATE orchestration_v2_projection_provider_threads SET driver='claude' WHERE thread_id='t2'",
             "UPDATE orchestration_v2_projection_provider_threads SET payload_json=json_set(payload_json,'$.pendingBackgroundTasks',json('[1]'))",
             "UPDATE orchestration_v2_projection_provider_sessions SET status='stopped'",
@@ -523,8 +660,8 @@ class WatcherTest(unittest.TestCase):
             "INSERT INTO orchestration_v2_projection_subagents (status) VALUES ('running')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('dynamic_tool','pending')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('command_execution','waiting')",
-            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('t1','r2','command_execution','running',NULL,'p1','turn1','{}')",
-            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('t1','r1','dynamic_tool','running',NULL,'p1','turn2','{}')",
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('t1','r2','command_execution','running',NULL,'p1','turn1','{}','item1')",
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('t1','r1','dynamic_tool','running',NULL,'p1','turn2','{}','item1')",
             "UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='t2'",
             "UPDATE orchestration_v2_projection_threads SET deleted_at='now' WHERE thread_id='t2'",
             "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('snoozedUntil','later')",

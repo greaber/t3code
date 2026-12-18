@@ -2989,44 +2989,28 @@ export const layer: Layer.Layer<
       target: ProviderAdapter.RunningProviderTurn,
     ) {
       const { threadId, runId, providerThread, providerTurn } = target;
-      const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
-      const run = projection.runs.find((candidate) => candidate.id === runId);
-      const attempt = projection.attempts.find(
-        (candidate) => candidate.id === run?.activeAttemptId,
-      );
-      const rootNode = projection.nodes.find((candidate) => candidate.id === run?.rootNodeId);
-      const message = projection.messages.find((candidate) => candidate.id === run?.userMessageId);
-      const checkpointScope = projection.checkpointScopes.find(
-        (candidate) => candidate.id === rootNode?.checkpointScopeId,
-      );
+      const context = yield* projectionStore.getTurnRejoinContext(threadId, runId);
+      if (!context) return;
+      const { run, attempt, rootNode, message, checkpointScope } = context;
       const providerSessionId = providerThread.providerSessionId;
       if (
-        !run ||
+        run.id !== runId ||
         run.status !== "running" ||
         run.providerThreadId !== providerThread.id ||
-        !attempt ||
+        attempt.id !== run.activeAttemptId ||
         attempt.id !== providerTurn.runAttemptId ||
         attempt.status !== "running" ||
-        !rootNode ||
-        !message ||
-        !checkpointScope ||
+        rootNode.id !== run.rootNodeId ||
+        message.id !== run.userMessageId ||
+        checkpointScope.id !== rootNode.checkpointScopeId ||
         !providerSessionId
       )
         return;
       const policy = yield* runtimePolicy.resolve({
-        thread: projection.thread,
+        thread: context.thread,
         modelSelection: run.modelSelection,
       });
-      return {
-        projection,
-        run,
-        attempt,
-        rootNode,
-        message,
-        checkpointScope,
-        providerSessionId,
-        policy,
-      };
+      return { ...context, providerSessionId, policy };
     });
     const prepareReservation = (target: ProviderAdapter.RunningProviderTurn) =>
       rejoinContext(target).pipe(
@@ -3042,7 +3026,7 @@ export const layer: Layer.Layer<
         const context = yield* rejoinContext(target);
         if (!context) return false;
         const {
-          projection,
+          thread,
           run,
           attempt,
           rootNode,
@@ -3066,13 +3050,13 @@ export const layer: Layer.Layer<
           attemptId: attempt.id,
           providerThreadId: providerThread.id,
           runOrdinal: run.ordinal,
-          worktreePath: projection.thread.worktreePath,
+          worktreePath: thread.worktreePath,
           inheritedBackgroundTurnItems: [],
         });
         yield* runExecution.startRootRun({
           ...controls,
           commandId: CommandId.make(`command:rejoin:${run.id}`),
-          appThread: projection.thread,
+          appThread: thread,
           providerSessionId,
           session,
           run,

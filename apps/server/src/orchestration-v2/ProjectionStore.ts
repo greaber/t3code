@@ -293,6 +293,16 @@ const ProjectionCheckpointContext = Schema.Struct({
 export type ProjectionCheckpointContext = typeof ProjectionCheckpointContext.Type;
 const decodeCheckpointContext = Schema.decodeUnknownEffect(ProjectionCheckpointContext);
 
+const TurnRejoinContext = Schema.Struct({
+  thread: Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
+  run: Schema.fromJsonString(OrchestrationV2RunJsonSchema),
+  attempt: Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
+  rootNode: Schema.fromJsonString(OrchestrationV2ExecutionNodeJsonSchema),
+  message: Schema.fromJsonString(OrchestrationV2ConversationMessageJsonSchema),
+  checkpointScope: Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),
+});
+const decodeTurnRejoinContext = Schema.decodeUnknownEffect(TurnRejoinContext);
+
 // Fork visibility and coverage still need item identities, including items with no historical message.
 function compactHandoffItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
@@ -772,6 +782,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
     ProjectionStoreV2Error
   >;
+  readonly getTurnRejoinContext: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<typeof TurnRejoinContext.Type | undefined, ProjectionStoreV2Error>;
   readonly getTurnStartContext: (
     threadId: ThreadId,
     runId: RunId,
@@ -5699,6 +5713,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    const getTurnRejoinContext: ProjectionStoreV2Shape["getTurnRejoinContext"] = Effect.fn(
+      "ProjectionStore.getTurnRejoinContext",
+    )(
+      function* (threadId, runId) {
+        // CROSS JOIN keeps the run first so each dependent lookup can seek its primary key.
+        const [row] = yield* sql`
+          SELECT thread.payload_json AS thread, run.payload_json AS run, attempt.payload_json AS attempt,
+            root.payload_json AS "rootNode", message.payload_json AS message, scope.payload_json AS "checkpointScope"
+          FROM orchestration_v2_projection_runs AS run
+          CROSS JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+          CROSS JOIN orchestration_v2_projection_run_attempts AS attempt
+            ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+            AND attempt.thread_id = run.thread_id
+          CROSS JOIN orchestration_v2_projection_nodes AS root
+            ON root.node_id = json_extract(run.payload_json, '$.rootNodeId')
+            AND root.thread_id = run.thread_id
+          CROSS JOIN orchestration_v2_projection_messages AS message
+            ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+            AND message.thread_id = run.thread_id
+          CROSS JOIN orchestration_v2_projection_checkpoint_scopes AS scope
+            ON scope.scope_id = json_extract(root.payload_json, '$.checkpointScopeId')
+            AND scope.thread_id = run.thread_id
+          WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}
+        `;
+        if (row === undefined) return;
+        return yield* decodeTurnRejoinContext(row);
+      },
+      (effect, threadId) =>
+        sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getTurnStartContext: ProjectionStoreV2Shape["getTurnStartContext"] = (threadId, runId) =>
       sql
         .withTransaction(
@@ -10605,6 +10650,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
+      getTurnRejoinContext: readOnReader(getTurnRejoinContext),
       getTurnStartContext: readOnReader(getTurnStartContext),
       getHandoffItems: readOnReader(getHandoffItems),
       sumTurnStartHistory: readOnReader(sumTurnStartHistory),

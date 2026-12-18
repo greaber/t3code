@@ -166,7 +166,8 @@ class Handoff(NamedTuple):
     turns: tuple
     requests: tuple
     hosts: tuple = ()
-    executing: bool = False
+    commands: frozenset = frozenset()
+    needs_gap: bool = False
 
 
 def handoff(db, busy):
@@ -183,7 +184,7 @@ def handoff(db, busy):
         SELECT r.run_id, r.thread_id, t.provider_turn_id, p.provider_session_id,
                p.provider_thread_id, p.provider_instance_id, a.attempt_id, a.root_node_id,
                json_extract(a.payload_json,'$.nativeThreadId'),
-               json_extract(t.payload_json,'$.nativeTurnRef.nativeId'), t.started_at
+               json_extract(t.payload_json,'$.nativeTurnRef.nativeId') AS native_turn_id, t.started_at
         FROM orchestration_v2_projection_runs r
         JOIN orchestration_v2_projection_threads th
           ON th.thread_id=r.thread_id AND th.deleted_at IS NULL AND th.archived_at IS NULL
@@ -224,6 +225,7 @@ def handoff(db, busy):
         ORDER BY r.run_id
     """))
     if (len(turns) != count or len({row["thread_id"] for row in turns}) != count
+            or len({(t["provider_session_id"], t["native_turn_id"]) for t in turns}) != count
             or not all(isinstance(value, str) and value for row in turns for value in row)):
         return None
     if db.execute("""
@@ -256,21 +258,29 @@ def handoff(db, busy):
     if (len(requests) != busy.get("pending requests", 0)
             or any(req[:3] not in owners or not isinstance(req[-1], str) or not req[-1] for req in requests)):
         return None
-    # A busy turn can keep the same owner for days while sampling a detached worker.
-    # Only count its own commands toward stability. Wait for a gap before reserving.
-    if busy.get("unfinished tools"):
-        running = tuple(db.execute("""
-            SELECT thread_id, run_id, provider_thread_id, provider_turn_id
-            FROM orchestration_v2_projection_turn_items
-            WHERE type IN ('command_execution','dynamic_tool') AND status='running'
-              -- Match the partial active-items index even with the stricter status above.
-              AND status IN ('pending','running','waiting')
-        """))
-        active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
-                  for t in turns}
-        if len(running) != busy["unfinished tools"] or not active.issuperset(running):
-            return None
-    return Handoff(turns, requests, executing=bool(busy.get("unfinished tools")))
+    if not busy.get("unfinished tools"):
+        return Handoff(turns, requests)
+    running = tuple(db.execute("""
+        SELECT thread_id, run_id, provider_thread_id, provider_turn_id, turn_item_id,
+               CASE WHEN type='command_execution'
+                     AND json_extract(payload_json,'$.nativeItemRef.driver')='codex'
+                     AND json_type(payload_json,'$.nativeItemRef.nativeId')='text'
+                    THEN json_extract(payload_json,'$.nativeItemRef.nativeId') END
+        FROM orchestration_v2_projection_turn_items
+        WHERE type IN ('command_execution','dynamic_tool') AND status='running'
+          -- Match the partial active-items index even with the stricter status above.
+          AND status IN ('pending','running','waiting')
+    """))
+    active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
+              for t in turns}
+    if len(running) != busy["unfinished tools"] or any(item[:4] not in active for item in running):
+        return None
+    # Owned tools can count toward stability. Only uniquely identified native
+    # commands can stay in flight while the server reserves their Codex hosts.
+    if (not all(isinstance(v, str) and v.strip() for item in running for v in item[4:])
+            or len({item[-1] for item in running}) != len(running)):
+        return Handoff(turns, requests, needs_gap=True)
+    return Handoff(turns, requests, commands=frozenset(running))
 
 
 def continuing_host(proc, exe, scope):
@@ -437,6 +447,10 @@ def check(expected, *, allow_handoff=False):
         if (allow_handoff and busy.get("agent runs") and guard_socket(identity[1])
                 and (current := grant_version(identity[2])) and current < grant_version(identity[3])):
             candidate = handoff(db, busy)
+            # Earlier servers refuse live commands. Keep sampling for a gap
+            # instead of losing the stable window to a predictable refusal.
+            if candidate and candidate.commands and current < grant_version("0.1.13-grant.18"):
+                candidate = candidate._replace(needs_gap=True)
     if candidate:
         sessions = sorted({t["provider_session_id"] for t in candidate.turns})
         hosts = tuple(session_host(group, session) for session in sessions)
@@ -454,7 +468,7 @@ def describe(busy):
 
 
 def guarded_claim(identity, candidate, key, inspect, clock):
-    require(not candidate.executing, "Waiting for a gap between commands.")
+    require(not candidate.needs_gap, "Waiting for a gap between commands.")
     _, pid, _, target = identity
     path = guard_socket(pid)
     require(path, "No private restart socket. Waiting.")
@@ -545,16 +559,18 @@ def verify_restart(identity):
 
 
 def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, pause=time.sleep):
-    start = previous = last_state = candidate = None
+    start = previous = last_state = previous_owners = None
     while True:
         try:
             busy = probe(identity)
             now = clock()
-            # A command changes readiness, but the same turns and hosts remain under observation.
-            turns = busy._replace(executing=False) if isinstance(busy, Handoff) else None
-            if previous is None or now - previous > 2 * SAMPLE or candidate != turns:
+            # Commands may change throughout the window. Reserve the complete
+            # last sample so the post-ready check also compares command identities.
+            candidate = busy if isinstance(busy, Handoff) else None
+            owners = (candidate.turns, candidate.requests, candidate.hosts) if candidate else None
+            if previous is None or now - previous > 2 * SAMPLE or previous_owners != owners:
                 start = None
-            candidate = turns
+            previous_owners = owners
             previous = now
             if busy and not candidate:
                 start = None
@@ -562,7 +578,7 @@ def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, paus
                 start = now
             stable = start is not None and now - start >= WINDOW
             if candidate and stable:
-                if not busy.executing:
+                if not candidate.needs_gap:
                     break
                 state = "gap"
             else:
