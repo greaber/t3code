@@ -2170,163 +2170,233 @@ describe("CodexAdapterV2 session initialize", () => {
     ),
   );
 
-  it.effect("restores unpersisted assistant text before a concurrent live terminal", () =>
-    Effect.gen(function* () {
-      const nativeThreadId = "resume-during-output";
-      const nativeTurnId = "conversation";
-      const threadId = ThreadId.make("thread-live-output");
-      const parked: unknown[] = [];
-      const terminal = makeCodexReplayTurn({ id: nativeTurnId, status: "completed" });
-      const session = yield* openReplaySession(
-        makeCodexReplayTranscript({
-          scenario: "live-output",
-          entries: [
-            ...resumePages(nativeThreadId, terminal),
-            ...[
-              [{ id: "streaming", text: "finished while disconnected", phase: "final_answer" }],
-              [
-                { id: "earlier", text: "earlier output", phase: "commentary" },
-                { id: "saved", text: "already projected", phase: "commentary" },
-              ],
-            ].flatMap((items, index) => [
-              {
-                type: "expect_outbound" as const,
-                frame: {
-                  id: 6 + index,
-                  method: "thread/items/list",
-                  params: {
-                    threadId: nativeThreadId,
-                    turnId: nativeTurnId,
-                    cursor: index === 0 ? null : "older",
-                    limit: 64,
-                    sortDirection: "desc",
+  it.effect.each(["terminal", "stream"])(
+    "restores unpersisted assistant text before a concurrent live %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "resume-during-output";
+        const nativeTurnId = "conversation";
+        const threadId = ThreadId.make("thread-live-output");
+        const parked: unknown[] = [];
+        const terminal = makeCodexReplayTurn({ id: nativeTurnId, status: "completed" });
+        const live = scenario === "stream";
+        const stream = { id: "latest", text: "partial", phase: "final_answer" };
+        const target = { threadId: nativeThreadId, turnId: nativeTurnId };
+        const session = yield* openReplaySession(
+          makeCodexReplayTranscript({
+            scenario: "live-output",
+            entries: [
+              ...resumePages(
+                nativeThreadId,
+                live ? makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) : terminal,
+              ),
+              ...[
+                [
+                  ...(live ? [stream] : []),
+                  {
+                    id: "streaming",
+                    text: "finished while disconnected",
+                    phase: live ? "commentary" : "final_answer",
                   },
-                },
-              },
-              ...(index === 1
-                ? [
-                    {
-                      type: "emit_inbound" as const,
-                      frame: {
-                        method: "turn/completed",
-                        params: { threadId: nativeThreadId, turn: terminal },
-                      },
-                    },
-                  ]
-                : []),
-              {
-                type: "emit_inbound" as const,
-                frame: {
-                  id: 6 + index,
-                  result: {
-                    nextCursor: index === 0 ? "older" : null,
-                    data: items.map((item) => ({
+                ],
+                [
+                  { id: "earlier", text: "earlier output", phase: "commentary" },
+                  { id: "saved", text: "already projected", phase: "commentary" },
+                ],
+              ].flatMap((items, index) => [
+                {
+                  type: "expect_outbound" as const,
+                  frame: {
+                    id: 6 + index,
+                    method: "thread/items/list",
+                    params: {
+                      threadId: nativeThreadId,
                       turnId: nativeTurnId,
-                      item: { type: "agentMessage", ...item },
-                    })),
+                      cursor: index === 0 ? null : "older",
+                      limit: 64,
+                      sortDirection: "desc",
+                    },
                   },
                 },
-              },
-            ]),
-          ],
-        }),
-        undefined,
-        undefined,
-        parked,
-      );
-      const providerThread = yield* session.ensureThread(threadId);
-      const now = yield* DateTime.now;
-      const turn = makeCodexTestTurnInput({
-        threadId,
-        providerThread,
-        now,
-        attemptId: RunAttemptId.make("first"),
-        text: "hello",
-      });
-      const id = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
-        driver: CodexAdapterV2.CODEX_DRIVER_KIND,
-        nativeTurnId,
-      });
-      const providerTurn = {
-        id,
-        providerThreadId: providerThread.id,
-        nodeId: turn.rootNodeId,
-        ordinal: 1,
-        startedAt: now,
-        nativeTurnRef: {
-          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
-          nativeId: nativeTurnId,
-          strength: "strong" as const,
-        },
-        runAttemptId: turn.attemptId,
-        status: "running" as const,
-        completedAt: null,
-      };
-      parked.push({
-        threadId,
-        nativeThreadId,
-        nativeTurnId,
-        runId: turn.runId,
-        attemptId: turn.attemptId,
-        providerThreadId: providerThread.id,
-        policy: turn.runtimePolicy,
-        selection: turn.modelSelection,
-        usage: {
-          inputTokens: 1000,
-          outputTokens: 50,
-          cachedInputTokens: 30,
-          reasoningTokens: 2,
-          hasSubagents: false,
-          observed: true,
-        },
-        positions: ["saved", "streaming"].map((item, ordinal) => ({
-          id: item,
-          ordinal: 101 + ordinal,
-          startedAt: DateTime.toEpochMillis(now),
-        })),
-      });
-      const seen: string[] = [];
-      let usage: OrchestrationV2ProviderTurn["turnTokenUsage"];
-      const reader = yield* session.events.pipe(
-        Stream.runForEachWhile((event) =>
-          Effect.sync(() => {
-            if (event.type === "provider_turn.updated" && event.providerTurn.status === "completed")
-              usage = event.providerTurn.turnTokenUsage;
-            if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
-              seen.push(event.turnItem.text);
-            return event.type !== "turn.terminal";
+                ...(live && index === 0
+                  ? [
+                      {
+                        type: "emit_inbound" as const,
+                        frame: {
+                          method: "item/started",
+                          params: {
+                            ...target,
+                            startedAtMs: 1782622400000,
+                            item: { type: "agentMessage", ...stream, text: "" },
+                          },
+                        },
+                      },
+                      {
+                        type: "emit_inbound" as const,
+                        frame: {
+                          method: "item/agentMessage/delta",
+                          params: { ...target, itemId: stream.id, delta: stream.text },
+                        },
+                      },
+                    ]
+                  : []),
+                ...(live && index === 1
+                  ? [
+                      {
+                        type: "emit_inbound" as const,
+                        frame: {
+                          method: "item/completed",
+                          params: {
+                            ...target,
+                            completedAtMs: 1782622410000,
+                            item: { type: "agentMessage", ...stream, text: "complete live answer" },
+                          },
+                        },
+                      },
+                    ]
+                  : []),
+                ...(index === 1
+                  ? [
+                      {
+                        type: "emit_inbound" as const,
+                        frame: {
+                          method: "turn/completed",
+                          params: { threadId: nativeThreadId, turn: terminal },
+                        },
+                      },
+                    ]
+                  : []),
+                {
+                  type: "emit_inbound" as const,
+                  frame: {
+                    id: 6 + index,
+                    result: {
+                      nextCursor: index === 0 ? "older" : null,
+                      data: items.map((item) => ({
+                        turnId: nativeTurnId,
+                        item: { type: "agentMessage", ...item },
+                      })),
+                    },
+                  },
+                },
+              ]),
+            ],
           }),
-        ),
-        Effect.forkChild({ startImmediately: true }),
-      );
-      assert.isDefined(session.runtime.rejoinTurn);
-      yield* session.runtime.rejoinTurn(turn, {
-        threadId,
-        providerThread,
-        providerTurn,
-        runId: turn.runId,
-        requests: [],
-        completedItems: new Set(["saved"]),
-      });
-      yield* Fiber.join(reader);
-      assert.deepEqual(seen, ["earlier output", "finished while disconnected"]);
-      assert.isDefined(usage);
-      assert.equal(usage.usageStatus, "partial");
-      if (usage.usageStatus === "partial") {
-        assert.equal(usage.inputTokens, 1000);
-        assert.isUndefined(usage.cacheCreationTokens);
-      }
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
+          undefined,
+          undefined,
+          parked,
+        );
+        const providerThread = yield* session.ensureThread(threadId);
+        const now = yield* DateTime.now;
+        const turn = makeCodexTestTurnInput({
+          threadId,
+          providerThread,
+          now,
+          attemptId: RunAttemptId.make("first"),
+          text: "hello",
+        });
+        const id = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeTurnId,
+        });
+        const providerTurn = {
+          id,
+          providerThreadId: providerThread.id,
+          nodeId: turn.rootNodeId,
+          ordinal: 1,
+          startedAt: now,
+          nativeTurnRef: {
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeId: nativeTurnId,
+            strength: "strong" as const,
+          },
+          runAttemptId: turn.attemptId,
+          status: "running" as const,
+          completedAt: null,
+        };
+        parked.push({
+          threadId,
+          nativeThreadId,
+          nativeTurnId,
+          runId: turn.runId,
+          attemptId: turn.attemptId,
+          providerThreadId: providerThread.id,
+          policy: turn.runtimePolicy,
+          selection: turn.modelSelection,
+          usage: {
+            inputTokens: 1000,
+            outputTokens: 50,
+            cachedInputTokens: 30,
+            reasoningTokens: 2,
+            hasSubagents: false,
+            observed: true,
+          },
+          positions: ["saved", "streaming"].map((item, ordinal) => ({
+            id: item,
+            ordinal: 101 + ordinal,
+            startedAt: DateTime.toEpochMillis(now),
+          })),
+        });
+        const seen: string[] = [];
+        const ordinals = new Map<string, number>();
+        let usage: OrchestrationV2ProviderTurn["turnTokenUsage"];
+        const reader = yield* session.events.pipe(
+          Stream.runForEachWhile((event) =>
+            Effect.sync(() => {
+              if (
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.status === "completed"
+              )
+                usage = event.providerTurn.turnTokenUsage;
+              if (
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "assistant_message"
+              ) {
+                seen.push(event.turnItem.text);
+                ordinals.set(event.turnItem.text, event.turnItem.ordinal);
+              }
+              return event.type !== "turn.terminal";
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        assert.isDefined(session.runtime.rejoinTurn);
+        yield* session.runtime.rejoinTurn(turn, {
+          threadId,
+          providerThread,
+          providerTurn,
+          runId: turn.runId,
+          requests: [],
+          completedItems: new Set(["saved"]),
+        });
+        yield* Fiber.join(reader);
+        if (live) {
+          assert.deepEqual(seen, [
+            "earlier output",
+            "finished while disconnected",
+            "complete live answer",
+          ]);
+          assert.isAbove(ordinals.get("complete live answer")!, ordinals.get("earlier output")!);
+        } else {
+          assert.deepEqual(seen, ["earlier output", "finished while disconnected"]);
+        }
+        assert.isDefined(usage);
+        assert.equal(usage.usageStatus, "partial");
+        if (usage.usageStatus === "partial") {
+          assert.equal(usage.inputTokens, 1000);
+          assert.isUndefined(usage.cacheCreationTokens);
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>

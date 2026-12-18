@@ -101,6 +101,7 @@ import type {
 } from "@t3tools/contracts";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
+import type * as CodexRpc from "effect-codex-app-server/rpc";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -6224,24 +6225,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           return { node, request, turnItem, nativeQuestionIds };
         });
 
-        yield* client.handleServerNotification("item/agentMessage/delta", (payload) =>
-          Effect.gen(function* () {
-            const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
-            if (context !== undefined) {
-              yield* completeProviderRetry(context, yield* DateTime.now);
-            }
-            yield* agentMessageDeltas.append({
-              turnId: payload.turnId,
-              itemId: payload.itemId,
-              delta: payload.delta,
-            });
-          }),
-        );
-
         // A completion can arrive on the live stream while the resume snapshot is being read.
         interface RestoringItems {
           started: Set<string>;
           liveOutput: Set<string>;
+          liveItems: Set<string>;
+          pending?: Array<Effect.Effect<void>>;
           finished: Set<string>;
           observeCommand: (id: string, processId: string | null | undefined) => void;
           terminal?: CodexSchema.V2TurnCompletedNotification;
@@ -6268,18 +6257,67 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             chunk,
           });
         });
+        // A live item can arrive before an earlier history page. The socket reader
+        // must stay free to receive that page. Stream command bytes independently
+        // since they do not assign transcript positions and can be large.
+        const handleTurnNotification = <
+          M extends
+            | "item/started"
+            | "item/completed"
+            | "item/agentMessage/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta"
+            | "item/plan/delta"
+            | "turn/plan/updated"
+            | "item/autoApprovalReview/completed"
+            | "error",
+        >(
+          method: M,
+          handle: (payload: CodexRpc.ServerNotificationParamsByMethod[M]) => Effect.Effect<void>,
+        ) =>
+          client.handleServerNotification(method, (payload) => {
+            const restoring = restoringItems.get(payload.turnId);
+            if (!restoring?.pending) return handle(payload);
+            restoring.pending.push(handle(payload));
+            if ("itemId" in payload && payload.itemId) restoring.liveItems.add(payload.itemId);
+            if ("item" in payload) {
+              const item = payload.item;
+              restoring.liveItems.add(item.id);
+              if (item.type === "commandExecution" && item.status === "inProgress") {
+                restoring.observeCommand(item.id, item.processId);
+                if (item.aggregatedOutput && !restoring.liveOutput.has(item.id))
+                  return emitCommandOutput(payload.turnId, item.id, item.aggregatedOutput);
+              }
+            }
+            return Effect.void;
+          });
+
+        yield* handleTurnNotification("item/agentMessage/delta", (payload) =>
+          Effect.gen(function* () {
+            const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
+            if (context !== undefined) {
+              yield* completeProviderRetry(context, yield* DateTime.now);
+            }
+            yield* agentMessageDeltas.append({
+              turnId: payload.turnId,
+              itemId: payload.itemId,
+              delta: payload.delta,
+            });
+          }),
+        );
+
         yield* client.handleServerNotification("item/commandExecution/outputDelta", (payload) =>
           emitCommandOutput(payload.turnId, payload.itemId, payload.delta),
         );
 
-        yield* client.handleServerNotification("item/reasoning/summaryTextDelta", (payload) =>
+        yield* handleTurnNotification("item/reasoning/summaryTextDelta", (payload) =>
           appendReasoning(payload, "summary", payload.summaryIndex),
         );
-        yield* client.handleServerNotification("item/reasoning/textDelta", (payload) =>
+        yield* handleTurnNotification("item/reasoning/textDelta", (payload) =>
           appendReasoning(payload, "content", payload.contentIndex),
         );
 
-        yield* client.handleServerNotification("item/plan/delta", (payload) =>
+        yield* handleTurnNotification("item/plan/delta", (payload) =>
           Effect.gen(function* () {
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
@@ -6294,7 +6332,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie),
         );
 
-        yield* client.handleServerNotification("turn/plan/updated", (payload) =>
+        yield* handleTurnNotification("turn/plan/updated", (payload) =>
           Effect.gen(function* () {
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
@@ -6633,7 +6671,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(turnTerminalizationPermit.withPermits(1)),
         );
 
-        yield* client.handleServerNotification("error", (payload) =>
+        yield* handleTurnNotification("error", (payload) =>
           Effect.gen(function* () {
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
@@ -6827,7 +6865,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
         );
 
-        yield* client.handleServerNotification("item/autoApprovalReview/completed", (payload) =>
+        yield* handleTurnNotification("item/autoApprovalReview/completed", (payload) =>
           Effect.gen(function* () {
             const rationale = trimText(payload.review.rationale);
             if (payload.review.status !== "denied" || !payload.targetItemId || !rationale) return;
@@ -7027,7 +7065,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.orDie,
           turnTerminalizationPermit.withPermits(1),
         );
-        yield* client.handleServerNotification("item/started", onItemStarted);
+        yield* handleTurnNotification("item/started", onItemStarted);
 
         const onItemCompleted = Effect.fnUntraced(
           function* (payload: CodexSchema.V2ItemCompletedNotification) {
@@ -7474,7 +7512,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.orDie,
           turnTerminalizationPermit.withPermits(1),
         );
-        yield* client.handleServerNotification("item/completed", onItemCompleted);
+        yield* handleTurnNotification("item/completed", onItemCompleted);
 
         yield* client.handleServerRequest("item/commandExecution/requestApproval", (payload) =>
           Effect.gen(function* () {
@@ -10231,10 +10269,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             for (const id of unseen) if (finished.has(id)) unseen.delete(id);
             let conflictingHandle = false;
+            const pending: Array<Effect.Effect<void>> = [];
             const restoring: RestoringItems = {
               finished,
               started: new Set(),
               liveOutput: new Set(),
+              liveItems: new Set(),
+              pending,
               observeCommand(id, processId) {
                 unseen.delete(id);
                 if (processId == null) return;
@@ -10291,6 +10332,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const now = DateTime.toEpochMillis(yield* DateTime.now);
             for (const { item, startedAtMs, completedAtMs } of missing.reverse()) {
               if (finished.has(item.id)) continue;
+              // A statusless page entry may only be the prefix of a live message.
+              // Prefer the ordered stream when both sources describe the same item.
+              if (!("status" in item) && restoring.liveItems.has(item.id)) continue;
               if ("status" in item && item.status === "inProgress") {
                 if (
                   item.type === "commandExecution" ||
@@ -10318,6 +10362,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 completedAtMs: completedAtMs ?? now,
               });
             }
+            // The reader can append during a yield. Switch to direct delivery with
+            // no yield between observing the empty queue and dropping it.
+            for (const notification of pending) yield* notification;
+            delete restoring.pending;
             yield* turnTerminalizationPermit.withPermits(1)(
               Effect.gen(function* () {
                 if (unseen.size || conflictingHandle)
