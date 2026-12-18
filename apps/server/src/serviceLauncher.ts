@@ -648,10 +648,10 @@ async function openDatabaseSnapshot(
   dbPath: string,
 ): Promise<{ readonly close: () => void } | undefined> {
   const { DatabaseSync } = await import("node:sqlite");
-  // Another process opening or closing the database holds its locks briefly; wait as servers do.
-  const snapshot = new DatabaseSync(dbPath, { readOnly: true, timeout: 5_000 });
+  const snapshot = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    snapshot.exec("BEGIN");
+    // The constructor timeout option is unavailable on older Node releases.
+    snapshot.exec("PRAGMA busy_timeout = 5000; BEGIN");
     snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
     return snapshot;
   } catch (cause) {

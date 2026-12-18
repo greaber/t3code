@@ -3563,6 +3563,20 @@ effectIt.effect("does not mistake a failed state read for a superseded run", () 
     const finalizeCheck = yield* Effect.flip(controls.shouldFinalizeRun!());
     expect(startCheck._tag).toBe("ProjectionStoreReadError");
     expect(finalizeCheck._tag).toBe("ProjectionStoreReadError");
+    const child = {
+      threadId: ThreadId.make("child"),
+      providerThreadId: ProviderThreadId.make("child"),
+    };
+    harness.getThreadRecords.mockImplementationOnce(() =>
+      Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: child.threadId })),
+    );
+    expect(yield* controls.readLatestProviderTurnOrdinal!(child)).toBeNull();
+    harness.getThreadRecords.mockImplementationOnce(() =>
+      Effect.fail(
+        new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId: child.threadId }),
+      ),
+    );
+    expect(yield* controls.readLatestProviderTurnOrdinal!(child)).toBe(0);
   }),
 );
 

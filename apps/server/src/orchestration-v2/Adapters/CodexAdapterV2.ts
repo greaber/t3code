@@ -4630,6 +4630,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   providerThreadId: providerThread.id,
                 }) ?? Effect.succeed(0)
               );
+              // A later interaction can retry registration without reusing an existing ordinal.
+              if (latest === null) return;
               yield* Ref.update(nextProviderTurnOrdinals, (current) =>
                 new Map(current).set(
                   String(providerThread.id),

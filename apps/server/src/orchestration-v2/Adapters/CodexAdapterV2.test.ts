@@ -15523,6 +15523,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
         // A fresh harness stands in for the restarted server: the parent nudges the
         // child it spawned in the earlier session, and the child runs a new turn.
+        const interaction = (id: string): CodexReplay.CodexAppServerReplayEntry => ({
+          type: "emit_inbound",
+          frame: {
+            method: "item/completed",
+            params: {
+              item: {
+                type: "subAgentActivity",
+                id,
+                kind: "interacted",
+                agentThreadId: RESUME_CHILD_THREAD,
+                agentPath: "/root/resume_agent",
+              },
+              threadId: RESUME_NATIVE_THREAD,
+              turnId: RESUME_NATIVE_TURN,
+              completedAtMs: 1782622460000,
+            },
+          },
+        });
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
             scenario,
@@ -15532,24 +15550,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 nativeTurnId: RESUME_NATIVE_TURN,
                 prompt: RESUME_PROMPT,
               }),
-              {
-                type: "emit_inbound",
-                frame: {
-                  method: "item/completed",
-                  params: {
-                    item: {
-                      type: "subAgentActivity",
-                      id: "call-codex-followup-after-restart",
-                      kind: "interacted",
-                      agentThreadId: RESUME_CHILD_THREAD,
-                      agentPath: "/root/resume_agent",
-                    },
-                    threadId: RESUME_NATIVE_THREAD,
-                    turnId: RESUME_NATIVE_TURN,
-                    completedAtMs: 1782622460000,
-                  },
-                },
-              },
+              interaction("call-while-history-unavailable"),
+              interaction("call-codex-followup-after-restart"),
               childTurnStarted(RESUME_CHILD_TURN_2),
               childAgentMessage({
                 id: "child-answer-after-restart",
@@ -15571,6 +15573,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             : undefined,
           1,
         );
+        let unavailable = true;
         yield* harness.runtime.startTurn({
           ...makeCodexTestTurnInput({
             threadId: harness.threadId,
@@ -15580,14 +15583,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             text: RESUME_PROMPT,
           }),
           // The child's turn from before the restart is stored with ordinal 1.
-          readLatestProviderTurnOrdinal: (turn) =>
-            Effect.succeed(
+          readLatestProviderTurnOrdinal: (turn) => {
+            if (unavailable) {
+              unavailable = false;
+              return Effect.succeed(null);
+            }
+            return Effect.succeed(
               childProviderThreadId?.type === "provider_turn.updated" &&
                 turn.threadId === childThreadId &&
                 turn.providerThreadId === childProviderThreadId.providerTurn.providerThreadId
                 ? 1
                 : 0,
-            ),
+            );
+          },
         });
         yield* TestClock.adjust("100 millis");
         yield* harness.awaitTerminal(1);

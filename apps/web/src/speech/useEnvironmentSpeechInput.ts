@@ -106,12 +106,13 @@ type HookInput = {
   readonly presented?: boolean | undefined;
   /**
    * A draft that is stored outside its editor keeps recording when the editor shows another
-   * owner or unmounts; the transcript lands in the stored draft instead.
+   * owner or unmounts. Finish in the stored draft while the editor is away.
    */
   readonly persistentDraft?:
     | {
         readonly readStoredText: () => string | null;
         readonly commitStoredText: (text: string) => void;
+        readonly attachStoredAudio?: ((wav: ArrayBuffer) => void) | undefined;
         readonly open: () => void;
       }
     | undefined;
@@ -357,19 +358,18 @@ export function useEnvironmentSpeechInput(input: HookInput) {
                 const samples = new Float32Array(await response.arrayBuffer());
                 signal.throwIfAborted();
                 const current = latestRef.current.input;
-                if (
-                  !live() ||
-                  current.disabled ||
-                  current.environmentId !== startContext.environmentId ||
-                  !current.attachAudio ||
-                  readRawAudioGrant() !== rawAudioGrant
-                ) {
+                const attach = !live()
+                  ? persistent?.attachStoredAudio
+                  : !current.disabled && current.environmentId === startContext.environmentId
+                    ? current.attachAudio
+                    : undefined;
+                if (!attach || readRawAudioGrant() !== rawAudioGrant) {
                   throw new VoiceTranscriptionError({
                     code: "unavailable",
                     message: m(msg("This draft is no longer available.")),
                   });
                 }
-                await current.attachAudio(encodeSpeechWav(samples));
+                await attach(encodeSpeechWav(samples));
               },
             }
           : null,

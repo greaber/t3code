@@ -20,7 +20,7 @@ import {
   type WorktreeLayoutCommandKind,
   T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
-import { isNetworkPath, isSameOrInsideProjectPath, isWslSharePath } from "@t3tools/shared/path";
+import { isNetworkPath, isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1662,14 +1662,15 @@ const make = Effect.gen(function* () {
     return yield* removeLocked(taskFolder, input);
   });
 
-  // Touching a WSL share from Windows goes through WSL, so those paths stay as written.
-  const withRealPath = (value: string) =>
-    isWslSharePath(value)
-      ? Effect.succeed([value])
-      : fileSystem.realPath(value).pipe(
-          Effect.map((real) => [value, real]),
-          Effect.orElseSucceed(() => [value]),
-        );
+  const withRealPath = (value: string) => {
+    // Check before resolving, which can collapse a leading double slash.
+    if (isNetworkPath(value)) return Effect.succeed([value]);
+    const absolute = path.resolve(value);
+    return fileSystem.realPath(absolute).pipe(
+      Effect.map((real) => [absolute, real]),
+      Effect.orElseSucceed(() => [absolute]),
+    );
+  };
 
   const worktreeThreadIds: TaskFolders["Service"]["worktreeThreadIds"] = Effect.fn(
     "TaskFolders.worktreeThreadIds",
@@ -1702,7 +1703,7 @@ const make = Effect.gen(function* () {
         .listShells()
         .pipe(Effect.mapError(fail("remove", "Could not check which projects use the worktree")));
       for (const project of shells) {
-        const projectPaths = yield* withRealPath(path.resolve(project.workspaceRoot));
+        const projectPaths = yield* withRealPath(project.workspaceRoot);
         const inside = removedPaths.some((removedPath) =>
           projectPaths.some((projectPath) => isSameOrInsideProjectPath(removedPath, projectPath)),
         );

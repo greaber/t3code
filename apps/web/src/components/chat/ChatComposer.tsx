@@ -2060,12 +2060,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedProviderStatus?.models.some(
       (model) => model.slug === selectedModel && model.supportsAudioInput,
     ) === true;
+  const voiceNoteFile = (wav: ArrayBuffer) =>
+    new File([wav], `recording-${Date.now()}.wav`, { type: "audio/wav" });
   const speechInput = useEnvironmentSpeechInput({
     canRecordAudio: acceptsAudio,
     attachAudio: canAttachAudio
       ? async (wav) => {
-          const file = new File([wav], `recording-${Date.now()}.wav`, { type: "audio/wav" });
-          const { staged } = await stageComposerAttachments([file]);
+          const { staged } = await stageComposerAttachments([voiceNoteFile(wav)]);
           if (!staged) throw new Error(gt("Could not finish voice recording."));
         }
       : undefined,
@@ -2084,6 +2085,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           commitStoredText: (text) => {
             const live = resolveLiveComposerDraftTarget(composerDraftTarget);
             if (live !== null) setComposerDraftPrompt(live, text);
+          },
+          attachStoredAudio: (wav) => {
+            // The visible editor's attachment refs now belong to the question or another thread.
+            const live = resolveLiveComposerDraftTarget(composerDraftTarget);
+            const liveEnvironment =
+              typeof live === "string"
+                ? useComposerDraftStore.getState().getDraftThread(live)?.environmentId
+                : live?.environmentId;
+            if (
+              live === null ||
+              (liveEnvironment !== undefined && liveEnvironment !== environmentId)
+            ) {
+              throw new Error(gt("This draft is no longer available."));
+            }
+            if (
+              fileStagingLimit === null ||
+              wav.byteLength > fileStagingLimit ||
+              countReservedAttachments() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+            ) {
+              throw new Error(gt("Could not finish voice recording."));
+            }
+            const file = voiceNoteFile(wav);
+            const { committedIds } = addComposerDraftFiles(
+              live,
+              [
+                {
+                  type: "file",
+                  id: randomUUID(),
+                  name: file.name,
+                  mimeType: file.type,
+                  sizeBytes: file.size,
+                  file,
+                },
+              ],
+              { appendReference: true },
+            );
+            if (committedIds.length === 0) throw new Error(gt("Could not finish voice recording."));
           },
           // The route, not the draft target: a queued-message edit has a draft id but no route.
           open: () =>

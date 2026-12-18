@@ -282,6 +282,7 @@ function Probe(props: {
   readonly persistent?: boolean;
   readonly canRecordAudio?: boolean;
   readonly attachAudio?: (wav: ArrayBuffer) => Promise<void>;
+  readonly attachStoredAudio?: (wav: ArrayBuffer) => void;
 }) {
   const value = useEnvironmentSpeechInput({
     environmentId: (props.environmentId ?? THREAD_ENV) as EnvironmentId,
@@ -294,6 +295,7 @@ function Probe(props: {
     persistentDraft: props.persistent
       ? {
           readStoredText: () => mocks.storedDraft,
+          attachStoredAudio: props.attachStoredAudio,
           commitStoredText: (text) => {
             mocks.storedDraft = text;
           },
@@ -946,25 +948,49 @@ it("sends a WAV with the original text, without a transcription destination or c
   }
 });
 
-it("keeps a voice note with its thread while a question takes over the composer", async () => {
-  setup();
-  chooseRawAudio(true);
-  try {
-    const attach = vi.fn(async () => {});
-    await using screen = await render(<Probe ownerKey="thread" persistent attachAudio={attach} />);
-    await act(() => mocks.voice.start());
-    await screen.rerender(<Probe ownerKey="question" canRecordAudio={false} />);
-    expect(attach).not.toHaveBeenCalled();
-    await screen.rerender(<Probe ownerKey="thread" persistent attachAudio={attach} />);
-    expect(mocks.voice.state.phase).toBe("recording");
-    using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array(160).buffer));
-    await act(() => mocks.voice.stop());
-    await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce());
-    expect(mocks.transcribeCalls).toEqual([]);
-  } finally {
-    chooseRawAudio(false);
-  }
-});
+it.each(["during", "after"] as const)(
+  "keeps a voice note with its thread when finished %s a question",
+  async (finish) => {
+    setup();
+    chooseRawAudio(true);
+    try {
+      const attach = vi.fn(async (_wav: ArrayBuffer) => {});
+      const store = vi.fn((_wav: ArrayBuffer) => {});
+      const questionAttach = vi.fn(async () => {});
+      const thread = (
+        <>
+          <Probe ownerKey="thread" persistent attachAudio={attach} attachStoredAudio={store} />
+          <GlobalVoiceInputIndicator />
+        </>
+      );
+      await using screen = await render(thread);
+      await act(() => mocks.voice.start());
+      await screen.rerender(
+        <>
+          <Probe ownerKey="question" canRecordAudio={false} attachAudio={questionAttach} />
+          <GlobalVoiceInputIndicator />
+        </>,
+      );
+      expect(attach).not.toHaveBeenCalled();
+      using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array(160).buffer));
+      if (finish === "during") {
+        await page.getByRole("button", { name: "Finish voice input" }).click();
+      } else {
+        await screen.rerender(thread);
+        expect(mocks.voice.state.phase).toBe("recording");
+        await act(() => mocks.voice.stop());
+      }
+      const destination = finish === "during" ? store : attach;
+      await vi.waitFor(() => expect(destination).toHaveBeenCalledOnce());
+      expect(new DataView(destination.mock.calls[0]![0]).getUint32(0)).toBe(0x52494646);
+      expect(finish === "during" ? attach : store).not.toHaveBeenCalled();
+      expect(questionAttach).not.toHaveBeenCalled();
+      expect(mocks.transcribeCalls).toEqual([]);
+    } finally {
+      chooseRawAudio(false);
+    }
+  },
+);
 
 it("keeps a raw recording when the transcription connection changes", async () => {
   setup({ destination: "env-a" });

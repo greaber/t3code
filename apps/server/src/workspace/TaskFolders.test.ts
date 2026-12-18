@@ -22,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import { vi } from "vite-plus/test";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
@@ -787,8 +788,17 @@ it.live("keeps a worktree while another project's folder lies inside it", () =>
       yield* run(api, "worktree", "add", "-q", "-b", "plain", plain);
       const link = path.join(tmp, "link");
       yield* fileSystem.symlink(plain, link);
-      state.otherProjectRoots = [link];
+      const share = "//unrelated.invalid/share";
+      const realPath = fileSystem.realPath;
+      const resolved: string[] = [];
+      using _paths = vi.spyOn(fileSystem, "realPath").mockImplementation((target) => {
+        if (!target.includes("unrelated.invalid")) return realPath(target);
+        resolved.push(target);
+        return Effect.succeed(target);
+      });
+      state.otherProjectRoots = [share, link];
       assert.include((yield* remove(plain).pipe(Effect.flip)).message, "still used");
+      assert.deepEqual(resolved, []);
       assert.isTrue(yield* fileSystem.exists(plain));
 
       // Removing a task folder's project folder takes its repositories' worktrees with it.

@@ -487,18 +487,20 @@ export const layer: Layer.Layer<
         }) =>
           projectionStore.getThreadRecords(turn.threadId, ["providerTurns"]).pipe(
             Effect.map((records) =>
-              Math.max(
+              records.providerTurns.reduce(
+                (latest, stored) =>
+                  stored.providerThreadId === turn.providerThreadId
+                    ? Math.max(latest, stored.ordinal)
+                    : latest,
                 0,
-                ...records.providerTurns
-                  .filter((stored) => stored.providerThreadId === turn.providerThreadId)
-                  .map((stored) => stored.ordinal),
               ),
             ),
-            Effect.catchCause((cause) =>
+            Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(0) }),
+            Effect.catch((cause) =>
               Effect.logWarning("Failed to read stored provider turn ordinals.", {
                 threadId: turn.threadId,
                 cause,
-              }).pipe(Effect.as(0)),
+              }).pipe(Effect.as(null)),
             ),
           ),
         shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),

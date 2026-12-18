@@ -615,11 +615,11 @@ export interface ProviderAdapterV2TurnInput {
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
   }>;
-  /** The highest stored turn ordinal of a provider thread in an app thread, or 0. */
+  /** Highest stored turn ordinal, zero for a new thread, or null when the history is unavailable. */
   readonly readLatestProviderTurnOrdinal?: (input: {
     readonly threadId: ThreadId;
     readonly providerThreadId: ProviderThreadId;
-  }) => Effect.Effect<number>;
+  }) => Effect.Effect<number | null>;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<
