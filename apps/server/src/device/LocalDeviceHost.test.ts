@@ -476,6 +476,80 @@ describe("AgentDevice startup", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "records and stops the hub itself when a Node launcher stays running",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const runner = yield* ProcessRunner.make();
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hub-launcher-" });
+        const launcher = `${baseDir}/node`;
+        // The launcher does not forward signals. Its stdin pipe closes if it dies, so even
+        // a regression that only kills the launcher lets the fixture hub exit.
+        yield* fs.writeFileString(
+          launcher,
+          `#!/bin/sh
+[ -f ./node ] && [ -d "$EXPO_DEVICE_HUB_STATE_DIR" ] || exit 1
+exec "$TEST_NODE" -e 'require("node:child_process").spawn(process.execPath, process.argv.slice(1), {
+  stdio: ["pipe", "inherit", "inherit"]
+})' -- "$@"
+`,
+        );
+        yield* fs.chmod(launcher, 0o755);
+        const install = `${baseDir}/tools/expo-device-hub/${DEVICE_HUB_VERSION}`;
+        const server = `${install}/node_modules/expo-device-hub/dist/server`;
+        yield* fs.makeDirectory(server, { recursive: true });
+        yield* fs.writeFileString(`${install}/.install-complete`, DEVICE_HUB_VERSION);
+        yield* fs.writeFileString(
+          `${server}/cli.mjs`,
+          `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {
+  writeFileSync("stopped", String(process.pid));
+  process.exit(0);
+});
+process.stdin.resume();
+console.log("token=" + process.pid);
+`,
+        );
+        const host = yield* LocalDeviceHost.make().pipe(
+          Effect.provide(
+            Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer),
+          ),
+          Effect.provideService(HostProcess.WorkingDirectory, baseDir),
+          Effect.provideService(HostProcess.Environment, {
+            HOME: baseDir,
+            PATH: baseDir,
+            TEST_NODE: process.execPath,
+          }),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: (input) =>
+              input.command === launcher && input.env
+                ? runner.run(input)
+                : Effect.succeed(processOutput(0)),
+          }),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok"))),
+            ),
+          ),
+        );
+        const ready = yield* host.ensureReady(() => Effect.void);
+        const record = `${baseDir}/userdata/device/agent-device/hub.json`;
+        expect(JSON.parse(yield* fs.readFileString(record))).toMatchObject({
+          pid: Number(ready.hub.token),
+        });
+        yield* host.stop;
+        expect(yield* fs.readFileString(`${baseDir}/stopped`)).toBe(ready.hub.token);
+        expect(yield* fs.exists(record)).toBe(false);
+      }).pipe(
+        Effect.provideService(HostProcess.ExecutablePath, "/packaged/t3"),
+        Effect.provideService(HostProcess.IsExecutable, true),
+        Effect.scoped,
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
   it.effect("keeps releasing agent sessions while a dead hub fails to restart and after", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

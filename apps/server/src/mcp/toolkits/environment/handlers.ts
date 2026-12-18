@@ -22,6 +22,7 @@ import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
+import { manageSetting } from "./settings.ts";
 import { EnvironmentToolkit } from "./tools.ts";
 
 export function preferences(settings: ServerSettings) {
@@ -314,6 +315,24 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       return yield* scope.thread === undefined
         ? update
         : executor.withLock(scope.thread.threadId, update);
+    }),
+  ),
+  t3_settings: McpToolAccess.writesEnvironment((input, check) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (!scope.thread) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Manage settings from a full-access T3 thread on this server.",
+        });
+      }
+      yield* access;
+      if (input.projectId !== undefined) yield* requireProject(input.projectId);
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const { threadId } = scope.thread;
+      return yield* manageSetting<Effect.Services<typeof check>>(input, (operation) =>
+        executor.withLock(threadId, check.pipe(Effect.andThen(operation))),
+      );
     }),
   ),
   t3_mcp_servers_read: McpToolAccess.reads(({ projectId }) =>

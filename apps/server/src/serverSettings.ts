@@ -60,6 +60,7 @@ import {
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -234,6 +235,47 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
+type CleanupEdit = Pick<ServerSettingsPatch, "storageCleanup" | "worktreeCleanup">;
+type ProjectEdit = Omit<ProjectSettingsOverrides, "sourceControlWritingStyle" | "worktreeCleanup"> &
+  Pick<ServerSettingsPatch, "sourceControlWritingStyle" | "worktreeCleanup">;
+
+function editStorageCleanup(current: ServerSettings, patch: CleanupEdit) {
+  const {
+    browserArtifactsAfterDays: _browser,
+    logsAfterDays: _logs,
+    ...storageRules
+  } = patch.storageCleanup ?? {};
+  // Leaving "off" must not re-enable dormant deletion rules from the storage defaults.
+  const rules =
+    patch.worktreeCleanup?.mode === "custom" ? patch.worktreeCleanup.rules : storageRules;
+  if (
+    patch.worktreeCleanup?.mode !== "custom" &&
+    (current.worktreeCleanup === null || Object.keys(rules).length === 0)
+  )
+    return applyServerSettingsPatch(current, patch);
+  return applyServerSettingsPatch(current, {
+    ...patch,
+    worktreeCleanup: {
+      mode: "custom",
+      rules: { ...resolveWorktreeCleanup(current, null), ...rules },
+    },
+  });
+}
+
+function editProjectOverrides(
+  current: ServerSettings,
+  projectId: ProjectId,
+  update: (entry: ProjectSettingsOverrides, current: ServerSettings) => ProjectSettingsOverrides,
+): ServerSettings {
+  const { [projectId]: previous, ...others } = current.projectSettingsOverrides;
+  const entry = update(previous ?? {}, current);
+  return {
+    ...current,
+    projectSettingsOverrides:
+      Object.keys(entry).length === 0 ? others : { ...others, [projectId]: entry },
+  };
+}
+
 /** `settings` with one server in a project's overrides set, or removed with `null`; the rest is kept. */
 function setProjectMcpServer(
   settings: ServerSettings,
@@ -241,18 +283,10 @@ function setProjectMcpServer(
   name: McpServerName,
   server: McpServerProjectOverride | null,
 ): ServerSettings {
-  const entry = settings.projectSettingsOverrides[projectId];
-  const { [name]: _replaced, ...others } = entry?.mcpServers ?? {};
-  return {
-    ...settings,
-    projectSettingsOverrides: {
-      ...settings.projectSettingsOverrides,
-      [projectId]: {
-        ...entry,
-        mcpServers: server === null ? others : { ...others, [name]: server },
-      },
-    },
-  };
+  return editProjectOverrides(settings, projectId, (entry) => {
+    const { [name]: _replaced, ...others } = entry.mcpServers ?? {};
+    return { ...entry, mcpServers: server === null ? others : { ...others, [name]: server } };
+  });
 }
 
 const secretProviderConfigGuards = new Map(
@@ -330,6 +364,21 @@ export class ServerSettingsService extends Context.Service<
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Apply worktree rules to the current cleanup policy as well as storage defaults. */
+    readonly updateStorageCleanup: (
+      patch: CleanupEdit,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /** Vet only the submitted fields against policy before saving the completed override. */
+    readonly updateProjectOverrides: (
+      projectId: ProjectId,
+      change: ProjectEdit,
+      update: (
+        entry: ProjectSettingsOverrides,
+        current: ServerSettings,
+      ) => ProjectSettingsOverrides,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
     readonly updateProjectMcpServer: (
       projectId: ProjectId,
@@ -401,6 +450,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateStorageCleanup: (patch) =>
+      updateTestSettings((current) => Effect.succeed(editStorageCleanup(current, patch))),
+    updateProjectOverrides: (projectId, _change, update) =>
+      updateTestSettings((current) =>
+        Effect.succeed(editProjectOverrides(current, projectId, update)),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateTestSettings((currentSettings) =>
@@ -1445,7 +1500,9 @@ const make = Effect.gen(function* () {
 
   const restartAdmission = yield* RestartAdmission;
   const updateAndPersistSettings = (
-    patch: ServerSettingsPatch,
+    patch:
+      | ServerSettingsPatch
+      | { readonly projectSettingsOverrides: Readonly<Record<string, ProjectEdit>> },
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
   ): Effect.Effect<ServerSettings, ServerSettingsError> => {
     const write = writeSemaphore.withPermits(1)(
@@ -1711,6 +1768,18 @@ const make = Effect.gen(function* () {
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateStorageCleanup: (patch) =>
+      updateAndPersistSettings(patch, (current) =>
+        Effect.succeed(editStorageCleanup(current, patch)),
+      ),
+    updateProjectOverrides: (projectId, change, update) =>
+      updateAndPersistSettings({ projectSettingsOverrides: { [projectId]: change } }, (current) =>
+        Effect.succeed(
+          editProjectOverrides(current, projectId, (entry) =>
+            update(entry, managed.applyLocks(current)),
+          ),
+        ),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateAndPersistSettings({}, (current) =>
