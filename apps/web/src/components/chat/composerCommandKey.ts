@@ -210,6 +210,7 @@ export function composerCommandKeyHandler(input: {
       apply(step);
       return true;
     }
+    const caret = editor.readSelectionRange().start;
     const request = new AbortController();
     pendingRecallRef.current = request;
     const load = async () => {
@@ -221,7 +222,8 @@ export function composerCommandKeyHandler(input: {
           request.signal.aborted ||
           promptRef.current !== currentPrompt ||
           promptHistoryPositionRef.current !== recalled ||
-          !composerEditorRef.current?.isCaretOnVisualEdge("start")
+          !composerEditorRef.current?.isCaretOnVisualEdge("start") ||
+          composerEditorRef.current.readSelectionRange().start !== caret
         )
           return;
         const next = stepIn(source);

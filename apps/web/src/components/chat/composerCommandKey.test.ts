@@ -175,6 +175,36 @@ describe("composer prompt history", () => {
     expect(loadEarlierPromptHistory).toHaveBeenCalledWith("seam", expect.any(AbortSignal));
   });
 
+  it.each(["moving the caret", "switching input mode"])(
+    "keeps the recalled prompt after %s while an earlier page loads",
+    async (action) => {
+      const { input } = setup("", true);
+      const editor = input.composerEditorRef.current!;
+      editor.isCaretOnVisualEdge = () => true;
+      let cursor = 0;
+      editor.readSelectionRange = () => ({ start: cursor, end: cursor });
+      const latest = entry("my prompt", "user");
+      const older =
+        Promise.withResolvers<Awaited<ReturnType<typeof input.loadEarlierPromptHistory>>>();
+      const onKey = composerCommandKeyHandler({
+        ...input,
+        promptHistory: { entries: [latest], history: { historyCursor: "first" } },
+        loadEarlierPromptHistory: () => older.promise,
+      });
+      expect(onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+      cursor = input.promptRef.current.length;
+      expect(onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+      if (action === "moving the caret") cursor--;
+      else input.pendingRecallRef.current!.abort();
+      older.resolve({
+        entries: [entry("older", "user"), latest],
+        history: { historyCursor: null },
+      });
+      await older.promise;
+      expect(input.promptRef.current).toBe("my prompt");
+    },
+  );
+
   it("leaves a new draft alone when earlier prompts arrive", async () => {
     const { input } = setup("", true);
     input.composerEditorRef.current!.isCaretOnVisualEdge = () => true;
