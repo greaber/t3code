@@ -2074,6 +2074,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     projectId: activeProjectId,
     projectName,
     ownerKey: questionAttachmentTarget ?? composerDraftTargetKey,
+    questionForDraft: questionAttachmentTarget ? composerDraftTargetKey : undefined,
     disabled: dictationDisabled,
     label: activeThread?.title ?? null,
     presented: !hiddenThread,
@@ -2087,7 +2088,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             if (live !== null) setComposerDraftPrompt(live, text);
           },
           attachStoredAudio: (wav) => {
-            // The visible editor's attachment refs now belong to the question or another thread.
+            // The visible editor's attachment refs now belong to the question.
             const live = resolveLiveComposerDraftTarget(composerDraftTarget);
             const liveEnvironment =
               typeof live === "string"

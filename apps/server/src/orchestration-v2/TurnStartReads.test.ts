@@ -290,7 +290,9 @@ it.effect.each(["sqlite"] as const)(
       assert.equal(context.messages.find((m) => m.id === messageId)?.text, "Continue");
       assert.isTrue(context.hasConversation);
       assert.deepEqual(context.turnItems, []);
-      const [history] = yield* store.getTurnStartHistory(threadId);
+      const rows = yield* store.getTurnStartHistory(threadId);
+      assert.lengthOf(rows, 1);
+      const [history] = rows;
       assert.ok(history?.type === "command_execution" && history.output !== undefined);
       assert.isBelow(history.output.length, 3_000);
       assert.deepEqual(limitCommandOutput(history), limitCommandOutput(item));

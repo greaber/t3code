@@ -1543,28 +1543,36 @@ export const layer: Layer.Layer<
         );
         // Row identity survives recovery; only accepted native input and delivered history occupy the new session.
         const nativeContextEstimate = Effect.gen(function* () {
-          return sameNativeThread
-            ? yield* projectionStore.sumTurnStartHistory(input.threadId, (item) => {
-                const acceptedNatively =
-                  item.providerThreadId === providerThread.id &&
-                  item.runId !== null &&
-                  (nativeInputRunIds.has(item.runId) ||
-                    (legacyInputRunIds.has(item.runId) &&
-                      !coveredItemIds.has(item.id) &&
-                      !legacyRecoveredRunIds.has(item.runId)));
-                if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
-                  return 0;
-                const historical = historicalMessage(item);
-                const nativeAttachments =
-                  item.type === "user_message" && acceptedNatively
-                    ? attachmentTokenAllowance(item.attachments)
-                    : 0;
-                return (
-                  (historical === null ? 0 : estimateTextTokens(historical.text)) +
-                  nativeAttachments
-                );
-              })
-            : 0;
+          if (!sameNativeThread) return 0;
+          // A delivered command may contain only the tail of the stored output.
+          const deliveredText = new Map<string, string>();
+          for (const handoff of settledHandoffs) {
+            const ids = new Set(handoff.delivery?.itemIds);
+            for (const message of handoff.history?.messages ?? []) {
+              if (ids.has(message.itemId)) deliveredText.set(message.itemId, message.text);
+            }
+          }
+          return yield* projectionStore.sumTurnStartHistory(input.threadId, (item) => {
+            const acceptedNatively =
+              item.providerThreadId === providerThread.id &&
+              item.runId !== null &&
+              (nativeInputRunIds.has(item.runId) ||
+                (legacyInputRunIds.has(item.runId) &&
+                  !coveredItemIds.has(item.id) &&
+                  !legacyRecoveredRunIds.has(item.runId)));
+            if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
+              return 0;
+            const sent = !acceptedNatively ? deliveredText.get(item.id) : undefined;
+            if (sent !== undefined) return estimateTextTokens(sent);
+            const historical = historicalMessage(item);
+            const nativeAttachments =
+              item.type === "user_message" && acceptedNatively
+                ? attachmentTokenAllowance(item.attachments)
+                : 0;
+            return (
+              (historical === null ? 0 : estimateTextTokens(historical.text)) + nativeAttachments
+            );
+          });
         });
         const modelContextWindow =
           knownModelWindow ??

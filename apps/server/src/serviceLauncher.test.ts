@@ -1836,7 +1836,6 @@ if (context.update?.status === "pending") {
         journalMode === "wal" && !crash ? [["database"]] : [],
       );
       assert.isAbove(observed.rows, crash ? 500 : 501);
-      // Only the online copy holds no -shm: the offline fallback copies the one the server left.
       if (scenario === "wal" || scenario === "delete") {
         assert.deepEqual(
           JSON.parse(yield* fs.readFileString(`${observationsPath}.trial`)),

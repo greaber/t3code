@@ -9922,6 +9922,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             turns.length === 0 ||
             (yield* Ref.get(interruptingNativeTurns)).size ||
             retryContinuations.size ||
+            restartLoads.size ||
+            orphanTurns.size ||
             goalHolds.size ||
             goalActivations.size ||
             continuedRuns.size ||
@@ -10312,7 +10314,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
               rootProviderThreads.set(nativeThreadId, resumed);
-              yield* releaseGoalUpdates(nativeThreadId);
+              // Stop does not wait for thread/resume, so its reply may be the first chance to pause.
+              const owned = restartLoads.get(nativeThreadId);
+              if (owned?.ended === true && owned === restartLoad) {
+                yield* endRestartLoad(nativeThreadId, owned, true);
+              } else {
+                yield* releaseGoalUpdates(nativeThreadId);
+              }
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
             (effect, threadInput) =>

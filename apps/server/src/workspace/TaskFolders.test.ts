@@ -284,6 +284,7 @@ it.live("keeps a Git project and its sibling repository side by side", () =>
       yield* projections.apply(
         threadCreatedEvent("sibling", makeThread(threadId, now, { worktreePath, archivedAt: now })),
       );
+      assert.deepEqual(yield* taskFolders.worktreeThreadIds(taskFolder.projectPath), [threadId]);
       const removal = yield* taskFolders
         .removeWorktree({
           cwd: ctx,
@@ -724,6 +725,53 @@ it.live("refuses a forced retry after another thread takes the worktree", () =>
       assert.include((yield* Effect.flip(retry)).message, "still used by a thread");
     }),
   ),
+);
+
+it.live.each(["through a task folder link", "after the first ownership check"] as const)(
+  "keeps a checkout occupied %s",
+  (when) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const cwd = yield* repository("shop/api");
+        state.workspaceRoot = path.join(tmp, "shop");
+        state.trackedFolders = tracked(cwd);
+        const checkout = path.join(tmp, "external");
+        yield* run(cwd, "worktree", "add", "-q", "-b", "external", checkout);
+        const draft = path.join(checkout, "draft.txt");
+        yield* fileSystem.writeFileString(draft, "keep me");
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const attach = projections.apply(
+          threadCreatedEvent(
+            "external",
+            makeThread(threadId, yield* DateTime.now, { worktreePath: checkout }),
+          ),
+        );
+        let target = checkout;
+        if (when === "through a task folder link") {
+          const { taskFolder } = yield* create("feature");
+          target = path.join(taskFolder.root, "external");
+          yield* fileSystem.symlink(checkout, target);
+          yield* attach;
+        } else {
+          state.onWorktreePathsRead = Effect.gen(function* () {
+            state.onWorktreePathsRead = Effect.void;
+            yield* attach.pipe(Effect.orDie);
+          });
+        }
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const removal = yield* taskFolders
+          .removeWorktree({
+            cwd,
+            path: target,
+            force: true,
+            projectCommands: "permitted",
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(yield* fileSystem.exists(draft));
+        assert.include((yield* Effect.flip(removal)).message, "still used by a thread");
+      }),
+    ),
 );
 
 it.live("keeps a nested checkout until the thread using its task folder is deleted", () =>

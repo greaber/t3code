@@ -223,7 +223,7 @@ describe("handoff budget", () => {
     });
     assert.include(
       selected.context,
-      "Selected 1 intact item; omitted 1 item. Omitted item IDs, newest last: prior.",
+      "Selected 1 item and omitted 1 item. Omitted item IDs, newest last: prior.",
     );
     const unlisted = selectHistory({
       messages: [hello],

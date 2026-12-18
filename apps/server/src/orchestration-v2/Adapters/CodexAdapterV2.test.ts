@@ -1542,7 +1542,7 @@ describe("CodexAdapterV2 session initialize", () => {
                               Promise.reject(new Error("Unexpected MCP registration")),
                             unregister: () => Promise.resolve(),
                             close: () => Promise.resolve(),
-                            park: () => Promise.resolve(false),
+                            park: () => Promise.resolve(true),
                           },
                         }
                       : {}),
@@ -1590,6 +1590,119 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
+
+  it.effect("keeps a shared host while another thread has an unsettled restart load", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "goal-thread";
+      const threadId = ThreadId.make("active");
+      const loading = yield* Deferred.make<void>();
+      const respond = yield* Deferred.make<void>();
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "shared-host-restart-load",
+          entries: withConfigReadBeforeTurnStart([
+            ...codexReplayPreamble({
+              nativeThreadId: "active-thread",
+              nativeTurnId: "active-turn",
+              prompt: "work",
+            }),
+            recordedPrompt("active-thread", "active-turn", "work"),
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 4,
+                method: "thread/resume",
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "resume answer",
+              frame: { id: 4, result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } } },
+            },
+            {
+              type: "expect_outbound",
+              frame: { id: 5, method: "thread/goal/get", params: { threadId: nativeThreadId } },
+            },
+            { type: "emit_inbound", frame: { id: 5, result: { goal: null } } },
+          ]),
+        }),
+        (entry) =>
+          entry.label === "resume answer"
+            ? Deferred.succeed(loading, undefined).pipe(Effect.andThen(Deferred.await(respond)))
+            : Effect.void,
+        undefined,
+        [],
+      );
+      const providerThread = yield* session.ensureThread(threadId);
+      const turn = makeCodexTestTurnInput({
+        threadId,
+        providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("active-attempt"),
+        text: "work",
+      });
+      const running = yield* session.events.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* session.runtime.startTurn(turn);
+      const event = Option.getOrThrow(yield* Fiber.join(running));
+      assert.ok(event.type === "provider_turn.updated");
+      const turns = [
+        {
+          threadId,
+          runId: turn.runId,
+          providerThread,
+          providerTurn: event.providerTurn,
+          requests: [],
+        },
+      ];
+      const runId = RunId.make("resuming-run");
+      const other = {
+        ...providerThread,
+        id: ProviderThreadId.make("other-provider-thread"),
+        appThreadId: null,
+        nativeThreadRef: {
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeId: nativeThreadId,
+          strength: "strong",
+        },
+      } satisfies OrchestrationV2ProviderThread;
+      const resuming = yield* session.runtime
+        .resumeThread({
+          providerThread: other,
+          restartContinuationRunId: runId,
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(loading);
+      assert.isDefined(session.runtime.parkForRestart);
+      assert.isFalse(yield* session.runtime.parkForRestart(turns));
+      // Stop can win the race with the resume response. Finish closing the load when it arrives.
+      yield* session.runtime.endRestartLoad!({ providerThread: other, runId });
+      yield* Deferred.succeed(respond, undefined);
+      yield* Fiber.join(resuming);
+      assert.isTrue(yield* session.runtime.parkForRestart(turns));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   it.effect("restores unpersisted assistant text before a concurrent live terminal", () =>
     Effect.gen(function* () {
