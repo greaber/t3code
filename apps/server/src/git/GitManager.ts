@@ -1123,10 +1123,19 @@ export const make = Effect.gen(function* () {
         return "";
       }
       const info = yield* fileSystem.stat(instructionPath);
-      if (info.type !== "File" || info.size > ByteSize.bytes(20_000)) {
+      if (info.type !== "File") {
         return "";
       }
-      return (yield* fileSystem.readFileString(instructionPath)).trim();
+      const maxBytes = ByteSize.kibibytes(64);
+      const decoder = new TextDecoder();
+      const text = yield* fileSystem.stream(instructionPath, { bytesToRead: maxBytes }).pipe(
+        Stream.map((chunk) => decoder.decode(chunk, { stream: true })),
+        Stream.mkString,
+      );
+      // Leave any partial UTF-8 character at the byte boundary in the decoder.
+      return info.size > maxBytes
+        ? `${text.trim()}\n\n[truncated]`
+        : (text + decoder.decode()).trim();
     },
     Effect.orElseSucceed(() => ""),
   );
