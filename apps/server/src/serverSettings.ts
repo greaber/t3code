@@ -357,9 +357,10 @@ export class ServerSettingsService extends Context.Service<
       patch: CleanupEdit,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
-    /** Change one project's overrides against the latest entry while holding the settings write lock. */
+    /** Name the submitted override so policy can check it even when its stored value is unchanged. */
     readonly updateProjectOverrides: (
       projectId: ProjectId,
+      name: keyof ProjectSettingsOverrides,
       update: (
         entry: ProjectSettingsOverrides,
         current: ServerSettings,
@@ -440,7 +441,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     updateStorageCleanup: (patch) =>
       updateTestSettings((current) => Effect.succeed(editStorageCleanup(current, patch))),
-    updateProjectOverrides: (projectId, update) =>
+    updateProjectOverrides: (projectId, _name, update) =>
       updateTestSettings((current) =>
         Effect.succeed(editProjectOverrides(current, projectId, update)),
       ),
@@ -1487,7 +1488,7 @@ const make = Effect.gen(function* () {
 
   const restartAdmission = yield* RestartAdmission;
   const updateAndPersistSettings = (
-    patch: ServerSettingsPatch,
+    patch: ServerSettingsPatch | ((updated: ServerSettings) => ServerSettingsPatch),
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
   ): Effect.Effect<ServerSettings, ServerSettingsError> => {
     const write = writeSemaphore.withPermits(1)(
@@ -1507,7 +1508,11 @@ const make = Effect.gen(function* () {
           withEchoedSecretReferences(current, yield* update(current)),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
-        const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
+        const vetted = managed.vetWrite(
+          current,
+          yield* normalizeServerSettings(updated),
+          typeof patch === "function" ? patch(updated) : patch,
+        );
         if (vetted._tag === "Locked") {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1758,9 +1763,15 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings({ storageCleanup }, (current) =>
         Effect.succeed(editStorageCleanup(current, storageCleanup)),
       ),
-    updateProjectOverrides: (projectId, update) =>
-      updateAndPersistSettings({}, (current) =>
-        Effect.succeed(editProjectOverrides(current, projectId, update)),
+    updateProjectOverrides: (projectId, name, update) =>
+      updateAndPersistSettings(
+        (updated) => {
+          const value = updated.projectSettingsOverrides[projectId]?.[name];
+          return value === undefined
+            ? {}
+            : { projectSettingsOverrides: { [projectId]: { [name]: value } } };
+        },
+        (current) => Effect.succeed(editProjectOverrides(current, projectId, update)),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateAndPersistSettings({}, (current) =>

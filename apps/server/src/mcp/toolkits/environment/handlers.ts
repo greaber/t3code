@@ -22,7 +22,7 @@ import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
-import { prepareSetting } from "./settings.ts";
+import { manageSetting } from "./settings.ts";
 import { EnvironmentToolkit } from "./tools.ts";
 
 export function preferences(settings: ServerSettings) {
@@ -328,9 +328,11 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       }
       yield* access;
       if (input.projectId !== undefined) yield* requireProject(input.projectId);
-      const operation = yield* prepareSetting(input);
       const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-      return yield* executor.withLock(scope.thread.threadId, check.pipe(Effect.andThen(operation)));
+      const { threadId } = scope.thread;
+      return yield* manageSetting<Effect.Services<typeof check>>(input, (operation) =>
+        executor.withLock(threadId, check.pipe(Effect.andThen(operation))),
+      );
     }),
   ),
   t3_mcp_servers_read: McpToolAccess.reads(({ projectId }) =>

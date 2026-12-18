@@ -750,6 +750,29 @@ describe("device setup consent", () => {
     }),
   );
 
+  it.effect("rechecks device write authority without holding it during startup", () =>
+    Effect.gen(function* () {
+      const { service, settings, starts } = yield* fixture();
+      const refused = yield* service
+        .configure({ enabled: true }, () => Effect.fail("stale"))
+        .pipe(Effect.flip);
+      expect(refused).toBe("stale");
+      expect((yield* Ref.get(settings)).enableDeviceSupport).toBe(false);
+      expect(starts).toEqual([]);
+      yield* service.configure({ enabled: true }, (save) =>
+        save.pipe(
+          Effect.tap(() =>
+            Effect.gen(function* () {
+              expect((yield* Ref.get(settings)).enableDeviceSupport).toBe(true);
+              expect(starts).toEqual([]);
+            }),
+          ),
+        ),
+      );
+      expect(starts).toContain("start");
+    }),
+  );
+
   it.effect("installs agent support only after the separate agent permission", () =>
     Effect.gen(function* () {
       const { service, agentStarts, agentStops, settings } = yield* fixture();

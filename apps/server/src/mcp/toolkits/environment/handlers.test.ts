@@ -707,3 +707,49 @@ it.effect("reports saved device access even if the device service cannot start",
     ),
   ),
 );
+
+it.effect("rejects malformed shortcuts, conditions and replacement targets before writing", () =>
+  Effect.gen(function* () {
+    const keys = yield* Keybindings.Keybindings;
+    const before = yield* keys.getSnapshot;
+    const valid = { key: "ctrl+alt+9", command: "terminal.toggle" };
+    const broken = { ...valid, key: "ctrl+not+a+key+++" };
+    for (const upsert of [broken, { ...valid, when: "bad && ||" }, { ...valid, replace: broken }]) {
+      expect(yield* callSetting({ name: "keybindings", value: { upsert } })).toHaveProperty(
+        "code",
+        "invalid_request",
+      );
+    }
+    expect(yield* keys.getSnapshot).toEqual(before);
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("leaves the calling thread available while device setup runs", () =>
+  Effect.gen(function* () {
+    const executor = yield* ThreadCommandExecutor.make;
+    const result = yield* callSetting({ name: "enableDeviceSupport", value: true }).pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+          Layer.provideMerge(
+            Layer.merge(
+              layerEnvironment({
+                getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+                configure: () =>
+                  Effect.gen(function* () {
+                    expect(yield* executor.activeKeys).not.toContain(threadId);
+                    return yield* new DeviceOperationError({
+                      operation: "configure",
+                      reason: "command_failed",
+                      cause: "stopped",
+                    });
+                  }),
+              }),
+              Layer.succeed(ThreadCommandExecutor.ThreadCommandExecutor, executor),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(result).toHaveProperty("code", "orchestration_error");
+  }),
+);

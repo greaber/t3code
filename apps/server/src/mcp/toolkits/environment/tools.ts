@@ -102,7 +102,7 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
 const SettingsTool = Tool.make("t3_settings", {
   ...shared,
   description:
-    "Local full-access thread: omit name to list settings, give name for value and schema, add value to save. Use devices = enableDeviceSupport (off also clears enableAgentDeviceAccess). projectId selects overrides (inherit:true clears one). Use secret references. Themes: t3_theme_set. MCP: t3_mcp_server_update.",
+    "Local full-access thread. Omit name to list preferences, providers and keybindings (shortcuts). Give name for value and schema, add value to save. Use devices = enableDeviceSupport (off clears enableAgentDeviceAccess). projectId for overrides, inherit:true resets. Use secret refs. Themes: t3_theme_set. MCP: t3_mcp_server_update.",
   parameters: Schema.Struct({
     name: Schema.optionalKey(TrimmedNonEmptyString),
     value: Schema.optionalKey(Schema.Json),

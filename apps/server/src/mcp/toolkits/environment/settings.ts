@@ -10,8 +10,10 @@ import {
   ProviderInstanceMutation,
   ServerRemoveKeybindingInput,
   ServerSettings,
+  type ServerSettingsError,
   ServerUpsertKeybindingInput,
 } from "@t3tools/contracts";
+import { compileResolvedKeybindingRule } from "@t3tools/shared/keybindings";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -112,42 +114,76 @@ function forAgent(settings: ServerSettings) {
   );
 }
 
-function isDeviceSetting(name: string) {
-  return (
-    name === "enableDeviceSupport" ||
-    name === "enableAgentDeviceAccess" ||
-    name === "deviceOnboardingCompleted"
-  );
-}
+const settingsError = (error: ServerSettingsError) => {
+  switch (error.operation) {
+    case "write-managed-setting":
+    case "use-disallowed-provider":
+      return new OrchestratorMcpFailure({ code: "capability_denied", message: error.message });
+    case "create-provider-instance":
+      return invalid("That provider instance already exists.");
+    case "write-secret-provider":
+      return invalid("Invalid secret provider configuration.");
+    default:
+      return unavailable();
+  }
+};
 
-function deviceConfiguration(patch: typeof Preferences.Type): DeviceConfigureInput | undefined {
-  if (patch.enableDeviceSupport === true) return { enabled: true, onboardingCompleted: true };
-  if (patch.enableDeviceSupport === false) return { enabled: false, agentAccessEnabled: false };
-  if (patch.enableAgentDeviceAccess !== undefined)
-    return { agentAccessEnabled: patch.enableAgentDeviceAccess };
-  if (patch.deviceOnboardingCompleted !== undefined)
-    return { onboardingCompleted: patch.deviceOnboardingCompleted };
-  return undefined;
-}
+type Guard<R> = <A, E, R2>(
+  operation: Effect.Effect<A, E, R2>,
+) => Effect.Effect<A, E | OrchestratorMcpFailure, R | R2>;
 
-// SSH config and DNS resolution can take seconds. Do them before locking and rechecking the caller.
-export const prepareSetting = Effect.fn("EnvironmentToolkit.prepareSetting")(function* (
+const deviceFields = {
+  enableDeviceSupport: (enabled: boolean) =>
+    enabled ? { enabled, onboardingCompleted: true } : { enabled, agentAccessEnabled: false },
+  enableAgentDeviceAccess: (agentAccessEnabled: boolean) => ({ agentAccessEnabled }),
+  deviceOnboardingCompleted: (onboardingCompleted: boolean) => ({ onboardingCompleted }),
+} satisfies Record<string, (value: boolean) => DeviceConfigureInput>;
+
+export const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* <R>(
   input: Input,
+  guard: Guard<R>,
 ) {
+  const { name, value } = input;
   if (
-    input.name === "deviceHosts" &&
-    input.value !== undefined &&
+    name !== undefined &&
+    value !== undefined &&
     input.projectId === undefined &&
     !input.inherit
   ) {
-    const hosts = yield* decodeHosts(input.value);
-    const deviceHosts = yield* remoteSshDeviceHosts(hosts);
-    return manageSetting(input, deviceHosts);
+    if (name === "deviceHosts") {
+      // SSH config and DNS resolution can take seconds. Recheck the caller after resolution.
+      const hosts = yield* decodeHosts(value);
+      const deviceHosts = yield* remoteSshDeviceHosts(hosts);
+      return yield* guard(managePreference(input, deviceHosts));
+    }
+    if (hasKey(deviceFields, name)) {
+      if (typeof value !== "boolean") return yield* badValue();
+      const devices = yield* DeviceService.DeviceService;
+      const settings = yield* Settings.ServerSettingsService;
+      const state = yield* devices.configure(deviceFields[name](value), guard).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if (error._tag === "OrchestratorMcpFailure") return yield* error;
+            const saved = yield* guard(settings.getSettings.pipe(Effect.mapError(settingsError)));
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `Device configuration failed. The saved setting ${name} is ${saved[name]}.`,
+            });
+          }),
+        ),
+      );
+      const flags = {
+        enableDeviceSupport: state.hostStatus !== "disabled",
+        enableAgentDeviceAccess: state.agentAccessEnabled,
+        deviceOnboardingCompleted: state.onboardingCompleted,
+      };
+      return { ...describe(name, environmentFields[name]), value: flags[name] };
+    }
   }
-  return manageSetting(input);
+  return yield* guard(managePreference(input));
 });
 
-const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
+const managePreference = Effect.fn("EnvironmentToolkit.managePreference")(function* (
   { name, value, projectId, inherit }: Input,
   deviceHosts?: typeof SshDeviceHostConfigs.Type,
 ) {
@@ -173,7 +209,7 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
     const saved = yield* (
       value === undefined && !inherit
         ? settings.getSettings
-        : settings.updateProjectOverrides(projectId, (entry, current) => {
+        : settings.updateProjectOverrides(projectId, name, (entry, current) => {
             const { [name]: _old, ...others } = entry;
             const { sourceControlWritingStyle, worktreeCleanup, ...rest } = change;
             if (sourceControlWritingStyle) {
@@ -193,7 +229,7 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
             if (worktreeCleanup !== undefined) return { ...others, worktreeCleanup };
             return { ...others, ...rest };
           })
-    ).pipe(Effect.mapError(unavailable));
+    ).pipe(Effect.mapError(settingsError));
     const override = forAgent(saved).projectSettingsOverrides?.[projectId]?.[name];
     return {
       ...describe(name, Overrides.fields[name]),
@@ -208,6 +244,15 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
   if (name === "keybindings") {
     const keys = yield* Keybindings.Keybindings;
     const change = value === undefined ? undefined : yield* decodeBinding(value);
+    if (change) {
+      const rule = "upsert" in change ? change.upsert : change.remove;
+      const target = "upsert" in change ? change.upsert.replace : undefined;
+      if (
+        !compileResolvedKeybindingRule(rule) ||
+        (target && !compileResolvedKeybindingRule(target))
+      )
+        return yield* invalid("Invalid shortcut or when condition.");
+    }
     const saved = yield* (
       change === undefined
         ? keys.getSnapshot
@@ -219,44 +264,22 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
     return { ...field, value: bindings };
   }
   if (value === undefined) {
-    const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
+    const current = yield* settings.getSettings.pipe(Effect.mapError(settingsError));
     return { ...field, ...asValue(forAgent(current)[name]) };
   }
   if (name === "providerInstances") {
     const mutation = yield* decodeProvider(value);
     const saved = yield* settings
       .updateProviderInstance(mutation)
-      .pipe(Effect.mapError(unavailable));
+      .pipe(Effect.mapError(settingsError));
     return { ...field, ...asValue(forAgent(saved)[name]) };
   }
   const patch = deviceHosts ? { deviceHosts } : yield* decodePreference({ [name]: value });
   if (patch[name] === undefined) return yield* badValue();
-  if (isDeviceSetting(name)) {
-    const configuration = deviceConfiguration(patch);
-    if (!configuration) return yield* badValue();
-    const devices = yield* DeviceService.DeviceService;
-    const state = yield* devices.configure(configuration).pipe(
-      Effect.catch(() =>
-        Effect.gen(function* () {
-          const saved = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
-          return yield* new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: `Device configuration failed. The saved setting ${name} is ${saved[name]}.`,
-          });
-        }),
-      ),
-    );
-    const flags = {
-      enableDeviceSupport: state.hostStatus !== "disabled",
-      enableAgentDeviceAccess: state.agentAccessEnabled,
-      deviceOnboardingCompleted: state.onboardingCompleted,
-    };
-    return { ...field, value: flags[name] };
-  }
   const saved = yield* (
     patch.storageCleanup
       ? settings.updateStorageCleanup(patch.storageCleanup)
       : settings.updateSettings(patch)
-  ).pipe(Effect.mapError(unavailable));
+  ).pipe(Effect.mapError(settingsError));
   return { ...field, ...asValue(forAgent(saved)[name]) };
 });

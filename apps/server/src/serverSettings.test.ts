@@ -2405,11 +2405,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         );
         yield* Effect.all(
           [
-            service.updateProjectOverrides(projectId, (entry) => ({
+            service.updateProjectOverrides(projectId, "enableAgentDeviceAccess", (entry) => ({
               ...entry,
               enableAgentDeviceAccess: true,
             })),
-            service.updateProjectOverrides(projectId, (entry) => ({
+            service.updateProjectOverrides(projectId, "defaultAutoPull", (entry) => ({
               ...entry,
               defaultAutoPull: false,
             })),
@@ -3465,13 +3465,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           .pipe(Effect.flip);
         assert.equal(projectRejected.managedSetting, "enableAgentDeviceAccess");
 
+        const setProjectDeviceAccess = (enabled: boolean) =>
+          service.updateProjectOverrides(projectId, "enableAgentDeviceAccess", (entry) => ({
+            ...entry,
+            enableAgentDeviceAccess: enabled,
+          }));
+        const repeatedOverride = yield* setProjectDeviceAccess(true).pipe(Effect.flip);
+        assert.equal(repeatedOverride.operation, "write-managed-setting");
+        assert.equal(repeatedOverride.managedSetting, "enableAgentDeviceAccess");
+
         // Unrelated writes, and writes that keep the locked value, go through.
+        yield* setProjectDeviceAccess(false);
+        yield* service.updateProjectOverrides(projectId, "defaultAutoPull", (entry) => ({
+          ...entry,
+          defaultAutoPull: true,
+        }));
         yield* service.updateSettings({ enableAgentDeviceAccess: false, defaultAutoPull: true });
         assert.isTrue((yield* service.getSettings).defaultAutoPull);
 
         // The user's own value stays on disk, ready for when the policy is removed.
         const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
         assert.isTrue(stored.enableAgentDeviceAccess);
+        assert.isTrue(stored.projectSettingsOverrides[projectId].enableAgentDeviceAccess);
+        assert.isTrue(stored.projectSettingsOverrides[projectId].defaultAutoPull);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
     it.effect("accepts a project override that brings the locked value inside a new setting", () =>

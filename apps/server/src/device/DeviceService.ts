@@ -31,6 +31,7 @@ import {
   LOCAL_DEVICE_HOST_ID,
   LOCAL_DEVICE_HOST_LABEL,
   type ThreadId,
+  type ServerSettings as SavedSettings,
 } from "@t3tools/contracts";
 import { extractPng } from "@t3tools/shared/png";
 import { SshCommandError } from "@t3tools/ssh/errors";
@@ -174,6 +175,10 @@ export class DeviceOnOtherHostError extends Schema.TaggedError<DeviceOnOtherHost
   }
 }
 
+type DeviceWriteGuard<E, R> = (
+  save: Effect.Effect<SavedSettings, DeviceOperationError>,
+) => Effect.Effect<SavedSettings, DeviceOperationError | E, R>;
+
 export class DeviceService extends Context.Service<
   DeviceService,
   {
@@ -217,9 +222,10 @@ export class DeviceService extends Context.Service<
     }) => Effect.Effect<Option.Option<string>, DeviceError>;
     readonly state: Effect.Effect<DeviceServiceState>;
     readonly subscribe: Effect.Effect<PubSub.Subscription<DeviceServiceState>, never, Scope.Scope>;
-    readonly configure: (
+    readonly configure: <E = never, R = never>(
       input: DeviceConfigureInput,
-    ) => Effect.Effect<DeviceServiceState, DeviceError>;
+      withSave?: DeviceWriteGuard<E, R>,
+    ) => Effect.Effect<DeviceServiceState, DeviceError | NoInfer<E>, NoInfer<R>>;
     readonly list: Effect.Effect<DeviceServiceState, DeviceError>;
     readonly updateTool: (tool: "hub" | "agent") => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly inspect: Effect.Effect<DeviceServiceState>;
@@ -730,57 +736,60 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     },
   );
 
-  const configure: DeviceService["Service"]["configure"] = Effect.fn("DeviceService.configure")(
-    function* (input) {
-      const currentSettings = yield* readDeviceSettings;
-      const nextEnabled = input.enabled ?? currentSettings.enabled;
-      const nextAgentAccess = input.agentAccessEnabled ?? currentSettings.agentAccessEnabled;
-      yield* lifecycleLock.withPermit(
-        Effect.gen(function* () {
-          yield* settings
-            .updateSettings({
-              ...(input.enabled === undefined ? {} : { enableDeviceSupport: input.enabled }),
-              ...(input.agentAccessEnabled === undefined
-                ? {}
-                : { enableAgentDeviceAccess: input.agentAccessEnabled }),
-              ...(input.onboardingCompleted === undefined
-                ? {}
-                : { deviceOnboardingCompleted: input.onboardingCompleted }),
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new DeviceOperationError({
-                    operation: "configure",
-                    reason: "settings_failed",
-                    cause,
-                  }),
-              ),
-            );
-          if (!nextEnabled) {
-            yield* Effect.forEach(hosts.values(), (host) => host.stop, { discard: true });
-          } else if (input.agentAccessEnabled === false) {
-            yield* Effect.forEach(hosts.values(), (host) => host.stopAgent, { discard: true });
-          }
-          yield* publish((state) => ({
-            ...state,
-            hostStatus: nextEnabled ? "idle" : "disabled",
-            hostStatusDetail: undefined,
-            hostStatuses: {},
-            devices: nextEnabled ? state.devices : [],
-            sessions: nextEnabled ? state.sessions : [],
-            bootingDevices: nextEnabled ? state.bootingDevices : [],
-            agentAccessEnabled: nextAgentAccess,
-            onboardingCompleted: input.onboardingCompleted ?? state.onboardingCompleted,
-          }));
-        }),
-      );
-      if (nextEnabled && nextAgentAccess && input.agentAccessEnabled === true) {
-        yield* agentReadinessIfSupported();
-      }
-      return yield* list;
-    },
-  );
+  const configure = Effect.fn("DeviceService.configure")(function* <E = never, R = never>(
+    input: DeviceConfigureInput,
+    withSave?: DeviceWriteGuard<E, R>,
+  ) {
+    const startAgent = yield* lifecycleLock.withPermit(
+      Effect.gen(function* () {
+        const save = settings
+          .updateSettings({
+            ...(input.enabled === undefined ? {} : { enableDeviceSupport: input.enabled }),
+            ...(input.agentAccessEnabled === undefined
+              ? {}
+              : { enableAgentDeviceAccess: input.agentAccessEnabled }),
+            ...(input.onboardingCompleted === undefined
+              ? {}
+              : { deviceOnboardingCompleted: input.onboardingCompleted }),
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new DeviceOperationError({
+                  operation: "configure",
+                  reason: "settings_failed",
+                  cause,
+                }),
+            ),
+          );
+        // Check the caller and commit together. Installing or stopping a host must not hold its thread lock.
+        const saved = yield* withSave ? withSave(save) : save;
+        const nextEnabled = saved.enableDeviceSupport;
+        const nextAgentAccess = saved.enableAgentDeviceAccess;
+        if (!nextEnabled) {
+          yield* Effect.forEach(hosts.values(), (host) => host.stop, { discard: true });
+        } else if (input.agentAccessEnabled === false) {
+          yield* Effect.forEach(hosts.values(), (host) => host.stopAgent, { discard: true });
+        }
+        yield* publish((state) => ({
+          ...state,
+          hostStatus: nextEnabled ? "idle" : "disabled",
+          hostStatusDetail: undefined,
+          hostStatuses: {},
+          devices: nextEnabled ? state.devices : [],
+          sessions: nextEnabled ? state.sessions : [],
+          bootingDevices: nextEnabled ? state.bootingDevices : [],
+          agentAccessEnabled: nextAgentAccess,
+          onboardingCompleted: saved.deviceOnboardingCompleted,
+        }));
+        return nextEnabled && nextAgentAccess && input.agentAccessEnabled === true;
+      }),
+    );
+    if (startAgent) {
+      yield* agentReadinessIfSupported();
+    }
+    return yield* list;
+  });
 
   const findDevice = (
     state: DeviceServiceState,

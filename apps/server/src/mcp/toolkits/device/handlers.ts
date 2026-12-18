@@ -95,7 +95,7 @@ const requireDeviceAccess = McpInvocationContext.requireThreadMcpCapability("dev
     () =>
       new DeviceToolUnavailableError({
         reason:
-          "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
+          "Agent device access is turned off for this environment. In Settings > Devices, turn on Use devices and Agents can use devices. With user authorization, t3_settings can set enableDeviceSupport and enableAgentDeviceAccess if available. Access applies when the next agent session starts.",
       }),
   ),
 );
@@ -277,7 +277,7 @@ const handlers = {
       if (state.hostStatus === "disabled") {
         return yield* new DeviceToolUnavailableError({
           reason:
-            "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
+            "Device support is off. Enable Use devices in Settings > Devices before starting device tools. With user authorization, t3_settings can set enableDeviceSupport if available.",
         });
       }
       const hostId = yield* resolveHostId(state.hosts, input?.hostId);
@@ -308,7 +308,7 @@ const handlers = {
       if (state.hostStatus === "disabled") {
         return yield* new DeviceToolUnavailableError({
           reason:
-            "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
+            "Device support is off. Enable Use devices in Settings > Devices before starting device tools. With user authorization, t3_settings can set enableDeviceSupport if available.",
         });
       }
       const hostId = yield* resolveHostId(state.hosts, input.hostId);
