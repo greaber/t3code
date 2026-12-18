@@ -6238,24 +6238,38 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
         );
 
-        yield* client.handleServerNotification("item/commandExecution/outputDelta", (payload) =>
-          Effect.gen(function* () {
-            // Background commands emit deltas after settlement; item/started already registered their turn.
-            const context =
-              (yield* Ref.get(activeTurns)).get(payload.turnId) ??
-              (yield* Ref.get(settledTurns)).get(payload.turnId);
-            if (context === undefined) return;
-            yield* emitProviderEvent({
-              type: "command_output.delta",
+        // A completion can arrive on the live stream while the resume snapshot is being read.
+        interface RestoringItems {
+          started: Set<string>;
+          liveOutput: Set<string>;
+          finished: Set<string>;
+          observeCommand: (id: string, processId: string | null | undefined) => void;
+          terminal?: CodexSchema.V2TurnCompletedNotification;
+        }
+        const restoringItems = new Map<string, RestoringItems>();
+        const emitCommandOutput = Effect.fnUntraced(function* (
+          turnId: string,
+          itemId: string,
+          chunk: string,
+        ) {
+          // Background commands emit deltas after settlement.
+          const context =
+            (yield* Ref.get(activeTurns)).get(turnId) ?? (yield* Ref.get(settledTurns)).get(turnId);
+          if (!context || !chunk) return;
+          restoringItems.get(turnId)?.liveOutput.add(itemId);
+          yield* emitProviderEvent({
+            type: "command_output.delta",
+            driver: CODEX_PROVIDER,
+            threadId: context.projectionThreadId,
+            itemId: idAllocator.derive.turnItemFromProviderItem({
               driver: CODEX_PROVIDER,
-              threadId: context.projectionThreadId,
-              itemId: idAllocator.derive.turnItemFromProviderItem({
-                driver: CODEX_PROVIDER,
-                nativeItemId: payload.itemId,
-              }),
-              chunk: payload.delta,
-            });
-          }),
+              nativeItemId: itemId,
+            }),
+            chunk,
+          });
+        });
+        yield* client.handleServerNotification("item/commandExecution/outputDelta", (payload) =>
+          emitCommandOutput(payload.turnId, payload.itemId, payload.delta),
         );
 
         yield* client.handleServerNotification("item/reasoning/summaryTextDelta", (payload) =>
@@ -6826,21 +6840,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
         );
 
-        // A completion can arrive on the live stream while the resume snapshot is being read.
-        interface RestoringItems {
-          started: Set<string>;
-          finished: Set<string>;
-          observeCommand: (id: string, processId: string | null | undefined) => void;
-          terminal?: CodexSchema.V2TurnCompletedNotification;
-        }
-        const restoringItems = new Map<string, RestoringItems>();
         const onItemStarted = Effect.fnUntraced(
           function* (payload: CodexSchema.V2ItemStartedNotification, historical = false) {
             const restoring = restoringItems.get(payload.turnId);
             if (restoring) {
               if (restoring.finished.has(payload.item.id)) return;
-              if (payload.item.type === "commandExecution" && payload.item.status === "inProgress")
+              if (
+                payload.item.type === "commandExecution" &&
+                payload.item.status === "inProgress"
+              ) {
                 restoring.observeCommand(payload.item.id, payload.item.processId);
+                // The first live delta supersedes the projected snapshot. Seed the hub's
+                // bounded tail exactly once, even when both resume and history supply it.
+                if (payload.item.aggregatedOutput && !restoring.liveOutput.has(payload.item.id))
+                  yield* emitCommandOutput(
+                    payload.turnId,
+                    payload.item.id,
+                    payload.item.aggregatedOutput,
+                  );
+              }
               if (restoring.started.has(payload.item.id)) return;
               restoring.started.add(payload.item.id);
             }
@@ -10216,6 +10234,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const restoring: RestoringItems = {
               finished,
               started: new Set(),
+              liveOutput: new Set(),
               observeCommand(id, processId) {
                 unseen.delete(id);
                 if (processId == null) return;

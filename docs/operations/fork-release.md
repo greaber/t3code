@@ -104,8 +104,9 @@ matches the session’s host lock, PID, start time and scope throughout the five
 window. Starting with an outgoing `0.1.13-grant.18` server, a native Codex command
 can keep running if the watcher and server verify its identity and owner through
 commit. Earlier servers need a gap between commands. In-flight MCP calls and dynamic
-tools still have to finish. Ordinary idle restarts still wait for all benchmark workers to exit. Workers launched before durable hosting was
-enabled need to finish or reach a checkpoint before that first restart.
+tools still have to finish. Ordinary idle restarts still wait for all benchmark workers
+to exit. Workers launched before durable hosting was enabled need to finish or reach a
+checkpoint before that first restart.
 
 Check the user journal for
 `t3-restart-when-idle.service`. An explicit refusal starts another five-minute window.

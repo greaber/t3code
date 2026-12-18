@@ -2007,7 +2007,7 @@ describe("CodexAdapterV2 session initialize", () => {
           ? { ...command, processId: null }
           : scenario === "conflict"
             ? { ...command, processId: "19" }
-            : command;
+            : { ...command, aggregatedOutput: "before restart\n" };
       const replay: CodexReplay.CodexAppServerReplayEntry[] = [];
       if (scenario === "richer replay")
         replay.push({
@@ -2018,7 +2018,20 @@ describe("CodexAdapterV2 session initialize", () => {
               threadId: nativeThreadId,
               turnId: "retry",
               startedAtMs: 1782622441000,
-              item: { ...command, processId: null },
+              item: { ...command, processId: null, aggregatedOutput: "before restart\n" },
+            },
+          },
+        });
+      if (scenario === "richer replay")
+        replay.push({
+          type: "emit_inbound",
+          frame: {
+            method: "item/commandExecution/outputDelta",
+            params: {
+              threadId: nativeThreadId,
+              turnId: "retry",
+              itemId: command.id,
+              delta: "new output\n",
             },
           },
         });
@@ -2110,6 +2123,26 @@ describe("CodexAdapterV2 session initialize", () => {
         return;
       }
       yield* rejoin;
+      if (scenario === "richer replay" || scenario === "normal") {
+        const chunks: string[] = [];
+        yield* resumed.events.pipe(
+          Stream.runForEachWhile((event) =>
+            Effect.sync(() => {
+              if (event.type === "command_output.delta") chunks.push(event.chunk);
+              if (scenario === "richer replay") return chunks.at(-1) !== "new output\n";
+              return (
+                event.type !== "turn_item.updated" || event.turnItem.type !== "command_execution"
+              );
+            }),
+          ),
+        );
+        assert.deepEqual(
+          chunks,
+          scenario === "richer replay"
+            ? ["before restart\n", "new output\n"]
+            : ["before restart\n"],
+        );
+      }
       if (scenario === "live retry") {
         assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
         return;
