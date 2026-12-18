@@ -1,7 +1,9 @@
+import { MessageId } from "@t3tools/contracts";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { DraftId } from "../../composerDraftStore";
+import { makeStreamingTimelineFixture } from "../../test-fixtures";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 
 function setup(prompt: string, composerRichTextEnabled: boolean) {
@@ -26,7 +28,9 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     isSoftwareKeyboardOpen: false,
     isLiteralPendingAnswer: false,
     pendingUserInputs: [],
-    promptHistoryEntries: [],
+    promptHistory: { entries: [], history: { historyCursor: null } },
+    pendingRecallRef: { current: null },
+    loadEarlierPromptHistory: async () => null,
     promptHistoryPositionRef: { current: null },
     composerDraftTarget: DraftId.make("draft"),
     promptRef: { current: prompt },
@@ -72,6 +76,7 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     dismissPromptSuggestion: vi.fn(),
   };
   return {
+    input,
     onKey: composerCommandKeyHandler(input),
     applyPromptReplacement,
     submitComposer,
@@ -92,5 +97,98 @@ describe.each([false, true])("composer list keys (rich text: %s)", (richText) =>
     onKey(key, keyEvent(key, shift));
     expect(applyPromptReplacement).toHaveBeenCalledTimes(richText ? 1 : 0);
     expect(submitComposer).not.toHaveBeenCalled();
+  });
+});
+
+describe("composer prompt history", () => {
+  const createdAt = "2026-01-01T00:00:00Z";
+  const entry = (text: string, createdBy: "agent" | "user") => ({
+    kind: "message" as const,
+    id: text,
+    createdAt,
+    message: {
+      id: MessageId.make(text),
+      text,
+      createdBy,
+      role: "user" as const,
+      runId: null,
+      streaming: false,
+      createdAt,
+      updatedAt: createdAt,
+    },
+  });
+
+  it("keeps looking across agent-only pages and coalesces repeated Up presses", async () => {
+    const { input } = setup("", true);
+    input.composerEditorRef.current!.isCaretOnVisualEdge = () => true;
+    const applied = Promise.withResolvers<string>();
+    const loadEarlierPromptHistory = vi
+      .fn<typeof input.loadEarlierPromptHistory>()
+      .mockResolvedValueOnce({
+        entries: [entry("update", "agent")],
+        history: { historyCursor: "second" },
+      })
+      .mockResolvedValueOnce({
+        entries: [entry("my prompt", "user"), entry("update", "agent")],
+        history: { historyCursor: null },
+      });
+    const onKey = composerCommandKeyHandler({
+      ...input,
+      promptHistory: { entries: [], history: { historyCursor: "first" } },
+      loadEarlierPromptHistory,
+      setComposerDraftPrompt: (_, prompt) => applied.resolve(prompt),
+    });
+    expect(onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+    onKey("ArrowUp", keyEvent("ArrowUp", false));
+    expect(await applied.promise).toBe("my prompt");
+    expect(loadEarlierPromptHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it("fills a gap before recalling a prompt from an older search result", async () => {
+    const { input } = setup("", true);
+    input.composerEditorRef.current!.isCaretOnVisualEdge = () => true;
+    const applied = Promise.withResolvers<string>();
+    const older = {
+      ...entry("old prompt", "user"),
+      projectedItem: makeStreamingTimelineFixture().visibleTurnItems[0]!,
+    };
+    const loadEarlierPromptHistory = vi
+      .fn<typeof input.loadEarlierPromptHistory>()
+      .mockResolvedValue({
+        entries: [older, entry("latest prompt", "user")],
+        history: { historyCursor: null },
+      });
+    const onKey = composerCommandKeyHandler({
+      ...input,
+      promptHistory: {
+        entries: [older],
+        history: {
+          historyCursor: "before-search-result",
+          gaps: [{ ordinal: 7, afterOrdinal: 1, seamItemId: "seam", cursor: "gap" }],
+        },
+      },
+      loadEarlierPromptHistory,
+      setComposerDraftPrompt: (_, prompt) => applied.resolve(prompt),
+    });
+    expect(onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+    expect(await applied.promise).toBe("latest prompt");
+    expect(loadEarlierPromptHistory).toHaveBeenCalledWith("seam", expect.any(AbortSignal));
+  });
+
+  it("leaves a new draft alone when earlier prompts arrive", async () => {
+    const { input } = setup("", true);
+    input.composerEditorRef.current!.isCaretOnVisualEdge = () => true;
+    const older =
+      Promise.withResolvers<Awaited<ReturnType<typeof input.loadEarlierPromptHistory>>>();
+    const onKey = composerCommandKeyHandler({
+      ...input,
+      promptHistory: { entries: [], history: { historyCursor: "first" } },
+      loadEarlierPromptHistory: () => older.promise,
+    });
+    expect(onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+    input.promptRef.current = "a new draft";
+    older.resolve({ entries: [entry("my prompt", "user")], history: { historyCursor: null } });
+    await older.promise;
+    expect(input.promptRef.current).toBe("a new draft");
   });
 });

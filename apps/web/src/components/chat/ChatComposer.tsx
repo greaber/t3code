@@ -277,9 +277,12 @@ import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
-import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
+import {
+  type ComposerPromptHistoryPosition,
+  type ComposerPromptHistoryWindow,
+} from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
-import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
+import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import {
   audioBlocksSteering,
   composerRunsDraftLocally,
@@ -432,7 +435,11 @@ export interface ChatComposerProps {
   activeThreadId: ThreadId | null;
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
-  promptHistoryEntries: ReadonlyArray<TimelineEntry>;
+  promptHistory: ComposerPromptHistoryWindow;
+  loadEarlierPromptHistory: (
+    gapSeamItemId: string | undefined,
+    signal: AbortSignal,
+  ) => Promise<ComposerPromptHistoryWindow | null>;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
 
@@ -593,7 +600,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadId,
     activeThread,
     activeThreadRuns,
-    promptHistoryEntries,
+    promptHistory,
+    loadEarlierPromptHistory,
     forceExpandedOnMobile,
     projectSelectionRequired,
     phase,
@@ -1163,6 +1171,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
+  const pendingRecallRef = useRef<AbortController | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancel a pending history read when the draft or its input mode changes
+  useLayoutEffect(() => {
+    return () => pendingRecallRef.current?.abort();
+  }, [
+    composerDraftTargetKey,
+    prompt,
+    pendingUserInputs.length,
+    composerImages.length,
+    composerFiles.length,
+    composerTerminalContexts.length,
+    composerPreviewAnnotations.length,
+    composerReviewComments.length,
+  ]);
   const promptHistoryPositionRef = useRef<{
     targetKey: string;
     position: ComposerPromptHistoryPosition;
@@ -1816,6 +1838,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       );
       return;
     }
+    if (textChanged) pendingRecallRef.current?.abort();
     onTypingGuardDraftChange();
     promptRef.current = nextPrompt;
     setPrompt(nextPrompt);
@@ -2754,7 +2777,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isSoftwareKeyboardOpen,
       isLiteralPendingAnswer,
       pendingUserInputs,
-      promptHistoryEntries,
+      promptHistory,
+      loadEarlierPromptHistory,
+      pendingRecallRef,
       promptHistoryPositionRef,
       composerDraftTarget,
       promptRef,
@@ -3985,6 +4010,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           event.target instanceof Element &&
           event.target.closest('[data-testid="composer-editor"]')
         ) {
+          pendingRecallRef.current?.abort();
           onTypingGuardBlur();
         }
         scheduleComposerCollapseCheck();

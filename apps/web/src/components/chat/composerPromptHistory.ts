@@ -1,3 +1,4 @@
+import type { ThreadHistoryMeta } from "@t3tools/client-runtime/state/threads";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
   EnvironmentContextRecord,
@@ -11,6 +12,7 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { Schema } from "effect";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
+import type { TimelineEntry } from "../../session-logic";
 
 const CLAUDE_ULTRATHINK_PREFIX = "Ultrathink:\n";
 const REVIEW_COMMENT_BLOCK_PATTERN = /<review_comment\b[^>]*>[\s\S]*?<\/review_comment>/g;
@@ -53,7 +55,7 @@ function findActive(
   return entries.findLastIndex((entry) => entry.prompt === position.recalled);
 }
 
-interface ComposerPromptHistoryStep {
+export interface ComposerPromptHistoryStep {
   readonly position: ComposerPromptHistoryPosition | null;
   readonly prompt: string;
   readonly mentions: ComposerPromptHistoryMentions;
@@ -226,4 +228,36 @@ export function stepComposerPromptHistory(input: {
   const entry = entries[activeIndex + 1];
   if (!entry) return { position: null, prompt: "", mentions: NO_MENTIONS };
   return recall(entry);
+}
+
+export interface ComposerPromptHistoryWindow {
+  readonly entries: ReadonlyArray<TimelineEntry>;
+  readonly history: Pick<ThreadHistoryMeta, "historyCursor" | "gaps">;
+}
+
+// A jump to an old search result can leave a gap. Only the continuous tail is safe to
+// walk until the gap is filled, even if an older prompt is already on screen.
+export function stepInPromptHistoryWindow(
+  source: ComposerPromptHistoryWindow,
+  direction: "backward" | "forward",
+  position: ComposerPromptHistoryPosition | null,
+  currentPrompt: string,
+) {
+  const gap = source.history.gaps?.at(-1);
+  const messages = source.entries.flatMap((entry) =>
+    entry.kind === "message" &&
+    (gap === undefined || !entry.projectedItem || entry.projectedItem.item.ordinal >= gap.ordinal)
+      ? [entry.message]
+      : [],
+  );
+  const entries = buildComposerPromptHistoryEntries(messages);
+  const step = stepComposerPromptHistory({ direction, entries, position, currentPrompt });
+  const cursor = gap?.cursor ?? source.history.historyCursor;
+  if (step || direction === "forward" || !cursor) return step;
+  if (
+    currentPrompt &&
+    (!position || position.recalled !== currentPrompt || findActive(entries, position) < 0)
+  )
+    return null;
+  return { cursor, gapSeamItemId: gap?.seamItemId };
 }

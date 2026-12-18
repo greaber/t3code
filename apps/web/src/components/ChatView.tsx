@@ -170,6 +170,7 @@ import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { composerRequiresModifier } from "../composer-logic";
 import {
   derivePhase,
+  deriveTimelineEntriesFromVisibleTurnItems,
   deriveActiveWorkStartedAt,
   deriveCanInterruptRunningThread,
   findLatestTaskList,
@@ -286,7 +287,7 @@ import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
-import { threadEnvironment } from "../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import {
   resolveProviderSkillsForCwd,
   resolveProvidersForCwd,
@@ -300,6 +301,7 @@ import {
   usePrimaryEnvironment,
 } from "../state/environments";
 import {
+  readThreadTurnItems,
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
@@ -1755,6 +1757,34 @@ export default function ChatView(props: ChatViewProps) {
       }) as const,
   );
   const timelineEntries = isServerThread ? serverTimelineEntries : draftTimelineEntries;
+  const loadEarlierPromptHistory = useStableCallback(
+    async (gapSeamItemId: string | undefined, signal: AbortSignal) => {
+      if (!routeThreadDetailRef) return null;
+      const result = await loadEarlierThreadHistory(
+        {
+          environmentId: routeThreadDetailRef.environmentId,
+          input: {
+            threadId: routeThreadDetailRef.threadId,
+            ...(gapSeamItemId === undefined ? {} : { gapSeamItemId }),
+          },
+        },
+        { signal },
+      );
+      if (signal.aborted || result._tag !== "Success" || result.value._tag === "error") return null;
+      // The command can settle before React renders the merged rows.
+      const rows = readThreadTurnItems(routeThreadDetailRef).filter(isCompleteTurnItemRow);
+      return {
+        history: appAtomRegistry.get(environmentThreadDetails.historyAtom(routeThreadDetailRef)),
+        entries: deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems: rows.filter(
+            ({ item }) => item.type === "user_message" || item.type === "user_input_request",
+          ),
+          optimisticMessages: optimisticUserMessages,
+          anchoredMessages: anchoredTimelineMessages,
+        }),
+      };
+    },
+  );
   const timelineMessages = timelineEntries.flatMap((entry) =>
     entry.kind === "message" ? [entry.message] : [],
   );
@@ -3977,7 +4007,11 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThreadId={activeThreadId}
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
-                                promptHistoryEntries={timelineEntries}
+                                promptHistory={{
+                                  entries: timelineEntries,
+                                  history: serverThreadHistory,
+                                }}
+                                loadEarlierPromptHistory={loadEarlierPromptHistory}
                                 forceExpandedOnMobile={
                                   forceExpandedMobileComposer && isDraftHeroState
                                 }
