@@ -101,7 +101,7 @@ directory and the active `t3-restart-when-idle.path` unit.
 Only subsequent updates can reserve eligible live turns. A detached benchmark started
 by Codex can stay in its durable systemd scope through a guarded update. The watcher
 matches the session’s host lock, PID, start time and scope throughout the five-minute
-window. Starting with an outgoing `0.1.13-grant.18` server, a native Codex command
+window. Starting with an outgoing `0.1.13-grant.19` server, a native Codex command
 can keep running if the watcher and server verify its identity and owner through
 commit. Earlier servers need a gap between commands. In-flight MCP calls and dynamic
 tools still have to finish. Ordinary idle restarts still wait for all benchmark workers

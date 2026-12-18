@@ -404,7 +404,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_native_commands_can_change_until_reservation_and_keep_running(self):
         self.turns()
-        self.identity = (*self.identity[:2], "0.1.13-grant.18", self.identity[3])
+        self.identity = (*self.identity[:2], "0.1.13-grant.19", self.identity[3])
         self.snapshot.return_value = (self.identity, None, 1)
         self.db.executescript(COMMAND)
         self.assertEqual(1, watcher.check(self.identity)["unfinished tools"])
@@ -428,7 +428,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_older_server_can_reserve_at_the_first_gap(self):
         self.turns()
-        self.identity = (*self.identity[:2], "0.1.13-grant.17", self.identity[3])
+        self.identity = (*self.identity[:2], "0.1.13-grant.18", self.identity[3])
         self.snapshot.return_value = (self.identity, None, 1)
         self.db.executescript(COMMAND)
 

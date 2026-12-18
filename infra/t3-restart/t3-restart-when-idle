@@ -449,7 +449,7 @@ def check(expected, *, allow_handoff=False):
             candidate = handoff(db, busy)
             # Earlier servers refuse live commands. Keep sampling for a gap
             # instead of losing the stable window to a predictable refusal.
-            if candidate and candidate.commands and current < grant_version("0.1.13-grant.18"):
+            if candidate and candidate.commands and current < grant_version("0.1.13-grant.19"):
                 candidate = candidate._replace(needs_gap=True)
     if candidate:
         sessions = sorted({t["provider_session_id"] for t in candidate.turns})
