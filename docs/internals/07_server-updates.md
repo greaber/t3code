@@ -58,6 +58,8 @@ a failed trial can steal the rollback server's session or a reply can reach a mi
 
 Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
 child work, managed authentication or a disabled continuation preference can prevent handoff.
-Those cases retain ordinary shutdown recovery. After a failed claim, confirm that the old owner
-has stopped before applying ordinary recovery to that session alone. A pending question or approval
-still blocks automatic continuation. An unclaimed host expires even if the server never returns.
+Those cases retain ordinary shutdown recovery. After a failed claim, T3 reconciles the affected
+runs and preserves eligible questions as messages even if the old host might still be running.
+If T3 cannot confirm that the host stopped, it skips automatic continuation for that session.
+The next attempt to open it must confirm shutdown before starting a replacement. A pending question
+or approval also blocks automatic continuation. An unclaimed host expires even if the server never returns.

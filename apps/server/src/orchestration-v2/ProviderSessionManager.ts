@@ -281,7 +281,7 @@ export interface ProviderSessionManagerV2Shape {
     id: ProviderSessionId,
     stop: Effect.Effect<void, ProviderSessionCloseError>,
   ) => Effect.Effect<void>;
-  readonly retirementPending?: (instanceId: ProviderInstanceId) => boolean;
+  readonly retirementPending?: (providerSessionId: ProviderSessionId) => boolean;
   readonly hasParkedSession?: (
     instanceId: ProviderInstanceId,
     sessionId: ProviderSessionId,
@@ -3589,8 +3589,7 @@ export const layerWithOptions = (
               });
             }),
           ),
-        retirementPending: (providerInstanceId) =>
-          pendingRetirements.has(idAllocator.derive.providerSession({ providerInstanceId })),
+        retirementPending: (providerSessionId) => pendingRetirements.has(providerSessionId),
         hasParkedSession: (instanceId, providerSessionId) =>
           lookupAdapter({ instanceId, providerSessionId }).pipe(
             Effect.flatMap(
@@ -3791,21 +3790,21 @@ export const layerWithOptions = (
                 }),
               ).pipe(
                 // Release on interruption too; no event pump or idle timer exists to clean up yet.
-                Effect.onError((cause) =>
-                  releaseEntry(
-                    Cause.hasInterruptsOnly(cause)
-                      ? {
-                          providerSessionId: input.providerSessionId,
-                          reason: "manual_shutdown",
-                          detail: "The provider session start was interrupted.",
-                        }
-                      : {
-                          providerSessionId: input.providerSessionId,
-                          reason: "runtime_error",
-                          detail: "Failed to persist the provider-session attachment.",
-                        },
-                  ).pipe(logReleaseFailure(input.providerSessionId)),
-                ),
+                Effect.onError((cause) => {
+                  const interrupted = Cause.hasInterruptsOnly(cause);
+                  return releaseEntry({
+                    providerSessionId: input.providerSessionId,
+                    // Adoption failed before the pump started. Recovery still needs live questions.
+                    reason: input.adopt
+                      ? "server_shutdown"
+                      : interrupted
+                        ? "manual_shutdown"
+                        : "runtime_error",
+                    detail: interrupted
+                      ? "The provider session start was interrupted."
+                      : "Failed to persist the provider-session attachment.",
+                  }).pipe(logReleaseFailure(input.providerSessionId));
+                }),
               );
               yield* startEventPump(entry, sessionClosed);
               if (adapter.retired !== undefined) {

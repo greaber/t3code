@@ -498,12 +498,15 @@ it.effect("does not duplicate delivery and yields to newer user work or opt-out"
     yield* continueRestartedRun({
       threadId,
       sourceRunId: runId,
-      retirementPending: (id) => id === instanceId,
+      retirementPending: (id) => id === sessionId,
     }).pipe(Effect.provide(layerEnabled));
     assert.isEmpty(commands);
-    yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
-      Effect.provide(layerEnabled),
-    );
+    yield* continueRestartedRun({
+      threadId,
+      sourceRunId: runId,
+      retirementPending: (id) => id === ProviderSessionId.make("session:another"),
+    }).pipe(Effect.provide(layerEnabled));
+    assert.lengthOf(commands, 1);
     yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
       Effect.provide(layerEnabled),
     );
