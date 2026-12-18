@@ -87,6 +87,8 @@ type HookInput = {
   readonly projectId?: ProjectId | null | undefined;
   readonly projectName?: string | null | undefined;
   readonly ownerKey: string;
+  /** A question temporarily covers this draft without leaving its thread. */
+  readonly questionForDraft?: string | undefined;
   readonly disabled?: boolean | undefined;
   /**
    * Until a destination is chosen, voice input is offered and its first gesture opens Voice
@@ -105,13 +107,14 @@ type HookInput = {
   /** False while the editor stays mounted out of sight, so the indicator still shows. */
   readonly presented?: boolean | undefined;
   /**
-   * A draft that is stored outside its editor keeps recording when the editor shows another
-   * owner or unmounts; the transcript lands in the stored draft instead.
+   * Stored drafts can finish dictation away from their editor. Raw audio stays with the
+   * draft only while a question covers it in the same composer.
    */
   readonly persistentDraft?:
     | {
         readonly readStoredText: () => string | null;
         readonly commitStoredText: (text: string) => void;
+        readonly attachStoredAudio?: ((wav: ArrayBuffer) => void) | undefined;
         readonly open: () => void;
       }
     | undefined;
@@ -217,7 +220,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   const owns = snapshot.target?.ownerKey === input.ownerKey;
   const activity = useVoiceInputSessionActivity(session, input.ownerKey);
   const state = owns ? snapshot.state : IDLE_VOICE_STATE;
-  const recording = owns ? snapshot.target?.recording : null;
+  const recording =
+    owns || snapshot.target?.ownerKey === input.questionForDraft
+      ? snapshot.target?.recording
+      : null;
   const rawAudio = voiceInputBlocksSubmission(state)
     ? Boolean(recording)
     : !(owns && session?.hasSavedDictation) &&
@@ -250,7 +256,9 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     return () => {
       mountedRef.current = false;
       startRequestRef.current += 1;
-      session?.ownerChanged(latestRef.current.input.ownerKey);
+      const { ownerKey, questionForDraft } = latestRef.current.input;
+      session?.ownerChanged(ownerKey);
+      if (questionForDraft !== undefined) session?.ownerChanged(questionForDraft);
     };
   }, [session]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the global indicator this draft is on screen
@@ -306,16 +314,23 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     };
   }, [prepared, setup.downloading, setup.open, setupModelId]);
 
-  const previousOwnerRef = useRef(input.ownerKey);
+  const previousOwnerRef = useRef({ key: input.ownerKey, covered: input.questionForDraft });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- abandons a recording that cannot outlive its editor when the draft's owner changes
   useEffect(() => {
     const previous = previousOwnerRef.current;
-    if (previous === input.ownerKey && !input.disabled) return;
-    previousOwnerRef.current = input.ownerKey;
+    previousOwnerRef.current = { key: input.ownerKey, covered: input.questionForDraft };
+    if (
+      previous.covered !== undefined &&
+      previous.covered !== input.ownerKey &&
+      previous.covered !== input.questionForDraft
+    )
+      session?.ownerChanged(previous.covered);
+    if (previous.key === input.ownerKey && !input.disabled) return;
     startRequestRef.current += 1;
-    if (previous !== input.ownerKey) session?.ownerChanged(previous);
-    else if (session?.ownerKey === input.ownerKey) session.cancel();
-  }, [input.ownerKey, input.disabled, session]);
+    if (previous.key !== input.ownerKey) {
+      if (previous.key !== input.questionForDraft) session?.ownerChanged(previous.key);
+    } else if (session?.ownerKey === input.ownerKey) session.cancel();
+  }, [input.ownerKey, input.questionForDraft, input.disabled, session]);
 
   const submitAfterDictation = useStableCallback((submit: (text: string) => void) => {
     if (latestRef.current.input.disabled || state.phase === "preparing") return;
@@ -351,25 +366,28 @@ export function useEnvironmentSpeechInput(input: HookInput) {
           ? {
               environmentId: startContext.environmentId,
               grantId: rawAudioGrant,
-              canSubmit: () => live() && latestRef.current.input.canRecordAudio !== false,
+              canSubmit: () =>
+                live() &&
+                !latestRef.current.input.disabled &&
+                latestRef.current.input.canRecordAudio !== false,
               attach: async (uri, { signal }) => {
                 const response = await fetch(uri, { signal });
                 const samples = new Float32Array(await response.arrayBuffer());
                 signal.throwIfAborted();
                 const current = latestRef.current.input;
-                if (
-                  !live() ||
-                  current.disabled ||
-                  current.environmentId !== startContext.environmentId ||
-                  !current.attachAudio ||
-                  readRawAudioGrant() !== rawAudioGrant
-                ) {
+                const attach =
+                  current.environmentId !== startContext.environmentId
+                    ? undefined
+                    : !live() || current.disabled
+                      ? persistent?.attachStoredAudio
+                      : current.attachAudio;
+                if (!attach || readRawAudioGrant() !== rawAudioGrant) {
                   throw new VoiceTranscriptionError({
                     code: "unavailable",
                     message: m(msg("This draft is no longer available.")),
                   });
                 }
-                await current.attachAudio(encodeSpeechWav(samples));
+                await attach(encodeSpeechWav(samples));
               },
             }
           : null,

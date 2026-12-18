@@ -11658,7 +11658,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each([false, true])(
+  it.effect.each([false, true, "retry", "retry twice"] as const)(
     "restarts a continuation that failed before its prompt, unless stopped (%s)",
     (stopped) =>
       Effect.gen(function* () {
@@ -11736,19 +11736,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             },
           ],
         });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          createdBy: "agent",
-          creationSource: "server",
-          commandId: CommandId.make(`${threadId}:message:continuation`),
-          threadId,
-          messageId: messageId("continuation"),
-          text: "Continue where you left off.",
-          attachments: [],
-          modelSelection,
-          dispatchMode: { type: "start_immediately" },
-          restartContinuationOfRunId: cut.id,
-        });
+        const continueRun = (key: string, restartContinuationOfRunId: RunId) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make(`${threadId}:message:${key}`),
+            threadId,
+            messageId: messageId(key),
+            text: "Continue where you left off.",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+            restartContinuationOfRunId,
+          });
+        yield* continueRun("continuation", cut.id);
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           createdBy: "user",
@@ -11764,6 +11766,42 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const continuation = (yield* runFor("continuation"))!;
         assert.isNotNull(continuation.rootNodeId);
         const queued = (yield* runFor("queued"))!;
+        // The continuation loaded its provider thread, and the provider keeps work for its turn.
+        const { providerThreads } = yield* orchestrator.getThreadProjection(threadId);
+        const providerThread = providerThreads.find(
+          (candidate) => candidate.id === continuation.providerThreadId,
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:provider-thread`),
+              type: "provider-thread.updated",
+              threadId,
+              driver: providerThread.driver,
+              providerInstanceId: providerThread.providerInstanceId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...providerThread,
+                providerSessionId: ProviderSessionId.make(`${threadId}:session`),
+              },
+            },
+          ],
+        });
+        const loadEnded = yield* Deferred.make<RunId | undefined>();
+        // The load stays with the failed run until its retry takes it, and only its run ends it.
+        let loadRunId = continuation.id;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sessionSpy = vi.spyOn(sessions, "get").mockReturnValue(
+          Effect.succeedSome({
+            retryRestartLoad: ({ runId, retryRunId }) =>
+              Effect.sync(() => {
+                if (loadRunId === runId) loadRunId = retryRunId;
+              }),
+            endRestartLoad: ({ runId }) =>
+              Effect.asVoid(Deferred.succeed(loadEnded, runId === loadRunId ? runId : undefined)),
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
         // The failure holds the queue after the reactor scheduled any retry.
         const held = yield* eventSink
           .stream({ threadId, afterSequence: yield* orchestrator.getThreadEventSequence(threadId) })
@@ -11779,40 +11817,44 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           );
         yield* Effect.yieldNow;
         const now = yield* DateTime.now;
-        yield* write("continuation:failed", { ...continuation, status: "failed" }, [
-          {
-            id: EventId.make(`${threadId}:continuation:error`),
-            type: "turn-item.updated",
-            threadId,
-            runId: continuation.id,
-            nodeId: continuation.rootNodeId,
-            providerInstanceId: continuation.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: TurnItemId.make(`${threadId}:continuation:error`),
-              type: "error",
+        const failStart = (continuation: OrchestrationV2Run) => {
+          assert.isNotNull(continuation.rootNodeId);
+          return write(`${continuation.id}:failed`, { ...continuation, status: "failed" }, [
+            {
+              id: EventId.make(`${continuation.id}:error`),
+              type: "turn-item.updated",
               threadId,
               runId: continuation.id,
               nodeId: continuation.rootNodeId,
-              providerThreadId: continuation.providerThreadId,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 2,
-              status: "failed",
-              title: "Provider failure",
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              failure: {
-                class: "provider_error",
-                message: "Claude timed out while registering its MCP tools.",
-                code: null,
-                retryable: null,
+              providerInstanceId: continuation.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`${continuation.id}:error`),
+                type: "error",
+                threadId,
+                runId: continuation.id,
+                nodeId: continuation.rootNodeId,
+                providerThreadId: continuation.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: continuation.ordinal,
+                status: "failed",
+                title: "Provider failure",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                failure: {
+                  class: "provider_error",
+                  message: "Claude timed out while registering its MCP tools.",
+                  code: null,
+                  retryable: null,
+                },
               },
             },
-          },
-        ]);
+          ]);
+        };
+        yield* failStart(continuation);
         yield* Fiber.join(held);
         const retriesOf = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
           runs.filter((run) => run.restartContinuationOfRunId === continuation.id),
@@ -11827,16 +11869,31 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           sourceRunId: continuation.id,
           processLossCount: 2,
         });
+        // regression: a start that failed under load paused the goal that its retry was to continue
+        assert.isFalse(yield* Deferred.isDone(loadEnded), "the retry takes over the load");
+        // regression: a Stop of the retry before its start left the goal active
+        if (stopped === "retry" || stopped === "retry twice")
+          yield* continueRun("retry", continuation.id);
         if (stopped) {
+          const [retry = continuation] = yield* retriesOf;
+          let last = retry;
+          if (stopped === "retry twice") {
+            // The first retry fails before reaching the adapter, leaving the load with its predecessor.
+            yield* failStart(retry);
+            yield* continueRun("last", retry.id);
+            last = (yield* runFor("last"))!;
+          }
           yield* orchestrator.dispatch({
             type: "thread.stop",
             commandId: CommandId.make(`${threadId}:stop`),
             threadId,
           });
+          assert.equal(yield* Deferred.await(loadEnded), last.id);
         }
+        sessionSpy.mockRestore();
         yield* TestClock.adjust("61 seconds");
         yield* worker.drain();
-        assert.lengthOf(yield* retriesOf, stopped ? 0 : 1);
+        assert.lengthOf(yield* retriesOf, stopped === true ? 0 : 1);
       }),
   );
 

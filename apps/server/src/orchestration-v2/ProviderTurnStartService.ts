@@ -481,6 +481,28 @@ export const layer: Layer.Layer<
             ),
             Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems)),
           ),
+        readLatestProviderTurnOrdinal: (turn: {
+          readonly threadId: ThreadId;
+          readonly providerThreadId: OrchestrationV2ProviderThread["id"];
+        }) =>
+          projectionStore.getThreadRecords(turn.threadId, ["providerTurns"]).pipe(
+            Effect.map((records) =>
+              records.providerTurns.reduce(
+                (latest, stored) =>
+                  stored.providerThreadId === turn.providerThreadId
+                    ? Math.max(latest, stored.ordinal)
+                    : latest,
+                0,
+              ),
+            ),
+            Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(0) }),
+            Effect.catch((cause) =>
+              Effect.logWarning("Failed to read stored provider turn ordinals.", {
+                threadId: turn.threadId,
+                cause,
+              }).pipe(Effect.as(null)),
+            ),
+          ),
         shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),
         shouldFinalizeRun: () => isCurrentAttemptIn(["starting", "running"]),
         hasUnpairedRunInterruptRequest: () =>
@@ -1521,29 +1543,36 @@ export const layer: Layer.Layer<
         );
         // Row identity survives recovery; only accepted native input and delivered history occupy the new session.
         const nativeContextEstimate = Effect.gen(function* () {
-          return sameNativeThread
-            ? (yield* projectionStore.getTurnStartHistory(input.threadId)).reduce((sum, item) => {
-                const acceptedNatively =
-                  item.providerThreadId === providerThread.id &&
-                  item.runId !== null &&
-                  (nativeInputRunIds.has(item.runId) ||
-                    (legacyInputRunIds.has(item.runId) &&
-                      !coveredItemIds.has(item.id) &&
-                      !legacyRecoveredRunIds.has(item.runId)));
-                if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
-                  return sum;
-                const historical = historicalMessage(item);
-                const nativeAttachments =
-                  item.type === "user_message" && acceptedNatively
-                    ? attachmentTokenAllowance(item.attachments)
-                    : 0;
-                return (
-                  sum +
-                  (historical === null ? 0 : estimateTextTokens(historical.text)) +
-                  nativeAttachments
-                );
-              }, 0)
-            : 0;
+          if (!sameNativeThread) return 0;
+          // A delivered command may contain only the tail of the stored output.
+          const deliveredText = new Map<string, string>();
+          for (const handoff of settledHandoffs) {
+            const ids = new Set(handoff.delivery?.itemIds);
+            for (const message of handoff.history?.messages ?? []) {
+              if (ids.has(message.itemId)) deliveredText.set(message.itemId, message.text);
+            }
+          }
+          return yield* projectionStore.sumTurnStartHistory(input.threadId, (item) => {
+            const acceptedNatively =
+              item.providerThreadId === providerThread.id &&
+              item.runId !== null &&
+              (nativeInputRunIds.has(item.runId) ||
+                (legacyInputRunIds.has(item.runId) &&
+                  !coveredItemIds.has(item.id) &&
+                  !legacyRecoveredRunIds.has(item.runId)));
+            if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
+              return 0;
+            const sent = !acceptedNatively ? deliveredText.get(item.id) : undefined;
+            if (sent !== undefined) return estimateTextTokens(sent);
+            const historical = historicalMessage(item);
+            const nativeAttachments =
+              item.type === "user_message" && acceptedNatively
+                ? attachmentTokenAllowance(item.attachments)
+                : 0;
+            return (
+              (historical === null ? 0 : estimateTextTokens(historical.text)) + nativeAttachments
+            );
+          });
         });
         const modelContextWindow =
           knownModelWindow ??
@@ -2105,6 +2134,11 @@ export const layer: Layer.Layer<
               handoff.toProviderThreadId === providerThread.id &&
               handoff.strategy === "manual_context",
           );
+        if (run.restartContinuationOfRunId !== undefined) {
+          yield* ProviderSessionManager.retryRestartLoad(session, providerThread, run, (id) =>
+            Effect.succeed(projection.runs.find((source) => source.id === id)),
+          );
+        }
         const resumed = yield* Effect.result(
           uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory
             ? Effect.fail(
@@ -2126,6 +2160,9 @@ export const layer: Layer.Layer<
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 importedNativeSession,
+                ...(run.restartContinuationOfRunId === undefined
+                  ? {}
+                  : { restartContinuationRunId: run.id }),
               }),
         );
         if (resumed._tag === "Success") {
@@ -2211,6 +2248,10 @@ export const layer: Layer.Layer<
             ],
           });
           if (!abandoned.committed) return undefined;
+        }
+        // The replacement's first turn cannot settle a load on the old native thread.
+        if (run.restartContinuationOfRunId !== undefined && session.endRestartLoad !== undefined) {
+          yield* session.endRestartLoad({ providerThread, runId: run.id });
         }
         yield* providerSessions.forgetLoadedProviderThread({
           providerSessionId: session.providerSessionId,
@@ -2829,6 +2870,7 @@ export const layer: Layer.Layer<
           (legacyInputRunIds.size > 0 &&
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
+        readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,

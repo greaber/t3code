@@ -1,3 +1,4 @@
+import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -291,6 +292,38 @@ const ProjectionCheckpointContext = Schema.Struct({
 });
 export type ProjectionCheckpointContext = typeof ProjectionCheckpointContext.Type;
 const decodeCheckpointContext = Schema.decodeUnknownEffect(ProjectionCheckpointContext);
+
+// Fork visibility and coverage still need item identities, including items with no historical message.
+function compactHandoffItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  switch (item.type) {
+    case "command_execution": {
+      // Keep one extra unit so limitCommandOutput still detects truncation. Copy the slice:
+      // V8 otherwise retains the entire output until selection finishes.
+      const keep = HANDOFF_COMMAND_OUTPUT_CHARS + 1;
+      if (item.output === undefined || item.output.length <= keep) return item;
+      return {
+        ...item,
+        output: Buffer.from(item.output.slice(-keep), "utf16le").toString("utf16le"),
+      };
+    }
+    case "file_change": {
+      const { diffStr: _diff, oldStr: _old, newStr: _new, ...paths } = item;
+      return paths;
+    }
+    case "dynamic_tool": {
+      const { output: _output, ...tool } = item;
+      return { ...tool, input: null };
+    }
+    case "reasoning":
+      return { ...item, text: "" };
+    case "subagent": {
+      const { progress: _progress, ...task } = item;
+      return { ...task, prompt: "", result: null };
+    }
+    default:
+      return item;
+  }
+}
 
 export interface ProjectionCheckpointCaptureContext {
   readonly run: OrchestrationV2Run | undefined;
@@ -765,6 +798,16 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runIds?: ReadonlyArray<RunId>,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
+  /** Includes non-message rows for fork visibility, summaries and coverage. */
+  readonly getHandoffItems: (
+    threadId: ThreadId,
+    runIds?: ReadonlyArray<RunId | null>,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
+  /** Native occupancy counts full outputs, even when the next handoff only sends their tails. */
+  readonly sumTurnStartHistory: (
+    threadId: ThreadId,
+    cost: (item: OrchestrationV2TurnItem) => number,
+  ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getThreadProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
@@ -1392,6 +1435,7 @@ const shellIndexLineage = (row: {
   ...(row.side_chat === null ? {} : { sideChat: row.side_chat === 1 }),
 });
 
+const encodeRowIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.Number)));
 const encodeIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 // Empty filters still scan SQLite rows; short-circuit them, including turnItemTypes: [].
@@ -5773,23 +5817,84 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
         );
 
+    // Sort only keys, never payloads. A single SQLite snapshot keeps rowids stable across pages.
+    const visitHistory = Effect.fn("ProjectionStore.visitHistory")(
+      function* (
+        threadId: ThreadId,
+        runIds: ReadonlyArray<RunId | null> | undefined,
+        mode: "turn-start" | "all",
+        visit: (item: OrchestrationV2TurnItem) => void,
+      ) {
+        if (mode !== "turn-start") {
+          const threads =
+            yield* sql`SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+          if (!threads.length) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        }
+        if (runIds?.length === 0) return;
+        const eligible = sql`type IN ('user_message','assistant_message','command_execution','error',
+              'run_interrupt_result','file_change','proposed_plan')`;
+        const keys = yield* sql<{ readonly rowid: number; readonly bytes: number }>`
+          SELECT rowid, octet_length(payload_json) AS bytes
+          FROM orchestration_v2_projection_turn_items
+            ${mode === "turn-start" && runIds !== undefined ? sql`INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx` : sql``}
+          WHERE thread_id = ${threadId}
+            ${mode === "turn-start" ? sql`AND ${eligible}` : sql``}
+            ${runIds === undefined ? sql`` : turnItemRunIdsMatch(threadId, runIds)}
+          ORDER BY ${runIds === undefined ? sql`ordinal` : sql`+ordinal`} ASC, turn_item_id ASC
+        `;
+        for (let start = 0; start < keys.length;) {
+          // One oversized item can occupy a page on its own.
+          const ids: number[] = [];
+          let bytes = 0;
+          let end = start;
+          while (end < keys.length && end - start < 1024) {
+            const key = keys[end]!;
+            if (ids.length && bytes + key.bytes > 4 * 1024 * 1024) break;
+            bytes += key.bytes;
+            ids.push(key.rowid);
+            end++;
+          }
+          const rows = yield* sql<PayloadRow & { readonly rowid: number }>`
+            SELECT rowid, payload_json FROM orchestration_v2_projection_turn_items
+            WHERE rowid IN (SELECT value FROM json_each(${encodeRowIdList(ids)}))
+          `;
+          const payloads = new Map(rows.map((row) => [row.rowid, row.payload_json]));
+          for (; start < end; start++) {
+            visit(yield* decodeTurnItemPayload(payloads.get(keys[start]!.rowid)!));
+          }
+        }
+      },
+      (effect, threadId) =>
+        sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getTurnStartHistory: ProjectionStoreV2Shape["getTurnStartHistory"] = Effect.fn(
       "ProjectionStore.getTurnStartHistory",
-    )(
-      function* (threadId, runIds) {
-        const rows = yield* sql<PayloadRow>`
-          SELECT payload_json FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId}
-            AND type IN ('user_message','assistant_message','command_execution','error',
-              'run_interrupt_result','file_change','proposed_plan')
-            AND ${runIds === undefined ? sql`1` : sql`run_id IN ${sql.in(runIds)}`}
-          ORDER BY ordinal ASC, turn_item_id ASC
-        `;
-        return yield* decodeRows(decodeTurnItemPayload, threadId)(rows);
-      },
-      (effect, threadId, _runIds) =>
-        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
-    );
+    )(function* (threadId, runIds) {
+      const items: OrchestrationV2TurnItem[] = [];
+      yield* visitHistory(threadId, runIds, "turn-start", (item) =>
+        items.push(compactHandoffItem(item)),
+      );
+      return items;
+    });
+
+    const getHandoffItems: ProjectionStoreV2Shape["getHandoffItems"] = Effect.fn(
+      "ProjectionStore.getHandoffItems",
+    )(function* (threadId, runIds) {
+      const items: OrchestrationV2TurnItem[] = [];
+      yield* visitHistory(threadId, runIds, "all", (item) => items.push(compactHandoffItem(item)));
+      return items;
+    });
+
+    const sumTurnStartHistory: ProjectionStoreV2Shape["sumTurnStartHistory"] = Effect.fn(
+      "ProjectionStore.sumTurnStartHistory",
+    )(function* (threadId, cost) {
+      let sum = 0;
+      yield* visitHistory(threadId, undefined, "turn-start", (item) => {
+        sum += cost(item);
+      });
+      return sum;
+    });
 
     const getThreadProjection: ProjectionStoreV2Shape["getThreadProjection"] = (threadId) =>
       sql
@@ -10501,6 +10606,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
+      getHandoffItems: readOnReader(getHandoffItems),
+      sumTurnStartHistory: readOnReader(sumTurnStartHistory),
       getTurnStartHistory: readOnReader(getTurnStartHistory),
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
       getRunningTurnContext: readOnReader(getRunningTurnContext),

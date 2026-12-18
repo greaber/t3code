@@ -184,6 +184,19 @@ describe("handoff budget", () => {
     assert.isAtMost(historyCost(selected.messages, selected.context), 3_000);
   });
 
+  it("keeps the conversation ahead of newer command output when a handoff is tight", () => {
+    const commands = ["older", "newest"].map((id) => ({
+      ...message(id, "assistant", id + "x".repeat(1_000)),
+      kind: "command_execution" as const,
+    }));
+    const selected = selectHistory({
+      messages: [...messages, ...commands],
+      coverage: "runs 1-2",
+      budget: 2_500,
+    });
+    assert.deepEqual(selected.messages, messages);
+  });
+
   it("points history recovery at the omitted items instead of a read from the thread's start", () => {
     const omitted = message("item:omitted", "assistant", "o".repeat(4_000));
     const selected = selectHistory({
@@ -210,7 +223,7 @@ describe("handoff budget", () => {
     });
     assert.include(
       selected.context,
-      "Selected 1 intact item; omitted 1 item. Omitted item IDs, newest last: prior.",
+      "Selected 1 item and omitted 1 item. Omitted item IDs, newest last: prior.",
     );
     const unlisted = selectHistory({
       messages: [hello],

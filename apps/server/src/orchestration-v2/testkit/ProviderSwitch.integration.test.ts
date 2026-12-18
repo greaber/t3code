@@ -103,6 +103,7 @@ function makeTestAdapter(input: {
   readonly driver: ProviderDriverKind;
   readonly capabilities: OrchestrationV2ProviderCapabilities;
   readonly modelSelection: ModelSelection;
+  readonly commandOutputByRunOrdinal?: Readonly<Record<number, string>>;
   readonly responseByRunOrdinal: Readonly<Record<number, string>>;
   readonly responseByThreadId?: Readonly<Record<string, Readonly<Record<number, string>>>>;
   readonly capturedTurns: Ref.Ref<ReadonlyArray<CapturedTurn>>;
@@ -437,6 +438,7 @@ function makeTestAdapter(input: {
                 input.responseByThreadId?.[turnInput.threadId]?.[turnInput.runOrdinal] ??
                 input.responseByRunOrdinal[turnInput.runOrdinal] ??
                 `${input.driver} response for run ${turnInput.runOrdinal}`;
+              const commandOutput = input.commandOutputByRunOrdinal?.[turnInput.runOrdinal];
               const providerEvents: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> = [
                 {
                   type: "provider_turn.updated",
@@ -480,12 +482,21 @@ function makeTestAdapter(input: {
                     startedAt: eventTime,
                     completedAt: eventTime,
                     updatedAt: eventTime,
-                    type: "assistant_message",
-                    messageId: MessageId.make(
-                      `message:${input.driver}:${turnInput.threadId}:${turnInput.runOrdinal}:assistant`,
-                    ),
-                    text: rejectedHistory ? "" : response,
-                    streaming: false,
+                    ...(commandOutput === undefined
+                      ? {
+                          type: "assistant_message",
+                          messageId: MessageId.make(
+                            `message:${input.driver}:${turnInput.threadId}:${turnInput.runOrdinal}:assistant`,
+                          ),
+                          text: rejectedHistory ? "" : response,
+                          streaming: false,
+                        }
+                      : {
+                          type: "command_execution",
+                          input: "run tests",
+                          output: commandOutput,
+                          exitCode: 0,
+                        }),
                   },
                 },
                 {
@@ -1421,7 +1432,8 @@ describe("orchestration v2 provider switching", () => {
           driver: CODEX_DRIVER,
           capabilities: CodexProviderCapabilitiesV2,
           modelSelection: CODEX_MODEL_SELECTION,
-          responseByRunOrdinal: { 2: "Source work" },
+          responseByRunOrdinal: { 4: "Further work" },
+          commandOutputByRunOrdinal: { 2: "x".repeat(500_000) + "all tests passed" },
           capturedTurns,
         }),
         // No window and no usage, like an ACP registry agent that sends no usage_update.
@@ -1487,6 +1499,17 @@ describe("orchestration v2 provider switching", () => {
           "completed",
         );
         // A second generation means T3 discarded the native session as full.
+        assert.equal(yield* Ref.get(generation), 1);
+        assert.include((yield* Ref.get(capturedTurns)).at(-1)?.text ?? "", "[truncated]");
+        // Only the tail reached Claude. Charging the full log would replace its session here.
+        yield* dispatch(4, "One more step", CODEX_MODEL_SELECTION);
+        yield* wait(4);
+        yield* dispatch(5, "Finish in the original session", CLAUDE_MODEL_SELECTION);
+        yield* wait(5);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.status,
+          "completed",
+        );
         assert.equal(yield* Ref.get(generation), 1);
       }).pipe(
         Effect.provide(
