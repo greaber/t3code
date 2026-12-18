@@ -12,8 +12,9 @@ T3 boots the device and shows its live stream in the Device panel. Follow its
 returned `quickStart`, using the exact `agentDevice.command` and all `targetArgs`
 on every operation. Use `device_screenshot` to inspect the screen.
 
-If T3 device tools or the selected device are unavailable, report the blocker
-and stop verification. Do not install or switch to another automation system.
+If the selected device is unavailable, try another suitable free device. Leave
+other sessions alone unless explicitly authorized. Continue independent checks
+and report any verification gaps.
 
 ## Use an isolated backend
 
