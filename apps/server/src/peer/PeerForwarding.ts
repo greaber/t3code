@@ -141,7 +141,7 @@ export function environmentLinksResult(
       lastError: link.lastError,
     })),
     notListed:
-      "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. Only call t3_environment_link for another machine missing from links, with a hint from the user's words.",
+      "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links.",
   };
 }
 
