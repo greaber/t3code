@@ -6230,6 +6230,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           started: Set<string>;
           liveOutput: Set<string>;
           liveItems: Set<string>;
+          liveStarts: Map<string, number>;
           pending?: Array<Effect.Effect<void>>;
           finished: Set<string>;
           observeCommand: (id: string, processId: string | null | undefined) => void;
@@ -6283,6 +6284,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if ("item" in payload) {
               const item = payload.item;
               restoring.liveItems.add(item.id);
+              if (method === "item/started" && !restoring.liveStarts.has(item.id))
+                restoring.liveStarts.set(item.id, restoring.pending.length);
               if (item.type === "commandExecution" && item.status === "inProgress") {
                 restoring.observeCommand(item.id, item.processId);
                 if (item.aggregatedOutput && !restoring.liveOutput.has(item.id))
@@ -10275,6 +10278,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               started: new Set(),
               liveOutput: new Set(),
               liveItems: new Set(),
+              liveStarts: new Map(),
               pending,
               observeCommand(id, processId) {
                 unseen.delete(id);
@@ -10330,7 +10334,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
             } while (cursor !== null);
             const now = DateTime.toEpochMillis(yield* DateTime.now);
+            let delivered = 0;
             for (const { item, startedAtMs, completedAtMs } of missing.reverse()) {
+              // Dispatch through a matching live start in wire order. Otherwise the
+              // snapshot can claim its ordinal and hide actual progress after a retry.
+              const through = restoring.liveStarts.get(item.id) ?? 0;
+              while (delivered < through) yield* pending[delivered++]!;
               if (finished.has(item.id)) continue;
               // A statusless page entry may only be the prefix of a live message.
               // Prefer the ordered stream when both sources describe the same item.
@@ -10364,7 +10373,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             // The reader can append during a yield. Switch to direct delivery with
             // no yield between observing the empty queue and dropping it.
-            for (const notification of pending) yield* notification;
+            while (delivered < pending.length) yield* pending[delivered++]!;
             delete restoring.pending;
             yield* turnTerminalizationPermit.withPermits(1)(
               Effect.gen(function* () {

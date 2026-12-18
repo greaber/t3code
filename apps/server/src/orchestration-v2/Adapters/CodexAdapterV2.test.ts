@@ -1829,6 +1829,8 @@ describe("CodexAdapterV2 session initialize", () => {
     "missing",
     "conflict",
     "live retry",
+    "recovered during paging",
+    "overlapping commentary",
     "old preview stop",
   ] as const;
   it.effect.each(recoveryCases)("reserves only the current command after retry (%s)", (scenario) =>
@@ -2058,22 +2060,58 @@ describe("CodexAdapterV2 session initialize", () => {
               },
             },
           },
-          {
-            type: "emit_inbound",
-            frame: {
-              method: "error",
-              params: {
-                threadId: nativeThreadId,
-                turnId: "retry",
-                willRetry: true,
-                error: {
-                  message: "Reconnecting... 2/5",
-                  codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 529 } },
-                },
+        );
+      const recovered = scenario === "recovered during paging";
+      const commentary = scenario === "overlapping commentary";
+      const next = { ...command, id: "next", processId: "18" };
+      const target = { threadId: nativeThreadId, turnId: "retry" };
+      const note = {
+        id: "comment",
+        type: "agentMessage",
+        phase: "commentary",
+        text: "starting the benchmark",
+      };
+      if (recovered || scenario === "live retry")
+        replay.push({
+          type: "emit_inbound",
+          frame: {
+            method: "error",
+            params: {
+              threadId: nativeThreadId,
+              turnId: "retry",
+              willRetry: true,
+              error: {
+                message: "Reconnecting... 2/5",
+                codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 529 } },
               },
             },
           },
+        });
+      if (commentary)
+        replay.push(
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "item/started",
+              params: { ...target, item: note, startedAtMs: 1782622442000 },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "item/completed",
+              params: { ...target, item: note, completedAtMs: 1782622442200 },
+            },
+          },
         );
+      if (recovered || commentary)
+        replay.push({
+          type: "emit_inbound",
+          frame: {
+            method: "item/started",
+            params: { ...target, item: next, startedAtMs: 1782622443000 },
+          },
+        });
       const resumed = yield* openReplaySession(
         makeCodexReplayTranscript({
           scenario: "recovered-host",
@@ -2103,7 +2141,11 @@ describe("CodexAdapterV2 session initialize", () => {
                   data:
                     scenario === "missing" || scenario === "live retry"
                       ? []
-                      : [{ turnId: "retry", item: history }],
+                      : [
+                          ...(recovered || commentary ? [{ turnId: "retry", item: next }] : []),
+                          ...(commentary ? [{ turnId: "retry", item: note }] : []),
+                          { turnId: "retry", item: history },
+                        ],
                 },
               },
             },
@@ -2123,6 +2165,22 @@ describe("CodexAdapterV2 session initialize", () => {
         return;
       }
       yield* rejoin;
+      if (recovered || commentary) {
+        const updated = { ...turn, runningCommandIds: [command.id, next.id] };
+        if (recovered) yield* TestClock.adjust("11 minutes");
+        assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([updated]));
+        assert.isTrue(yield* resumed.runtime.parkForRestart!([updated]));
+        const snapshot = parked[0] as {
+          positions: { id: string; ordinal: number }[];
+          recoveredProviderRetries: number;
+        };
+        if (recovered) assert.equal(snapshot.recoveredProviderRetries, 2);
+        if (commentary) {
+          const ordinal = (id: string) => snapshot.positions.find((p) => p.id === id)!.ordinal;
+          assert.isBelow(ordinal(note.id), ordinal(next.id));
+        }
+        return;
+      }
       if (scenario === "richer replay" || scenario === "normal") {
         const chunks: string[] = [];
         yield* resumed.events.pipe(
