@@ -8,8 +8,8 @@ import { type ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
 import {
   type ComposerPromptHistoryMentions,
   type ComposerPromptHistoryPosition,
-  buildComposerPromptHistoryEntries,
-  stepComposerPromptHistory,
+  stepInPromptHistoryWindow,
+  type ComposerPromptHistoryStep,
 } from "./composerPromptHistory";
 import {
   type ComposerSubmissionIntent,
@@ -34,6 +34,9 @@ import {
 } from "../../composer-list-continuation";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 
+// Limit the work one keypress can start in a thread made entirely of automated turns.
+const MAX_PROMPT_HISTORY_LOADS = 20;
+
 /**
  * The composer's key handling inside the editor: send shortcuts, the slash/mention menu,
  * prompt history on ArrowUp/ArrowDown, plan-mode toggle, prompt suggestions on Tab, and list continuation.
@@ -51,7 +54,9 @@ export function composerCommandKeyHandler(input: {
   readonly isSoftwareKeyboardOpen: boolean;
   readonly isLiteralPendingAnswer: boolean;
   readonly pendingUserInputs: ReadonlyArray<PendingUserInput>;
-  readonly promptHistoryEntries: ChatComposerProps["promptHistoryEntries"];
+  readonly promptHistory: ChatComposerProps["promptHistory"];
+  readonly loadEarlierPromptHistory: ChatComposerProps["loadEarlierPromptHistory"];
+  readonly pendingRecallRef: RefObject<AbortController | null>;
   readonly promptHistoryPositionRef: RefObject<{
     targetKey: string;
     position: ComposerPromptHistoryPosition;
@@ -113,7 +118,9 @@ export function composerCommandKeyHandler(input: {
     isSoftwareKeyboardOpen,
     isLiteralPendingAnswer,
     pendingUserInputs,
-    promptHistoryEntries,
+    promptHistory,
+    loadEarlierPromptHistory,
+    pendingRecallRef,
     promptHistoryPositionRef,
     composerDraftTarget,
     promptRef,
@@ -186,20 +193,49 @@ export function composerCommandKeyHandler(input: {
     if (!editor?.isCaretOnVisualEdge(direction === "backward" ? "start" : "end")) {
       return false;
     }
-    const step = stepComposerPromptHistory({
-      direction,
-      // Built on the keypress, not per render: the timeline changes on every streamed delta.
-      entries: buildComposerPromptHistoryEntries(
-        promptHistoryEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
-      ),
-      position,
-      currentPrompt: promptRef.current,
-    });
+    const currentPrompt = promptRef.current;
+    const stepIn = (source: ChatComposerProps["promptHistory"]) =>
+      stepInPromptHistoryWindow(source, direction, position, currentPrompt);
+    const apply = (step: ComposerPromptHistoryStep) => {
+      promptHistoryPositionRef.current = step.position
+        ? { targetKey: promptHistoryTargetKey, position: step.position }
+        : null;
+      replacePromptFromHistory(step.prompt, step.mentions);
+    };
+    if (direction === "forward") pendingRecallRef.current?.abort();
+    else if (pendingRecallRef.current && !pendingRecallRef.current.signal.aborted) return true;
+    const step = stepIn(promptHistory);
     if (!step) return false;
-    promptHistoryPositionRef.current = step.position
-      ? { targetKey: promptHistoryTargetKey, position: step.position }
-      : null;
-    replacePromptFromHistory(step.prompt, step.mentions);
+    if (!("cursor" in step)) {
+      apply(step);
+      return true;
+    }
+    const caret = editor.readSelectionRange().start;
+    const request = new AbortController();
+    pendingRecallRef.current = request;
+    const load = async () => {
+      let page = step;
+      for (let count = 0; count < MAX_PROMPT_HISTORY_LOADS; count++) {
+        const source = await loadEarlierPromptHistory(page.gapSeamItemId, request.signal);
+        if (
+          !source ||
+          request.signal.aborted ||
+          promptRef.current !== currentPrompt ||
+          promptHistoryPositionRef.current !== recalled ||
+          !composerEditorRef.current?.isCaretOnVisualEdge("start") ||
+          composerEditorRef.current.readSelectionRange().start !== caret
+        )
+          return;
+        const next = stepIn(source);
+        if (!next) return;
+        if (!("cursor" in next)) return apply(next);
+        if (next.cursor === page.cursor) return;
+        page = next;
+      }
+    };
+    void load().finally(() => {
+      if (pendingRecallRef.current === request) pendingRecallRef.current = null;
+    });
     return true;
   };
 

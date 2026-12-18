@@ -277,9 +277,12 @@ import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
-import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
+import {
+  type ComposerPromptHistoryPosition,
+  type ComposerPromptHistoryWindow,
+} from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
-import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
+import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import {
   audioBlocksSteering,
   composerRunsDraftLocally,
@@ -432,7 +435,11 @@ export interface ChatComposerProps {
   activeThreadId: ThreadId | null;
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
-  promptHistoryEntries: ReadonlyArray<TimelineEntry>;
+  promptHistory: ComposerPromptHistoryWindow;
+  loadEarlierPromptHistory: (
+    gapSeamItemId: string | undefined,
+    signal: AbortSignal,
+  ) => Promise<ComposerPromptHistoryWindow | null>;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
 
@@ -593,7 +600,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadId,
     activeThread,
     activeThreadRuns,
-    promptHistoryEntries,
+    promptHistory,
+    loadEarlierPromptHistory,
     forceExpandedOnMobile,
     projectSelectionRequired,
     phase,
@@ -696,6 +704,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useLayoutEffect(() => {
     onHeldRequestIdsChange(heldRequestIds);
   }, [heldRequestIds, onHeldRequestIdsChange]);
+  const shownPendingApprovalIds = pendingApprovals
+    .map((approval) => approval.requestId)
+    .filter((requestId) => !heldRequestIds.has(requestId));
   const activePendingApproval =
     incomingPendingApproval && !heldRequestIds.has(incomingPendingApproval.requestId)
       ? incomingPendingApproval
@@ -930,8 +941,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ? gt("Attach the interrupted file again or remove it")
           : gt("Attach the interrupted files again or remove them")
         : // A plain send waits for its uploads. Answers and approval redirects need them first.
-          questionAttachmentTarget ||
-            pendingApprovals.some((approval) => !heldRequestIds.has(approval.requestId))
+          questionAttachmentTarget || shownPendingApprovalIds.length > 0
           ? attachmentUploadBlockReason(
               {
                 imageIds: [...composerImages, ...composerFiles].map((attachment) => attachment.id),
@@ -1163,6 +1173,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
+  const shownApprovalsKey = JSON.stringify(shownPendingApprovalIds);
+  const pendingRecallRef = useRef<AbortController | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancel a pending history read when the draft or its input mode changes
+  useLayoutEffect(() => {
+    return () => pendingRecallRef.current?.abort();
+  }, [
+    composerDraftTargetKey,
+    prompt,
+    shownApprovalsKey,
+    pendingUserInputs.length,
+    composerImages.length,
+    composerFiles.length,
+    composerTerminalContexts.length,
+    composerPreviewAnnotations.length,
+    composerReviewComments.length,
+  ]);
   const promptHistoryPositionRef = useRef<{
     targetKey: string;
     position: ComposerPromptHistoryPosition;
@@ -1334,11 +1360,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isComposerApprovalState = activePendingApproval !== null;
   // A send declines the approvals shown here to redirect the agent, so it steers the waiting
   // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
-  const followUpBehavior = pendingApprovals.some(
-    (approval) => !heldRequestIds.has(approval.requestId),
-  )
-    ? "steer"
-    : settings.followUpBehavior;
+  const followUpBehavior = shownPendingApprovalIds.length > 0 ? "steer" : settings.followUpBehavior;
   const composerSuggestionsVisible = composerMenuOpen;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -1816,6 +1838,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       );
       return;
     }
+    if (textChanged) pendingRecallRef.current?.abort();
     onTypingGuardDraftChange();
     promptRef.current = nextPrompt;
     setPrompt(nextPrompt);
@@ -2754,7 +2777,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isSoftwareKeyboardOpen,
       isLiteralPendingAnswer,
       pendingUserInputs,
-      promptHistoryEntries,
+      promptHistory,
+      loadEarlierPromptHistory,
+      pendingRecallRef,
       promptHistoryPositionRef,
       composerDraftTarget,
       promptRef,
@@ -3790,9 +3815,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       getSendContext: () => ({
         answeringPendingUserInput: activePendingProgress !== null,
-        shownPendingApprovalIds: pendingApprovals
-          .map((approval) => approval.requestId)
-          .filter((requestId) => !heldRequestIds.has(requestId)),
+        shownPendingApprovalIds,
         prompt: promptRef.current,
         images: composerImagesRef.current,
         // Finishing a recording can submit before the effect that mirrors the draft into refs.
@@ -3848,8 +3871,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isEditingQueuedMessage,
       composerCursor,
       activePendingProgress,
-      pendingApprovals,
-      heldRequestIds,
+      shownPendingApprovalIds,
       composerTerminalContexts,
       insertComposerDraftTerminalContext,
       setComposerDraftReplyTo,
@@ -3985,6 +4007,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           event.target instanceof Element &&
           event.target.closest('[data-testid="composer-editor"]')
         ) {
+          pendingRecallRef.current?.abort();
           onTypingGuardBlur();
         }
         scheduleComposerCollapseCheck();
