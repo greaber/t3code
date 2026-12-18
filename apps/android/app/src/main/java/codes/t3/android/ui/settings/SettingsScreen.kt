@@ -709,7 +709,7 @@ fun SettingsScreen(
                             color = if (updateStatus == null && availableRelease != null) T3Colors.Accent else T3Colors.Muted,
                         )
                     }
-                    if (downloadingProgress >= 0f) {
+                    if (downloadingProgress > 0f) {
                         LinearProgressIndicator(
                             progress = { downloadingProgress },
                             color = T3Colors.Accent,
@@ -748,10 +748,11 @@ fun SettingsScreen(
                             Button(
                                 onClick = {
                                     downloadingProgress = 0f
-                                    updateStatus = "Downloading v${release.versionName}…"
+                                    updateStatus = "Preparing v${release.versionName}…"
                                     scope.launch {
                                         runCatching {
                                             syncManager.appUpdater.downloadAndInstall(release) { p ->
+                                                if (p == 0f) updateStatus = "Downloading v${release.versionName}…"
                                                 downloadingProgress = p
                                             }
                                         }.onSuccess {

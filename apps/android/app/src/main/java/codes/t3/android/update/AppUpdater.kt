@@ -31,6 +31,7 @@ data class AppReleaseInfo(
     val apkUrl: String,
     val sizeBytes: Long,
     val isNewer: Boolean,
+    val apkDigest: String? = null,
 )
 
 internal class ReleaseChecks(
@@ -60,6 +61,7 @@ class AppUpdater(
 ) {
     private val json = T3AuthClient.DefaultJson
 
+    private val downloads by lazy { ApkDownloads(File(context.cacheDir, "updates"), httpClient) }
     internal val checks = ReleaseChecks(fetch = ::fetchRelease)
 
     private suspend fun fetchRelease(): AppReleaseInfo? = withContext(Dispatchers.IO) {
@@ -80,43 +82,11 @@ class AppUpdater(
     suspend fun downloadAndInstall(
         release: AppReleaseInfo,
         onProgress: (Float) -> Unit,
-    ) = withContext(Dispatchers.IO) {
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val apkFile = File(updatesDir, "t3-android-${release.versionName}.apk")
-
-        val req = Request.Builder()
-            .url(release.apkUrl)
-            .header("User-Agent", "T3-Android/${BuildConfig.VERSION_NAME}")
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Download failed (HTTP ${resp.code})")
-            }
-            val body = resp.body ?: throw IllegalStateException("Empty APK response")
-            val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
-            body.byteStream().use { input ->
-                apkFile.outputStream().use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    var copied = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        copied += read
-                        if (total > 0) {
-                            onProgress((copied.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                        }
-                    }
-                }
-            }
+    ) {
+        val apkUri = withContext(Dispatchers.IO) {
+            val apkFile = downloads.prepare(release, onProgress)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
         }
-
-        val apkUri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile,
-        )
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(apkUri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -154,6 +124,7 @@ class AppUpdater(
                     apkUrl = downloadUrl,
                     sizeBytes = sizeBytes,
                     isNewer = isVersionNewer(versionName, current),
+                    apkDigest = apkAsset["digest"]?.jsonPrimitive?.contentOrNull,
                 )
             }
             return best
