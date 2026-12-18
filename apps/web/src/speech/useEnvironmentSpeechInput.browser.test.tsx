@@ -280,6 +280,7 @@ function Probe(props: {
   readonly showWizard?: boolean;
   readonly ownerKey?: string;
   readonly questionForDraft?: string;
+  readonly disabled?: boolean;
   readonly persistent?: boolean;
   readonly canRecordAudio?: boolean;
   readonly attachAudio?: (wav: ArrayBuffer) => Promise<void>;
@@ -292,6 +293,7 @@ function Probe(props: {
     cleanup: props.cleanup,
     ownerKey: props.ownerKey ?? "draft",
     questionForDraft: props.questionForDraft,
+    disabled: props.disabled,
     canRecordAudio: props.canRecordAudio,
     attachAudio: props.attachAudio,
     persistentDraft: props.persistent
@@ -950,8 +952,8 @@ it("sends a WAV with the original text, without a transcription destination or c
   }
 });
 
-it.each(["during", "after"] as const)(
-  "keeps a voice note with its thread when finished %s a question",
+it.each(["during the question", "after the question", "while awaiting approval"] as const)(
+  "keeps a voice note with its thread when finished %s",
   async (finish) => {
     setup();
     chooseRawAudio(true);
@@ -959,13 +961,19 @@ it.each(["during", "after"] as const)(
       const attach = vi.fn(async (_wav: ArrayBuffer) => {});
       const store = vi.fn((_wav: ArrayBuffer) => {});
       const questionAttach = vi.fn(async () => {});
-      const thread = (
+      const thread = (disabled = false) => (
         <>
-          <Probe ownerKey="thread" persistent attachAudio={attach} attachStoredAudio={store} />
+          <Probe
+            ownerKey="thread"
+            disabled={disabled}
+            persistent
+            attachAudio={attach}
+            attachStoredAudio={store}
+          />
           <GlobalVoiceInputIndicator />
         </>
       );
-      await using screen = await render(thread);
+      await using screen = await render(thread());
       await act(() => mocks.voice.start());
       await screen.rerender(
         <>
@@ -980,17 +988,20 @@ it.each(["during", "after"] as const)(
       );
       expect(attach).not.toHaveBeenCalled();
       using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array(160).buffer));
-      if (finish === "during") {
+      if (finish !== "during the question") {
+        await screen.rerender(thread(finish === "while awaiting approval"));
+        expect(mocks.voice.state.phase).toBe("recording");
+      }
+      const editable = finish === "after the question";
+      if (finish === "during the question") {
         await page.getByRole("button", { name: "Finish voice input" }).click();
       } else {
-        await screen.rerender(thread);
-        expect(mocks.voice.state.phase).toBe("recording");
         await act(() => mocks.voice.stop());
       }
-      const destination = finish === "during" ? store : attach;
+      const destination = editable ? attach : store;
       await vi.waitFor(() => expect(destination).toHaveBeenCalledOnce());
       expect(new DataView(destination.mock.calls[0]![0]).getUint32(0)).toBe(0x52494646);
-      expect(finish === "during" ? attach : store).not.toHaveBeenCalled();
+      expect(editable ? store : attach).not.toHaveBeenCalled();
       expect(questionAttach).not.toHaveBeenCalled();
       expect(mocks.transcribeCalls).toEqual([]);
     } finally {

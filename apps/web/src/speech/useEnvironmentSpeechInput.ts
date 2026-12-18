@@ -366,17 +366,21 @@ export function useEnvironmentSpeechInput(input: HookInput) {
           ? {
               environmentId: startContext.environmentId,
               grantId: rawAudioGrant,
-              canSubmit: () => live() && latestRef.current.input.canRecordAudio !== false,
+              canSubmit: () =>
+                live() &&
+                !latestRef.current.input.disabled &&
+                latestRef.current.input.canRecordAudio !== false,
               attach: async (uri, { signal }) => {
                 const response = await fetch(uri, { signal });
                 const samples = new Float32Array(await response.arrayBuffer());
                 signal.throwIfAborted();
                 const current = latestRef.current.input;
-                const attach = !live()
-                  ? persistent?.attachStoredAudio
-                  : !current.disabled && current.environmentId === startContext.environmentId
-                    ? current.attachAudio
-                    : undefined;
+                const attach =
+                  current.environmentId !== startContext.environmentId
+                    ? undefined
+                    : !live() || current.disabled
+                      ? persistent?.attachStoredAudio
+                      : current.attachAudio;
                 if (!attach || readRawAudioGrant() !== rawAudioGrant) {
                   throw new VoiceTranscriptionError({
                     code: "unavailable",
