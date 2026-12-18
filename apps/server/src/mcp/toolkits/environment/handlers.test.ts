@@ -9,6 +9,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   SecretRef,
+  ServerSettingsError,
   type ServerSettingsPatch,
   ThreadId,
   type OrchestrationV2ThreadShell,
@@ -743,6 +744,40 @@ it.effect("reports saved device support when local discovery returns a failed hu
                 hubBasePath: "/hub",
                 revision: 1,
               }),
+          }),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("explains a managed device refusal without exposing local settings paths", () =>
+  Effect.gen(function* () {
+    const result = yield* callSetting({ name: "enableAgentDeviceAccess", value: true });
+    expect(result).toMatchObject({
+      code: "capability_denied",
+      message: "enableAgentDeviceAccess is managed by Example Corp and cannot be changed.",
+    });
+    expect(JSON.stringify(result)).not.toContain("private-path");
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+        Layer.provideMerge(
+          layerEnvironment({
+            getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+            configure: () =>
+              Effect.fail(
+                new DeviceOperationError({
+                  operation: "configure",
+                  reason: "settings_failed",
+                  cause: new ServerSettingsError({
+                    settingsPath: "private-path",
+                    operation: "write-managed-setting",
+                    managedSetting: "enableAgentDeviceAccess",
+                    managedBy: "Example Corp",
+                  }),
+                }),
+              ),
           }),
         ),
       ),

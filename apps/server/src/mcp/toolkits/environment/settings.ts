@@ -10,7 +10,7 @@ import {
   ProviderInstanceMutation,
   ServerRemoveKeybindingInput,
   ServerSettings,
-  type ServerSettingsError,
+  ServerSettingsError,
   ServerUpsertKeybindingInput,
 } from "@t3tools/contracts";
 import { compileResolvedKeybindingRule } from "@t3tools/shared/keybindings";
@@ -163,8 +163,17 @@ export const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(funct
       const configured = yield* devices
         .configure(deviceFields[name](value), guard)
         .pipe(Effect.result);
-      if (configured._tag === "Failure" && configured.failure._tag === "OrchestratorMcpFailure")
-        return yield* configured.failure;
+      if (configured._tag === "Failure") {
+        const error = configured.failure;
+        if (error._tag === "OrchestratorMcpFailure") return yield* error;
+        if (
+          error._tag === "DeviceOperationError" &&
+          error.reason === "settings_failed" &&
+          error.cause instanceof ServerSettingsError &&
+          error.cause.operation === "write-managed-setting"
+        )
+          return yield* settingsError(error.cause);
+      }
       if (
         configured._tag === "Failure" ||
         (value &&
