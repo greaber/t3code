@@ -1,10 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercise the pre-CLI relay with isolated HTTP fixtures.
 import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
 import { expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 
 import { createCodexMcpRelay } from "./codexMcpRelay.ts";
+
+vi.mock("node:os", { spy: true });
 
 const VERSION = "2025-06-18";
 const initialize = JSON.stringify({
@@ -146,6 +150,33 @@ it("isolates credentials and sessions, rejects browser requests and never follow
   expect((await call(a, list, headers)).status).toBe(401);
 });
 
+it("accepts only local interface addresses for a server bound to a specific IP", async () => {
+  const nic = { mac: "00:00:00:00:00:00", internal: false, cidr: null, netmask: "" };
+  using interfaces = vi.spyOn(NodeOS, "networkInterfaces").mockReturnValue({
+    test: [
+      { ...nic, family: "IPv4", address: "100.64.0.40" },
+      { ...nic, family: "IPv6", address: "fd00::40", scopeid: 0 },
+    ],
+  });
+  using relay = await setup();
+  const register = (host: string) =>
+    relay.register({
+      threadId: "a",
+      endpoint: `http://${host}:43123/mcp`,
+      authorizationHeader: "Bearer a",
+    });
+  const client = register("100.64.0.40");
+  expect(register("[fd00::40]")).toEqual(client);
+  expect(register("[::1]")).toEqual(client);
+  for (const host of ["100.64.0.41", "[fd00::41]", "0.0.0.0", "[::]", "localhost"]) {
+    expect(() => register(host)).toThrow();
+  }
+  const previous = register("100.64.0.40");
+  interfaces.mockReturnValue({});
+  expect(() => register("100.64.0.40")).toThrow();
+  expect((await call(previous, list)).status).toBe(401);
+});
+
 it("rebinds a parked session once on the new port and sends each pending call once", async () => {
   const calls: Array<[string | undefined, string | string[] | undefined, string]> = [];
   using old = await fixture((request, response) => {
@@ -179,6 +210,11 @@ it("rebinds a parked session once on the new port and sends each pending call on
   );
   await Promise.all(queued.map((request) => request.admitted));
   expect(relay.park()).toBe(false);
+  // The committed server can hold /mcp until all other threads finish adoption.
+  const timeout = AbortSignal.timeout;
+  using _adoption = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms) => (ms <= 25_000 ? AbortSignal.abort() : timeout(ms - 25_000)));
   expect(
     relay.register({
       threadId: "a",
@@ -305,6 +341,49 @@ it("blocks parking during streamed tool results and releases passive event liste
   expect(await NodeStreamConsumers.text(stream)).toContain("data: result");
   expect(relay.park()).toBe(true);
   await closed.promise;
+});
+
+it("can park again while a passive GET waits for registration", async () => {
+  using target = await fixture((_request, response) => response.writeHead(204).end());
+  using relay = await setup();
+  const input = { threadId: "a", endpoint: target.endpoint, authorizationHeader: "Bearer a" };
+  const client = relay.register(input);
+  expect(relay.park()).toBe(true);
+  const pending = send(client, "", { expect: "100-continue" }, "GET");
+  await pending.admitted;
+  const parked = relay.park();
+  relay.register(input);
+  const reply = await pending.result;
+  reply.resume();
+  expect(parked).toBe(true);
+  expect(reply.statusCode).toBe(204);
+});
+
+it("cancels the upstream upload when a client aborts a streamed tool request", async () => {
+  const started = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  using target = await fixture((request, response) => {
+    request.once("data", started.resolve);
+    response.once("close", closed.resolve);
+  });
+  using relay = await setup();
+  const client = relay.register({
+    threadId: "a",
+    endpoint: target.endpoint,
+    authorizationHeader: "Bearer a",
+  });
+  const upload = NodeHttp.request(client.endpoint, {
+    method: "POST",
+    agent: false,
+    headers: { authorization: client.authorizationHeader, "mcp-method": "tools/call" },
+  });
+  upload.on("error", () => {});
+  upload.write(mutation.slice(0, -1));
+  await started.promise;
+  expect(relay.park()).toBe(false);
+  upload.destroy();
+  await closed.promise;
+  expect(relay.park()).toBe(true);
 });
 
 it("bounds parked requests, revokes waiting and old clients and closes its listening socket", async () => {

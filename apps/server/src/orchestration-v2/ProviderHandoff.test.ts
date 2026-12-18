@@ -113,7 +113,10 @@ describe("planned provider handoff", () => {
     const parkForRestart = vi.fn((turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
       Effect.succeed(turns.length > 0),
     );
-    const rejoin = vi.fn(() => Effect.succeed(true));
+    const rejoin = vi.fn(
+      (_target: ProviderAdapter.RunningProviderTurn, _activated: Effect.Effect<boolean>) =>
+        Effect.succeed(true),
+    );
     const service = Recovery.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -176,6 +179,7 @@ describe("planned provider handoff", () => {
       yield* recovery.activateHandoffs;
       yield* recovery.activateHandoffs;
       assert.equal(rejoin.mock.calls.length, 2);
+      for (const [, activated] of rejoin.mock.calls) assert.isTrue(yield* activated);
     }).pipe(Effect.provide(service));
   });
 });

@@ -2965,7 +2965,7 @@ export const layerWithOptions = (
             : {
                 rejoinTurn: (
                   input: ProviderAdapter.ProviderAdapterV2TurnInput,
-                  turn: ProviderAdapter.RunningProviderTurn,
+                  turn: ProviderAdapter.RejoiningProviderTurn,
                 ) =>
                   busyTurn(input, () =>
                     readLinkedEnvironments.pipe(

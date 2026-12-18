@@ -380,7 +380,10 @@ const startFailureMessage = (error: Error): string => {
 };
 
 export interface ProviderTurnStartServiceV2Shape {
-  readonly rejoin?: (target: ProviderAdapter.RunningProviderTurn) => Effect.Effect<boolean>;
+  readonly rejoin?: (
+    target: ProviderAdapter.RunningProviderTurn,
+    activated: Effect.Effect<boolean>,
+  ) => Effect.Effect<boolean>;
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -2938,7 +2941,7 @@ export const layer: Layer.Layer<
         ),
     );
     const rejoin = Effect.fn("ProviderTurnStartService.rejoin")(
-      function* (target: ProviderAdapter.RunningProviderTurn) {
+      function* (target: ProviderAdapter.RunningProviderTurn, activated: Effect.Effect<boolean>) {
         const { threadId, runId, providerThread, providerTurn } = target;
         const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
         const run = projection.runs.find((candidate) => candidate.id === runId);
@@ -3001,7 +3004,14 @@ export const layer: Layer.Layer<
           attempt,
           attemptId: attempt.id,
           providerTurnOrdinal: providerTurn.ordinal,
-          rejoin: target,
+          rejoin: {
+            ...target,
+            activated,
+            completedItems: yield* projectionStore.getCompletedNativeItemIds(
+              threadId,
+              providerTurn.id,
+            ),
+          },
           modelSelection: run.modelSelection,
           runtimePolicy: policy,
           message: {

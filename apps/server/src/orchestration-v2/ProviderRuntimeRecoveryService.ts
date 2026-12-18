@@ -13,13 +13,18 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../config.ts";
+import { retireParkedCodexHost } from "../process/codexHostClient.ts";
 import { handoffTurn, type HandoffTurn } from "./ProviderHandoff.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
@@ -180,9 +185,9 @@ const cancelledItem = (
       };
 
 export const make = Effect.gen(function* () {
-  const durable =
-    (yield* HostProcess.Platform) === "linux" &&
-    (yield* HostProcess.Environment).T3CODE_DURABLE_CODEX === "1";
+  const linux = (yield* HostProcess.Platform) === "linux";
+  const config = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
+  const durable = linux && (yield* HostProcess.Environment).T3CODE_DURABLE_CODEX === "1";
   const manager = Option.getOrUndefined(
     yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
   );
@@ -196,6 +201,14 @@ export const make = Effect.gen(function* () {
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const preserved = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
   const kept = new Set<ThreadId>();
+  const retire = new Set<HandoffTurn["sessionId"]>();
+  const closeParkedHost = (id: HandoffTurn["sessionId"]) =>
+    linux && config
+      ? Effect.tryPromise({
+          try: () => retireParkedCodexHost(config.stateDir, id),
+          catch: (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+        })
+      : Effect.void;
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {
       if (
@@ -221,7 +234,10 @@ export const make = Effect.gen(function* () {
           if (
             projection.runs.some(
               (run) =>
-                run.status === "running" || run.status === "starting" || run.status === "waiting",
+                run.status === "running" ||
+                run.status === "starting" ||
+                run.status === "waiting" ||
+                run.status === "preparing",
             )
           ) {
             for (const session of projection.providerSessions) blocked.add(session.id);
@@ -1186,21 +1202,26 @@ export const make = Effect.gen(function* () {
 
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
+    failedHandoff?: readonly HandoffTurn[],
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    const threadIds = yield* projections
-      .getRecoveryThreadIds("runtime")
-      .pipe(
-        Effect.mapError(
-          (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
-        ),
-      );
+    const threadIds = failedHandoff
+      ? failedHandoff.map((turn) => turn.threadId)
+      : yield* projections
+          .getRecoveryThreadIds("runtime")
+          .pipe(
+            Effect.mapError(
+              (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
+            ),
+          );
     let terminalizedRuns = 0;
     let stoppedSessions = 0;
     let closedRequests = 0;
     let retiredEffects = 0;
     const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
-    const stoppedThisPass = new Map<string, RecoverySession>();
+    const stoppedThisPass = new Map<string, RecoverySession>(
+      failedHandoff?.map((turn) => [turn.sessionId, turn.session] as const),
+    );
     const grouped = trigger === "shutdown" && threadIds.length > 1;
     const groupSize = grouped ? 32 : 1;
     for (let offset = 0; offset < threadIds.length; offset += groupSize) {
@@ -1219,7 +1240,15 @@ export const make = Effect.gen(function* () {
                 }),
             ),
           );
+          if (linux && trigger === "startup" && !failedHandoff) {
+            for (const session of projection.providerSessions) {
+              if (session.driver === "codex" && !preserved.has(session.id)) retire.add(session.id);
+            }
+          }
           const enabled =
+            !failedHandoff?.some(
+              (turn) => turn.threadId === threadId && turn.requests.length > 0,
+            ) &&
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate;
@@ -1257,11 +1286,14 @@ export const make = Effect.gen(function* () {
       // Eventless outbox cancellations also wait for the group's durable commit.
       if (cancelledEffectIds.length > 0) yield* outbox.signalCancellations(cancelledEffectIds);
     }
-    const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
-      Effect.mapError(
-        (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
-      ),
-    );
+    // Activation can fail for one host after the global drain. Never drain a reattached sibling.
+    const outboxReconciliation = failedHandoff
+      ? { requeued: 0, cancelled: 0 }
+      : yield* outbox.reconcileAfterProcessLoss.pipe(
+          Effect.mapError(
+            (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
+          ),
+        );
     // After the drain, which cancels every unsettled provider start. A crash before this write
     // leaves the run unstarted, so the next recovery sends it again.
     if (resends.length > 0) {
@@ -1348,32 +1380,38 @@ export const make = Effect.gen(function* () {
 
   // Until launcher commit, the old host must remain claimable by a rolled-back server.
   const activateHandoffs = Effect.gen(function* () {
-    if (!manager || !starter?.rejoin) return;
+    // A replacement may have opted out or changed policy. Retire the last owner before
+    // opening the worker gate, even if this server will only run ordinary continuations.
+    yield* Effect.forEach(retire, closeParkedHost, { concurrency: 4, discard: true });
+    retire.clear();
+    const rejoin = starter?.rejoin;
+    if (!manager || !rejoin) return;
+    const deadline = (yield* Clock.currentTimeMillis) + 25_000;
     for (const [id, turns] of preserved) {
-      let ok = true;
-      for (const turn of turns) {
-        if (!(yield* starter.rejoin(turn))) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) {
-        yield* manager.close(id).pipe(Effect.ignore);
+      const activation = yield* Deferred.make<boolean>();
+      const ok = yield* Effect.gen(function* () {
         for (const turn of turns) {
-          const projection = yield* projections
-            .getRuntimeRecoveryProjection(turn.threadId)
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
-              ),
-            );
-          // Never send another prompt when the previous owner's status is uncertain.
-          yield* reconcileProjection(projection, "startup", false);
+          const remaining = deadline - (yield* Clock.currentTimeMillis);
+          if (
+            remaining <= 0 ||
+            !(yield* rejoin(turn, Deferred.await(activation)).pipe(
+              Effect.timeoutOrElse({ duration: remaining, orElse: () => Effect.succeed(false) }),
+            ))
+          )
+            return false;
         }
-      }
+        return true;
+      }).pipe(
+        Effect.onExit((exit) => Deferred.succeed(activation, Exit.isSuccess(exit) && exit.value)),
+      );
       for (const turn of turns) kept.delete(turn.threadId);
       preserved.delete(id);
+      if (!ok) {
+        yield* manager.close(id).pipe(Effect.ignore);
+        yield* closeParkedHost(id);
+        // Only a confirmed stop allows the normal project continuation policy to run.
+        yield* reconcile("startup", turns);
+      }
     }
   }).pipe(Effect.withSpan("ProviderRuntimeRecoveryService.activateHandoffs"));
   const recover = Effect.gen(function* () {

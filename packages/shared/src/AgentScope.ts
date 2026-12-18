@@ -8,7 +8,7 @@ export interface AgentScopeShape {
     readonly name: string;
     readonly threadId?: string | undefined;
     readonly env?: NodeJS.ProcessEnv | undefined;
-    /** Terminals may survive restarts; agents must remain eligible for orphan cleanup. */
+    /** Only terminals and separately supervised sessions with their own orphan cleanup may survive. */
     readonly survivesRestart?: boolean | undefined;
     /**
      * Keep a shared process running after a tool OOM when supported.

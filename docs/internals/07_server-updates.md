@@ -58,5 +58,6 @@ a failed trial can steal the rollback server's session or a reply can reach a mi
 
 Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
 child work, managed authentication or a disabled continuation preference can prevent handoff.
-Those cases retain ordinary shutdown recovery. A failed claim after reservation reconciles the
-interrupted runs without sending another prompt. Allow the host to expire if nobody reclaims it.
+Those cases retain ordinary shutdown recovery. After a failed claim, confirm that the old owner
+has stopped before applying ordinary recovery to that session alone. A pending question or approval
+still blocks automatic continuation. An unclaimed host expires even if the server never returns.

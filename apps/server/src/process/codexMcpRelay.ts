@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The Codex host runs before the CLI runtime loads.
 import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
 import * as NodeStreamPromises from "node:stream/promises";
 
 const VERSION = "2025-06-18";
@@ -9,7 +10,9 @@ const PROTOCOL = "mcp-protocol-version";
 const MAX_HANDSHAKE_BYTES = 64 * 1024;
 const MAX_SESSIONS = 32;
 const MAX_WAITING = 16;
-const RECONNECT_MS = 30_000;
+const RECONNECT_MS = 120_000;
+// Registration can precede /mcp admission by the entire 25-second adoption window.
+const RESTORE_MS = 45_000;
 
 interface Credential {
   endpoint: string;
@@ -37,6 +40,21 @@ function token() {
   return NodeCrypto.randomBytes(32).toString("base64url");
 }
 
+function localMcpAddress(endpoint: string) {
+  const match = /^http:\/\/(?:([\d.]+)|\[([\da-f:]+)\]):[1-9]\d{0,4}\/mcp$/.exec(endpoint);
+  const address = match?.[1] ?? match?.[2];
+  if (!address || !URL.canParse(endpoint)) return undefined;
+  if (address === "127.0.0.1" || address === "::1") return address;
+  try {
+    const local = Object.values(NodeOS.networkInterfaces()).some((entries) =>
+      entries?.some((entry) => entry.address === address),
+    );
+    return local ? address : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function send(
   target: Target,
   signal: AbortSignal,
@@ -46,11 +64,15 @@ function send(
 ) {
   return new Promise<NodeHttp.IncomingMessage>((resolve, reject) => {
     signal.throwIfAborted();
+    // An interface can disappear after registration. Bind the source to the same IP too.
+    const localAddress = localMcpAddress(target.endpoint);
+    if (!localAddress) throw new Error("Invalid Codex MCP target");
     const upstream = NodeHttp.request(
       target.endpoint,
       {
         method,
         signal,
+        localAddress,
         agent: false,
         headers: { ...headers, authorization: target.authorizationHeader },
       },
@@ -130,7 +152,7 @@ function accepted(reply: string, id: string | number, headers: NodeHttp.Incoming
 }
 
 async function restore(target: Target, init: Handshake) {
-  const signal = AbortSignal.any([target.lifetime.signal, AbortSignal.timeout(10_000)]);
+  const signal = AbortSignal.any([target.lifetime.signal, AbortSignal.timeout(RESTORE_MS)]);
   const headers = {
     accept: "application/json, text/event-stream",
     "content-type": "application/json",
@@ -215,7 +237,7 @@ export async function createCodexMcpRelay() {
       return response.writeHead(404).end();
     }
 
-    busy.add(response);
+    if (method !== "GET") busy.add(response);
     if (!thread.target) {
       if (thread.waiting.size >= MAX_WAITING) return response.writeHead(503).end();
       await waitForRegistration(thread, response);
@@ -253,10 +275,9 @@ export async function createCodexMcpRelay() {
       body = listener || opening ? await readHandshake(request) : request;
     }
     const passive =
-      method === "GET" ||
-      (listener &&
-        typeof body === "string" &&
-        (JSON.parse(body) as { method?: unknown })?.method === mcpMethod);
+      listener &&
+      typeof body === "string" &&
+      (JSON.parse(body) as { method?: unknown })?.method === mcpMethod;
     const upstream = await send(target, signal, method, forwarded, body);
     const status = upstream.statusCode ?? 502;
     if (status >= 300 && status < 400) {
@@ -295,13 +316,19 @@ export async function createCodexMcpRelay() {
   }
 
   const server = NodeHttp.createServer((request, response) => {
-    response.on("error", () => response.destroy());
+    const disconnect = () => response.destroy();
+    request.once("error", disconnect);
+    response.on("error", disconnect);
     void handle(request, response)
       .catch(() => {
+        if (response.destroyed) return;
         if (response.headersSent) response.destroy();
         else response.writeHead(502).end();
       })
-      .finally(() => busy.delete(response));
+      .finally(() => {
+        request.off("error", disconnect);
+        busy.delete(response);
+      });
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -329,8 +356,7 @@ export async function createCodexMcpRelay() {
         typeof url !== "string" ||
         typeof authorizationHeader !== "string" ||
         url === endpoint ||
-        !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/mcp$/.test(url) ||
-        !URL.canParse(url) ||
+        !localMcpAddress(url) ||
         !/^Bearer [!-~]+$/.test(authorizationHeader)
       ) {
         unregister(threadId);

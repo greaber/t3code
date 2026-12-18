@@ -780,18 +780,21 @@ export type ProviderAdapterV2SubagentOutcome = {
 
 export interface RunningProviderTurn {
   readonly requests: readonly OrchestrationV2RuntimeRequest[];
-  readonly unfinishedItems: ReadonlySet<string>;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurn: OrchestrationV2ProviderTurn;
 }
 
+export interface RejoiningProviderTurn extends RunningProviderTurn {
+  readonly completedItems: ReadonlySet<string>;
+}
+
 export interface ProviderAdapterV2SessionRuntime {
   readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
   readonly rejoinTurn?: (
     input: ProviderAdapterV2TurnInput,
-    turn: RunningProviderTurn,
+    turn: RejoiningProviderTurn,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;

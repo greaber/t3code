@@ -770,6 +770,10 @@ export interface ProjectionStoreV2Shape {
   readonly getRuntimeRecoveryProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionRuntimeRecoveryState, ProjectionStoreV2Error>;
+  readonly getCompletedNativeItemIds: (
+    threadId: ThreadId,
+    providerTurnId: ProviderTurnId,
+  ) => Effect.Effect<ReadonlySet<string>, ProjectionStoreV2Error>;
   readonly getPendingNativeUserInputs: (
     threadId: ThreadId,
     providerTurnId: ProviderTurnId,
@@ -6174,6 +6178,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ? cause
         : new ProjectionStoreReadError({ threadId, cause });
 
+    // A native item can have a position before it emits anything durable, especially during streaming.
+    const getCompletedNativeItemIds: ProjectionStoreV2Shape["getCompletedNativeItemIds"] = (
+      threadId,
+      providerTurnId,
+    ) =>
+      sql<{ nativeId: string | null }>`
+      SELECT json_extract(payload_json, '$.nativeItemRef.nativeId') AS nativeId
+      FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${threadId} AND provider_turn_id = ${providerTurnId}
+        AND status IN ('completed','failed','cancelled','interrupted')
+    `.pipe(
+        Effect.map((rows) => new Set(rows.flatMap(({ nativeId }) => (nativeId ? [nativeId] : [])))),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const getPendingNativeUserInputs: ProjectionStoreV2Shape["getPendingNativeUserInputs"] = (
       threadId,
       providerTurnId,
@@ -10466,6 +10485,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
+      getCompletedNativeItemIds: readOnReader(getCompletedNativeItemIds),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),

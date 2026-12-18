@@ -652,7 +652,9 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly providerTurnOrdinal: number;
   readonly nativeThreadHasTurns?: boolean;
   readonly resume?: boolean;
-  readonly rejoin?: ProviderAdapter.RunningProviderTurn;
+  readonly rejoin?: ProviderAdapter.RejoiningProviderTurn & {
+    readonly activated: Effect.Effect<boolean>;
+  };
   readonly loadInheritedBackgroundTurnItems?: () => Effect.Effect<
     ReadonlyArray<InheritedBackgroundTurnItemRoute>,
     unknown
@@ -2272,6 +2274,12 @@ export const layer: Layer.Layer<
                   );
                 }),
             ),
+            // Subscribe immediately, but do not consume (or fail) any sibling until the
+            // entire shared session has been reclaimed. Recovery owns failed handoffs.
+            (consume) =>
+              input.rejoin === undefined
+                ? consume
+                : Effect.flatMap(input.rejoin.activated, (ok) => (ok ? consume : closeIdleFlush)),
             Effect.ensuring(endPreviewActivity),
             Effect.ensuring(eventSubscription.close),
             Effect.forkDetach,

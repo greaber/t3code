@@ -8,6 +8,7 @@ import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
 
 export interface HandoffTurn extends ProviderAdapter.RunningProviderTurn {
   readonly sessionId: ProviderSessionId;
+  readonly session: ProjectionRuntimeRecoveryState["providerSessions"][number];
   readonly run: ProjectionRuntimeRecoveryState["runs"][number];
 }
 
@@ -57,6 +58,9 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
   const providerThread = projection.providerThreads.find(
     (candidate) => candidate.id === run.providerThreadId,
   );
+  const session = projection.providerSessions.find(
+    (candidate) => candidate.id === providerThread?.providerSessionId,
+  );
   if (
     !attempt ||
     attempt.status !== "running" ||
@@ -67,14 +71,11 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
     !providerThread.nativeThreadRef?.nativeId ||
     providerThread.nativeThreadRef.driver !== providerThread.driver ||
     attempt.nativeThreadId !== providerThread.nativeThreadRef.nativeId ||
-    !projection.providerSessions.some(
-      (session) =>
-        session.id === providerThread.providerSessionId &&
-        session.providerInstanceId === run.providerInstanceId &&
-        session.driver === providerThread.driver &&
-        session.status !== "stopped" &&
-        session.status !== "error",
-    )
+    !session ||
+    session.providerInstanceId !== run.providerInstanceId ||
+    session.driver !== providerThread.driver ||
+    session.status === "stopped" ||
+    session.status === "error"
   )
     return;
   const turns = projection.providerTurns.filter((turn) => turn.status === "running");
@@ -105,18 +106,12 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
     return;
   return {
     requests,
-    unfinishedItems: new Set(
-      projection.turnItems.flatMap((item) =>
-        item.providerTurnId === providerTurn.id && item.nativeItemRef?.nativeId
-          ? [item.nativeItemRef.nativeId]
-          : [],
-      ),
-    ),
     run,
     threadId: thread.id,
     runId: run.id,
     providerThread,
     providerTurn,
-    sessionId: providerThread.providerSessionId,
+    session,
+    sessionId: session.id,
   };
 }

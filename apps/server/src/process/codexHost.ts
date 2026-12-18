@@ -7,30 +7,60 @@ import * as NodeTimers from "node:timers";
 
 import {
   hostPaths,
+  lockHost,
   ownedSocket,
   readFrames,
+  removeHostDirectory,
   type HostBootstrap,
   type HostRequest,
 } from "./codexHostClient.ts";
 import { createCodexMcpRelay } from "./codexMcpRelay.ts";
 
+async function prepareHost(paths: ReturnType<typeof hostPaths>) {
+  const lock = await lockHost(paths);
+  if (!lock) throw new Error("Codex host already running.");
+  try {
+    await removeHostDirectory(paths);
+    NodeFS.mkdirSync(paths.directory, { mode: 0o700 });
+    return { lock, relay: await createCodexMcpRelay() };
+  } catch (error) {
+    lock.close();
+    throw error;
+  }
+}
+
+function spawnCodex(config: HostBootstrap, path: string) {
+  const args = [...config.args, "--listen", `unix://${path}`];
+  const options = { env: config.env, stdio: "ignore" as const };
+  const setpriv = "/usr/bin/setpriv";
+  if (!NodeFS.existsSync(setpriv)) return NodeChildProcess.spawn(config.binaryPath, args, options);
+  // Check the parent after setting the death signal to cover a crash between fork and prctl.
+  return NodeChildProcess.spawn(
+    setpriv,
+    [
+      "--pdeathsig=KILL",
+      "--",
+      "/bin/sh",
+      "-c",
+      '[ "$PPID" = "$0" ] && exec "$@"',
+      String(process.pid),
+      config.binaryPath,
+      ...args,
+    ],
+    options,
+  );
+}
+
 export async function runCodexHost(parkMs = 120_000) {
   const config = JSON.parse(await NodeStreamConsumers.text(process.stdin)) as HostBootstrap;
   const paths = hostPaths(config.key);
-  const relay = await createCodexMcpRelay();
-  // Exclusive creation is the session lock. Never unlink another host's socket, even
-  // if it refuses connections while starting or shutting down.
-  try {
-    NodeFS.mkdirSync(paths.directory, { mode: 0o700 });
-  } catch (error) {
-    relay.close();
-    throw error;
-  }
+  const { lock, relay } = await prepareHost(paths);
   let child: NodeChildProcess.ChildProcess | undefined;
   let controller: NodeNet.Socket | undefined;
   let parked: { metadata: unknown } | undefined;
   let nativeInode: number | undefined;
   let stopping = false;
+  let retiring = false;
   let deadline = NodeTimers.setTimeout(stop, 10_000);
   const server = NodeNet.createServer((socket) => {
     socket.unref();
@@ -50,9 +80,12 @@ export async function runCodexHost(parkMs = 120_000) {
     relay.close();
     const finish = () => {
       server.close();
-      NodeFS.rmSync(paths.native, { force: true });
-      NodeFS.rmdirSync(paths.directory);
-      controller?.end("false\n");
+      void removeHostDirectory(paths)
+        .finally(() => lock.close())
+        .then(
+          () => controller?.end(retiring ? "true\n" : "false\n"),
+          () => controller?.destroy(),
+        );
     };
     if (!child) return finish();
     child.once("close", finish);
@@ -86,16 +119,14 @@ export async function runCodexHost(parkMs = 120_000) {
     if (command.type === "status") {
       return socket.end(JSON.stringify(!controller && !!parked && ownsNativeSocket()) + "\n");
     }
+    if (command.type === "retire" && !controller && parked) {
+      controller = socket.setTimeout(0);
+      retiring = true;
+      return stop();
+    }
     if (command.type === "start" && !controller && !child && command.nonce === config.nonce) {
       controller = socket.setTimeout(0);
-      child = NodeChildProcess.spawn(
-        config.binaryPath,
-        [...config.args, "--listen", `unix://${paths.native}`],
-        {
-          env: config.env,
-          stdio: "ignore",
-        },
-      );
+      child = spawnCodex(config, paths.native);
       child.on("error", stop);
       child.once("close", () => {
         child = undefined;

@@ -46,6 +46,7 @@ export interface HostBootstrap extends Launch {
 
 export type HostRequest =
   | { type: "status" }
+  | { type: "retire" }
   | { type: "start"; nonce: string }
   | { type: "adopt"; identity: string }
   | { type: "register"; input: Credential & { threadId: string } }
@@ -56,7 +57,7 @@ export type HostRequest =
 const digest = (data: unknown) =>
   NodeCrypto.createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
-async function hostKey(stateDir: string, sessionId: string) {
+export async function hostKey(stateDir: string, sessionId: string) {
   return digest([await NodeFS.promises.realpath(stateDir), sessionId]);
 }
 
@@ -75,25 +76,89 @@ export function hostPaths(key: string) {
   return { directory, control: `${directory}/control.sock`, native: `${directory}/codex.sock` };
 }
 
-export function ownedSocket(path: string) {
+function privateDirectory(path: string) {
+  const dir = NodeFS.lstatSync(path, { throwIfNoEntry: false });
+  if (dir && (!dir.isDirectory() || dir.uid !== process.geteuid?.() || (dir.mode & 0o077) !== 0)) {
+    throw new Error("Unsafe Codex host directory.");
+  }
+  return dir;
+}
+
+function inspectSocket(path: string) {
   const uid = process.geteuid?.();
-  let stat = NodeFS.lstatSync(path, { throwIfNoEntry: false });
-  if (stat?.isSymbolicLink() && stat.uid === uid && path.endsWith("/codex.sock")) {
+  const entry = NodeFS.lstatSync(path, { throwIfNoEntry: false });
+  if (!entry || entry.uid !== uid) return;
+  let stat: NodeFS.Stats | undefined = entry;
+  if (entry.isSymbolicLink() && path.endsWith("/codex.sock")) {
     // Codex 0.178 puts the actual socket in its own per-user daemon directory.
     const directory = `/tmp/codex-daemon-${uid}`;
     const target = NodeFS.readlinkSync(path);
     const parent = NodeFS.lstatSync(directory, { throwIfNoEntry: false });
     if (
-      !parent?.isDirectory() ||
-      parent.uid !== uid ||
-      (parent.mode & 0o077) !== 0 ||
+      (parent && (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) !== 0)) ||
       !target.startsWith(directory + "/") ||
       !/^[a-f0-9]{64}$/.test(target.slice(directory.length + 1))
     )
       return;
-    stat = NodeFS.lstatSync(target, { throwIfNoEntry: false });
+    stat = parent ? NodeFS.lstatSync(target, { throwIfNoEntry: false }) : undefined;
   }
-  return stat?.isSocket() && stat.uid === uid ? stat : undefined;
+  if (stat && (!stat.isSocket() || stat.uid !== uid)) return;
+  return { entry, stat };
+}
+
+export function ownedSocket(path: string) {
+  return inspectSocket(path)?.stat;
+}
+
+type HostPaths = ReturnType<typeof hostPaths>;
+
+// Linux abstract addresses disappear with their last descriptor, including on SIGKILL.
+// Only the owner touches the directory, from before mkdir through final cleanup.
+export function lockHost(paths: HostPaths) {
+  const lock = NodeNet.createServer((socket) => socket.destroy());
+  return new Promise<NodeNet.Server | undefined>((resolve, reject) => {
+    lock.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "EADDRINUSE") resolve(undefined);
+      else reject(error);
+    });
+    lock.listen({ path: "\0" + paths.directory, exclusive: true }, () => resolve(lock));
+  });
+}
+
+function confirmStale(path: string) {
+  return new Promise<void>((resolve, reject) => {
+    const probe = NodeNet.createConnection(path);
+    probe.setTimeout(5_000, () => probe.destroy(new Error("Codex host probe timed out.")));
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "ECONNREFUSED") resolve();
+      else reject(error);
+    });
+    probe.once("connect", () => {
+      probe.destroy();
+      reject(new Error("Codex host socket is still live."));
+    });
+  });
+}
+
+export async function removeHostDirectory(paths: HostPaths) {
+  const dir = privateDirectory(paths.directory);
+  if (!dir) return;
+  const stale = [];
+  for (const name of NodeFS.readdirSync(paths.directory)) {
+    const path = `${paths.directory}/${name}`;
+    const file = (path === paths.control || path === paths.native) && inspectSocket(path);
+    if (!file) throw new Error("Unexpected Codex host directory entry.");
+    // A wrapper can exit before the app server it launched. Never unlink a live listener.
+    if (file.stat) await confirmStale(path);
+    stale.push({ path, entry: file.entry });
+  }
+  if (privateDirectory(paths.directory)?.ino !== dir.ino)
+    throw new Error("Codex host directory changed.");
+  for (const { path, entry } of stale) {
+    if (NodeFS.lstatSync(path).ino !== entry.ino) throw new Error("Codex host socket changed.");
+    NodeFS.unlinkSync(path);
+  }
+  NodeFS.rmdirSync(paths.directory);
 }
 
 // A frame carries a single command or response, including the parked session snapshot.
@@ -161,14 +226,8 @@ async function launch(input: HostInput, config: HostBootstrap) {
   });
 }
 
-function connect(paths: ReturnType<typeof hostPaths>) {
-  const dir = NodeFS.lstatSync(paths.directory);
-  if (
-    !dir.isDirectory() ||
-    dir.uid !== process.geteuid?.() ||
-    (dir.mode & 0o077) !== 0 ||
-    !ownedSocket(paths.control)
-  ) {
+function connect(paths: HostPaths) {
+  if (!privateDirectory(paths.directory) || !ownedSocket(paths.control)) {
     throw new Error("Unsafe Codex host socket.");
   }
   const socket = NodeNet.createConnection(paths.control);
@@ -213,6 +272,27 @@ export async function hasParkedCodexHost(stateDir: string, sessionId: string): P
   }
 }
 
+export async function retireParkedCodexHost(stateDir: string, sessionId: string): Promise<void> {
+  const paths = hostPaths(await hostKey(stateDir, sessionId));
+  const lock = await lockHost(paths);
+  if (lock) {
+    try {
+      await removeHostDirectory(paths);
+    } finally {
+      lock.close();
+    }
+    return;
+  }
+  const channel = connect(paths);
+  try {
+    if ((await channel.request({ type: "retire" })) !== true) {
+      throw new Error("Codex host is still controlled or unavailable.");
+    }
+  } finally {
+    channel.disconnect();
+  }
+}
+
 export async function openCodexHost(input: HostInput): Promise<CodexHostConnection> {
   const key = await hostKey(input.stateDir, input.sessionId);
   const paths = hostPaths(key);
@@ -225,14 +305,32 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
     ...env
   } = input.env;
   const { binaryPath, args } = input;
+  // fnm creates a fresh symlink on each shell probe. Only treat matching targets as
+  // equivalent. All other provider variables still participate in the identity.
+  const fnm = env.FNM_MULTISHELL_PATH;
+  const target = fnm?.startsWith("/")
+    ? await NodeFS.promises.realpath(fnm).catch(() => undefined)
+    : undefined;
+  const matchingEnvironment =
+    fnm && target
+      ? {
+          ...env,
+          FNM_MULTISHELL_PATH: target,
+          PATH: env.PATH?.split(":")
+            .map((part) =>
+              part === fnm || part.startsWith(fnm + "/") ? target + part.slice(fnm.length) : part,
+            )
+            .join(":"),
+        }
+      : env;
   const identity = digest([
     key,
     input.instanceId,
     binaryPath,
     args,
-    Object.keys(env)
+    Object.keys(matchingEnvironment)
       .sort()
-      .map((name) => [name, env[name]]),
+      .map((name) => [name, matchingEnvironment[name]]),
   ]);
   const nonce = NodeCrypto.randomUUID();
   if (!input.adopt) await launch(input, { key, identity, nonce, binaryPath, args, env });
