@@ -1115,7 +1115,7 @@ it.live(
     ),
 );
 
-it.live("the local id or label needs no link card, even when the OS hostname differs", () =>
+it.live("the local id or label needs no card unless the hint accompanies a remote id", () =>
   withBoth((a) =>
     Effect.gen(function* () {
       yield* seedThread(a);
@@ -1128,6 +1128,22 @@ it.live("the local id or label needs no link card, even when the OS hostname dif
       const asked = yield* a.call({ hint: laptop.label, environmentId: box.environmentId });
       expect(asked.structuredContent).toMatchObject({ status: "pending" });
       expect(yield* pendingCard(a)).toMatchObject({ environmentId: box.environmentId });
+    }),
+  ),
+);
+
+it.live("a remote URL takes precedence over a local name and a retry finds its card", () =>
+  withBoth((a, b) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      const request = { hint: laptop.label, clientRequestId: "link-by-url" };
+      const first = yield* a.call({ ...request, url: b.url });
+      expect(first.structuredContent).toMatchObject({ status: "pending" });
+      expect(yield* pendingCard(a)).toMatchObject({ url: b.url });
+
+      const retry = yield* a.call(request);
+      expect(retry.structuredContent).toEqual(first.structuredContent);
+      expect(yield* linkCards(a)).toHaveLength(1);
     }),
   ),
 );

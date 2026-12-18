@@ -11,7 +11,6 @@ import {
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
   type PeerLinkError,
-  type PeerLinkSummary,
   RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -124,26 +123,8 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
   return yield* read(newest).pipe(Effect.catchIf(refusesBeforePosition, () => read(params)));
 });
 
-export function environmentLinksResult(
-  environmentId: EnvironmentId,
-  localLabel: string,
-  listed: ReadonlyArray<PeerLinkSummary>,
-): OrchestratorMcpEnvironmentLinksResult {
-  return {
-    environmentId,
-    localLabel,
-    links: listed.map((link) => ({
-      environmentId: link.environmentId,
-      label: link.label,
-      status: link.status,
-      access: link.access,
-      expiresAt: DateTime.formatIso(link.expiresAt),
-      lastError: link.lastError,
-    })),
-    notListed:
-      "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links.",
-  };
-}
+export const ENVIRONMENT_LINKS_GUIDANCE =
+  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links.";
 
 const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
@@ -451,7 +432,19 @@ const make = Effect.gen(function* () {
       yield* forwardingCaller(scope);
       yield* requireEnabled;
       const listed = yield* links.list.pipe(Effect.mapError(linkStorageFailure));
-      return environmentLinksResult(scope.environmentId, yield* links.localLabel, listed);
+      return {
+        environmentId: scope.environmentId,
+        localLabel: yield* links.localLabel,
+        links: listed.map((link) => ({
+          environmentId: link.environmentId,
+          label: link.label,
+          status: link.status,
+          access: link.access,
+          expiresAt: DateTime.formatIso(link.expiresAt),
+          lastError: link.lastError,
+        })),
+        notListed: ENVIRONMENT_LINKS_GUIDANCE,
+      };
     },
   );
 

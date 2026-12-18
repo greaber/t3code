@@ -86,7 +86,7 @@ import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
 } from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { environmentLinksResult } from "../../apps/server/src/peer/PeerForwarding.ts";
+import { ENVIRONMENT_LINKS_GUIDANCE } from "../../apps/server/src/peer/PeerForwarding.ts";
 import { transportFailure } from "../../apps/server/src/peer/PeerMcpClient.ts";
 import { proxyConfig } from "../shared/proxy.ts";
 import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts";
@@ -2366,9 +2366,6 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const result = yield* sample.backgroundWait(input);
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
-  if (name === "t3_environment_links" && isRecord(mock) && typeof mock.$localLabel === "string") {
-    return toolResult(call.id, environmentLinksResult(EVAL_ENVIRONMENT_ID, mock.$localLabel, []));
-  }
   // `{"$peerFailure": "<kind>"}` fails the call as a linked environment's lost transport does.
   if (isRecord(mock) && typeof mock.$peerFailure === "string") {
     const failure = peerFailure(mock.$peerFailure);
@@ -2379,6 +2376,9 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   if (isT3Name(call.name)) {
     const refused = productRefusal(sample, name, input);
     if (refused !== undefined) return failed(refused);
+  }
+  if (name === "t3_environment_links" && isRecord(mock) && Array.isArray(mock.links)) {
+    return toolResult(call.id, { ...mock, notListed: ENVIRONMENT_LINKS_GUIDANCE });
   }
   if (isT3Name(call.name) && name === "t3_feedback" && (mock === undefined || mock === "default")) {
     const decoded = decodeFeedbackInput(input);
