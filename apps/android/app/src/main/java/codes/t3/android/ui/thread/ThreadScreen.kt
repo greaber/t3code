@@ -1201,7 +1201,7 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
 }
 
 @Composable
-private fun PendingRequestCard(
+internal fun PendingRequestCard(
     request: PendingRequestEntity,
     submitting: Boolean,
     onDismissQuestion: () -> Unit,
@@ -1289,6 +1289,8 @@ private fun PendingRequestCard(
                                 custom = custom - q.id
                             },
                             modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (selected) T3Colors.AccentSurface else Color.Transparent,
                                 contentColor = if (selected) T3Colors.Accent else T3Colors.Foreground,
@@ -1319,6 +1321,7 @@ private fun PendingRequestCard(
             Button(
                 onClick = { if (answers != null) onAnswerQuestions(answers) },
                 enabled = !submitting && answers != null,
+                shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,
                     contentColor = Color(0xFF042016),
