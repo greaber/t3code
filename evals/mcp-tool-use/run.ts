@@ -1044,6 +1044,7 @@ type Sample = {
   backgroundWait?: BackgroundWait;
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
+  readonly deviceSettings: { enableDeviceSupport?: boolean; enableAgentDeviceAccess?: boolean };
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
@@ -1102,6 +1103,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     priorResults: new Map(),
     priorErrors: new Set(),
     mockCalls: new Map(),
+    deviceSettings: {},
   };
 };
 
@@ -1113,7 +1115,17 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
 const nextMock = (sample: Sample, name: string, mock: unknown, input: unknown) => {
   if (isRecord(mock) && Array.isArray(mock.$byArgs)) {
     const hit = mock.$byArgs.find((entry) => isRecord(entry) && matches(entry.args ?? {}, input));
-    return isRecord(hit) ? hit.result : undefined;
+    const result = isRecord(hit) ? hit.result : undefined;
+    if (name !== "t3_settings" || mock.$deviceSettings !== true || !isRecord(result)) return result;
+    const setting = result.name;
+    if (setting !== "enableDeviceSupport" && setting !== "enableAgentDeviceAccess") return result;
+    if (isRecord(input) && typeof input.value === "boolean") {
+      sample.deviceSettings[setting] = input.value;
+      if (setting === "enableDeviceSupport" && !input.value) {
+        sample.deviceSettings.enableAgentDeviceAccess = false;
+      }
+    }
+    return { ...result, value: sample.deviceSettings[setting] ?? result.value };
   }
   if (!isRecord(mock) || !Array.isArray(mock.$sequence) || mock.$sequence.length === 0) return mock;
   const n = sample.mockCalls.get(name) ?? 0;

@@ -424,6 +424,8 @@ const fixture = Effect.fn("fixture")(function* (
       ServerSettings.ServerSettingsService,
       ServerSettings.ServerSettingsService.of({
         updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
+        updateStorageCleanup: () => Effect.die("Unexpected storage cleanup update"),
+        updateProjectOverrides: () => Effect.die("Unexpected project override update"),
         updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
         withSettingsSnapshot: (use) => Effect.flatMap(Ref.get(settings), use),
         start: Effect.void,
@@ -745,6 +747,29 @@ describe("device setup consent", () => {
       });
       expect(session.deviceId).toBe("emulator-5554");
       expect(requests.filter((url) => url.endsWith("/boot"))).toHaveLength(1);
+    }),
+  );
+
+  it.effect("rechecks device write authority without holding it during startup", () =>
+    Effect.gen(function* () {
+      const { service, settings, starts } = yield* fixture();
+      const refused = yield* service
+        .configure({ enabled: true }, () => Effect.fail("stale"))
+        .pipe(Effect.flip);
+      expect(refused).toBe("stale");
+      expect((yield* Ref.get(settings)).enableDeviceSupport).toBe(false);
+      expect(starts).toEqual([]);
+      yield* service.configure({ enabled: true }, (save) =>
+        save.pipe(
+          Effect.tap(() =>
+            Effect.gen(function* () {
+              expect((yield* Ref.get(settings)).enableDeviceSupport).toBe(true);
+              expect(starts).toEqual([]);
+            }),
+          ),
+        ),
+      );
+      expect(starts).toContain("start");
     }),
   );
 

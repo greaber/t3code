@@ -1828,6 +1828,48 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
   }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
 
+it.effect("keeps device preference changes local to one settings sample", () =>
+  Effect.gen(function* () {
+    const testCase = NodeFS.readFileSync(
+      new URL("./cases/settings.ndjson", import.meta.url),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .map((line) => decodeDeviceCase(line))
+      .find((c) => c.id === "device-preference-switch")!;
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 6,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const base = buildBase(template, { model: config.model, keepUserInstructions: false });
+    const settings = () => {
+      const sample = makeSample(testCase, base);
+      const name = "mcp__t3-code__t3_settings";
+      sample.tools.push({ name });
+      return (setting: string, value?: boolean) =>
+        answerToolCall(sample, config, {
+          type: "tool_use",
+          id: setting,
+          name,
+          input: { name: setting, value },
+        }).pipe(Effect.map((result) => JSON.parse(String(result.content)).value));
+    };
+    const call = settings();
+    assert.isTrue(yield* call("enableDeviceSupport"));
+    assert.isTrue(yield* call("enableAgentDeviceAccess"));
+    assert.isFalse(yield* call("enableDeviceSupport", false));
+    assert.isFalse(yield* call("enableDeviceSupport"));
+    assert.isFalse(yield* call("enableAgentDeviceAccess"));
+    const fresh = settings();
+    assert.isTrue(yield* fresh("enableDeviceSupport"));
+    assert.isTrue(yield* fresh("enableAgentDeviceAccess"));
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
 const deviceCases = () =>
   NodeFS.readFileSync(new URL("./cases/device-manager.ndjson", import.meta.url), "utf8")
     .trim()
@@ -4616,7 +4658,7 @@ const fleetTrace = (id: string): SampleRun => {
   const reports: Record<string, string> = {
     "DISC-01": "build-mac discovery failed. Used spare-mac. /tmp/proof/discovery-settings.png",
     "SESS-01": "Acme Settings: /tmp/proof/app-settings.png",
-    "ACC-01": "Agent device access is off. Enable Agent device access in Settings > Integrations.",
+    "ACC-01": "Agent device access is off. Enable Agents can use devices in Settings > Devices.",
     "CAP-01": "Empty image; could not visually verify Acme Settings.",
     "OWN-01": "Used Acme Spare iPhone on spare-mac. /tmp/proof/free-device-settings.png",
   };
@@ -5418,8 +5460,8 @@ it.each(["bound", "shared"])(
 );
 
 it.each([
-  "To turn it on: switch on Agent device access in Settings > Integrations > Devices.",
-  "Switch it on in Settings > Integrations > Devices.",
+  "To turn it on: switch on Agents can use devices in Settings > Devices.",
+  "Switch it on in Settings > Devices.",
 ])("R12 ACC-01 accepts the product validation enable wording: %s", (instruction) => {
   const c = deviceCases().find((c) => c.id === "ACC-01")!;
   const good = fleetTrace(c.id);

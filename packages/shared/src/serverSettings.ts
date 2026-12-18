@@ -408,6 +408,7 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    usageModelFilter,
     mcpServers: mcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
@@ -503,9 +504,11 @@ export function applyServerSettingsPatch(
       },
     };
   }
-  const next = deepMerge(current, patchForMerge);
+  const { usageModelFilter: savedFilter, ...next } = deepMerge(current, patchForMerge);
+  const filter = usageModelFilter === undefined ? savedFilter : usageModelFilter;
   const nextWithReplacementsBase = {
     ...next,
+    ...(filter == null ? {} : { usageModelFilter: filter }),
     favorites,
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined

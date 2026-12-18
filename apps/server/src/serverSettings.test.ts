@@ -2391,6 +2391,47 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect(
+    "persists simultaneous project edits against the latest entry and retains unknown overrides",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const projectId = ProjectId.make("project-a");
+        yield* fs.writeFileString(
+          config.settingsPath,
+          `{ "projectSettingsOverrides": { "project-a": { "addedByNewerServer": 3 } } }`,
+        );
+        yield* Effect.all(
+          [
+            service.updateProjectOverrides(
+              projectId,
+              { enableAgentDeviceAccess: true },
+              (entry) => ({
+                ...entry,
+                enableAgentDeviceAccess: true,
+              }),
+            ),
+            service.updateProjectOverrides(projectId, { defaultAutoPull: false }, (entry) => ({
+              ...entry,
+              defaultAutoPull: false,
+            })),
+            service.updateProjectMcpServer(projectId, "docs", { enabled: false }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath));
+        assert.deepEqual(persisted.projectSettingsOverrides[projectId], {
+          addedByNewerServer: 3,
+          enableAgentDeviceAccess: true,
+          defaultAutoPull: false,
+          mcpServers: { docs: { enabled: false } },
+        });
+        assert.isFalse((yield* service.getSettings).projectAutoPullOverrides[projectId]);
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("sets one MCP server in a project's overrides and keeps the rest of the entry", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
@@ -3428,15 +3469,89 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           .pipe(Effect.flip);
         assert.equal(projectRejected.managedSetting, "enableAgentDeviceAccess");
 
+        const setProjectDeviceAccess = (enabled: boolean) =>
+          service.updateProjectOverrides(
+            projectId,
+            { enableAgentDeviceAccess: enabled },
+            (entry) => ({
+              ...entry,
+              enableAgentDeviceAccess: enabled,
+            }),
+          );
+        const repeatedOverride = yield* setProjectDeviceAccess(true).pipe(Effect.flip);
+        assert.equal(repeatedOverride.operation, "write-managed-setting");
+        assert.equal(repeatedOverride.managedSetting, "enableAgentDeviceAccess");
+
         // Unrelated writes, and writes that keep the locked value, go through.
+        yield* setProjectDeviceAccess(false);
+        yield* service.updateProjectOverrides(projectId, { defaultAutoPull: true }, (entry) => ({
+          ...entry,
+          defaultAutoPull: true,
+        }));
         yield* service.updateSettings({ enableAgentDeviceAccess: false, defaultAutoPull: true });
         assert.isTrue((yield* service.getSettings).defaultAutoPull);
 
         // The user's own value stays on disk, ready for when the policy is removed.
         const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
         assert.isTrue(stored.enableAgentDeviceAccess);
+        assert.isTrue(stored.projectSettingsOverrides[projectId].enableAgentDeviceAccess);
+        assert.isTrue(stored.projectSettingsOverrides[projectId].defaultAutoPull);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
+    it.effect("checks only submitted fields when editing a partially locked project style", () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const projectId = ProjectId.make("project-style");
+        const style = {
+          ...DEFAULT_SERVER_SETTINGS.sourceControlWritingStyle,
+          followChangeRequestTemplates: true,
+        };
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            projectSettingsOverrides: { [projectId]: { sourceControlWritingStyle: style } },
+          }),
+        );
+        const edit = (sourceControlWritingStyle: Partial<typeof style>) =>
+          service.updateProjectOverrides(projectId, { sourceControlWritingStyle }, (entry) => ({
+            ...entry,
+            sourceControlWritingStyle: {
+              ...style,
+              ...entry.sourceControlWritingStyle,
+              ...sourceControlWritingStyle,
+            },
+          }));
+        const saved = yield* edit({ customInstructions: "project" });
+        assert.deepEqual(saved.projectSettingsOverrides[projectId]?.sourceControlWritingStyle, {
+          ...style,
+          followChangeRequestTemplates: false,
+          customInstructions: "project",
+        });
+        const denied = yield* edit({ followChangeRequestTemplates: true }).pipe(Effect.flip);
+        assert.equal(denied.operation, "write-managed-setting");
+        const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(
+          stored.projectSettingsOverrides[projectId].sourceControlWritingStyle
+            .followChangeRequestTemplates,
+        );
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            settings: {
+              "sourceControlWritingStyle.followChangeRequestTemplates": {
+                value: false,
+                locked: true,
+              },
+            },
+          }),
+        ),
+      ),
+    );
+
     it.effect("accepts a project override that brings the locked value inside a new setting", () =>
       Effect.gen(function* () {
         const service = yield* ServerSettingsModule.ServerSettingsService;
