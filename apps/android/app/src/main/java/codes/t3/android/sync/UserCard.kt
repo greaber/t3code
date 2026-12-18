@@ -36,9 +36,9 @@ internal data class UserCard(
         values: Map<String, String>?,
         call: suspend (String, JsonObject) -> JsonElement,
     ): Boolean {
-        if (values != null && !complete(values)) return false
+        if (isLink || values != null && !complete(values)) return false
         return try {
-            val result = call(if (isLink) T3RpcMethods.ANSWER_LINK else T3RpcMethods.ANSWER_SECRET, buildJsonObject {
+            val result = call(T3RpcMethods.ANSWER_SECRET, buildJsonObject {
                 put("threadId", threadId)
                 put("turnItemId", id)
                 put("answer", buildJsonObject {

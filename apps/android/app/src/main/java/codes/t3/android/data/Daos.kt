@@ -227,7 +227,7 @@ interface ThreadDao {
                interactionMode, pinOrderKey, unsettledAt, requestedAt, completedAt, sentAt, activityAt,
                snoozedAt, snoozedUntil, questionAt, parentEnvironmentId, parentThreadId,
                continuedEnvironmentId, continuedThreadId, sidebarStatus, childRunLive, sideChat,
-               hasGuestRequest, blockedOnThreadWait, hasError
+               hasGuestRequest, blockedOnThreadWait, hasError, quietStop
         FROM threads
         """,
     )

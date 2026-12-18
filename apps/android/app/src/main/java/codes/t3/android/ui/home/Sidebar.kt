@@ -1,12 +1,11 @@
 package codes.t3.android.ui.home
 
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.thread.ThreadKey
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -17,18 +16,20 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 
-internal enum class Shelf { Pinned, Active, Working, Snoozed, Settled, Archived }
+internal enum class Shelf { Pinned, Active, Working, Snoozed, Settled, Archived, Offline }
 
 internal val ThreadListRow.key get() = ThreadKey(environmentId, threadId)
-internal val ThreadListRow.runtime get() = sidebar.sidebarStatus ?: status
+internal val ThreadListRow.runtime get() = sidebar.sidebarStatus ?: if (status == "idle") "ready" else status
 private val ThreadListRow.running get() = runtime in ThreadRuntime.activeStatuses || runtime == "queued"
+
+internal val ThreadListRow.planReady get() = interactionMode == "plan" && hasActionablePlan && !running
 
 internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean {
     if (archivedAt != null || sidebar.finishedDelegateCard(pendingRequestKind)) return false
     val hasRequest = hasPendingRequest && pendingRequestKind != "auth_refresh"
     if (sidebar.sideChat == true) return hasRequest
     if (!isSubagent && (sidebar.parentEnvironmentId == null || !underParent)) {
-        return hasRequest || hasActionablePlan || sidebar.hasGuestRequest == true
+        return hasRequest || planReady || sidebar.hasGuestRequest == true
     }
     // A coordinator handles ordinary child questions.
     return hasRequest && pendingRequestKind != "user_input" &&
@@ -53,6 +54,7 @@ internal data class SidebarRow(
     val remoteWorking: Boolean,
     val nested: Boolean,
     val childRequest: Boolean,
+    val moved: Boolean = false,
 ) {
     val needsAttention get() = thread.needsAttention(nested)
 }
@@ -60,9 +62,12 @@ internal data class SidebarRow(
 internal data class Sidebar(
     val rows: List<SidebarRow> = emptyList(),
     val nextChange: Long? = null,
+    val connected: Set<String> = emptySet(),
+    val offline: List<ThreadListRow> = emptyList(),
 ) {
     val listed = rows.filter { !it.nested && it.shelf != Shelf.Archived }
-    val attention = rows.filter { it.needsAttention }
+    val searchable = rows.filter { !it.moved }
+    val attention = searchable.filter { it.needsAttention }
 }
 
 private data class InboxState(
@@ -107,11 +112,14 @@ internal class SidebarOrder {
         for (thread in enabled) {
             if (thread.key !in nested || !thread.needsAttention()) continue
             var child = thread
+            val visited = mutableSetOf(thread.key)
             while (true) {
                 val id = child.sidebar.parentThreadId ?: break
                 val env = child.sidebar.parentEnvironmentId ?: child.serverKey().environmentId
                 val parent = byKey[ThreadKey(env, id)] ?: break
-                if (!requests.add(parent.key)) break
+                if (!visited.add(parent.key)) break
+                requests.add(parent.key)
+                if (child !== thread) children.getOrPut(parent.key) { mutableListOf() }.add(thread)
                 child = parent
             }
         }
@@ -134,7 +142,7 @@ internal class SidebarOrder {
             val remoteWorking = key in remote && !t.running && t.runtime !in setOf("idle", "failed")
             val waitingForInput = childRequest || t.hasPendingRequest && t.pendingRequestKind != "auth_refresh" &&
                 !info.finishedDelegateCard(t.pendingRequestKind)
-            val plan = t.interactionMode == "plan" && t.hasActionablePlan
+            val plan = t.planReady
             val working = !waitingForInput && (remoteWorking || t.running || t.runtime == "idle" && !plan)
             val prev = states[key]
             // Don't bounce into Active between a run and its immediate continuation.
@@ -155,9 +163,12 @@ internal class SidebarOrder {
                 Shelf.Working -> maxOf(t.createdAt, info.sentAt ?: 0L)
                 Shelf.Snoozed -> requireNotNull(info.snoozedUntil)
                 Shelf.Settled -> t.settledAt ?: info.activityAt ?: t.updatedAt
-                Shelf.Archived -> t.archivedAt ?: t.updatedAt
+                Shelf.Offline, Shelf.Archived -> t.archivedAt ?: t.updatedAt
             }
-            SidebarRow(t, shelf, time, children[key].orEmpty(), remoteWorking, moved || key in nested, childRequest)
+            val related = children[key].orEmpty().sortedWith(
+                compareByDescending<ThreadListRow> { it.needsAttention() }.thenByDescending { it.createdAt },
+            )
+            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved)
         }
         val ordered = rows.sortedWith(compareBy<SidebarRow> { it.shelf }
             .thenBy(nullsLast()) { if (it.shelf == Shelf.Pinned) it.thread.sidebar.pinOrderKey else null }
@@ -170,12 +181,13 @@ internal class SidebarOrder {
             }
             .thenBy { it.thread.threadId }
             .thenBy { routes.sourceId(it.thread.environmentId) ?: it.thread.environmentId })
-        return Sidebar(ordered, wake.takeIf { it != Long.MAX_VALUE })
+        return Sidebar(ordered, wake.takeIf { it != Long.MAX_VALUE }, connected,
+            threads.filter { it.environmentId !in routes.activeIds })
     }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-internal class HomeThreads(sync: T3SyncManager) : ViewModel() {
+internal class HomeThreads(sync: T3SyncManager, scope: CoroutineScope) {
     private val order = SidebarOrder()
     val sidebar = combine(sync.db.threads().observeList().distinctUntilChanged(), sync.mirrorRoutes, sync.currentLists, ::Triple)
         .transformLatest { (threads, routes, connected) ->
@@ -187,5 +199,5 @@ internal class HomeThreads(sync: T3SyncManager) : ViewModel() {
             } while (true)
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), Sidebar())
+        .stateIn(scope, SharingStarted.Lazily, Sidebar())
 }

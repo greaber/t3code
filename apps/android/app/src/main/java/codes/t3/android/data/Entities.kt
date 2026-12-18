@@ -118,10 +118,11 @@ data class SidebarInfo(
     val hasGuestRequest: Boolean? = null,
     val blockedOnThreadWait: Boolean? = null,
     val hasError: Boolean? = null,
+    val quietStop: Boolean? = null,
 ) {
     // A delegate's link may still be answerable after it has returned its result.
     fun finishedDelegateCard(kind: String?) =
-        kind == "user_only" && parentEnvironmentId != null && childRunLive == false
+        kind == "user_only" && parentThreadId != null && sideChat != true && childRunLive == false
 }
 
 @Entity(

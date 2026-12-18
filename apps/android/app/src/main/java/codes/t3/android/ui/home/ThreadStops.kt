@@ -1,0 +1,94 @@
+package codes.t3.android.ui.home
+
+import codes.t3.android.data.ThreadListRow
+import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.sync.threadContext
+import codes.t3.android.ui.thread.ThreadKey
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
+
+// Match the desktop grace between a run ending and a continuation arriving.
+internal const val STOP_GRACE_MS = 5_000L
+
+internal class ThreadStops {
+    private data class Seen(val handled: Long, val pending: Long? = null, val deadline: Long? = null)
+    private val seen = mutableMapOf<ThreadKey, Seen>()
+
+    fun observe(sidebar: Sidebar, now: Long, notify: (ThreadListRow) -> Unit): Long? {
+        var next = Long.MAX_VALUE
+        val retained = mutableSetOf<ThreadKey>()
+        for (row in sidebar.rows) {
+            val t = row.thread
+            val key = t.key
+            retained.add(key)
+            val previous = seen[key]
+            // The upgraded cache and projection-only rows have not seen a list snapshot yet.
+            if (t.environmentId !in sidebar.connected || t.sidebar.sidebarStatus == null) {
+                if (previous?.deadline != null) seen[key] = previous.copy(deadline = null)
+                continue
+            }
+            val info = t.sidebar
+            val end = info.completedAt ?: 0L
+            val snoozed = row.shelf == Shelf.Snoozed || info.snoozedUntil != null &&
+                end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
+            val silent = row.nested || row.shelf == Shelf.Archived || t.settledOverride == "settled" ||
+                t.isSubagent || info.parentEnvironmentId != null || snoozed ||
+                t.hasPendingRequest || row.childRequest || info.hasGuestRequest == true
+            val held = row.remoteWorking || info.quietStop == true ||
+                t.runtime != "completed" && t.runtime != "failed"
+            if (previous == null || silent || end <= previous.handled || held) {
+                val handled = previous?.handled ?: 0L
+                seen[key] = Seen(if (previous == null || silent) maxOf(handled, end) else handled)
+                continue
+            }
+            val deadline = previous.deadline?.takeIf { previous.pending == end } ?: (now + STOP_GRACE_MS)
+            if (deadline <= now) {
+                seen[key] = Seen(end)
+                notify(t)
+            } else {
+                seen[key] = Seen(previous.handled, end, deadline)
+                next = minOf(next, deadline)
+            }
+        }
+        seen.keys.retainAll(retained)
+        return next.takeUnless { it == Long.MAX_VALUE }
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal suspend fun watchThreadStops(sync: T3SyncManager, sidebar: StateFlow<Sidebar>) {
+    sync.preferences.flow.map { it.notificationsEnabled }.distinctUntilChanged().collectLatest { enabled ->
+        if (!enabled) return@collectLatest
+        val stops = ThreadStops()
+        sidebar.transformLatest { list ->
+            do {
+                val ready = mutableListOf<ThreadListRow>()
+                val next = stops.observe(list, System.currentTimeMillis()) { ready.add(it) }
+                for (thread in ready) emit(thread)
+                if (next == null) break
+                delay((next - System.currentTimeMillis()).coerceAtLeast(1L))
+            } while (true)
+        }.collect { thread ->
+            val env = thread.environmentId
+            val context = sync.db.threadContext(env, thread.projectId)
+            val latest = sidebar.value.rows.find { it.thread.key == thread.key } ?: return@collect
+            if (env !in sync.currentLists.value || sync.isFocused(env, thread.threadId) ||
+                latest.remoteWorking || latest.childRequest || latest.thread.hasPendingRequest ||
+                latest.thread.sidebar.completedAt != thread.sidebar.completedAt ||
+                latest.thread.runtime != thread.runtime || latest.thread.settledOverride == "settled" ||
+                latest.shelf == Shelf.Snoozed || latest.shelf == Shelf.Archived
+            ) return@collect
+            val reason = when {
+                thread.runtime == "failed" -> "Thread failed · Review the error"
+                thread.planReady -> "Plan ready for review"
+                else -> "Ready for review · Settle or follow up"
+            }
+            sync.notifier.notifyThreadUpdate(env, thread.threadId, thread.title, reason, context)
+        }
+    }
+}

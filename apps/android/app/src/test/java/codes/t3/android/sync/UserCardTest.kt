@@ -55,11 +55,7 @@ class UserCardTest {
         assertNull(parseUserCard(input, "t", "old"))
         val link = requireNotNull(parseUserCard(input, "t", "card"))
         assertFalse(link.answer(mapOf("" to "abc")) { _, _ -> error("link") })
-        assertTrue(link.answer(null) { tag, payload ->
-            assertEquals("peerLinks.answerRequest", tag)
-            assertEquals(Json.parseToJsonElement("""{"type":"decline"}"""), payload["answer"])
-            JsonNull
-        })
+        assertFalse(link.answer(null) { _, _ -> error("Machine links are read-only") })
         val card = requireNotNull(parse())
         assertFalse(card.answer(null) { _, _ -> JsonObject(mapOf("queued" to JsonPrimitive(true))) })
         assertFalse(card.answer(mapOf("" to "abc")) { _, payload -> throw IllegalStateException(payload.toString()) })

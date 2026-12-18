@@ -28,7 +28,6 @@ object T3RpcMethods {
     const val SYNC_THREADS = "orchestration.syncThreads"
     const val GET_TURN_ITEM = "orchestration.getTurnItem"
     const val ANSWER_SECRET = "secrets.answerRequest"
-    const val ANSWER_LINK = "peerLinks.answerRequest"
     const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
     const val LAUNCH_THREAD = "orchestration.launchThread"
     const val CREATE_UPLOAD_URL = "attachments.createUploadUrl"
@@ -587,13 +586,15 @@ object T3ProtocolParser {
         val parent = obj["delegatedFrom"] as? JsonObject
         val moved = (obj["handoff"] as? JsonObject)?.takeIf { it.string("state") == "departed" }
         val pending = obj["pendingRuntimeRequest"] as? JsonObject
-        val background = (obj["pendingBackgroundTasks"] as? JsonArray).orEmpty().any { row ->
+        val tasks = (obj["pendingBackgroundTasks"] as? JsonArray).orEmpty()
+        val background = tasks.any { row ->
             row is JsonObject && (row["awaited"] == JsonPrimitive(true) ||
                 row.string("kind") in setOf("subagent", "background_task"))
         }
         val runtime = when {
             background && status != "failed" -> "idle"
-            obj["latestRunId"] == JsonNull -> "ready"
+            "status" !in obj -> null
+            obj["latestRunId"] == JsonNull || status == "idle" && "latestRunId" !in obj -> "ready"
             else -> status
         }
         return SidebarInfo(
@@ -611,12 +612,21 @@ object T3ProtocolParser {
             continuedEnvironmentId = moved?.string("environmentId"),
             continuedThreadId = moved?.string("threadId"),
             sidebarStatus = runtime,
-            childRunLive = if ("activityRunStatus" in obj) obj.string("activityRunStatus") != null
-                else status in ThreadRuntime.activeStatuses,
+            childRunLive = when {
+                child && obj.string("creationSource") == "provider" -> false
+                "activityRunStatus" in obj -> obj.string("activityRunStatus") != null
+                else -> status in ThreadRuntime.activeStatuses
+            },
             sideChat = lineage?.get("sideChat") == JsonPrimitive(true),
             hasGuestRequest = ((obj["pendingGuestMessageCount"] as? JsonPrimitive)?.intOrNull ?: 0) > 0,
             blockedOnThreadWait = obj["blockedOnThreadWait"] == JsonPrimitive(true),
             hasError = obj.string("lastError") != null,
+            quietStop = obj["latestRunStopRequested"] == JsonPrimitive(true) ||
+                obj["latestRunUsageLimitContinuation"] == JsonPrimitive(true) && obj.string("lastErrorClass") == "usage_limit" ||
+                obj["latestRunBackgroundWake"] == JsonPrimitive(true) && tasks.any { task ->
+                    task is JsonObject && task.string("kind") == "monitor" &&
+                        task.string("taskId")?.startsWith("pull-request-watch:") != true
+                },
         )
     }
 

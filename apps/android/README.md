@@ -32,9 +32,9 @@ Each conversation keeps its unsent text, cursor position, dispatch mode and unfi
 
 During a run, **Steer** sends instructions to that run. **Queue** saves a follow-up. If steering is unavailable, the composer switches to **Queue**. **Stop run** interrupts the displayed run. A queued follow-up can start next. If another client paused the queue, choose **Resume queue** to continue or **Cancel message** to drop a follow-up. Sending another message also resumes the queue.
 
-Home follows the desktop sidebar’s default order. **Pinned** keeps your pin order. **Active** puts returning threads first. Expand **Working** for ongoing runs, **Snoozed** for reminders and **Settled** for finished conversations. Open **Child threads** on a parent to find delegated work, or search for the task directly.
+Home follows the desktop sidebar’s default order. **Pinned** keeps your pin order. **Active** puts returning threads first. Expand **Working** for ongoing runs, **Snoozed** for reminders and **Settled** for finished conversations. Long-press a parent and choose **Child threads** to find delegated work, including older tasks omitted from the list.
 
-Open **Attention** to find questions and approvals, including those from child agents. For a secret request, tap **Enter secret** and review who can use it before choosing **Save securely** or **Decline**. Values go directly to the connected server and stay out of chat and offline drafts. You can decline a machine link on Android. Use the web or desktop app to grant access.
+Open **Attention** to find questions and approvals, including those from child agents. With agent notifications enabled, questions and approvals alert you immediately. A thread that finishes working alerts you after five seconds if it stays idle. For a secret request, tap **Enter secret** and review who can use it before choosing **Save securely** or **Decline**. Values go directly to the connected server and stay out of chat and offline drafts. Use the web or desktop app for machine links.
 
 Choose an audio-capable Codex model, then tap **Record audio** in a new or existing thread. Stop and play back the clip or discard it before sending. Sent audio stays attached to the conversation. Unsent audio stays in memory while you visit Files or Diff. Leaving the thread, dismissing the new-thread sheet or closing the app can discard it.
 

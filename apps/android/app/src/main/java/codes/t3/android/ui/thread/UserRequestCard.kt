@@ -61,16 +61,26 @@ internal fun UserRequestCard(
         failed = live == null
     }
     val request = live
+    var reviewing by remember(key, id) { mutableStateOf<UserCard?>(null) }
+    // A trip to a password manager pauses synchronization. Keep the form open, but
+    // require the same live card before sending its contents to the server.
+    reviewing?.let { card ->
+        UserRequestDialog(
+            card, environment, onClose = { reviewing = null }, enabled = request?.card == card,
+        ) { values ->
+            if (request?.card != card) return@UserRequestDialog
+            reviewing = null
+            actions.respond(key, id) {
+                if (!request.answer(values)) throw IllegalStateException()
+            }
+        }
+    }
     if (request == null) {
-        if (failed) TextButton(onClick = {
-            sync.reloadThread(key.environmentId, key.threadId)
-            attempt++
-        }) { Text("Couldn’t load request · Retry") }
+        if (failed) TextButton(onClick = { attempt++ }) { Text("Couldn’t load request · Retry") }
         else Text(if (ready) "Loading request…" else "Waiting for a live connection to review this request.")
         return
     }
 
-    var reviewing by remember(request) { mutableStateOf(false) }
     val card = request.card
     val submitting = actions.isResponding(key, id)
     Surface(shape = MaterialTheme.shapes.medium, color = T3Colors.Surface) {
@@ -79,24 +89,11 @@ internal fun UserRequestCard(
             if (card.reason.isNotBlank()) SelectionContainer { Text(card.reason) }
             card.url?.let { SelectionContainer { Text(it, color = T3Colors.Info) } }
             if (card.isLink) {
-                Text("Use the web or desktop app to link a machine. You can decline here.", color = T3Colors.Muted)
-            }
-            Button(onClick = { reviewing = true }, enabled = !submitting) {
-                Text(when {
-                    submitting -> "Sending…"
-                    card.isLink -> "Decline link…"
-                    else -> "Enter secret"
-                })
-            }
-        }
-    }
-    if (reviewing) {
-        UserRequestDialog(card, environment, onClose = { reviewing = false }) { values ->
-            reviewing = false
-            actions.respond(key, id, "Could not confirm your response. Check the request before trying again.") {
-                val confirmed = request.answer(values)
-                sync.reloadThread(key.environmentId, key.threadId)
-                if (!confirmed) throw IllegalStateException()
+                Text("Review this machine link on the web or desktop.", color = T3Colors.Muted)
+            } else {
+                Button(onClick = { reviewing = card }, enabled = !submitting) {
+                    Text(if (submitting) "Sending…" else "Enter secret")
+                }
             }
         }
     }
@@ -107,6 +104,7 @@ internal fun UserRequestDialog(
     card: UserCard,
     environment: String,
     onClose: () -> Unit,
+    enabled: Boolean = true,
     onAnswer: (Map<String, String>?) -> Unit,
 ) {
     // Never use saved instance state, composer drafts or the offline outbox for these values.
@@ -114,7 +112,7 @@ internal fun UserRequestDialog(
     AlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = onClose,
-        title = { Text(if (card.isLink) "Decline this machine link?" else card.label) },
+        title = { Text(card.label) },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -122,7 +120,8 @@ internal fun UserRequestDialog(
             ) {
                 Text("Server · $environment", color = T3Colors.Info, style = MaterialTheme.typography.labelLarge)
                 if (card.reason.isNotBlank()) Text(card.reason)
-                if (!card.isLink) Text(
+                if (!enabled) Text("Waiting for the server to confirm this request.", color = T3Colors.Warning)
+                Text(
                     if (card.file) "This agent’s commands can read the values from private files for 24 hours. They stay out of chat."
                     else "Stored securely and kept out of chat. The agent doesn’t see the value.",
                     color = T3Colors.Muted,
@@ -147,14 +146,13 @@ internal fun UserRequestDialog(
             }
         },
         confirmButton = {
-            if (card.isLink) TextButton(onClick = { onAnswer(null) }) { Text("Decline link") }
-            else Button(enabled = card.complete(values), onClick = { onAnswer(values.toMap()) }) {
+            Button(enabled = enabled && card.complete(values), onClick = { onAnswer(values.toMap()) }) {
                 Text("Save securely")
             }
         },
         dismissButton = {
             TextButton(onClick = onClose) { Text("Cancel") }
-            if (!card.isLink) TextButton(onClick = { onAnswer(null) }) { Text("Decline") }
+            TextButton(enabled = enabled, onClick = { onAnswer(null) }) { Text("Decline") }
         },
     )
 }

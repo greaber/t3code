@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 10,
-    "identityHash": "e512a98cfc64e9010cb8525d89ddada3",
+    "identityHash": "bdb42feaa3226383535190140a5ea318",
     "entities": [
       {
         "tableName": "tailnets",
@@ -230,7 +230,7 @@
       },
       {
         "tableName": "threads",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`environmentId` TEXT NOT NULL, `threadId` TEXT NOT NULL, `projectId` TEXT NOT NULL, `title` TEXT NOT NULL, `status` TEXT NOT NULL, `branch` TEXT, `worktreePath` TEXT, `providerInstanceId` TEXT NOT NULL, `model` TEXT NOT NULL, `modelOptionsJson` TEXT, `runtimeMode` TEXT NOT NULL, `interactionMode` TEXT NOT NULL, `activeRunId` TEXT, `latestVisibleMessageText` TEXT, `latestVisibleMessageRole` TEXT, `hasPendingRequest` INTEGER NOT NULL, `pendingRequestKind` TEXT, `pendingRequestId` TEXT, `hasActionablePlan` INTEGER NOT NULL, `pinnedAt` INTEGER, `archivedAt` INTEGER, `settledOverride` TEXT, `settledAt` INTEGER, `linkedPrUrl` TEXT, `linkedPrNumber` INTEGER, `linkedPrState` TEXT, `isSubagent` INTEGER NOT NULL, `lastSyncedSequence` INTEGER, `historyCursor` TEXT, `updatedAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `lastVisitedAt` INTEGER, `pinOrderKey` TEXT, `unsettledAt` INTEGER, `requestedAt` INTEGER, `completedAt` INTEGER, `sentAt` INTEGER, `activityAt` INTEGER, `snoozedAt` INTEGER, `snoozedUntil` INTEGER, `questionAt` INTEGER, `parentEnvironmentId` TEXT, `parentThreadId` TEXT, `continuedEnvironmentId` TEXT, `continuedThreadId` TEXT, `sidebarStatus` TEXT, `childRunLive` INTEGER, `sideChat` INTEGER, `hasGuestRequest` INTEGER, `blockedOnThreadWait` INTEGER, `hasError` INTEGER, PRIMARY KEY(`environmentId`, `threadId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`environmentId` TEXT NOT NULL, `threadId` TEXT NOT NULL, `projectId` TEXT NOT NULL, `title` TEXT NOT NULL, `status` TEXT NOT NULL, `branch` TEXT, `worktreePath` TEXT, `providerInstanceId` TEXT NOT NULL, `model` TEXT NOT NULL, `modelOptionsJson` TEXT, `runtimeMode` TEXT NOT NULL, `interactionMode` TEXT NOT NULL, `activeRunId` TEXT, `latestVisibleMessageText` TEXT, `latestVisibleMessageRole` TEXT, `hasPendingRequest` INTEGER NOT NULL, `pendingRequestKind` TEXT, `pendingRequestId` TEXT, `hasActionablePlan` INTEGER NOT NULL, `pinnedAt` INTEGER, `archivedAt` INTEGER, `settledOverride` TEXT, `settledAt` INTEGER, `linkedPrUrl` TEXT, `linkedPrNumber` INTEGER, `linkedPrState` TEXT, `isSubagent` INTEGER NOT NULL, `lastSyncedSequence` INTEGER, `historyCursor` TEXT, `updatedAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `lastVisitedAt` INTEGER, `pinOrderKey` TEXT, `unsettledAt` INTEGER, `requestedAt` INTEGER, `completedAt` INTEGER, `sentAt` INTEGER, `activityAt` INTEGER, `snoozedAt` INTEGER, `snoozedUntil` INTEGER, `questionAt` INTEGER, `parentEnvironmentId` TEXT, `parentThreadId` TEXT, `continuedEnvironmentId` TEXT, `continuedThreadId` TEXT, `sidebarStatus` TEXT, `childRunLive` INTEGER, `sideChat` INTEGER, `hasGuestRequest` INTEGER, `blockedOnThreadWait` INTEGER, `hasError` INTEGER, `quietStop` INTEGER, PRIMARY KEY(`environmentId`, `threadId`))",
         "fields": [
           {
             "fieldPath": "environmentId",
@@ -535,6 +535,12 @@
           {
             "fieldPath": "sidebar.hasError",
             "columnName": "hasError",
+            "affinity": "INTEGER",
+            "notNull": false
+          },
+          {
+            "fieldPath": "sidebar.quietStop",
+            "columnName": "quietStop",
             "affinity": "INTEGER",
             "notNull": false
           }
@@ -843,7 +849,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'e512a98cfc64e9010cb8525d89ddada3')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'bdb42feaa3226383535190140a5ea318')"
     ]
   }
 }

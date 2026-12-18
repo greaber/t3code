@@ -198,8 +198,13 @@ internal fun ThreadScreen(
             timeline to timeline.unconfirmed(queued)
         }.flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = ThreadTimeline() to emptyList())
-    val (timeline, outbox) = rows
+    val (history, outbox) = rows
     val userCardId = thread?.takeIf { it.hasPendingRequest && it.pendingRequestKind == "user_only" }?.pendingRequestId
+    val timeline = remember(history, userCardId) {
+        if (userCardId == null) history else history.copy(entries = history.entries.filterNot {
+            it is TimelineDisplayEntry.Single && it.item.itemId == userCardId
+        })
+    }
     val displayEntries = timeline.entries
     val pendingRequests = timeline.pendingRequests
 
@@ -649,7 +654,7 @@ internal fun ThreadScreen(
                 when (entry) {
                     is TimelineDisplayEntry.Single -> {
                         val row = entry.item
-                        if (row.itemId != userCardId) TimelineItemRow(row, scroll, syncManager::commandOutput)
+                        TimelineItemRow(row, scroll, syncManager::commandOutput)
                         val runId = row.detailJson
                         if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
                             val actionKey = "queue:$runId"

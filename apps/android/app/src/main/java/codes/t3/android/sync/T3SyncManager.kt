@@ -404,6 +404,8 @@ class T3SyncManager(private val appContext: Context) {
         updateConnectionSummary()
     }
 
+    internal fun isFocused(envId: String, threadId: String) = focusedThread == envId to threadId
+
     fun clearFocusedThread(envId: String, threadId: String) {
         if (focusedThread == envId to threadId) setFocusedThread(null, null)
     }
@@ -533,6 +535,17 @@ class T3SyncManager(private val appContext: Context) {
 
     internal suspend fun commandOutput(item: ThreadItemEntity) = item.readCommandOutput { tag, payload ->
         callRpc(item.environmentId, tag, payload)
+    }
+
+    internal suspend fun childThreads(envId: String, threadId: String): Map<String, String> {
+        val result = callRpc(envId, T3RpcMethods.GET_THREAD_FAMILY, buildJsonObject {
+            put("threadId", threadId)
+        }).jsonObject
+        check(!result.isFallback())
+        return result.getValue("threads").jsonArray.mapNotNull {
+            T3ProtocolParser.parseThreadShell(it.jsonObject)
+        }.filter { it.archivedAt == null && it.deletedAt == null && it.sidebar.parentThreadId == threadId }
+            .associate { it.threadId to it.title }
     }
 
     internal suspend fun readUserCard(envId: String, threadId: String, id: String) =

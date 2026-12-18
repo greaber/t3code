@@ -15,6 +15,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
 import codes.t3.android.MainActivity
 import codes.t3.android.R
+import codes.t3.android.data.T3Database
+
+internal suspend fun T3Database.threadContext(envId: String, projectId: String): String =
+    listOfNotNull(environments().getById(envId)?.label, projects().getById(envId, projectId)?.title)
+        .filter { it.isNotBlank() }.joinToString(" · ")
 
 private fun requestTagPrefix(envId: String, threadId: String) =
     "req:${envId.length}:$envId:${threadId.length}:$threadId:"
@@ -51,7 +56,7 @@ class T3Notifier(private val context: Context) {
             "Agent Activity & Approvals",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Alerts when an agent finishes a run or needs your approval"
+            description = "Alerts when a thread needs your input or has finished working"
         }
         manager.createNotificationChannel(syncChannel)
         manager.createNotificationChannel(alertsChannel)
@@ -84,23 +89,27 @@ class T3Notifier(private val context: Context) {
             .build()
     }
 
-    fun notifyAgentCompleted(
+    fun notifyThreadUpdate(
         envId: String,
         threadId: String,
         threadTitle: String,
-        preview: String?,
+        reason: String,
+        contextLabel: String,
     ) {
         if (!canPostNotifications()) return
-        val notificationId = ("done:$envId:$threadId").hashCode()
-        val openPending = threadPendingIntent(envId, threadId, notificationId)
+        val tag = "thread:${envId.length}:$envId:$threadId"
+        val notificationId = tag.hashCode()
+        val openPending = threadPendingIntent(envId, threadId, notificationId, tag)
+        val title = threadTitle.ifBlank { threadId }
         val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(threadTitle.ifBlank { "Agent finished" })
-            .setContentText(preview?.take(160)?.ifBlank { "Turn completed" } ?: "Turn completed")
+            .setContentTitle(title)
+            .setContentText(reason)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$title\n$contextLabel\n$reason"))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)
-        postAlert(notificationId, builder.build())
+        postAlert(notificationId, builder.build(), tag)
     }
 
     fun cancelPendingRequest(envId: String, threadId: String, requestId: String) {
@@ -130,7 +139,7 @@ class T3Notifier(private val context: Context) {
         requestId: String,
         threadTitle: String,
         kind: String,
-        prompt: String?,
+        contextLabel: String,
     ) {
         if (!canPostNotifications()) return
         val tag = requestTag(envId, threadId, requestId)
@@ -141,15 +150,18 @@ class T3Notifier(private val context: Context) {
             "user_only" -> "Needs input · $threadTitle"
             else -> "Approval · $threadTitle"
         }
-        val body = prompt?.take(180)?.ifBlank { "Agent is waiting for your input" }
-            ?: "Agent is waiting for your input"
+        val body = when (kind) {
+            "user_input" -> "Answer the agent’s question"
+            "user_only" -> "Review a private request"
+            else -> "Review the agent’s request for approval"
+        }
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(header)
             .addExtras(bundleOf(EXTRA_ENV_ID to envId, EXTRA_THREAD_ID to threadId, EXTRA_REQUEST_ID to requestId))
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$threadTitle\n$contextLabel\n$body"))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)

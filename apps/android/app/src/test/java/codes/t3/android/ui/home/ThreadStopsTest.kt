@@ -1,0 +1,88 @@
+package codes.t3.android.ui.home
+
+import codes.t3.android.data.SidebarInfo
+import codes.t3.android.data.ThreadListRow
+import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.sync.MirrorRoutes
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ThreadStopsTest {
+    private val routes = MirrorRoutes(setOf("here", "there"))
+    private val order = SidebarOrder()
+    private val alerts = ThreadStops()
+    private val delivered = mutableListOf<String>()
+    private val running = ThreadListRow(
+        "here", "root", "p", "Title", "running", null, null, false, null, false, null,
+        null, null, null, false, updatedAt = 900, sidebar = SidebarInfo(sidebarStatus = "running"),
+    )
+    private fun done(at: Long) = running.copy(status = "completed", sidebar = SidebarInfo(sidebarStatus = "completed", completedAt = at))
+
+    private fun see(now: Long, vararg threads: ThreadListRow, connected: Set<String> = routes.activeIds): Long? =
+        alerts.observe(order.arrange(threads.toList(), routes, connected, now), now) { delivered.add(it.threadId) }
+
+    @Test fun upgradedCacheWithoutShellMetadataDoesNotReplayOldFinishes() {
+        see(0, done(1).copy(sidebar = SidebarInfo()))
+        see(10, done(1))
+        see(6_000, done(1))
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test fun onlyNotifiesAfterAnUninterruptedStopAndOnlyOnce() {
+        see(0, done(1))
+        see(6_000, done(1))
+        see(6_100, running)
+        assertEquals(12_000L, see(7_000, done(7_000)))
+        see(11_999, running)
+        see(14_000, running)
+        see(16_000, done(16_000))
+        assertEquals(23_000L, see(18_000, done(18_000)))
+        see(22_999, done(18_000).copy(title = "Renamed"))
+        assertTrue(delivered.isEmpty())
+        see(23_000, done(18_000))
+        see(31_000, done(18_000))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun remoteWorkAndReconnectHoldTheParentAndOnlyItsFinalResultAlerts() {
+        val child = running.copy(environmentId = "there", threadId = "child",
+            sidebar = SidebarInfo(parentEnvironmentId = "here", parentThreadId = "root", childRunLive = true))
+        val parent = done(200)
+        see(0, running, child)
+        see(200, parent)
+        see(1_000, parent, child)
+        see(7_000, parent, child)
+        val returned = child.copy(status = "completed", sidebar = child.sidebar.copy(childRunLive = false, completedAt = 8_000))
+        see(8_000, parent, returned)
+        see(9_000, parent, returned, connected = setOf("there"))
+        see(15_000, parent, returned)
+        see(19_999, parent, returned)
+        assertTrue(delivered.isEmpty())
+        see(20_000, parent, returned)
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun skipsStopsWithOutstandingInputHeldWorkOrDeliberateQuiet() {
+        fun parsed(fields: String) = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""
+            {"id":"root","status":"completed","latestRunCompletedAt":"2026-01-02T03:04:05Z",$fields}
+        """).jsonObject)!!.sidebar
+        val stop = done(100)
+        val muted = listOf(
+            stop.copy(hasPendingRequest = true, pendingRequestKind = "user_only"),
+            stop.copy(archivedAt = 50),
+            stop.copy(settledOverride = "settled"),
+            stop.copy(sidebar = stop.sidebar.copy(snoozedAt = 50, snoozedUntil = 500)),
+            stop.copy(sidebar = parsed(""""latestRunStopRequested":true""")),
+            stop.copy(sidebar = parsed(""""pendingBackgroundTasks":[{"kind":"background_task"}]""")),
+            stop.copy(sidebar = parsed(""""pendingBackgroundTasks":[{"kind":"command","awaited":true}]""")),
+            stop.copy(sidebar = parsed(""""latestRunBackgroundWake":true,"pendingBackgroundTasks":[{"kind":"monitor"}]""")),
+        ).mapIndexed { i, t -> t.copy(threadId = i.toString()) }
+        see(0, *muted.map { running.copy(threadId = it.threadId) }.toTypedArray())
+        see(100, *muted.toTypedArray())
+        see(20_000, *muted.toTypedArray())
+        assertTrue(delivered.isEmpty())
+    }
+}

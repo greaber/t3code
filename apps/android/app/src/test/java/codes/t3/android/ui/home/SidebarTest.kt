@@ -81,6 +81,26 @@ class SidebarTest {
         assertEquals(Shelf.Active, arrange(question, now = 2_000).listed.single().shelf)
     }
 
+    @Test fun onlyAnIdlePlanInPlanModeNeedsAttentionAndRunlessRowsRemainActive() {
+        val proposal = row.copy(hasActionablePlan = true)
+        val planning = proposal.copy(interactionMode = "plan")
+        assertTrue(planning.needsAttention())
+        assertTrue(!proposal.needsAttention() && !planning.copy(status = "running").needsAttention())
+        val projection = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""{"id":"root"}""").jsonObject)!!
+        assertEquals(Shelf.Active, arrange(row.copy(status = "idle", sidebar = projection.sidebar)).listed.single().shelf)
+    }
+
+    @Test fun grandchildRequestsRemainDirectlyReachableAndDisabledServersKeepTheirCachedThreads() {
+        val child = row.copy(threadId = "child", sidebar = SidebarInfo(parentEnvironmentId = "a", parentThreadId = "root"))
+        val question = row.copy(threadId = "nested", isSubagent = true, status = "waiting",
+            sidebar = SidebarInfo(parentThreadId = "child", childRunLive = true),
+            hasPendingRequest = true, pendingRequestKind = "user_only")
+        val archivedServer = row.copy(environmentId = "disabled")
+        val sidebar = arrange(row, child, question, archivedServer)
+        assertEquals(listOf(question, child), sidebar.listed.single().children)
+        assertEquals(listOf(archivedServer), sidebar.offline)
+    }
+
     @Test fun workingUsesSendTimeOnlyForOlderServersMissingAuthorship() {
         fun parsed(authorship: String) = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""
             {"id":"task","latestRunRequestedAt":"2026-01-02T03:04:05Z","status":"running"$authorship}

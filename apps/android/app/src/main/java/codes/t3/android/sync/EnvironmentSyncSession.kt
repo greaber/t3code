@@ -217,12 +217,19 @@ class EnvironmentSyncSession(
             put("threadId", threadId)
             put("itemId", id)
         }) as? JsonObject ?: return null
-        val card = parseUserCard(result, threadId, id) ?: return null
+        val card = parseUserCard(result, threadId, id) ?: run {
+            refreshBadges(threadId)
+            return null
+        }
         return LiveUserCard(card) { tag, answer ->
             check(activeSocket === socket && shellReady)
             val row = db.threads().getById(envId, threadId)
             check(row?.pendingRequestId == id && row.pendingRequestKind == "user_only")
-            socket.call(tag, answer)
+            try {
+                socket.call(tag, answer)
+            } finally {
+                refreshBadges(threadId)
+            }
         }
     }
 
@@ -621,7 +628,12 @@ class EnvironmentSyncSession(
     }
 
     private suspend fun maybeNotifyShellChange(previous: ThreadEntity?, next: ThreadEntity) {
-        if (next.sidebar.finishedDelegateCard(next.pendingRequestKind)) {
+        if (next.sidebar.finishedDelegateCard(next.pendingRequestKind) || next.archivedAt != null ||
+            next.pendingRequestKind == "auth_refresh" ||
+            next.isSubagent && next.sidebar.childRunLive == false && next.sidebar.sideChat != true ||
+            next.pendingRequestKind == "user_input" && next.sidebar.sideChat != true &&
+                (next.isSubagent || next.sidebar.parentEnvironmentId != null)
+        ) {
             next.pendingRequestId?.let { clearResolvedAlert(next.threadId, it) }
             return
         }
@@ -630,7 +642,7 @@ class EnvironmentSyncSession(
         val isOnScreen = focusedEnv == envId && focusedThread == next.threadId
         if (isOnScreen) return
 
-        // 1. New pending approval or user question
+        // The shell can carry a request before the full conversation arrives.
         if (next.hasPendingRequest && next.pendingRequestId != null) {
             if (notifiedRequests.add(next.threadId to next.pendingRequestId)) {
                 notifier.notifyPendingRequest(
@@ -639,7 +651,7 @@ class EnvironmentSyncSession(
                     requestId = next.pendingRequestId,
                     threadTitle = next.title,
                     kind = next.pendingRequestKind ?: "approval",
-                    prompt = next.latestVisibleMessageText,
+                    contextLabel = db.threadContext(envId, next.projectId),
                 )
                 if (db.pendingRequests().getById(envId, next.threadId, next.pendingRequestId)?.isTerminal == true) {
                     clearResolvedAlert(next.threadId, next.pendingRequestId)
@@ -648,17 +660,10 @@ class EnvironmentSyncSession(
             return
         }
 
-        // 2. Agent run transitioned from active -> idle/completed
-        val activeStatuses = setOf("running", "starting", "preparing", "waiting", "queued")
-        val wasActive = previous != null && previous.status in activeStatuses
-        val isNowDone = next.status !in activeStatuses && next.status != "failed"
-        if (wasActive && isNowDone) {
-            notifier.notifyAgentCompleted(
-                envId = envId,
-                threadId = next.threadId,
-                threadTitle = next.title,
-                preview = next.latestVisibleMessageText,
-            )
+        if (next.sidebar.hasGuestRequest == true && previous != null && previous.sidebar.hasGuestRequest != true &&
+            next.sidebar.parentEnvironmentId == null && !next.isSubagent
+        ) {
+            notifier.notifyThreadUpdate(envId, next.threadId, next.title, "Guest request", db.threadContext(envId, next.projectId))
         }
     }
 

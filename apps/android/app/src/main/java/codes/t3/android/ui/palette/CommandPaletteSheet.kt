@@ -37,6 +37,7 @@ import codes.t3.android.sync.ClusterMirrorSearchHit
 import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.formatRelativeTime
+import codes.t3.android.ui.home.runtime
 import codes.t3.android.ui.theme.T3Colors
 import codes.t3.android.ui.thread.ResumeFromMirrorDialog
 import kotlinx.coroutines.currentCoroutineContext
@@ -74,7 +75,7 @@ fun CommandPaletteSheet(
 
     val matchingThreads = remember(threads, searchableThreads, query, routes.activeIds) {
         val q = query.trim().lowercase()
-        (if (q.isEmpty()) threads else searchableThreads).asSequence().filter { it.environmentId in routes.activeIds }.filter {
+        (if (q.isEmpty()) threads else searchableThreads).asSequence().filter {
             q.isEmpty() || it.title.lowercase().contains(q) ||
                 it.threadId.lowercase().contains(q) ||
                 (it.branch?.lowercase()?.contains(q) == true) ||
@@ -170,7 +171,7 @@ fun CommandPaletteSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = listOfNotNull(envById[t.environmentId]?.label, t.branch, t.status).joinToString(" · "),
+                                text = listOfNotNull(envById[t.environmentId]?.label, t.branch, t.runtime).joinToString(" · "),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = T3Colors.Muted,
                                 maxLines = 1,
@@ -178,7 +179,7 @@ fun CommandPaletteSheet(
                             )
                         }
                         Text(
-                            text = formatRelativeTime(t.updatedAt),
+                            text = formatRelativeTime(t.sidebar.activityAt ?: t.updatedAt),
                             style = MaterialTheme.typography.labelSmall,
                             color = T3Colors.Subtle,
                         )

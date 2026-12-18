@@ -47,6 +47,7 @@ import { toastManager } from "./ui/toast";
 interface NotificationState extends ThreadNotificationObservation {
   readonly raw: OrchestrationV2ThreadShell;
   readonly subagentRequest: PendingSubagentRequest | null;
+  readonly remoteWorking: boolean;
   readonly thread: EnvironmentThreadShell;
   readonly status: SidebarThreadStatus;
 }
@@ -170,7 +171,9 @@ export function startThreadNotifications(
             .find((child) =>
               state.subagentRequest === "approval"
                 ? child.hasPendingApprovals
-                : child.lineage.sideChat === true,
+                : child.hasPendingUserInput &&
+                  (child.lineage.sideChat === true ||
+                    child.source.pendingRuntimeRequest?.userOnly === true),
             ) ?? null)
         : null;
     const body = requester
@@ -261,6 +264,7 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
+    const remoteWork = registry.get(environmentThreadShells.remoteWorkAtom);
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
       if (
@@ -273,10 +277,12 @@ export function startThreadNotifications(
         continue;
       }
       const prior = previous.get(rawThread.id);
+      const remoteWorking = remoteWork.has(threadKey({ environmentId, threadId: rawThread.id }));
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;
       if (
         !entry.reconnecting &&
         prior?.raw === rawThread &&
+        prior.remoteWorking === remoteWorking &&
         prior.subagentRequest === subagentRequest
       ) {
         next.set(rawThread.id, prior);
@@ -298,7 +304,11 @@ export function startThreadNotifications(
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
       const runCompleted = thread.latestRun?.status === "completed";
-      const settled = status === "ready" && runCompleted && !monitorHoldsWakeCompletion(rawThread);
+      const settled =
+        status === "ready" &&
+        runCompleted &&
+        !remoteWorking &&
+        !monitorHoldsWakeCompletion(rawThread);
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
       const state = {
@@ -308,10 +318,8 @@ export function startThreadNotifications(
         status,
         attention,
         requestId,
-        settled,
+        remoteWorking,
         completedAt: settled ? completedAt : null,
-        backgroundWake: rawThread.latestRunBackgroundWake === true,
-        heldCompletedAt: runCompleted && !settled ? completedAt : null,
       };
       next.set(thread.id, state);
       changed.push([prior, state]);
@@ -323,7 +331,8 @@ export function startThreadNotifications(
     for (const [prior, state] of changed) {
       entry.gate.observe(state.thread.id, prior, state, {
         archived: state.thread.archivedAt !== null,
-        quiet: state.raw.latestRunStopRequested === true,
+        quiet:
+          state.raw.latestRunStopRequested === true || state.thread.settledOverride === "settled",
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });
     }
@@ -363,6 +372,7 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
       reobserve,
     );
+    const unsubscribeWork = registry.subscribe(environmentThreadShells.remoteWorkAtom, reobserve);
     const unsubscribeDelegated = registry.subscribe(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
@@ -370,6 +380,7 @@ export function startThreadNotifications(
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
+      unsubscribeWork();
       unsubscribeDelegated();
       entry.gate.clear();
     };
