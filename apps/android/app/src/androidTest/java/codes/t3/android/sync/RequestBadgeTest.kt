@@ -959,6 +959,54 @@ class RequestBadgeTest {
     }
 
     @Test
+    fun aRestoreCanRetireAnApprovalCreatedAfterTheBackupWithoutCancellingItsAlert() = runBlocking {
+        shell(approval)
+        session.handleThreadStreamItem("thread",
+            snapshot("[$approval]", """"snapshotSequence":100,"historyCursor":"more""""))
+        assertEquals(100L, db.threads().getById("env", "thread")?.lastSyncedSequence)
+        val closed = db.refreshRequestBadge("env", "thread", { snapshot() }, { family() }, alerted = setOf("B"))
+        assertTrue(closed.isEmpty())
+        assertFalse(home().hasPendingRequest)
+        val record = db.pendingRequests().getById("env", "thread", "B")!!
+        assertEquals("absent", record.status)
+        assertEquals(22L, record.observedSequence)
+    }
+
+    @Test
+    fun anUnopenedChildCanCloseAPreRestoreFormOnAnExplicitResolution() = runBlocking {
+        shell(approval)
+        checkBadge(snapshot("[$approval]", """"snapshotSequence":100,"historyCursor":"more""""),
+            family(approval, sequence = 101))
+        assertEquals(null, db.threads().getById("env", "thread")?.lastSyncedSequence)
+        assertEquals(listOf("B"), pendingIds())
+        val resolved = snapshot("""[{"id":"B","status":"resolved","kind":"command"}]""")
+        assertTrue(checkBadge(resolved, family(approval)).isEmpty())
+        assertEquals(listOf("B"), pendingIds())
+        assertEquals(setOf("B"), checkBadge(resolved, family()))
+        assertFalse(home().hasPendingRequest)
+        assertEquals(22L, db.pendingRequests().getById("env", "thread", "B")?.observedSequence)
+    }
+
+    @Test
+    fun aNewerFormDuringARewindCheckStillWinsOverAbsenceOrResolution() = runBlocking {
+        shell(question)
+        event("A", "pending", 100)
+        db.refreshRequestBadge("env", "thread", { snapshot() }, {
+            event("A", "pending", 101)
+            family()
+        })
+        assertEquals(listOf("A"), pendingIds())
+        val resolved = snapshot("""[{"id":"A","kind":"user_input","status":"resolved"}]""")
+        val closed = db.refreshRequestBadge("env", "thread", { resolved }, {
+            event("A", "pending", 102)
+            family()
+        })
+        assertTrue(closed.isEmpty())
+        assertEquals(listOf("A"), pendingIds())
+        assertEquals(102L, db.pendingRequests().getById("env", "thread", "A")?.observedSequence)
+    }
+
+    @Test
     fun aSnapshotWithoutTheFormKeepsTheQuestionAndApprovalPayloads() = runBlocking {
         shell()
         event("A", "pending", 10)

@@ -191,11 +191,12 @@ internal suspend fun T3Database.refreshRequestBadge(
             val id = request.requestId
             if (!unchanged && (request.status != "pending" || current.id != id || current.open.any { it.requestId == id })) continue
             if (request.status != "pending" && listed.pendingRequestId == id) continue
-            // A verification read can have seen a resolution ahead of timeline replay.
-            // Only reverse one that predated both reads if the server moved backward
-            // and both its detail and its list now report that same request as pending.
-            val restored = unchanged && request.status == "pending" && listed.pendingRequestId == id &&
-                (rewind || before.ahead.any { it.requestId == id && it.observedSequence > sequence })
+            // Either decision can predate a restore. Require agreement from both
+            // reads before replacing any observation ahead of the live server.
+            val restored = unchanged && if (request.status == "pending") {
+                listed.pendingRequestId == id &&
+                    (rewind || before.ahead.any { it.requestId == id && it.observedSequence > sequence })
+            } else before.open.any { it.requestId == id && it.observedSequence > sequence }
             if (request.kind == "user_only" && request.status == "pending") {
                 // A restored link or secret needs its badge, never a local answer form.
                 if (restored && listed.pendingRequestKind == "user_only") {
@@ -219,7 +220,8 @@ internal suspend fun T3Database.refreshRequestBadge(
             }
             for ((id, previous) in known) {
                 if (id !in ids && id != listed.pendingRequestId) {
-                    mergeRequest(previous.copy(status = "absent", observedSequence = sequence))
+                    mergeRequest(previous.copy(status = "absent", observedSequence = sequence),
+                        restored = previous.observedSequence > sequence)
                 }
             }
             val updated = thread.withBadge(listed.pendingRequestId, listed.pendingRequestKind, listed.hasPendingRequest)
