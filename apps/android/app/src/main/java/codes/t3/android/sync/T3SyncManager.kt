@@ -408,6 +408,10 @@ class T3SyncManager(private val appContext: Context) {
         session.loadOlder(threadId, cursor)
     }
 
+    fun refreshBadges() {
+        sessions.values.forEach { it.refreshBadges() }
+    }
+
     fun reloadThread(envId: String, threadId: String) {
         sessions[envId]?.reloadThread(threadId)
     }
@@ -515,7 +519,11 @@ class T3SyncManager(private val appContext: Context) {
         decision: String,
         feedback: String? = null,
     ) {
-        dispatchCommand(envId, T3Commands.respondApproval(threadId, requestId, decision, feedback))
+        val receipt = dispatchCommand(envId, T3Commands.respondApproval(threadId, requestId, decision, feedback))
+        if (receipt.isLiveReceipt()) {
+            notifier.cancelPendingRequest(envId, threadId, requestId)
+            sessions[envId]?.refreshBadges(threadId)
+        }
     }
 
     suspend fun respondUserInput(
@@ -524,13 +532,13 @@ class T3SyncManager(private val appContext: Context) {
         requestId: String,
         answers: JsonObject,
     ) {
-        dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
-        closeQuestion(envId, threadId, requestId, "completed")
+        val receipt = dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
+        if (receipt.isLiveReceipt()) closeQuestion(envId, threadId, requestId, "completed")
     }
 
     suspend fun dismissUserInput(envId: String, threadId: String, requestId: String) {
-        dispatchCommand(envId, T3Commands.dismissUserInput(threadId, requestId))
-        closeQuestion(envId, threadId, requestId, "cancelled")
+        val receipt = dispatchCommand(envId, T3Commands.dismissUserInput(threadId, requestId))
+        if (receipt.isLiveReceipt()) closeQuestion(envId, threadId, requestId, "cancelled")
     }
 
     // The command can be acknowledged before the thread stream catches up.
@@ -547,6 +555,8 @@ class T3SyncManager(private val appContext: Context) {
                 db.threadItems().upsert(item.copy(status = status, title = T3ProtocolParser.questionTitle(status)))
             }
         }
+        notifier.cancelPendingRequest(envId, threadId, requestId)
+        sessions[envId]?.refreshBadges(threadId)
     }
 
     suspend fun renameThread(envId: String, threadId: String, newTitle: String) {

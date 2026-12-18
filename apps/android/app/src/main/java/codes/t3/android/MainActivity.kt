@@ -83,6 +83,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        (application as T3Application).syncManager.refreshBadges()
+    }
+
     override fun onRestart() {
         super.onRestart()
         lifecycleScope.launch { (application as T3Application).syncManager.refresh() }

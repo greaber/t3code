@@ -13,6 +13,15 @@ data class ShellCursorRow(
     val historyCursor: String?,
     val archivedAt: Long?,
     val isSubagent: Boolean,
+    val status: String,
+    val hasPendingRequest: Boolean,
+    val pendingRequestKind: String?,
+    val pendingRequestId: String?,
+)
+
+data class RequestBadgeRow(
+    val pendingRequestId: String?,
+    val detailId: String?,
 )
 
 data class ThreadCursorRow(
@@ -160,17 +169,57 @@ interface ProjectDao {
     suspend fun deleteByEnvironment(envId: String)
 }
 
+private const val SHELL_CURSORS = """
+    SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent, status,
+           hasPendingRequest, pendingRequestKind, pendingRequestId
+    FROM threads WHERE environmentId = :envId
+"""
+
 @Dao
 interface ThreadDao {
     @Query(
         """
-        SELECT environmentId, threadId, projectId, title, status, branch, latestVisibleMessageText,
-               hasPendingRequest, pendingRequestKind, hasActionablePlan, pinnedAt, archivedAt,
-               settledOverride, linkedPrNumber, isSubagent, updatedAt
-        FROM threads ORDER BY pinnedAt DESC, updatedAt DESC
+        SELECT t.environmentId, t.threadId, projectId, title, status, branch, latestVisibleMessageText,
+               (hasPendingRequest OR p.kind IS NOT NULL) AS hasPendingRequest,
+               COALESCE(p.kind, pendingRequestKind) AS pendingRequestKind,
+               hasActionablePlan, pinnedAt, archivedAt, settledOverride, linkedPrNumber, isSubagent, updatedAt
+        FROM threads t LEFT JOIN (
+            SELECT environmentId, threadId,
+                   CASE WHEN MAX(kind = 'user_input') THEN 'user_input' ELSE MIN(kind) END AS kind
+            FROM pending_requests WHERE status = 'pending' GROUP BY environmentId, threadId
+        ) p ON p.environmentId = t.environmentId AND p.threadId = t.threadId
+        ORDER BY pinnedAt DESC, updatedAt DESC
         """,
     )
     fun observeList(): Flow<List<ThreadListRow>>
+
+    @Query(
+        """
+        SELECT threadId FROM threads WHERE environmentId = :envId AND hasPendingRequest
+        UNION SELECT threadId FROM pending_requests WHERE environmentId = :envId AND status = 'pending'
+        """,
+    )
+    suspend fun getBadgedThreadIds(envId: String): List<String>
+
+    @Query(
+        """
+        SELECT t.pendingRequestId, r.requestId AS detailId
+        FROM threads t LEFT JOIN pending_requests r
+          ON r.environmentId = t.environmentId AND r.threadId = t.threadId AND r.status = 'pending'
+        WHERE t.environmentId = :envId AND t.threadId = :threadId
+          AND (t.hasPendingRequest OR r.requestId IS NOT NULL)
+        ORDER BY r.requestId
+        """,
+    )
+    suspend fun getRequestBadges(envId: String, threadId: String): List<RequestBadgeRow>
+
+    @Query(
+        """
+        UPDATE threads SET hasPendingRequest = :pending, pendingRequestKind = :kind, pendingRequestId = :id
+        WHERE environmentId = :envId AND threadId = :threadId
+        """,
+    )
+    suspend fun updateRequestSummary(envId: String, threadId: String, pending: Boolean, kind: String?, id: String?)
 
     @Query("SELECT * FROM threads WHERE environmentId = :envId AND threadId = :threadId")
     fun observeById(envId: String, threadId: String): Flow<ThreadEntity?>
@@ -242,10 +291,21 @@ interface ThreadDao {
     @Query("UPDATE threads SET historyCursor = :cursor WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun updateHistoryCursor(envId: String, threadId: String, cursor: String)
 
-    @Query("SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent FROM threads WHERE environmentId = :envId")
+    @Query(SHELL_CURSORS)
     suspend fun getShellCursors(envId: String): List<ShellCursorRow>
 
-    @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId IN (:ids)")
+    @Query("$SHELL_CURSORS AND threadId = :threadId")
+    suspend fun getShellCursor(envId: String, threadId: String): ShellCursorRow?
+
+    @Query(
+        """
+        DELETE FROM threads WHERE environmentId = :envId AND threadId IN (:ids)
+          AND NOT hasPendingRequest AND NOT EXISTS (
+            SELECT 1 FROM pending_requests r WHERE r.environmentId = :envId
+              AND r.threadId = threads.threadId AND r.status = 'pending'
+          )
+        """,
+    )
     suspend fun removeShellRows(envId: String, ids: List<String>)
 
     @Query("DELETE FROM threads WHERE environmentId = :envId")
@@ -350,17 +410,16 @@ interface PendingRequestDao {
     @Query("DELETE FROM pending_requests WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)
 
-    @Transaction
-    suspend fun replaceForThread(
-        envId: String,
-        threadId: String,
-        requests: List<PendingRequestEntity>,
-    ) {
-        deleteByThread(envId, threadId)
-        if (requests.isNotEmpty()) {
-            upsertAll(requests)
-        }
-    }
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMissing(requests: List<PendingRequestEntity>)
+
+    @Query(
+        """
+        DELETE FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND requestId = :requestId AND status = 'pending'
+        """,
+    )
+    suspend fun deletePending(envId: String, threadId: String, requestId: String)
 }
 
 @Dao
