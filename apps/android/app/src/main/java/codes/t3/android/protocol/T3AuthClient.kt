@@ -54,6 +54,9 @@ class T3AuthClient(
             "urn:t3:params:oauth:token-type:environment-bootstrap"
         private const val TOKEN_TYPE_ACCESS =
             "urn:ietf:params:oauth:token-type:access_token"
+        private val appLinkScheme = Regex("t3code(-[a-z]+)?")
+        private val explicitScheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
+        private val localHostPrefixes = listOf("localhost", "127.", "10.", "192.168.", "100.")
 
         val DefaultJson: Json = Json {
             ignoreUnknownKeys = true
@@ -66,75 +69,82 @@ class T3AuthClient(
          * `http://10.0.2.2:3773/#token=abc` or `t3code://pair?url=...&token=...`) or
          * a bare host/URL plus an optional separate token.
          */
-        fun parseServerInput(rawUrl: String, rawToken: String = ""): ParsedServerInput {
-            val trimmedUrl = rawUrl.trim()
-            require(trimmedUrl.isNotEmpty()) { "Server URL is required." }
+        fun parseServerInput(rawUrl: String, rawToken: String = ""): ParsedServerInput =
+            parseServerInput(rawUrl, rawToken, allowAppLink = true)
 
-            val normalizedInput =
-                if ("://" in trimmedUrl) trimmedUrl
-                else if (trimmedUrl.startsWith("localhost") ||
-                    trimmedUrl.startsWith("127.") ||
-                    trimmedUrl.startsWith("10.") ||
-                    trimmedUrl.startsWith("192.168.") ||
-                    trimmedUrl.startsWith("100.")
-                ) {
-                    "http://$trimmedUrl"
-                } else {
-                    "https://$trimmedUrl"
-                }
-
-            val uri = URI(normalizedInput)
+        private fun parseServerInput(rawUrl: String, rawToken: String, allowAppLink: Boolean): ParsedServerInput {
+            val uri = serverUri(rawUrl, direct = true)
             val queryParams = parseQueryParams(uri.rawQuery)
             val fragmentParams = parseQueryParams(uri.rawFragment?.removePrefix("?"))
+            val linkToken = fragmentParams["token"]?.trim()?.ifEmpty { null }
+                ?: queryParams["token"]?.trim()?.ifEmpty { null }
+            val token = rawToken.trim().ifEmpty { null } ?: linkToken ?: listOf(
+                queryParams["credential"], queryParams["code"],
+                fragmentParams["credential"], fragmentParams["code"],
+            ).firstNotNullOfOrNull { it?.trim()?.ifEmpty { null } }
 
             // Handle deep-link format: t3code://pair?pairingUrl=https://... or t3code://pair?url=...&token=...
-            if (uri.scheme.equals("t3code", ignoreCase = true)) {
+            if (uri.scheme.lowercase().matches(appLinkScheme)) {
+                require(allowAppLink && uri.authority == "pair" && (uri.path.isEmpty() || uri.path == "/")) {
+                    "Invalid pairing link."
+                }
                 val nestedUrl = queryParams["pairingUrl"]
                     ?: queryParams["url"]
                     ?: queryParams["origin"]
                     ?: queryParams["host"]
                     ?: throw IllegalArgumentException("Pairing link is missing a server URL.")
-                val nestedToken = rawToken.trim().ifEmpty {
-                    queryParams["token"] ?: queryParams["credential"] ?: queryParams["code"] ?: ""
-                }
-                return parseServerInput(nestedUrl, nestedToken)
+                return parseServerInput(nestedUrl, token.orEmpty(), allowAppLink = false)
             }
 
-            val tokenFromUrl =
-                queryParams["token"]
-                    ?: queryParams["credential"]
-                    ?: queryParams["code"]
-                    ?: fragmentParams["token"]
-                    ?: fragmentParams["credential"]
-                    ?: fragmentParams["code"]
-
-            val token = rawToken.trim().ifEmpty { tokenFromUrl?.trim().orEmpty() }.ifEmpty { null }
-
-            val scheme = (uri.scheme ?: "https").lowercase()
-            val host = uri.host ?: throw IllegalArgumentException("Invalid server URL: $rawUrl")
-            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val hostedHost = queryParams["host"]
+            val backend = if (hostedHost == null) uri else {
+                // A query-selected host may only receive the token bundled with that link.
+                require(linkToken != null) { "Hosted pairing link is missing its token." }
+                serverUri(hostedHost, direct = false)
+            }
+            val scheme = when (backend.scheme.lowercase()) {
+                "https", "wss" -> "https"
+                "http", "ws" -> "http"
+                else -> throw IllegalArgumentException("Unsupported server URL.")
+            }
+            val host = backend.host
+            val portPart = if (backend.port != -1) ":${backend.port}" else ""
             val cleanBaseUrl = "$scheme://$host$portPart"
             val isIpAddress = host.all { it.isDigit() || it == '.' || it == ':' }
             val label = if (isIpAddress) host else host.substringBefore('.').ifBlank { host }
 
             return ParsedServerInput(
                 baseUrl = cleanBaseUrl,
-                credential = token,
+                credential = if (hostedHost == null) token else linkToken,
                 suggestedLabel = label,
             )
         }
 
+        private fun serverUri(raw: String, direct: Boolean): URI {
+            val value = raw.trim().trimStart('/')
+            require(value.isNotEmpty()) { "Server URL is required." }
+            val url = when {
+                explicitScheme.containsMatchIn(value) -> value
+                direct && localHostPrefixes.any(value::startsWith) -> "http://$value"
+                else -> "https://$value"
+            }
+            val uri = runCatching { URI(url) }.getOrNull()
+            require(uri?.host != null && uri.userInfo == null && (uri.port == -1 || uri.port in 1..65535)) {
+                "Invalid server URL."
+            }
+            require(uri.scheme.lowercase() in setOf("http", "https", "ws", "wss") ||
+                (direct && uri.scheme.lowercase().matches(appLinkScheme))) { "Unsupported server URL." }
+            return uri
+        }
+
         private fun parseQueryParams(raw: String?): Map<String, String> {
             if (raw.isNullOrBlank()) return emptyMap()
-            return raw.split('&')
-                .mapNotNull { part ->
-                    val idx = part.indexOf('=')
-                    if (idx <= 0) return@mapNotNull null
-                    val k = URLDecoder.decode(part.substring(0, idx), "UTF-8")
-                    val v = URLDecoder.decode(part.substring(idx + 1), "UTF-8")
-                    k to v
+            return buildMap {
+                for (part in raw.split('&')) {
+                    val key = URLDecoder.decode(part.substringBefore('='), "UTF-8")
+                    putIfAbsent(key, URLDecoder.decode(part.substringAfter('=', ""), "UTF-8"))
                 }
-                .toMap()
+            }
         }
 
         fun buildWebSocketUrl(baseUrl: String, wsTicket: String?): String {

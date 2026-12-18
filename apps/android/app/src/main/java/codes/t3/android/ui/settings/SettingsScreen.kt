@@ -69,10 +69,12 @@ import codes.t3.android.BuildConfig
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.T3UserPreferences
 import codes.t3.android.data.TailnetEntity
+import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3LinkNative
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.tailnet.TailnetRuntimeState
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -313,6 +315,7 @@ fun SettingsScreen(
                                             Toast.makeText(context, "t3-link connected", Toast.LENGTH_SHORT).show()
                                         }
                                         .onFailure { err ->
+                                            ensureActive()
                                             linkFeedback = err.message ?: "Failed starting t3-link"
                                         }
                                     applyingLink = false
@@ -365,6 +368,7 @@ fun SettingsScreen(
                                             }
                                         }
                                         .onFailure { err ->
+                                            ensureActive()
                                             linkFeedback = err.message ?: "Cluster sync failed"
                                         }
                                     syncingCluster = false
@@ -409,6 +413,7 @@ fun SettingsScreen(
                                             addingTailnet = false
                                         }
                                         .onFailure { err ->
+                                            ensureActive()
                                             addingTailnet = false
                                             Toast.makeText(
                                                 context,
@@ -502,6 +507,12 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    val destination = remember(urlInput) {
+                        runCatching { T3AuthClient.parseServerInput(urlInput).baseUrl }.getOrNull()
+                    }
+                    if (destination != null) {
+                        Text("Connect to $destination", style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+                    }
                     OutlinedTextField(
                         value = tokenInput,
                         onValueChange = { tokenInput = it; pairError = null },
@@ -539,6 +550,7 @@ fun SettingsScreen(
                                     pairing = false
                                     Toast.makeText(context, "Paired ${env.label}", Toast.LENGTH_SHORT).show()
                                 }.onFailure { err ->
+                                    ensureActive()
                                     pairing = false
                                     pairError = err.message ?: "Pairing failed"
                                 }
@@ -720,6 +732,7 @@ fun SettingsScreen(
                                             checkingUpdate = false
                                         }
                                         .onFailure { err ->
+                                            ensureActive()
                                             updateStatus = err.message ?: "Update check failed"
                                             checkingUpdate = false
                                         }
@@ -745,6 +758,7 @@ fun SettingsScreen(
                                             downloadingProgress = -1f
                                             updateStatus = "Installer opened for v${release.versionName}"
                                         }.onFailure { err ->
+                                            ensureActive()
                                             downloadingProgress = -1f
                                             updateStatus = err.message ?: "Download failed"
                                         }

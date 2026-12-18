@@ -22,9 +22,6 @@ class T3Notifier(private val context: Context) {
         const val FOREGROUND_NOTIFICATION_ID = 73001
         const val EXTRA_ENV_ID = "t3_env_id"
         const val EXTRA_THREAD_ID = "t3_thread_id"
-        const val EXTRA_REQUEST_ID = "t3_request_id"
-        const val EXTRA_DECISION = "t3_decision"
-        const val EXTRA_NOTIFICATION_ID = "t3_notification_id"
     }
 
     init {
@@ -98,6 +95,10 @@ class T3Notifier(private val context: Context) {
         postAlert(notificationId, builder.build())
     }
 
+    fun cancelPendingRequest(envId: String, threadId: String, requestId: String) {
+        NotificationManagerCompat.from(context).cancel("req:$envId:$threadId:$requestId".hashCode())
+    }
+
     fun notifyPendingRequest(
         envId: String,
         threadId: String,
@@ -109,7 +110,11 @@ class T3Notifier(private val context: Context) {
         if (!canPostNotifications()) return
         val notificationId = ("req:$envId:$threadId:$requestId").hashCode()
         val openPending = threadPendingIntent(envId, threadId, notificationId)
-        val header = if (kind == "user_input") "Question · $threadTitle" else "Approval · $threadTitle"
+        val header = when (kind) {
+            "user_input" -> "Question · $threadTitle"
+            "user_only" -> "Action needed · $threadTitle"
+            else -> "Approval · $threadTitle"
+        }
         val body = prompt?.take(180)?.ifBlank { "Agent is waiting for your input" }
             ?: "Agent is waiting for your input"
 
@@ -122,19 +127,6 @@ class T3Notifier(private val context: Context) {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)
 
-        if (kind == "approval") {
-            builder.addAction(
-                0,
-                "Approve",
-                approvalActionPendingIntent(envId, threadId, requestId, "accept", notificationId),
-            )
-            builder.addAction(
-                0,
-                "Deny",
-                approvalActionPendingIntent(envId, threadId, requestId, "decline", notificationId),
-            )
-        }
-
         postAlert(notificationId, builder.build())
     }
 
@@ -146,10 +138,6 @@ class T3Notifier(private val context: Context) {
         }
     }
 
-    fun cancelNotification(notificationId: Int) {
-        NotificationManagerCompat.from(context).cancel(notificationId)
-    }
-
     private fun threadPendingIntent(envId: String, threadId: String, requestCode: Int): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -159,28 +147,6 @@ class T3Notifier(private val context: Context) {
         return PendingIntent.getActivity(
             context,
             requestCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-    }
-
-    private fun approvalActionPendingIntent(
-        envId: String,
-        threadId: String,
-        requestId: String,
-        decision: String,
-        notificationId: Int,
-    ): PendingIntent {
-        val intent = Intent(context, NotificationActionReceiver::class.java).apply {
-            putExtra(EXTRA_ENV_ID, envId)
-            putExtra(EXTRA_THREAD_ID, threadId)
-            putExtra(EXTRA_REQUEST_ID, requestId)
-            putExtra(EXTRA_DECISION, decision)
-            putExtra(EXTRA_NOTIFICATION_ID, notificationId)
-        }
-        return PendingIntent.getBroadcast(
-            context,
-            (notificationId * 31) + decision.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

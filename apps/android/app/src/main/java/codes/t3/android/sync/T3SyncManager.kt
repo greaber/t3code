@@ -12,6 +12,7 @@ import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
+import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.AudioPrompt
 import codes.t3.android.protocol.FilesystemBrowseResult
 import codes.t3.android.protocol.ProviderOptionSelection
@@ -23,6 +24,7 @@ import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.T3RpcMethods
 import codes.t3.android.protocol.ThreadLaunchAttempt
 import codes.t3.android.protocol.ThreadLaunchDraft
+import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
@@ -40,7 +42,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -52,20 +56,10 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.net.URLEncoder
 import okhttp3.OkHttpClient
 import okhttp3.Request
-
-data class ClusterMirrorSearchHit(
-    val nodeId: String,
-    val nodeLabel: String,
-    val threadId: String,
-    val title: String,
-    val snippet: String,
-    val updatedUnixMs: Long,
-)
 
 data class MirrorResumeResult(
     val threadId: String,
@@ -73,24 +67,6 @@ data class MirrorResumeResult(
     val created: Boolean,
     val branch: String?,
     val bundleApplied: Boolean,
-)
-
-data class ProjectFileEntry(
-    val path: String,
-    val kind: String, // "file" | "directory"
-)
-
-data class PullRequestCheckItem(
-    val name: String,
-    val status: String,
-)
-
-data class PullRequestInfo(
-    val title: String,
-    val state: String,
-    val headRef: String?,
-    val baseRef: String?,
-    val checks: List<PullRequestCheckItem>,
 )
 
 class T3SyncManager(private val appContext: Context) {
@@ -121,6 +97,9 @@ class T3SyncManager(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionsReady = CompletableDeferred<Unit>()
     private val sessions = ConcurrentHashMap<String, EnvironmentSyncSession>()
+    private val _activeEnvironmentIds = MutableStateFlow(emptySet<String>())
+    val activeEnvironmentIds = _activeEnvironmentIds.asStateFlow()
+    internal val mirrorRoutes = combine(activeEnvironmentIds, preferences.serverEnvironmentIds, ::MirrorRoutes)
 
     private data class CachedWorkspaceCatalog(
         val catalog: WorkspaceCatalog,
@@ -130,13 +109,13 @@ class T3SyncManager(private val appContext: Context) {
     private val workspaceCatalogCache = ConcurrentHashMap<String, CachedWorkspaceCatalog>()
 
     @Volatile
-    private var focusedEnvId: String? = null
-
-    @Volatile
-    private var focusedThreadId: String? = null
+    private var focusedThread: Pair<String?, String?> = null to null
 
     private val _currentLists = MutableStateFlow(emptySet<String>())
     val currentLists = _currentLists.asStateFlow()
+
+    private val _currentThread = MutableStateFlow<Pair<String, String>?>(null)
+    val currentThread = _currentThread.asStateFlow()
 
     private val _connectionSummary = MutableStateFlow(0 to 0)
     val connectionSummary: StateFlow<Pair<Int, Int>> = _connectionSummary.asStateFlow()
@@ -176,8 +155,15 @@ class T3SyncManager(private val appContext: Context) {
             }
         }
         scope.launch {
-            db.environments().observeEnabledIds().distinctUntilChanged().collect { ids ->
-                reconcileSessions(ids.toSet())
+            combine(
+                db.environments().observeEnabledIds().distinctUntilChanged(),
+                preferences.flow.map { it.t3LinkConfigJson.isNotBlank() }.distinctUntilChanged(),
+            ) { ids, meshEnabled ->
+                ids to activeEnvironmentIds(ids, meshEnabled)
+            }.collect { (ids, active) ->
+                _activeEnvironmentIds.value = active
+                reconcileSessions(active)
+                if (active.size < ids.size) db.environments().markOffline(ids - active)
                 sessionsReady.complete(Unit)
             }
         }
@@ -365,13 +351,13 @@ class T3SyncManager(private val appContext: Context) {
                     authClient = authClient,
                     notifier = notifier,
                     isNotificationsEnabled = { preferences.current().notificationsEnabled },
-                    focusedThreadProvider = { focusedEnvId to focusedThreadId },
+                    focusedThreadProvider = { focusedThread },
                     onConnectionCountChanged = { updateConnectionSummary() },
+                    onServerEnvironmentId = { preferences.setServerEnvironmentId(id, it) },
                     resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
-                    if (focusedEnvId == id) {
-                        session.setFocusedThread(focusedThreadId)
-                    }
+                    val (environment, thread) = focusedThread
+                    if (environment == id) session.setFocusedThread(thread)
                     session.start()
                 }
             }
@@ -385,6 +371,9 @@ class T3SyncManager(private val appContext: Context) {
         val connected = sessions.values.count { it.isConnected() }
         _connectionSummary.value = connected to total
         _currentLists.value = sessions.filterValues { it.hasCurrentList() }.keys
+        _currentThread.value = focusedThread.first?.let { envId ->
+            sessions[envId]?.currentThreadId()?.let { envId to it }
+        }
     }
 
     fun wakeAll() {
@@ -394,13 +383,13 @@ class T3SyncManager(private val appContext: Context) {
     /** Return the IDs of servers that could not confirm their list. */
     suspend fun refresh(includeArchived: Boolean = false, skipCurrent: Boolean = false): List<String> = coroutineScope {
         sessionsReady.await()
-        db.environments().getEnabledIds().map { id ->
+        activeEnvironmentIds.value.map { id ->
             async {
                 val session = sessions[id] ?: return@async id
                 if (skipCurrent && !includeArchived && session.hasLiveList()) return@async null
                 if (session.refresh(includeArchived)) null else id
             }
-        }.awaitAll().filterNotNull()
+        }.awaitAll().filterNotNull().filter { it in activeEnvironmentIds.value }
     }
 
     suspend fun loadOlder(envId: String, threadId: String, cursor: String) {
@@ -410,14 +399,19 @@ class T3SyncManager(private val appContext: Context) {
 
     fun reloadThread(envId: String, threadId: String) {
         sessions[envId]?.reloadThread(threadId)
+        updateConnectionSummary()
+    }
+
+    fun clearFocusedThread(envId: String, threadId: String) {
+        if (focusedThread == envId to threadId) setFocusedThread(null, null)
     }
 
     fun setFocusedThread(envId: String?, threadId: String?) {
-        focusedEnvId = envId
-        focusedThreadId = threadId
+        focusedThread = envId to threadId
         for ((id, session) in sessions) {
             session.setFocusedThread(if (id == envId) threadId else null)
         }
+        updateConnectionSummary()
         if (envId != null && threadId != null) {
             scope.launch {
                 runCatching { dispatchCommand(envId, T3Commands.visitThread(threadId)) }
@@ -454,6 +448,7 @@ class T3SyncManager(private val appContext: Context) {
         db.pendingRequests().deleteByEnvironment(envId)
         db.outbox().deleteByEnvironment(envId)
         updateConnectionSummary()
+        preferences.setServerEnvironmentId(envId, null)
     }
 
     suspend fun forceResync(envId: String) {
@@ -486,26 +481,51 @@ class T3SyncManager(private val appContext: Context) {
             modelSelectionJson = modelSelectionJson,
             status = "pending",
         )
-        db.outbox().upsert(entry)
-        sessions[envId]?.notifyOutboxChanged()
-    }
-
-    suspend fun retryOutboxMessage(commandId: String, envId: String) {
-        db.outbox().updateStatus(commandId, "pending", null)
-        sessions[envId]?.notifyOutboxChanged()
-    }
-
-    suspend fun cancelOutboxMessage(commandId: String) {
-        db.outbox().delete(commandId)
-    }
-
-    suspend fun stopThread(envId: String, threadId: String, activeRunId: String?) {
-        val cmd = if (!activeRunId.isNullOrBlank()) {
-            T3Commands.runInterrupt(threadId, activeRunId)
-        } else {
-            T3Commands.threadStop(threadId)
+        db.withTransaction {
+            check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
+                "This server is unavailable. Check Servers & Settings."
+            }
+            if (dispatchMode == "steer_active") {
+                val current = db.threads().getById(envId, threadId)
+                check(targetRunId != null && current != null &&
+                    targetRunId == ThreadRuntime(current.status, current.activeRunId).steerTargetRunId
+                ) { "The running turn changed. Check the thread before sending again." }
+            }
+            db.outbox().upsert(entry)
         }
-        dispatchCommand(envId, cmd)
+        sessions[envId]?.notifyOutboxChanged()
+    }
+
+    suspend fun retryOutboxMessage(entry: OutboxEntity, asFollowUp: Boolean) {
+        val envId = entry.environmentId
+        db.withTransaction {
+            check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
+                "This server is unavailable. Check Servers & Settings."
+            }
+            val thread = checkNotNull(db.threads().getById(envId, entry.threadId)) {
+                "This thread is unavailable. Refresh the thread before trying again."
+            }
+            val runningRunId = ThreadRuntime(thread.status, thread.activeRunId).steerTargetRunId
+            db.outbox().deleteConfirmed(envId)
+            if (db.outbox().discard(entry.commandId, entry.status) == 1) {
+                db.outbox().upsert(entry.retry(runningRunId, asFollowUp))
+            }
+        }
+        sessions[envId]?.notifyOutboxChanged()
+    }
+
+    suspend fun cancelOutboxMessage(entry: OutboxEntity) {
+        check(db.outbox().discard(entry.commandId, entry.status) == 1) {
+            "The message may already be on its way."
+        }
+    }
+
+    suspend fun stopThread(envId: String, threadId: String) {
+        dispatchCommand(envId, T3Commands.threadStop(threadId))
+    }
+
+    internal suspend fun commandOutput(item: ThreadItemEntity) = item.readCommandOutput { tag, payload ->
+        callRpc(item.environmentId, tag, payload)
     }
 
     suspend fun respondApproval(
@@ -516,6 +536,7 @@ class T3SyncManager(private val appContext: Context) {
         feedback: String? = null,
     ) {
         dispatchCommand(envId, T3Commands.respondApproval(threadId, requestId, decision, feedback))
+        closeRequest(envId, threadId, requestId, "completed")
     }
 
     suspend fun respondUserInput(
@@ -525,28 +546,18 @@ class T3SyncManager(private val appContext: Context) {
         answers: JsonObject,
     ) {
         dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
-        closeQuestion(envId, threadId, requestId, "completed")
+        closeRequest(envId, threadId, requestId, "completed")
     }
 
     suspend fun dismissUserInput(envId: String, threadId: String, requestId: String) {
         dispatchCommand(envId, T3Commands.dismissUserInput(threadId, requestId))
-        closeQuestion(envId, threadId, requestId, "cancelled")
+        closeRequest(envId, threadId, requestId, "cancelled")
     }
 
     // The command can be acknowledged before the thread stream catches up.
-    private suspend fun closeQuestion(envId: String, threadId: String, requestId: String, status: String) {
-        db.withTransaction {
-            val request = db.pendingRequests().getById(envId, threadId, requestId) ?: return@withTransaction
-            if (request.kind != "user_input") return@withTransaction
-            if (request.status == "pending") {
-                db.pendingRequests().upsert(request.copy(status = "resolved"))
-            }
-            val id = T3ProtocolParser.questionItemId(request.payloadJson) ?: return@withTransaction
-            val item = db.threadItems().getById(envId, threadId, id) ?: return@withTransaction
-            if (item.type == "user_input_request" && item.status in setOf("waiting", "pending", "running")) {
-                db.threadItems().upsert(item.copy(status = status, title = T3ProtocolParser.questionTitle(status)))
-            }
-        }
+    private suspend fun closeRequest(envId: String, threadId: String, requestId: String, status: String) {
+        db.confirmRequest(envId, threadId, requestId, status)
+        notifier.cancelPendingRequest(envId, threadId, requestId)
     }
 
     suspend fun renameThread(envId: String, threadId: String, newTitle: String) {
@@ -612,38 +623,8 @@ class T3SyncManager(private val appContext: Context) {
             ?: throw IllegalStateException("Server did not return a threadId")
     }
 
-    suspend fun fetchFullThreadDiff(envId: String, threadId: String): String {
-        val payload = buildJsonObject {
-            put("threadId", threadId)
-        }
-        val result = callRpc(envId, T3RpcMethods.GET_FULL_THREAD_DIFF, payload)
-        val obj = result as? JsonObject ?: return ""
-        return obj["diff"]?.jsonPrimitive?.contentOrNull
-            ?: obj["patch"]?.jsonPrimitive?.contentOrNull
-            ?: ""
-    }
-
-    suspend fun listProjectFiles(envId: String, cwd: String): List<ProjectFileEntry> {
-        val payload = buildJsonObject {
-            put("cwd", cwd)
-        }
-        val result = callRpc(envId, T3RpcMethods.PROJECTS_LIST_ENTRIES, payload)
-        val entries = (result as? JsonObject)?.get("entries") as? JsonArray ?: return emptyList()
-        return entries.mapNotNull { elem ->
-            val obj = elem as? JsonObject ?: return@mapNotNull null
-            val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: "file"
-            ProjectFileEntry(path = path, kind = kind)
-        }
-    }
-
-    suspend fun readProjectFile(envId: String, cwd: String, relativePath: String): String {
-        val payload = buildJsonObject {
-            put("cwd", cwd)
-            put("relativePath", relativePath)
-        }
-        val result = callRpc(envId, T3RpcMethods.PROJECTS_READ_FILE, payload)
-        return (result as? JsonObject)?.get("contents")?.jsonPrimitive?.contentOrNull ?: ""
+    internal fun workspace(envId: String) = WorkspaceQueries { method, payload ->
+        callRpc(envId, method, payload)
     }
 
     suspend fun fetchWorkspaceCatalog(
@@ -728,61 +709,12 @@ class T3SyncManager(private val appContext: Context) {
         return entity
     }
 
-    suspend fun fetchPullRequestInfo(envId: String, prUrl: String, cwd: String?): PullRequestInfo {
-        val refPayload = buildJsonObject {
-            put("url", prUrl)
-            if (!cwd.isNullOrBlank()) put("cwd", cwd)
-        }
-        val detail = runCatching {
-            callRpc(envId, T3RpcMethods.PULL_REQUESTS_DETAIL, refPayload) as? JsonObject
-        }.getOrNull()
-        val checksObj = runCatching {
-            callRpc(envId, T3RpcMethods.PULL_REQUESTS_CHECKS, refPayload) as? JsonObject
-        }.getOrNull()
-
-        val title = detail?.get("title")?.jsonPrimitive?.contentOrNull ?: prUrl
-        val state = detail?.get("state")?.jsonPrimitive?.contentOrNull ?: "open"
-        val headRef = detail?.get("headRefName")?.jsonPrimitive?.contentOrNull
-            ?: detail?.get("headBranch")?.jsonPrimitive?.contentOrNull
-        val baseRef = detail?.get("baseRefName")?.jsonPrimitive?.contentOrNull
-            ?: detail?.get("baseBranch")?.jsonPrimitive?.contentOrNull
-
-        val checksArr = (checksObj?.get("checks") as? JsonArray)
-            ?: (checksObj?.get("items") as? JsonArray)
-            ?: (detail?.get("checks") as? JsonArray)
-            ?: JsonArray(emptyList())
-
-        val checks = checksArr.mapNotNull { elem ->
-            val obj = elem as? JsonObject ?: return@mapNotNull null
-            val name = obj["name"]?.jsonPrimitive?.contentOrNull
-                ?: obj["context"]?.jsonPrimitive?.contentOrNull
-                ?: return@mapNotNull null
-            val status = obj["conclusion"]?.jsonPrimitive?.contentOrNull
-                ?: obj["state"]?.jsonPrimitive?.contentOrNull
-                ?: obj["status"]?.jsonPrimitive?.contentOrNull
-                ?: "pending"
-            PullRequestCheckItem(name = name, status = status)
-        }
-
-        return PullRequestInfo(
-            title = title,
-            state = state,
-            headRef = headRef,
-            baseRef = baseRef,
-            checks = checks,
-        )
-    }
-
     suspend fun searchClusterMirror(
         query: String,
         limit: Int = 15,
     ): List<ClusterMirrorSearchHit> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.length < 2) return@withContext emptyList()
-        val envLabels = db.environments().getEnabled().associate { env ->
-            env.id.removePrefix("t3link:") to env.label
-        }
-
         val baseUrl = _t3LinkBaseUrl.value
         if (baseUrl != null) {
             val encodedQ = URLEncoder.encode(trimmed, "UTF-8")
@@ -795,7 +727,7 @@ class T3SyncManager(private val appContext: Context) {
                 httpClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use emptyList<ClusterMirrorSearchHit>()
                     val body = response.body?.string().orEmpty()
-                    parseClusterMirrorHits(body, envLabels)
+                    parseClusterMirrorHits(T3AuthClient.DefaultJson.parseToJsonElement(body))
                 }
             }.getOrNull()
             if (direct != null) return@withContext direct
@@ -809,45 +741,21 @@ class T3SyncManager(private val appContext: Context) {
                 put("limit", limit)
             }
             val result = callRpc(connectedEnvId, T3RpcMethods.CLUSTER_MIRROR_SEARCH, payload)
-            parseClusterMirrorHits(result.toString(), envLabels)
+            parseClusterMirrorHits(result)
         }.getOrDefault(emptyList())
     }
 
-    private fun parseClusterMirrorHits(
-        rawJson: String,
-        envLabels: Map<String, String>,
-    ): List<ClusterMirrorSearchHit> {
-        val root = runCatching {
-            T3AuthClient.DefaultJson.parseToJsonElement(rawJson).jsonObject
-        }.getOrNull() ?: return emptyList()
-        val hits = root["hits"] as? JsonArray ?: return emptyList()
-        return hits.mapNotNull { elem ->
-            val obj = elem as? JsonObject ?: return@mapNotNull null
-            val nodeId = obj["nodeId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val threadId = obj["threadId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            if (nodeId.isEmpty() || threadId.isEmpty()) return@mapNotNull null
-            val nodeLabel = obj["nodeLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: envLabels[nodeId]
-                ?: nodeId
-            ClusterMirrorSearchHit(
-                nodeId = nodeId,
-                nodeLabel = nodeLabel,
-                threadId = threadId,
-                title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { "Untitled thread" }
-                    ?: "Untitled thread",
-                snippet = obj["snippet"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                updatedUnixMs = obj["updatedUnixMs"]?.jsonPrimitive?.longOrNull ?: 0L,
-            )
-        }
+    private fun parseClusterMirrorHits(root: JsonElement): List<ClusterMirrorSearchHit> {
+        val hits = (root as? JsonObject)?.get("hits") as? JsonArray ?: return emptyList()
+        return hits.mapNotNull { (it as? JsonObject)?.let(::parseClusterMirrorHit) }
     }
 
     suspend fun resumeThreadFromMirror(
         targetEnvId: String,
-        sourceEnvId: String,
+        sourceIdentifier: String,
         sourceThreadId: String,
         projectId: String? = null,
     ): MirrorResumeResult {
-        val sourceIdentifier = sourceEnvId.removePrefix("t3link:")
         val payload = buildJsonObject {
             put("sourceEnvironmentId", sourceIdentifier)
             put("sourceThreadId", sourceThreadId)
@@ -874,8 +782,15 @@ class T3SyncManager(private val appContext: Context) {
         )
     }
 
-    private suspend fun dispatchCommand(envId: String, command: JsonObject): JsonElement =
-        callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
+    private suspend fun dispatchCommand(envId: String, command: JsonObject) {
+        val result = callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
+        if ((result as? JsonObject)?.get("queued")?.jsonPrimitive?.booleanOrNull == true) {
+            error("Queued offline. Wait for the server to reconnect before trying again.")
+        }
+        check(result.confirmsCommand(command.getValue("commandId").jsonPrimitive.content)) {
+            "The server did not confirm the command."
+        }
+    }
 
     private suspend fun callRpc(envId: String, tag: String, payload: JsonElement): JsonElement {
         val session = sessions[envId] ?: throw IllegalStateException("Server is not connected")

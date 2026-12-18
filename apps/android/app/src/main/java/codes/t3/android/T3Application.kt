@@ -6,6 +6,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import codes.t3.android.sync.SyncWorker
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.sync.T3SyncService
+import codes.t3.android.sync.activeEnvironmentIds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,10 +33,11 @@ class T3Application : Application() {
         appScope.launch {
             combine(
                 syncManager.preferences.flow,
-                syncManager.db.environments().observeEnabledIds(),
+                syncManager.db.environments().observeEnabledIds().distinctUntilChanged(),
                 foreground,
             ) { prefs, ids, visible ->
-                Triple(prefs.alwaysOnSyncEnabled, ids.isNotEmpty(), visible)
+                val active = activeEnvironmentIds(ids, prefs.t3LinkConfigJson.isNotBlank())
+                Triple(prefs.alwaysOnSyncEnabled, active.isNotEmpty(), visible)
             }.distinctUntilChanged().collect { (alwaysOn, hasEnvs, visible) ->
                 // Keep periodic work registered even if Android denies or times out the service.
                 if (hasEnvs) SyncWorker.schedule(this@T3Application) else SyncWorker.cancel(this@T3Application)

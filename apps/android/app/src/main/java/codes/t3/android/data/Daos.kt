@@ -67,7 +67,12 @@ interface TailnetDao {
             magicDnsSuffix = COALESCE(:magicDnsSuffix, magicDnsSuffix),
             selfIp = COALESCE(:selfIp, selfIp),
             label = CASE WHEN label = 'Tailnet' AND :tailnetName IS NOT NULL THEN :tailnetName ELSE label END
-        WHERE id = :id
+        WHERE id = :id AND (
+            (:tailnetName IS NOT NULL AND tailnetName IS NOT :tailnetName) OR
+            (:magicDnsSuffix IS NOT NULL AND magicDnsSuffix IS NOT :magicDnsSuffix) OR
+            (:selfIp IS NOT NULL AND selfIp IS NOT :selfIp) OR
+            (label = 'Tailnet' AND :tailnetName IS NOT NULL AND label IS NOT :tailnetName)
+        )
         """,
     )
     suspend fun updateMetadata(
@@ -75,7 +80,7 @@ interface TailnetDao {
         tailnetName: String?,
         magicDnsSuffix: String?,
         selfIp: String?,
-    )
+    ): Int
 
     @Query("DELETE FROM tailnets WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -92,8 +97,13 @@ interface EnvironmentDao {
     @Query("SELECT id FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
     suspend fun getEnabledIds(): List<String>
 
-    @Query("SELECT * FROM environments WHERE enabled = 1 ORDER BY createdAt ASC")
-    suspend fun getEnabled(): List<EnvironmentEntity>
+    @Query(
+        """
+        UPDATE environments SET connectionState = 'offline', lastError = NULL
+        WHERE id IN (:ids) AND (connectionState != 'offline' OR lastError IS NOT NULL)
+        """,
+    )
+    suspend fun markOffline(ids: List<String>)
 
     @Query("SELECT * FROM environments WHERE id = :id")
     suspend fun getById(id: String): EnvironmentEntity?
@@ -149,6 +159,24 @@ interface ProjectDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(projects: List<ProjectEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMissing(projects: List<ProjectEntity>)
+
+    @Transaction
+    suspend fun applyShellProjects(
+        envId: String,
+        projects: List<ProjectEntity>,
+        archiveOnly: Boolean,
+        cached: Boolean,
+    ) {
+        if (cached) {
+            insertMissing(projects)
+        } else {
+            if (!archiveOnly) deleteByEnvironment(envId)
+            upsertAll(projects)
+        }
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(project: ProjectEntity)
@@ -221,6 +249,15 @@ interface ThreadDao {
 
     @Query(
         """
+        UPDATE threads SET lastSyncedSequence = :sequence
+        WHERE environmentId = :envId AND threadId = :threadId
+          AND (lastSyncedSequence IS NULL OR lastSyncedSequence < :sequence)
+        """,
+    )
+    suspend fun advanceSyncedSequence(envId: String, threadId: String, sequence: Long): Int
+
+    @Query(
+        """
         UPDATE threads
         SET status = COALESCE(:status, status),
             activeRunId = :activeRunId,
@@ -281,6 +318,12 @@ interface ThreadItemDao {
     @Query("SELECT * FROM thread_items WHERE environmentId = :envId AND threadId = :threadId AND itemId = :itemId")
     suspend fun getById(envId: String, threadId: String, itemId: String): ThreadItemEntity?
 
+    @Query("SELECT EXISTS(SELECT 1 FROM thread_items WHERE environmentId = :envId AND threadId = :threadId AND status = 'queued')")
+    suspend fun hasQueuedMessages(envId: String, threadId: String): Boolean
+
+    @Query("DELETE FROM thread_items WHERE environmentId = :envId AND threadId = :threadId AND itemId = :itemId")
+    suspend fun deleteItem(envId: String, threadId: String, itemId: String)
+
     @Query(
         """
         DELETE FROM thread_items
@@ -332,6 +375,15 @@ interface PendingRequestDao {
     @Query(
         """
         SELECT * FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
+        ORDER BY createdAt, requestId LIMIT 1
+        """,
+    )
+    suspend fun firstPending(envId: String, threadId: String): PendingRequestEntity?
+
+    @Query(
+        """
+        SELECT * FROM pending_requests
         WHERE environmentId = :envId AND threadId = :threadId AND requestId = :requestId
         LIMIT 1
         """,
@@ -369,22 +421,78 @@ interface OutboxDao {
         """
         SELECT * FROM outbox_messages
         WHERE environmentId = :envId AND threadId = :threadId
-        ORDER BY createdAt ASC
+        ORDER BY rowid
         """,
     )
     fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>>
 
-    @Query("SELECT * FROM outbox_messages WHERE environmentId = :envId AND status = 'pending' ORDER BY createdAt ASC")
+    @Query("SELECT EXISTS(SELECT 1 FROM outbox_messages WHERE environmentId = :envId AND threadId = :threadId)")
+    suspend fun hasEntries(envId: String, threadId: String): Boolean
+
+    @Query(
+        """
+        SELECT * FROM outbox_messages WHERE environmentId = :envId
+        AND status IN ('pending', 'confirming', 'queued') ORDER BY rowid
+        """,
+    )
     suspend fun getPendingForEnvironment(envId: String): List<OutboxEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: OutboxEntity)
 
-    @Query("UPDATE outbox_messages SET status = :status, error = :error WHERE commandId = :commandId")
-    suspend fun updateStatus(commandId: String, status: String, error: String?)
+    // Older versions also returned interrupted attempts to pending with an error.
+    @Query(
+        """
+        UPDATE outbox_messages SET status = 'confirming'
+        WHERE environmentId = :envId AND (status = 'sending' OR (status = 'pending' AND error IS NOT NULL))
+        """,
+    )
+    suspend fun recoverInterrupted(envId: String)
 
-    @Query("DELETE FROM outbox_messages WHERE commandId = :commandId")
-    suspend fun delete(commandId: String)
+    @Query(
+        """
+        DELETE FROM outbox_messages WHERE environmentId = :envId AND EXISTS (
+            SELECT 1 FROM thread_items i WHERE i.environmentId = :envId AND i.threadId = outbox_messages.threadId
+            AND i.type = 'user_message' AND i.itemId = 'msg:' || outbox_messages.messageId
+        )
+        """,
+    )
+    suspend fun deleteConfirmed(envId: String)
+
+    @Query(
+        """
+        DELETE FROM outbox_messages
+        WHERE environmentId = :envId AND threadId = :threadId AND messageId IN (:messageIds)
+        """,
+    )
+    suspend fun acknowledge(envId: String, threadId: String, messageIds: List<String>): Int
+
+    @Query(
+        """
+        UPDATE outbox_messages SET status = 'sending' WHERE commandId = :commandId
+        AND status = :status AND status IN ('pending', 'confirming', 'queued')
+        """,
+    )
+    suspend fun claim(commandId: String, status: String): Int
+
+    @Query(
+        """
+        UPDATE outbox_messages SET status = :status, error = :error
+        WHERE commandId = :commandId AND status = 'sending'
+        """,
+    )
+    suspend fun finishAttempt(commandId: String, status: String, error: String?)
+
+    @Query("DELETE FROM outbox_messages WHERE commandId = :commandId AND status = 'sending'")
+    suspend fun deleteSent(commandId: String)
+
+    @Query(
+        """
+        DELETE FROM outbox_messages WHERE commandId = :commandId AND status = :status
+        AND ((status = 'pending' AND error IS NULL) OR status IN ('rejected', 'refused', 'failed'))
+        """,
+    )
+    suspend fun discard(commandId: String, status: String): Int
 
     @Query("DELETE FROM outbox_messages WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)

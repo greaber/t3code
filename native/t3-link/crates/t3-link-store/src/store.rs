@@ -351,8 +351,28 @@ impl ClusterStore {
             ON CONFLICT(node_id) DO UPDATE SET
                 payload_json = excluded.payload_json,
                 updated_unix_ms = excluded.updated_unix_ms
+            WHERE coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'),
+                           json_extract(excluded.payload_json, '$.values[0].snapshot.snapshotSequence'), -1)
+               >= coalesce(json_extract(shell_cache.payload_json, '$.snapshotSequence'),
+                           json_extract(shell_cache.payload_json, '$.values[0].snapshot.snapshotSequence'), -1)
             "#,
             params![node_id, payload_json, now_unix_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    // A mirror or another subscriber may have advanced the shell during enrichment.
+    pub fn replace_shell_snapshot_if_current(
+        &self,
+        node_id: &str,
+        previous: &str,
+        updated: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE shell_cache SET payload_json = ?3, updated_unix_ms = ?4
+             WHERE node_id = ?1 AND payload_json = ?2",
+            params![node_id, previous, updated, now_unix_ms() as i64],
         )?;
         Ok(())
     }
@@ -377,16 +397,22 @@ impl ClusterStore {
     ) -> Result<(), StoreError> {
         let (title, body) = extract_thread_index_text(payload_json);
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
+        // A unary projection has no cursor and cannot replace a resumable snapshot.
+        let changed = conn.execute(
             r#"
             INSERT INTO thread_cache (node_id, thread_id, payload_json, updated_unix_ms)
             VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(node_id, thread_id) DO UPDATE SET
                 payload_json = excluded.payload_json,
                 updated_unix_ms = excluded.updated_unix_ms
+            WHERE coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'), -1)
+               >= coalesce(json_extract(thread_cache.payload_json, '$.snapshotSequence'), -1)
             "#,
             params![node_id, thread_id, payload_json, now_unix_ms() as i64],
         )?;
+        if changed == 0 {
+            return Ok(());
+        }
         let _ = conn.execute(
             "DELETE FROM thread_search_fts WHERE node_id = ?1 AND thread_id = ?2",
             params![node_id, thread_id],

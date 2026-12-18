@@ -8,12 +8,14 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 
 object T3RpcMethods {
     const val SUBSCRIBE_SERVER_CONFIG = "subscribeServerConfig"
@@ -22,11 +24,14 @@ object T3RpcMethods {
     const val SUBSCRIBE_SHELL = "orchestration.subscribeShell"
     const val SUBSCRIBE_THREAD = "orchestration.subscribeThread"
     const val SYNC_THREADS = "orchestration.syncThreads"
+    const val GET_TURN_ITEM = "orchestration.getTurnItem"
     const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
     const val LAUNCH_THREAD = "orchestration.launchThread"
     const val CREATE_UPLOAD_URL = "attachments.createUploadUrl"
     const val DELETE_ATTACHMENT = "attachments.delete"
     const val GET_FULL_THREAD_DIFF = "orchestration.getFullThreadDiff"
+    const val GET_THREAD_PROJECTION = "orchestration.getThreadProjection"
+    const val VCS_LIST_REFS = "vcs.listRefs"
     const val GET_ARCHIVED_SHELL_SNAPSHOT = "orchestration.getArchivedShellSnapshot"
     const val PROJECTS_MUTATE = "projects.mutate"
     const val PROJECTS_LIST_ENTRIES = "projects.listEntries"
@@ -144,6 +149,7 @@ data class UserQuestion(
 data class ParsedApprovalOption(
     val decision: String,
     val label: String,
+    val warning: String? = null,
 )
 
 data class ParsedProject(
@@ -224,6 +230,34 @@ data class ParsedThreadProjection(
     val items: List<ParsedTurnItem>,
     val requests: List<ParsedRuntimeRequest>,
 )
+
+internal data class ThreadRuntime(val status: String, val activeRunId: String?) {
+    val steerTargetRunId get() = activeRunId?.takeIf { status == "running" && it.isNotBlank() }
+    val isLive get() = status in activeStatuses || status == "queued"
+
+    inline fun after(run: ParsedRun, hasQueue: () -> Boolean): ThreadRuntime = when {
+        run.status in activeStatuses -> ThreadRuntime(run.status, run.id)
+        status in activeStatuses && activeRunId != run.id &&
+            (activeRunId != null || run.status == "queued" || run.cancelledBeforeStart) -> this
+        run.status == "queued" || hasQueue() -> ThreadRuntime("queued", null)
+        else -> ThreadRuntime(run.status, null)
+    }
+
+    companion object {
+        val activeStatuses = setOf("preparing", "starting", "running", "waiting")
+    }
+}
+
+internal data class ParsedRun(
+    val id: String,
+    val status: String,
+    val userMessageId: String?,
+    val ordinal: Int,
+    val queuePosition: Int,
+    val started: Boolean,
+) {
+    val cancelledBeforeStart get() = status == "cancelled" && !started
+}
 
 object T3ProtocolParser {
     private val json: Json = T3AuthClient.DefaultJson
@@ -465,7 +499,9 @@ object T3ProtocolParser {
         val projectId = obj["projectId"]?.jsonPrimitive?.contentOrNull ?: ""
         val title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { "Untitled thread" }
             ?: "Untitled thread"
-        val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
+        // Shell status describes the newest run, which can be a follow-up to the active one.
+        val status = obj["activityRunStatus"]?.jsonPrimitive?.contentOrNull
+            ?: obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
         val modelSelection = obj["modelSelection"] as? JsonObject
         val providerInstanceId = obj["providerInstanceId"]?.jsonPrimitive?.contentOrNull
             ?: modelSelection?.get("instanceId")?.jsonPrimitive?.contentOrNull
@@ -504,11 +540,14 @@ object T3ProtocolParser {
             modelOptionsJson = modelOptionsJson,
             runtimeMode = obj["runtimeMode"]?.jsonPrimitive?.contentOrNull ?: "auto",
             interactionMode = obj["interactionMode"]?.jsonPrimitive?.contentOrNull ?: "default",
-            activeRunId = obj["activeRunId"]?.jsonPrimitive?.contentOrNull,
+            activeRunId = obj["activeRunId"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { status in ThreadRuntime.activeStatuses },
             latestVisibleMessageText = latestMsg?.get("text")?.jsonPrimitive?.contentOrNull,
             latestVisibleMessageRole = latestMsg?.get("role")?.jsonPrimitive?.contentOrNull,
             hasPendingRequest = pendingReq != null,
-            pendingRequestKind = pendingReq?.get("kind")?.jsonPrimitive?.contentOrNull,
+            pendingRequestKind = if (pendingReq?.get("userOnly")?.jsonPrimitive?.booleanOrNull == true) {
+                "user_only"
+            } else pendingReq?.get("kind")?.jsonPrimitive?.contentOrNull,
             pendingRequestId = pendingReq?.get("id")?.jsonPrimitive?.contentOrNull,
             hasActionablePlan = obj["hasActionableProposedPlan"]?.jsonPrimitive?.booleanOrNull == true,
             pinnedAt = parseIsoToEpochMsOrNull(obj["pinnedAt"]?.jsonPrimitive?.contentOrNull),
@@ -526,6 +565,18 @@ object T3ProtocolParser {
         )
     }
 
+    internal fun parseRun(obj: JsonObject, fallbackOrdinal: Int = 0): ParsedRun? {
+        val ordinal = obj["ordinal"]?.jsonPrimitive?.intOrNull ?: fallbackOrdinal
+        return ParsedRun(
+            id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null,
+            status = obj["status"]?.jsonPrimitive?.contentOrNull ?: return null,
+            userMessageId = obj["userMessageId"]?.jsonPrimitive?.contentOrNull,
+            ordinal = ordinal,
+            queuePosition = obj["queuePosition"]?.jsonPrimitive?.intOrNull ?: ordinal,
+            started = obj["startedAt"]?.jsonPrimitive?.contentOrNull != null,
+        )
+    }
+
     fun parseThreadProjection(
         projectionObj: JsonObject,
         snapshotSequence: Long,
@@ -534,33 +585,28 @@ object T3ProtocolParser {
         val threadId = threadObj["id"]?.jsonPrimitive?.contentOrNull ?: return null
         val title = threadObj["title"]?.jsonPrimitive?.contentOrNull ?: "Untitled thread"
 
-        // Build message lookup table in case turn items omit deduped text.
+        val messages = (projectionObj["messages"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
         val messageTextById = buildMap<String, String> {
-            val msgs = projectionObj["messages"] as? JsonArray ?: return@buildMap
-            for (elem in msgs) {
-                val m = elem as? JsonObject ?: continue
-                val id = m["id"]?.jsonPrimitive?.contentOrNull ?: continue
-                val text = m["text"]?.jsonPrimitive?.contentOrNull ?: continue
-                put(id, text)
+            for (msg in messages) {
+                val id = msg["id"]?.jsonPrimitive?.contentOrNull ?: continue
+                put(id, msg["text"]?.jsonPrimitive?.contentOrNull.orEmpty())
             }
         }
 
-        // Derive active run / status from runs list.
-        val runs = projectionObj["runs"] as? JsonArray
-        val activeRun = runs?.lastOrNull { elem ->
-            val st = (elem as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
-            st in setOf("queued", "preparing", "starting", "running", "waiting")
-        } as? JsonObject
-        val latestRun = runs?.lastOrNull() as? JsonObject
-        val activeRunId = activeRun?.get("id")?.jsonPrimitive?.contentOrNull
-        val status = activeRun?.get("status")?.jsonPrimitive?.contentOrNull
-            ?: latestRun?.get("status")?.jsonPrimitive?.contentOrNull
-            ?: "idle"
+        val runs = (projectionObj["runs"] as? JsonArray).orEmpty().mapIndexedNotNull { idx, elem ->
+            (elem as? JsonObject)?.let { parseRun(it, idx) }
+        }
+        val active = runs.asSequence().filter { it.status in ThreadRuntime.activeStatuses }.maxByOrNull { it.ordinal }
+        val queued = runs.filter { it.status == "queued" }.sortedWith(compareBy({ it.queuePosition }, { it.ordinal }))
+        val latest = runs.asSequence().filterNot { it.cancelledBeforeStart }.maxByOrNull { it.ordinal } ?: runs.lastOrNull()
+        val deferred = runs.mapNotNullTo(HashSet()) {
+            if (it.status == "queued" || it.cancelledBeforeStart) it.id else null
+        }
 
         // Prefer visibleTurnItems (ordered projected timeline), fallback to turnItems, then messages.
         val visibleItems = projectionObj["visibleTurnItems"] as? JsonArray
         val rawTurnItems = projectionObj["turnItems"] as? JsonArray
-        val parsedItems: List<ParsedTurnItem> = when {
+        val turns = when {
             visibleItems != null && visibleItems.isNotEmpty() -> {
                 visibleItems.mapIndexedNotNull { idx, elem ->
                     val wrapper = elem as? JsonObject ?: return@mapIndexedNotNull null
@@ -574,11 +620,26 @@ object T3ProtocolParser {
                 }
             }
             else -> {
-                val msgs = projectionObj["messages"] as? JsonArray ?: JsonArray(emptyList())
-                msgs.mapIndexedNotNull { idx, elem ->
-                    val m = elem as? JsonObject ?: return@mapIndexedNotNull null
-                    parseMessageAsTurnItem(m, idx)
+                messages.mapIndexedNotNull { idx, msg ->
+                    if (msg["runId"]?.jsonPrimitive?.contentOrNull in deferred) return@mapIndexedNotNull null
+                    parseMessageAsTurnItem(msg, idx)
                 }
+            }
+        }
+        // Queuing normally creates only a message. Requeued steers may also retain a pending turn.
+        val parsedItems = if (deferred.isEmpty()) turns else turns.filterNot {
+            it.type == "user_message" && it.status == "pending" && it.detailJson in deferred
+        }
+        val items = if (queued.isEmpty()) parsedItems else {
+            val represented = parsedItems.mapTo(HashSet()) { it.itemId }
+            val messageById = messages.associateBy { it["id"]?.jsonPrimitive?.contentOrNull }
+            parsedItems + queued.mapNotNull { run ->
+                val id = run.userMessageId ?: return@mapNotNull null
+                val message = messageById[id] ?: return@mapNotNull null
+                if (message["role"] != JsonPrimitive("user") || message["runId"] != JsonPrimitive(run.id) ||
+                    !represented.add("msg:$id")
+                ) return@mapNotNull null
+                parseMessageAsTurnItem(message, run.queuePosition)?.copy(status = "queued")
             }
         }
 
@@ -607,9 +668,9 @@ object T3ProtocolParser {
             threadId = threadId,
             snapshotSequence = snapshotSequence,
             title = title,
-            status = status,
-            activeRunId = activeRunId,
-            items = parsedItems,
+            status = active?.status ?: queued.firstOrNull()?.status ?: latest?.status ?: "idle",
+            activeRunId = active?.id,
+            items = items,
             requests = parsedRequests,
         )
     }
@@ -633,8 +694,17 @@ object T3ProtocolParser {
         // in server order below zero, reserving nonnegative ordinals for live local events.
         val source = row.getValue("sourceThreadId").jsonPrimitive.content
         val id = row.getValue("sourceItemId").jsonPrimitive.content
-        return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count)
+        val detail = if (item.type == "command_execution" && item.detailJson != null) {
+            commandOutputRef(source, id)
+        } else item.detailJson
+        return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count, detailJson = detail)
     }
+
+    private fun commandOutputRef(threadId: String?, id: String) = buildJsonObject {
+        put("outputOmitted", true)
+        if (threadId != null) put("threadId", threadId)
+        put("id", id)
+    }.toString()
 
     private fun userMessageTitle(obj: JsonObject): String? {
         val audio = audioTitle(obj)
@@ -714,7 +784,7 @@ object T3ProtocolParser {
                     role = "user",
                     title = userMessageTitle(obj),
                     text = text,
-                    detailJson = null,
+                    detailJson = obj["runId"]?.jsonPrimitive?.contentOrNull,
                     streaming = false,
                     status = status ?: "completed",
                     createdAt = createdAt,
@@ -778,7 +848,9 @@ object T3ProtocolParser {
                     role = "tool",
                     title = title,
                     text = out,
-                    detailJson = obj.toString(),
+                    detailJson = if (obj["outputOmitted"] == JsonPrimitive(true)) {
+                        commandOutputRef(obj["threadId"]?.jsonPrimitive?.contentOrNull, id)
+                    } else null,
                     streaming = status == "running" || status == "in_progress",
                     status = status,
                     createdAt = createdAt,
@@ -892,7 +964,8 @@ object T3ProtocolParser {
                 ordinal = ordinal,
                 type = type,
                 role = "system",
-                title = "Approval requested (${obj["requestKind"]?.jsonPrimitive?.contentOrNull ?: "action"})",
+                title = if (status in setOf("completed", "cancelled", "failed")) "Approval resolved"
+                    else "Approval requested (${obj["requestKind"]?.jsonPrimitive?.contentOrNull ?: "action"})",
                 text = obj["prompt"]?.jsonPrimitive?.contentOrNull
                     ?: obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 detailJson = obj.toString(),
@@ -907,10 +980,7 @@ object T3ProtocolParser {
                 type = type,
                 role = "system",
                 title = questionTitle(status),
-                text = (obj["questions"] as? JsonArray)
-                    ?.mapNotNull { (it as? JsonObject)?.get("question")?.jsonPrimitive?.contentOrNull }
-                    ?.joinToString("\n")
-                    .orEmpty(),
+                text = questionHistory(obj),
                 detailJson = obj.toString(),
                 streaming = false,
                 status = status,
@@ -1023,7 +1093,9 @@ object T3ProtocolParser {
 
     fun parseMessageAsTurnItem(obj: JsonObject, fallbackOrdinal: Int): ParsedTurnItem? {
         // A notification's message is the prompt sent to the agent. Its turn item is user-facing.
-        if (obj["notification"] is JsonObject || obj["delegatedCompletion"] is JsonObject) return null
+        if (obj["notification"] is JsonObject || obj["delegatedCompletion"] is JsonObject ||
+            obj["idleCompaction"] is JsonObject || obj["workflowScript"] == JsonPrimitive(true)
+        ) return null
         val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
         val role = obj["role"]?.jsonPrimitive?.contentOrNull ?: "assistant"
         val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)
@@ -1036,7 +1108,7 @@ object T3ProtocolParser {
             role = role,
             title = if (role == "user") userMessageTitle(obj) else null,
             text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-            detailJson = null,
+            detailJson = if (role == "user") obj["runId"]?.jsonPrimitive?.contentOrNull else null,
             streaming = obj["streaming"]?.jsonPrimitive?.booleanOrNull == true,
             status = null,
             createdAt = createdAt,
@@ -1092,10 +1164,8 @@ object T3ProtocolParser {
         }
         val effectivePayload = if (rawKind == "user_input") {
             questionPayload(obj, linkedItem)
-        } else if (linkedItem != null && linkedItem["options"] != null) {
-            linkedItem.toString()
         } else {
-            obj.toString()
+            approvalPayload(obj, linkedItem)
         }
         return ParsedRuntimeRequest(
             requestId = id,
@@ -1107,6 +1177,54 @@ object T3ProtocolParser {
             status = status,
             createdAt = createdAt,
         )
+    }
+
+    // The runtime envelope has the request ID, but only the turn item carries the allowed decisions.
+    internal fun approvalPayload(latest: JsonObject, previous: JsonObject?): String = when {
+        latest["type"]?.jsonPrimitive?.contentOrNull == "approval_request" -> latest
+        previous?.get("type")?.jsonPrimitive?.contentOrNull == "approval_request" -> previous
+        else -> latest
+    }.toString()
+
+    internal fun approvalOptions(payloadJson: String): List<ParsedApprovalOption> {
+        val item = runCatching { Json.parseToJsonElement(payloadJson) as? JsonObject }.getOrNull()
+            ?: return emptyList()
+        if (item["type"] != JsonPrimitive("approval_request")) return emptyList()
+        if ("options" !in item) return listOf(
+            ParsedApprovalOption("cancel", "Cancel"),
+            ParsedApprovalOption("decline", "Decline"),
+            ParsedApprovalOption("acceptForSession", "Always allow this session"),
+            ParsedApprovalOption("accept", "Approve"),
+        )
+        return (item["options"] as? JsonArray).orEmpty().mapNotNull { raw ->
+            val option = raw as? JsonObject ?: return@mapNotNull null
+            val decision = (option["decision"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            if (decision !in setOf("accept", "acceptAlways", "acceptForSession", "decline", "cancel")) {
+                return@mapNotNull null
+            }
+            val label = (option["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            ParsedApprovalOption(decision, label, (option["warning"] as? JsonPrimitive)?.contentOrNull)
+        }
+    }
+
+    private fun questionHistory(item: JsonObject): String {
+        val response = item["questionAnswer"] as? JsonObject
+        val answers = if (item["status"] == JsonPrimitive("completed") && response?.get("requestId") == item["requestId"]) {
+            response?.get("answers") as? JsonObject
+        } else null
+        return (item["questions"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().mapNotNull { question ->
+            val prompt = (question["question"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            val key = (question["id"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull prompt
+            val value = answers?.get(key) ?: return@mapNotNull prompt
+            val values = if (value is JsonArray) value else listOf(value)
+            val options = (question["options"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            val labels = values.filterIsInstance<JsonPrimitive>().mapNotNull { raw ->
+                val option = options.firstOrNull { it["value"] == raw }
+                (option?.get("label") as? JsonPrimitive)?.contentOrNull ?: raw.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            if (labels.isEmpty()) prompt else "$prompt\n${labels.joinToString(", ")}"
+        }.joinToString("\n")
     }
 
     internal fun questionTitle(status: String?) = when (status) {
@@ -1136,9 +1254,11 @@ object T3ProtocolParser {
         json.parseToJsonElement(payloadJson).jsonObject["responseMode"] == JsonPrimitive("message")
     }.getOrDefault(false)
 
-    internal fun questionItemId(payloadJson: String): String? = runCatching {
+    internal fun requestItemId(payloadJson: String): String? = runCatching {
         val item = json.parseToJsonElement(payloadJson).jsonObject
-        item["id"]?.jsonPrimitive?.contentOrNull?.takeIf { item["questions"] is JsonArray }
+        item["id"]?.jsonPrimitive?.contentOrNull?.takeIf {
+            item["questions"] is JsonArray || item["type"] == JsonPrimitive("approval_request")
+        }
     }.getOrNull()
 
     fun parseQuestionsFromPayload(payloadJson: String): List<UserQuestion> {

@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,7 +39,10 @@ import codes.t3.android.ui.settings.SettingsScreen
 import codes.t3.android.ui.theme.T3Theme
 import codes.t3.android.ui.thread.ThreadScreen
 import codes.t3.android.ui.thread.ThreadScrollPositions
+import codes.t3.android.ui.thread.threadActions
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
     private val pendingThreadTarget = MutableStateFlow<Pair<String, String>?>(null)
@@ -111,6 +115,7 @@ class MainActivity : ComponentActivity() {
                             ).show()
                         }
                         .onFailure { err ->
+                            ensureActive()
                             Toast.makeText(
                                 this@MainActivity,
                                 err.message ?: "t3-link pairing failed",
@@ -126,6 +131,7 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(this@MainActivity, "Paired ${env.label}", Toast.LENGTH_SHORT).show()
                     }
                     .onFailure { err ->
+                        ensureActive()
                         Toast.makeText(
                             this@MainActivity,
                             err.message ?: "Pairing link failed",
@@ -160,6 +166,13 @@ private fun T3NavApp(
     pendingThreadTarget: MutableStateFlow<Pair<String, String>?>,
 ) {
     val navController = rememberNavController()
+    val actions = threadActions()
+    LaunchedEffect(syncManager, actions) {
+        syncManager.db.environments().observeSummaries()
+            .map { rows -> rows.mapTo(mutableSetOf()) { it.id } }
+            .distinctUntilChanged()
+            .collect { actions.retainEnvironments(it) }
+    }
     val scrollPositions = remember { ThreadScrollPositions() }
     var showNewThread by remember { mutableStateOf(false) }
 
@@ -179,6 +192,7 @@ private fun T3NavApp(
     NavHost(navController = navController, startDestination = "home") {
         composable("home") {
             HomeScreen(
+                actions = actions,
                 syncManager = syncManager,
                 onOpenThread = ::openThread,
                 onOpenSettings = { navController.navigate("settings") },
@@ -197,6 +211,7 @@ private fun T3NavApp(
             val threadId = NavArgCodec.decode(backStack.arguments?.getString("threadId").orEmpty())
             key(envId, threadId) {
                 ThreadScreen(
+                    actions = actions,
                     envId = envId,
                     threadId = threadId,
                     syncManager = syncManager,

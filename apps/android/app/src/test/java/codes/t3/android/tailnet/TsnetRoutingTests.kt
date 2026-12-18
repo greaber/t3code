@@ -1,5 +1,9 @@
 package codes.t3.android.tailnet
 
+import codes.t3.android.data.TailnetEntity
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -7,6 +11,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TsnetRoutingTests {
+    @Test
+    fun metadataFromHelperDoesNotTriggerAnotherHelperRefresh() = runTest {
+        val initial = TailnetEntity("tn:office", "Tailnet")
+        val running = initial.copy(label = "Office", tailnetName = "Office", selfIp = "100.80.1.2")
+        val renamed = running.copy(hostname = "new-phone")
+        val refreshed = flowOf(
+            listOf(initial),
+            listOf(running),
+            listOf(running.copy(magicDnsSuffix = "office.ts.net")),
+            listOf(renamed),
+            listOf(renamed.copy(enabled = false)),
+            emptyList(),
+            listOf(renamed),
+        ).reconciliationChanges().toList()
+        assertEquals(listOf(listOf(initial), listOf(renamed), emptyList(), listOf(renamed)), refreshed)
+    }
+
     private val workTailnet = TailnetRuntimeState(
         id = "tn:work",
         status = "running",

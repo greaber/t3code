@@ -27,8 +27,8 @@ android {
         applicationId = "codes.t3.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.3.11"
+        versionCode = 16
+        versionName = "0.3.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

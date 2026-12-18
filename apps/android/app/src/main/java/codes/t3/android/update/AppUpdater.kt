@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -62,7 +63,7 @@ class AppUpdater(
     internal val checks = ReleaseChecks(fetch = ::fetchRelease)
 
     private suspend fun fetchRelease(): AppReleaseInfo? = withContext(Dispatchers.IO) {
-        val url = "https://api.github.com/repos/$repoSlug/releases?per_page=10"
+        val url = "https://api.github.com/repos/$repoSlug/releases?per_page=30"
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/vnd.github+json")
@@ -72,33 +73,7 @@ class AppUpdater(
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw java.io.IOException("Update check failed (${resp.code})")
             val body = resp.body?.string().orEmpty()
-            val releases = json.parseToJsonElement(body).jsonArray
-
-            for (elem in releases) {
-                val rel = elem as? JsonObject ?: continue
-                val tag = rel["tag_name"]?.jsonPrimitive?.contentOrNull ?: continue
-                if (!tag.startsWith("android-")) continue
-                val assets = rel["assets"] as? JsonArray ?: continue
-                val apkAsset = assets.firstOrNull { assetElem ->
-                    val name = (assetElem as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull
-                    name != null && name.endsWith(".apk")
-                } as? JsonObject ?: continue
-
-                val downloadUrl = apkAsset["browser_download_url"]?.jsonPrimitive?.contentOrNull
-                    ?: continue
-                val sizeBytes = apkAsset["size"]?.jsonPrimitive?.longOrNull ?: 0L
-                val versionName = tag.removePrefix("android-v").removePrefix("android-")
-                val notes = rel["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                return@withContext AppReleaseInfo(
-                    tagName = tag,
-                    versionName = versionName,
-                    notes = notes,
-                    apkUrl = downloadUrl,
-                    sizeBytes = sizeBytes,
-                    isNewer = isVersionNewer(versionName, BuildConfig.VERSION_NAME),
-                )
-            }
-            null
+            latestRelease(json.parseToJsonElement(body).jsonArray, BuildConfig.VERSION_NAME)
         }
     }
 
@@ -150,6 +125,40 @@ class AppUpdater(
     }
 
     companion object {
+        private val androidTag = Regex("""android-v?([0-9]+[.][0-9]+[.][0-9]+)""")
+
+        internal fun latestRelease(releases: JsonArray, current: String): AppReleaseInfo? {
+            var best: AppReleaseInfo? = null
+            for (elem in releases) {
+                val rel = elem as? JsonObject ?: continue
+                val tag = rel["tag_name"]?.jsonPrimitive?.contentOrNull ?: continue
+                if (rel["draft"]?.jsonPrimitive?.booleanOrNull == true ||
+                    rel["prerelease"]?.jsonPrimitive?.booleanOrNull == true
+                ) continue
+                val versionName = androidTag.matchEntire(tag)?.groupValues?.get(1) ?: continue
+                if (best != null && !isVersionNewer(versionName, best.versionName)) continue
+                val assets = rel["assets"] as? JsonArray ?: continue
+                val apkAsset = assets.firstOrNull { assetElem ->
+                    val name = (assetElem as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull
+                    name != null && name.endsWith(".apk", ignoreCase = true)
+                } as? JsonObject ?: continue
+
+                val downloadUrl = apkAsset["browser_download_url"]?.jsonPrimitive?.contentOrNull
+                    ?: continue
+                val sizeBytes = apkAsset["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                val notes = rel["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                best = AppReleaseInfo(
+                    tagName = tag,
+                    versionName = versionName,
+                    notes = notes,
+                    apkUrl = downloadUrl,
+                    sizeBytes = sizeBytes,
+                    isNewer = isVersionNewer(versionName, current),
+                )
+            }
+            return best
+        }
+
         internal fun isVersionNewer(candidate: String, current: String): Boolean {
             val cParts = candidate.split('.', '-').mapNotNull { it.toIntOrNull() }
             val curParts = current.split('.', '-').mapNotNull { it.toIntOrNull() }

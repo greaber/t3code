@@ -23,12 +23,50 @@ pub struct ShellMirrorState {
     pub projects: BTreeMap<String, Value>,
     pub threads: BTreeMap<String, Value>,
     pub archived_threads: BTreeMap<String, Value>,
+    pub older_settled: Option<Value>,
 }
 
 pub struct ShellDeltaOutcome {
     pub dirty: bool,
     pub changed_thread_ids: Vec<String>,
     pub deleted_thread_ids: Vec<String>,
+}
+
+// Enrichment can run ahead of replay. Only a matching project's repository identity
+// belongs to this frame, including an explicit null for a resolved root.
+fn merge_repository_identities<'a>(
+    projects: impl Iterator<Item = &'a mut Value>,
+    item: &Value,
+) -> bool {
+    let (Some(roots), Some(updates)) = (
+        item["resolvedRepositoryIdentityRoots"].as_array(),
+        item["snapshot"]["projects"].as_array(),
+    ) else {
+        return false;
+    };
+    let by_id: HashMap<_, _> = updates
+        .iter()
+        .filter_map(|p| Some((p["id"].as_str()?, p)))
+        .collect();
+    let mut dirty = false;
+    for project in projects {
+        let Some(candidate) = project["id"].as_str().and_then(|id| by_id.get(id)) else {
+            continue;
+        };
+        let root = &project["workspaceRoot"];
+        let Some(identity) = candidate.get("repositoryIdentity") else {
+            continue;
+        };
+        if root.is_string()
+            && root == &candidate["workspaceRoot"]
+            && (roots.contains(root) || project["repositoryIdentity"].is_null())
+            && &project["repositoryIdentity"] != identity
+        {
+            project["repositoryIdentity"] = identity.clone();
+            dirty = true;
+        }
+    }
+    dirty
 }
 
 impl ShellMirrorState {
@@ -43,9 +81,17 @@ impl ShellMirrorState {
         };
         match kind {
             "snapshot" => {
-                let Some(snap) = item.get("snapshot") else {
+                if item["cached"] == true {
+                    return out;
+                }
+                if item.get("resolvedRepositoryIdentityRoots").is_some() {
+                    out.dirty = merge_repository_identities(self.projects.values_mut(), item);
+                    return out;
+                }
+                let Some(snap) = item.get("snapshot").filter(|s| s.is_object()) else {
                     return out;
                 };
+                self.older_settled = snap.get("olderSettled").cloned();
                 self.schema_version = snap
                     .get("schemaVersion")
                     .and_then(Value::as_u64)
@@ -196,13 +242,17 @@ impl ShellMirrorState {
         let projects: Vec<Value> = self.projects.values().cloned().collect();
         let threads: Vec<Value> = self.threads.values().cloned().collect();
         let archived_threads: Vec<Value> = self.archived_threads.values().cloned().collect();
-        json!({
+        let mut snapshot = json!({
             "schemaVersion": self.schema_version.max(1),
             "snapshotSequence": self.snapshot_sequence,
             "projects": projects,
             "threads": threads,
             "archivedThreads": archived_threads,
-        })
+        });
+        if let Some(older) = &self.older_settled {
+            snapshot["olderSettled"] = older.clone();
+        }
+        snapshot
     }
 
     pub fn to_chunk_envelope(&self) -> Value {
@@ -213,34 +263,57 @@ impl ShellMirrorState {
                 {
                     "kind": "snapshot",
                     "snapshot": self.to_shell_snapshot_value(),
-                },
-                {
-                    "kind": "synchronized",
                 }
             ]
         })
     }
 }
 
-/// Extracts the inner `OrchestrationV2ShellSnapshot` JSON from a stored `shell_cache` row
-/// (handling both `Chunk` envelopes and direct snapshot JSON).
-pub fn extract_shell_snapshot(stored_json: &str) -> Option<Value> {
-    let val: Value = serde_json::from_str(stored_json).ok()?;
-    if val.get("_tag").and_then(Value::as_str) == Some("Chunk") {
-        let values = val.get("values").and_then(Value::as_array)?;
-        for item in values {
-            if item.get("kind").and_then(Value::as_str) == Some("snapshot")
-                && let Some(snap) = item.get("snapshot")
-            {
-                return Some(snap.clone());
-            }
-        }
+fn full_shell_snapshot(item: &Value) -> Option<&Value> {
+    if item["kind"] != "snapshot"
+        || item.get("resolvedRepositoryIdentityRoots").is_some()
+        || item["cached"] == true
+    {
         return None;
     }
-    if val.get("projects").is_some() || val.get("threads").is_some() {
+    item.get("snapshot").filter(|s| s.is_object())
+}
+
+pub fn extract_shell_snapshot(stored_json: &str) -> Option<Value> {
+    let mut val: Value = serde_json::from_str(stored_json).ok()?;
+    if val["_tag"] == "Chunk" {
+        return val["values"]
+            .as_array_mut()?
+            .iter_mut()
+            .rev()
+            .find(|item| full_shell_snapshot(item).is_some())
+            .map(|item| item["snapshot"].take());
+    }
+    if val.get("resolvedRepositoryIdentityRoots").is_none()
+        && val["cached"] != true
+        && (val.get("projects").is_some() || val.get("threads").is_some())
+    {
         return Some(val);
     }
     None
+}
+
+pub(crate) fn cache_shell_chunk(store: &ClusterStore, node_id: &str, values: &[Value]) {
+    for item in values {
+        if let Some(snapshot) = full_shell_snapshot(item) {
+            let _ = store.save_shell_snapshot(node_id, &snapshot.to_string());
+        } else if item["kind"] == "snapshot"
+            && item["cached"] != true
+            && item.get("resolvedRepositoryIdentityRoots").is_some()
+            && let Ok(Some((stored, _))) = store.get_shell_snapshot(node_id)
+            && let Some(mut snapshot) = extract_shell_snapshot(&stored)
+            && let Some(projects) = snapshot["projects"].as_array_mut()
+            && merge_repository_identities(projects.iter_mut(), item)
+        {
+            let _ =
+                store.replace_shell_snapshot_if_current(node_id, &stored, &snapshot.to_string());
+        }
+    }
 }
 
 /// Extracts the inner `OrchestrationV2ThreadProjection` JSON from a stored `thread_cache` row.
@@ -468,36 +541,36 @@ async fn sync_threads_batch(
             // Fallback for older servers without `orchestration.syncThreads`: fetch one by one.
             for tid in chunk {
                 if let Some(proj) = fetch_single_thread_projection(node_id, backend, tid).await {
-                    persist_projection(node_id, tid, &proj, store, shell_state, mirrored_updated_at);
+                    let snapshot = json!({"projection": proj});
+                    persist_thread_snapshot(
+                        node_id,
+                        tid,
+                        &snapshot,
+                        store,
+                        shell_state,
+                        mirrored_updated_at,
+                    );
                 }
             }
         }
     }
 }
 
-fn persist_projection(
+fn persist_thread_snapshot(
     node_id: &str,
     thread_id: &str,
-    projection: &Value,
+    snapshot: &Value,
     store: &ClusterStore,
     shell_state: &ShellMirrorState,
     mirrored_updated_at: &mut HashMap<String, String>,
 ) {
-    let wrapped = json!({
-        "_tag": "Exit",
-        "requestId": "0",
-        "exit": {
-            "_tag": "Success",
-            "value": projection,
-        }
-    });
-    if let Ok(encoded) = serde_json::to_string(&wrapped)
+    if let Ok(encoded) = serde_json::to_string(snapshot)
         && store.save_thread_snapshot(node_id, thread_id, &encoded).is_ok()
     {
         let updated_at = shell_state
             .thread_updated_at(thread_id)
             .or_else(|| {
-                projection
+                snapshot["projection"]
                     .get("thread")
                     .and_then(|t| t.get("updatedAt"))
                     .and_then(Value::as_str)
@@ -623,9 +696,11 @@ fn apply_sync_chunk(
     for item in values {
         if item.get("kind").and_then(Value::as_str) == Some("thread.snapshot")
             && let Some(tid) = item.get("threadId").and_then(Value::as_str)
-            && let Some(proj) = item.get("projection")
+            && item["projection"].is_object()
+            && item["snapshotSequence"].is_u64()
+            && item["cached"] != true
         {
-            persist_projection(node_id, tid, proj, store, shell_state, mirrored_updated_at);
+            persist_thread_snapshot(node_id, tid, item, store, shell_state, mirrored_updated_at);
             saved = true;
         }
     }
@@ -705,6 +780,108 @@ pub fn spawn_node_mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrichment_only_updates_matching_repositories_in_the_sleeping_node_snapshot() {
+        let mut state = ShellMirrorState::default();
+        let initial = json!({
+            "schemaVersion": 2, "snapshotSequence": 40,
+            "projects": [
+                {"id": "p", "workspaceRoot": "/repo", "title": "current", "repositoryIdentity": null},
+                {"id": "q", "workspaceRoot": "/other", "repositoryIdentity": {"canonicalKey": "other"}}
+            ],
+            "threads": [{"id": "active"}],
+            "olderSettled": {"asOfSequence": 40, "counts": []},
+            "archivedThreads": [{"id": "old"}]
+        });
+        let mut metadata = json!({
+            "kind": "snapshot", "resolvedRepositoryIdentityRoots": ["/repo", "/moved"],
+            "snapshot": {
+                "schemaVersion": 3, "snapshotSequence": 55,
+                "projects": [
+                    {"id": "p", "workspaceRoot": "/repo", "title": "stale", "repositoryIdentity": {"canonicalKey": "key"}},
+                    {"id": "q", "workspaceRoot": "/moved", "repositoryIdentity": null},
+                    {"id": "new", "workspaceRoot": "/repo", "repositoryIdentity": null}
+                ],
+                "threads": [], "archivedThreads": []
+            }
+        });
+        assert!(!state.apply_stream_item(&metadata).dirty);
+        state.apply_stream_item(&json!({"kind": "snapshot", "snapshot": initial}));
+        let change = state.apply_stream_item(&metadata);
+        assert!(change.dirty);
+        assert!(change.changed_thread_ids.is_empty() && change.deleted_thread_ids.is_empty());
+        let cached = json!({"kind": "snapshot", "cached": true, "snapshot": metadata["snapshot"]});
+        assert!(!state.apply_stream_item(&cached).dirty);
+        assert!(!state.apply_stream_item(&metadata).dirty);
+
+        let store = ClusterStore::open_in_memory().unwrap();
+        store
+            .save_shell_snapshot("node", &state.to_chunk_envelope().to_string())
+            .unwrap();
+        let cached = crate::rpc_demux::try_cached_rpc_response(
+            &store,
+            "node",
+            "orchestration.subscribeShell",
+            None,
+            "99",
+        )
+        .unwrap();
+        let mut expected = initial.clone();
+        expected["projects"][0]["repositoryIdentity"] = json!({"canonicalKey": "key"});
+        assert_eq!(
+            cached,
+            json!({
+                "_tag": "Chunk", "requestId": "99",
+                "values": [{"kind": "snapshot", "cached": true, "snapshot": expected}]
+            })
+        );
+        metadata["snapshot"]["projects"][0]["repositoryIdentity"] = Value::Null;
+        assert!(state.apply_stream_item(&metadata).dirty);
+        assert_eq!(state.to_shell_snapshot_value(), initial);
+    }
+
+    #[test]
+    fn mirrored_batch_snapshots_keep_history_and_remain_searchable() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let item = json!({
+            "kind": "thread.snapshot", "threadId": "t", "snapshotSequence": 40,
+            "historyCursor": "older", "hasMoreHistory": true, "latestLocalTurnOrdinal": 17,
+            "projection": {"thread": {"id": "t", "title": "Needle"}, "messages": []}
+        });
+        assert!(apply_sync_chunk(
+            "node",
+            &json!({"values": [item]}),
+            &store,
+            &ShellMirrorState::default(),
+            &mut HashMap::new(),
+        ));
+        let stored = store.get_thread_snapshot("node", "t").unwrap().unwrap().0;
+        assert_eq!(
+            extract_thread_projection(&stored).unwrap(),
+            item["projection"]
+        );
+        assert_eq!(
+            store
+                .search_threads("Needle", Some("node"), 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        let cached = crate::rpc_demux::try_cached_rpc_response(
+            &store,
+            "node",
+            "orchestration.subscribeThread",
+            Some("t"),
+            "1",
+        )
+        .unwrap();
+        let mut expected = item;
+        expected.as_object_mut().unwrap().remove("threadId");
+        expected["kind"] = json!("snapshot");
+        expected["cached"] = json!(true);
+        assert_eq!(cached["values"], json!([expected]));
+    }
 
     #[test]
     fn merges_shell_snapshot_and_incremental_updates() {

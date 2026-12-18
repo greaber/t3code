@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -38,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -47,13 +49,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.TextFieldValue
@@ -67,6 +69,7 @@ import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.ThreadLaunchAttempt
 import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.WorkspaceCatalog
+import codes.t3.android.protocol.WorktreeBase
 import codes.t3.android.protocol.audioModel
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.AudioPreview
@@ -77,7 +80,6 @@ import codes.t3.android.ui.components.BindComposerAudio
 import codes.t3.android.ui.components.ComposerAudio
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -91,8 +93,10 @@ fun NewThreadSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val db = syncManager.db
-    val environments by remember(db) { db.environments().observeAll() }
+    val servers by remember(db) { db.environments().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val activeIds by syncManager.activeEnvironmentIds.collectAsStateWithLifecycle()
+    val environments = remember(servers, activeIds) { servers.filter { it.id in activeIds } }
     val projects by remember(db) { db.projects().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
 
@@ -191,6 +195,17 @@ fun NewThreadSheet(
     var promptValue by remember { mutableStateOf(TextFieldValue("")) }
     var runtimeMode by remember { mutableStateOf("full-access") }
     var useWorktree by remember { mutableStateOf(false) }
+    val projectRoot = selectedProject?.workspaceRoot
+    var worktreeBase by remember(selectedEnvId, selectedProjectId, projectRoot, useWorktree) {
+        mutableStateOf<Result<WorktreeBase>?>(null)
+    }
+    LaunchedEffect(selectedEnvId, selectedProjectId, projectRoot, useWorktree, worktreeBase == null) {
+        if (!useWorktree || projectRoot == null || worktreeBase != null) return@LaunchedEffect
+        val result = runCatching { syncManager.workspace(selectedEnvId).worktreeBase(projectRoot) }
+        ensureActive()
+        worktreeBase = result
+    }
+    val base = worktreeBase?.getOrNull()
     val launchAttempt = remember(selectedEnvId, selectedProjectId) { ThreadLaunchAttempt() }
     var launching by remember { mutableStateOf(false) }
     val audioModel = providers.audioModel(launchInstanceId, launchModel)
@@ -225,20 +240,14 @@ fun NewThreadSheet(
         )
     }
 
-    val sendingAudio = rememberUpdatedState(launching && audio.hasAudio)
-    // Changing the confirmation callback or expansion policy would reopen the sheet on a model switch.
+    val submitting = rememberUpdatedState(launching)
     val sheetState = rememberModalBottomSheetState(
-        confirmValueChange = remember { { next -> next != SheetValue.Hidden || !sendingAudio.value } },
+        skipPartiallyExpanded = true,
+        confirmValueChange = remember { { next -> next != SheetValue.Hidden || !submitting.value } },
     )
-    LaunchedEffect(sheetState, audioModel != null, audio.hasAudio) {
-        if (audioModel != null || audio.hasAudio) {
-            snapshotFlow { sheetState.currentValue }.first { it != SheetValue.Hidden }
-            sheetState.expand()
-        }
-    }
     ModalBottomSheet(
         sheetState = sheetState,
-        onDismissRequest = { if (!sendingAudio.value) onDismiss() },
+        onDismissRequest = { if (!submitting.value) onDismiss() },
         containerColor = T3Colors.Surface,
     ) {
         Column(
@@ -444,12 +453,31 @@ fun NewThreadSheet(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().toggleable(
+                    value = useWorktree,
+                    enabled = !launching,
+                    role = Role.Switch,
+                    onValueChange = { useWorktree = it },
+                ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("Create new git worktree", style = MaterialTheme.typography.bodyMedium)
-                Switch(checked = useWorktree, onCheckedChange = { useWorktree = it }, enabled = !launching)
+                Text("Create new git worktree", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                Switch(checked = useWorktree, onCheckedChange = null, enabled = !launching)
+            }
+            if (useWorktree && selectedProject != null) {
+                Text(
+                    text = when {
+                        base != null -> "Start from ${base.ref}"
+                        worktreeBase == null -> "Looking up the base branch…"
+                        else -> worktreeBase?.exceptionOrNull()?.message ?: "Couldn’t load the base branch."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (worktreeBase?.isFailure == true) T3Colors.Destructive else T3Colors.Muted,
+                )
+                if (worktreeBase?.isFailure == true) {
+                    TextButton(onClick = { worktreeBase = null }) { Text("Retry branch lookup") }
+                }
             }
 
             if (activeTrigger != null && !launching) {
@@ -483,7 +511,7 @@ fun NewThreadSheet(
             AudioPreview(audio, audioModel, launching)
             Button(
                 onClick = {
-                    if (launching || selectedEnvId.isBlank() || selectedProjectId.isBlank() ||
+                    if (launching || selectedEnvId.isBlank() || selectedProject == null || (useWorktree && base == null) ||
                         !audio.canSubmit(audioModel)
                     ) return@Button
                     if (launchInstanceId.isBlank() || launchModel.isBlank()) {
@@ -502,7 +530,7 @@ fun NewThreadSheet(
                         model = launchModel,
                         effort = effortSelection,
                         runtimeMode = runtimeMode,
-                        useWorktree = useWorktree,
+                        worktreeBase = base,
                         prompt = promptValue.text.trim(),
                     )
                     audio.stop()
@@ -526,7 +554,7 @@ fun NewThreadSheet(
                         }
                     }
                 },
-                enabled = !launching && selectedProjectId.isNotBlank() && audio.canSubmit(audioModel),
+                enabled = !launching && selectedProject != null && (!useWorktree || base != null) && audio.canSubmit(audioModel),
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,

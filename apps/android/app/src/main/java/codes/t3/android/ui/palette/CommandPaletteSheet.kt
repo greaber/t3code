@@ -30,13 +30,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.sync.ClusterMirrorSearchHit
+import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.formatRelativeTime
 import codes.t3.android.ui.theme.T3Colors
+import codes.t3.android.ui.thread.ResumeFromMirrorDialog
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,32 +57,54 @@ fun CommandPaletteSheet(
 ) {
     var query by remember { mutableStateOf("") }
     var mirrorHits by remember { mutableStateOf<List<ClusterMirrorSearchHit>>(emptyList()) }
+    var resumeHit by remember { mutableStateOf<ClusterMirrorSearchHit?>(null) }
+    val routes by syncManager.mirrorRoutes.collectAsStateWithLifecycle(initialValue = MirrorRoutes())
 
     LaunchedEffect(query) {
         val trimmed = query.trim()
-        if (trimmed.length < 2) {
-            mirrorHits = emptyList()
-            return@LaunchedEffect
-        }
+        mirrorHits = emptyList()
+        if (trimmed.length < 2) return@LaunchedEffect
         delay(200L)
-        mirrorHits = runCatching { syncManager.searchClusterMirror(trimmed, limit = 15) }
+        val results = runCatching { syncManager.searchClusterMirror(trimmed, limit = 15) }
             .getOrDefault(emptyList())
+        currentCoroutineContext().ensureActive()
+        mirrorHits = results
     }
 
-    val matchingThreads = remember(threads, query) {
+    val matchingThreads = remember(threads, query, routes.activeIds) {
         val q = query.trim().lowercase()
-        if (q.isEmpty()) threads.take(15)
-        else threads.asSequence().filter {
-            it.title.lowercase().contains(q) ||
+        threads.asSequence().filter { it.environmentId in routes.activeIds }.filter {
+            q.isEmpty() || it.title.lowercase().contains(q) ||
                 it.threadId.lowercase().contains(q) ||
                 (it.branch?.lowercase()?.contains(q) == true) ||
                 (it.latestVisibleMessageText?.lowercase()?.contains(q) == true)
-        }.take(25).toList()
+        }.take(if (q.isEmpty()) 15 else 25).toList()
     }
 
-    val uniqueMirrorHits = remember(mirrorHits, matchingThreads) {
-        val shownThreadIds = matchingThreads.map { it.threadId }.toSet()
-        mirrorHits.filter { it.threadId !in shownThreadIds }
+    val uniqueMirrorHits = remember(mirrorHits, matchingThreads, envById, routes) {
+        val shown = matchingThreads.map { it.environmentId to it.threadId }.toSet()
+        mirrorHits.mapNotNull { hit ->
+            val target = routes.destination(hit, envById)
+            if (target != null && (target.id to hit.threadId) in shown) null else hit to target
+        }
+    }
+
+    resumeHit?.let { hit ->
+        val projects by remember(syncManager) { syncManager.db.projects().observeAll() }
+            .collectAsStateWithLifecycle(initialValue = emptyList())
+        ResumeFromMirrorDialog(
+            syncManager = syncManager,
+            sourceLabel = hit.nodeLabel,
+            sourceIdentifier = hit.sourceId,
+            sourceThreadId = hit.threadId,
+            candidates = routes.resumeTargets(envById.values, hit.sourceId),
+            allProjects = projects,
+            onSuccess = { target, result ->
+                onDismiss()
+                onOpenThread(target.id, result.threadId)
+            },
+            onDismiss = { resumeHit = null },
+        )
     }
 
     ModalBottomSheet(
@@ -142,10 +169,11 @@ fun CommandPaletteSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = listOfNotNull(t.branch, t.status).joinToString(" · "),
+                                text = listOfNotNull(envById[t.environmentId]?.label, t.branch, t.status).joinToString(" · "),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = T3Colors.Muted,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Text(
@@ -165,18 +193,24 @@ fun CommandPaletteSheet(
                             modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
                         )
                     }
-                    items(uniqueMirrorHits, key = { "mirror:${it.nodeId}:${it.threadId}" }) { hit ->
-                        val targetEnvId = "t3link:${hit.nodeId}"
-                        val envState = envById[targetEnvId]?.connectionState
-                        val statusTag = if (envState == "connected") hit.nodeLabel else "${hit.nodeLabel} · asleep"
+                    items(uniqueMirrorHits, key = { (hit, _) -> "mirror:${hit.nodeId}:${hit.threadId}" }) { (hit, target) ->
+                        val statusTag = when {
+                            target == null -> "${hit.nodeLabel} · Resume on another machine…"
+                            target.connectionState == "connected" -> target.label
+                            else -> "${target.label} · offline"
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(T3Colors.SurfaceElevated)
                                 .clickable {
-                                    onDismiss()
-                                    onOpenThread(targetEnvId, hit.threadId)
+                                    if (target == null) {
+                                        resumeHit = hit
+                                    } else {
+                                        onDismiss()
+                                        onOpenThread(target.id, hit.threadId)
+                                    }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,

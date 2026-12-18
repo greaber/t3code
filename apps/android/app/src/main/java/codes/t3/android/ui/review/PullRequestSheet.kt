@@ -25,11 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,9 +34,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import codes.t3.android.sync.PullRequestInfo
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.theme.T3Colors
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -48,23 +47,15 @@ fun PullRequestSheet(
     envId: String,
     prUrl: String,
     prNumber: Int?,
-    cwd: String?,
+    threadId: String,
     syncManager: T3SyncManager,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    var loading by remember { mutableStateOf(true) }
-    var info by remember { mutableStateOf<PullRequestInfo?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(envId, prUrl) {
-        loading = true
-        error = null
-        runCatching { syncManager.fetchPullRequestInfo(envId, prUrl, cwd) }
-            .onSuccess { info = it }
-            .onFailure { error = it.message ?: "Could not load PR checks" }
-        loading = false
+    val result = reviewResult(envId, threadId, prUrl) {
+        syncManager.workspace(envId).pullRequestInfo(threadId, prUrl)
     }
+    val info = result?.getOrNull()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -105,7 +96,7 @@ fun PullRequestSheet(
                 }
             }
 
-            if (loading) {
+            if (result == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -114,69 +105,80 @@ fun PullRequestSheet(
                 ) {
                     CircularProgressIndicator(color = T3Colors.Accent, modifier = Modifier.size(28.dp))
                 }
-            } else if (error != null) {
-                Text(error.orEmpty(), style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+            } else if (info == null) {
+                Text(
+                    text = "Pull request status unavailable. " + result.exceptionOrNull()?.message.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = T3Colors.Warning,
+                )
             } else {
-                val pr = info
-                if (pr != null) {
-                    if (!pr.headRef.isNullOrBlank()) {
-                        Text(
-                            text = "${pr.headRef} → ${pr.baseRef.orEmpty()}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = T3Colors.Muted,
-                        )
+                Text(
+                    text = "${info.headBranch} → ${info.baseBranch}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = T3Colors.Muted,
+                )
+                info.observedAt?.let { time ->
+                    val date = remember(time) {
+                        DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT)
+                            .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(time))
                     }
-                    if (pr.checks.isNotEmpty()) {
-                        Text(
-                            text = "CI Checks (${pr.checks.size})",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = T3Colors.Foreground,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(pr.checks) { check ->
-                                val dotColor = when (check.status.lowercase()) {
-                                    "passed", "success", "completed", "neutral" -> T3Colors.Accent
-                                    "failed", "failure", "error", "timed_out" -> T3Colors.Destructive
-                                    else -> T3Colors.Warning
-                                }
-                                Row(
+                    Text("Status as of $date", style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+                }
+                info.checksWarning?.let { message ->
+                    Text(message, style = MaterialTheme.typography.bodySmall, color = T3Colors.Warning)
+                }
+                if (info.checks.isNotEmpty()) {
+                    Text(
+                        text = if (info.checksWarning == null) "CI Checks" else "Checks from pull request details",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = T3Colors.Foreground,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(info.checks) { check ->
+                            val status = if (check.placeholder) "unavailable" else check.status
+                            val dotColor = when (status) {
+                                "success" -> T3Colors.Accent
+                                "failure" -> T3Colors.Destructive
+                                "neutral", "skipped" -> T3Colors.Muted
+                                else -> T3Colors.Warning
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(T3Colors.SurfaceElevated)
+                                    .border(1.dp, T3Colors.Border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(T3Colors.SurfaceElevated)
-                                        .border(1.dp, T3Colors.Border, RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor),
-                                    )
-                                    Text(
-                                        text = check.name,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = T3Colors.Foreground,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = check.status,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = dotColor,
-                                    )
-                                }
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                                Text(
+                                    text = check.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = T3Colors.Foreground,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = dotColor,
+                                )
                             }
                         }
-                    } else {
-                        Text("No CI checks reported.", style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
                     }
+                } else if (info.checksWarning == null) {
+                    Text("No CI checks reported.", style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
                 }
             }
 

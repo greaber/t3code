@@ -120,6 +120,12 @@ data class ThreadItemEntity(
 // already supplied it, and replay can deliver that message again after the turn.
 internal fun ThreadItemEntity.mergeMessage(existing: ThreadItemEntity?, isFallback: Boolean): ThreadItemEntity {
     if (existing == null) return this
+    // A queued run can arrive before the message, or retain a pending turn from a requeued steer.
+    if (existing.status == "queued" && (isFallback || status == "pending")) {
+        if (updatedAt < existing.updatedAt) return existing
+        if (detailJson != existing.detailJson) return this
+        return copy(ordinal = existing.ordinal, status = "queued", text = text.ifEmpty { existing.text })
+    }
     // Queued edits and streaming replies can precede their first turn item.
     if (isFallback && existing.status == null) {
         return if (updatedAt >= existing.updatedAt) copy(ordinal = existing.ordinal) else existing
@@ -161,7 +167,7 @@ data class OutboxEntity(
     val dispatchMode: String, // "start_immediately" | "steer_active" | "queue_after_active"
     val targetRunId: String?,
     val modelSelectionJson: String?,
-    val status: String = "pending", // "pending" | "sending" | "failed"
+    val status: String = "pending", // pending, sending, confirming, queued, failed, refused, rejected
     val error: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
 )
