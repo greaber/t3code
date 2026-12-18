@@ -3,6 +3,7 @@ package codes.t3.android.ui.home
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +31,8 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -48,6 +51,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -78,18 +82,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ProjectEntity
-import codes.t3.android.data.ThreadListRow
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.thread.ThreadActions
+import codes.t3.android.ui.thread.ThreadKey
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.formatRelativeTime
 import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.theme.T3Colors
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 
 enum class ThreadFilter(val label: String) {
@@ -99,15 +101,6 @@ enum class ThreadFilter(val label: String) {
     Attention("Attention"),
     Pinned("Pinned"),
     Archived("Archived"),
-}
-
-internal fun ThreadListRow.needsAttention(): Boolean {
-    if (archivedAt != null) return false
-    if (!isSubagent) return hasPendingRequest || hasActionablePlan
-    // A coordinator can answer ordinary child questions without involving the user.
-    return hasPendingRequest && pendingRequestKind in setOf(
-        "command", "file-read", "file-change", "permission", "mcp-elicitation", "approval", "user_only",
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -125,9 +118,10 @@ internal fun HomeScreen(
     val environments = environmentsState.orEmpty()
     val projects by remember(db) { db.projects().observeAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
-    val threads by remember(db) {
-        db.threads().observeList().distinctUntilChanged().flowOn(Dispatchers.Default)
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val home = viewModel { HomeThreads(syncManager) }
+    val sidebar by home.sidebar.collectAsStateWithLifecycle()
+    var expanded by rememberSaveable { mutableStateOf(listOf(Shelf.Pinned, Shelf.Active)) }
+    var childrenOf by remember { mutableStateOf<ThreadKey?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -169,7 +163,8 @@ internal fun HomeScreen(
     if (showCommandPalette) {
         CommandPaletteSheet(
             syncManager = syncManager,
-            threads = threads,
+            threads = sidebar.listed.map { it.thread },
+            searchableThreads = sidebar.rows.map { it.thread },
             envById = envById,
             onOpenThread = onOpenThread,
             onNewThread = onOpenNewThread,
@@ -179,40 +174,50 @@ internal fun HomeScreen(
         )
     }
 
-    val attentionCount = remember(threads) {
-        threads.count { it.needsAttention() }
-    }
-
-    val filteredThreads = remember(threads, selectedFilter, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        threads.filter { t ->
-            if (t.isSubagent && q.isEmpty() && selectedFilter != ThreadFilter.Attention) return@filter false
-            val matchesFilter = when (selectedFilter) {
-                ThreadFilter.Active -> t.archivedAt == null && t.settledOverride != "settled"
-                ThreadFilter.Settled -> t.archivedAt == null && t.settledOverride == "settled"
-                ThreadFilter.Attention -> t.needsAttention()
-                ThreadFilter.Pinned -> t.archivedAt == null && t.pinnedAt != null
-                ThreadFilter.All -> t.archivedAt == null
-                ThreadFilter.Archived -> t.archivedAt != null
+    val childRows = childrenOf?.let { key -> sidebar.rows.find { it.thread.key == key }?.children }.orEmpty()
+    if (childRows.isNotEmpty()) {
+        ModalBottomSheet(onDismissRequest = { childrenOf = null }, containerColor = T3Colors.Surface) {
+            LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                item { Text("Child threads", style = MaterialTheme.typography.titleMedium) }
+                items(childRows) { child ->
+                    TextButton(onClick = {
+                        childrenOf = null
+                        onOpenThread(child.environmentId, child.threadId)
+                    }) {
+                        Column(Modifier.weight(1f)) {
+                            Text(child.title, color = T3Colors.Foreground)
+                            if (child.needsAttention()) {
+                                Text("Needs input", style = MaterialTheme.typography.labelSmall, color = T3Colors.Warning)
+                            }
+                        }
+                        Text(envById[child.environmentId]?.label.orEmpty(), color = T3Colors.Muted)
+                    }
+                }
             }
-            if (!matchesFilter) return@filter false
-            if (q.isEmpty()) return@filter true
-            t.title.lowercase().contains(q) ||
-                (t.latestVisibleMessageText?.lowercase()?.contains(q) == true) ||
-                (t.branch?.lowercase()?.contains(q) == true) ||
-                t.threadId.lowercase().contains(q)
         }
     }
 
-    val threadSections = remember(filteredThreads, selectedFilter) {
-        if (selectedFilter == ThreadFilter.All) {
-            listOf(
-                "Unsettled" to filteredThreads.filter { it.settledOverride != "settled" },
-                "Settled" to filteredThreads.filter { it.settledOverride == "settled" },
-            )
-        } else {
-            listOf(selectedFilter.label to filteredThreads)
-        }.filter { it.second.isNotEmpty() }
+    val attentionCount = sidebar.attention.size
+    val threadSections = remember(sidebar, selectedFilter, searchQuery) {
+        val q = searchQuery.trim()
+        val rows = when {
+            selectedFilter == ThreadFilter.Attention -> sidebar.attention
+            selectedFilter == ThreadFilter.Archived -> sidebar.rows.filter { it.shelf == Shelf.Archived }
+            q.isNotEmpty() -> sidebar.rows.filter { it.shelf != Shelf.Archived }
+            else -> sidebar.listed
+        }
+        rows.filter { row ->
+            val t = row.thread
+            val matches = when (selectedFilter) {
+                ThreadFilter.Active -> t.settledOverride != "settled"
+                ThreadFilter.Settled -> t.settledOverride == "settled"
+                ThreadFilter.Pinned -> t.pinnedAt != null
+                else -> true
+            }
+            matches && (q.isEmpty() || t.title.contains(q, true) ||
+                t.latestVisibleMessageText?.contains(q, true) == true ||
+                t.branch?.contains(q, true) == true || t.threadId.contains(q, true))
+        }.groupBy { it.shelf }
     }
 
     val update by syncManager.appUpdater.checks.available.collectAsStateWithLifecycle()
@@ -407,7 +412,7 @@ internal fun HomeScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
-                if (filteredThreads.isEmpty()) {
+                if (threadSections.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -438,22 +443,39 @@ internal fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         for ((section, sectionThreads) in threadSections) {
+                            val collapsible = selectedFilter == ThreadFilter.All && searchQuery.isBlank()
+                            val open = !collapsible || section in expanded
                             item(key = "section:$section") {
-                                Text(
-                                    text = "$section (${sectionThreads.size})",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = T3Colors.Muted,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-                                )
+                                Row(
+                                    Modifier.fillMaxWidth().clickable(enabled = collapsible) {
+                                        expanded = if (open) expanded - section else expanded + section
+                                    }.padding(horizontal = 4.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "$section (${sectionThreads.size})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = T3Colors.Muted,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (collapsible) Icon(
+                                        if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                        if (open) "Collapse $section" else "Expand $section",
+                                        tint = T3Colors.Muted,
+                                    )
+                                }
                             }
+                            if (!open) continue
                             items(
                                 items = sectionThreads,
-                                key = { "${it.environmentId}:${it.threadId}" },
-                            ) { thread ->
+                                key = { "${it.thread.environmentId}:${it.thread.threadId}" },
+                            ) { row ->
+                                val thread = row.thread
                                 val project = projectByKey["${thread.environmentId}:${thread.projectId}"]
                                 val env = envById[thread.environmentId]
                                 ThreadRowCard(
-                                    thread = thread,
+                                    row = row,
+                                    onShowChildren = { childrenOf = thread.key },
                                     project = project,
                                     env = env,
                                     showEnvBadge = environments.size > 1,
@@ -524,7 +546,8 @@ private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean, ref
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ThreadRowCard(
-    thread: ThreadListRow,
+    row: SidebarRow,
+    onShowChildren: () -> Unit,
     project: ProjectEntity?,
     env: EnvironmentSummary?,
     showEnvBadge: Boolean,
@@ -535,9 +558,11 @@ private fun ThreadRowCard(
     onToggleArchive: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    val isLive = thread.status in setOf("running", "starting", "preparing", "waiting", "queued")
+    val thread = row.thread
+    val attention = row.needsAttention || row.childRequest
+    val isLive = row.remoteWorking || thread.runtime in setOf("running", "starting", "preparing", "waiting", "queued", "idle")
     val borderColor = when {
-        thread.hasPendingRequest -> T3Colors.Warning.copy(alpha = 0.65f)
+        attention -> T3Colors.Warning.copy(alpha = 0.65f)
         isLive -> T3Colors.Accent.copy(alpha = 0.45f)
         else -> T3Colors.Border
     }
@@ -568,7 +593,7 @@ private fun ThreadRowCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val statusColor = when {
-                        thread.hasPendingRequest -> T3Colors.Warning
+                        attention -> T3Colors.Warning
                         isLive -> T3Colors.Accent
                         thread.status == "failed" -> T3Colors.Destructive
                         else -> T3Colors.Subtle
@@ -624,7 +649,7 @@ private fun ThreadRowCard(
                         )
                     }
                     Text(
-                        text = formatRelativeTime(thread.updatedAt),
+                        text = formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt),
                         style = MaterialTheme.typography.labelSmall,
                         color = T3Colors.Subtle,
                     )
@@ -640,62 +665,42 @@ private fun ThreadRowCard(
                 overflow = TextOverflow.Ellipsis,
             )
 
-            // Latest visible message preview
-            if (!thread.latestVisibleMessageText.isNullOrBlank()) {
-                Text(
-                    text = thread.latestVisibleMessageText.replace('\n', ' ').trim(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = T3Colors.Muted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val label = when {
+                row.childRequest -> "Child needs input"
+                attention && thread.hasPendingRequest -> when (thread.pendingRequestKind) {
+                    "user_input", "user_only" -> "Needs input"
+                    else -> "Approval needed"
+                }
+                thread.sidebar.hasGuestRequest == true -> "Guest request"
+                attention && thread.hasActionablePlan -> "Plan ready"
+                isLive && env?.connectionState != "connected" -> "Offline"
+                thread.runtime == "preparing" -> "Preparing"
+                thread.runtime == "idle" || thread.sidebar.blockedOnThreadWait == true -> "Waiting"
+                isLive -> "Working"
+                thread.runtime == "failed" && (thread.sidebar.completedAt ?: thread.updatedAt) >
+                    (thread.lastVisitedAt ?: 0L) -> "Failed"
+                else -> null
             }
-
-            // Actionable chips: Pending Approval / Question / PR / Synced badge
-            if (thread.hasPendingRequest || thread.linkedPrNumber != null || isLive) {
-                Row(
-                    modifier = Modifier.padding(top = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (thread.hasPendingRequest) {
-                        val badge = when (thread.pendingRequestKind) {
-                            "user_input" -> "Needs answer"
-                            "user_only" -> "Action needed"
-                            else -> "Approval needed"
-                        }
-                        Text(
-                            text = badge,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = T3Colors.Warning,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(T3Colors.WarningSurface)
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
+            if (label != null || thread.linkedPrNumber != null || row.children.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (label != null) Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            attention -> T3Colors.Warning
+                            isLive -> T3Colors.Accent
+                            else -> T3Colors.Destructive
+                        },
+                    )
+                    thread.linkedPrNumber?.let {
+                        Text("PR #$it", style = MaterialTheme.typography.labelSmall, color = T3Colors.Info)
                     }
-                    if (isLive) {
-                        Text(
-                            text = thread.status.replaceFirstChar { it.uppercase() },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = T3Colors.Accent,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(T3Colors.AccentSurface)
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
-                    if (thread.linkedPrNumber != null) {
-                        Text(
-                            text = "PR #${thread.linkedPrNumber}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = T3Colors.Info,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(T3Colors.InfoSurface)
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
+                    if (row.children.isNotEmpty()) Text(
+                        "Child threads (${row.children.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = T3Colors.Info,
+                        modifier = Modifier.clickable(onClick = onShowChildren).padding(vertical = 6.dp),
+                    )
                 }
             }
         }

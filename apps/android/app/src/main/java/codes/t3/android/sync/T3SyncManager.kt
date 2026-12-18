@@ -535,6 +535,9 @@ class T3SyncManager(private val appContext: Context) {
         callRpc(item.environmentId, tag, payload)
     }
 
+    internal suspend fun readUserCard(envId: String, threadId: String, id: String) =
+        sessions[envId]?.readUserCard(threadId, id)
+
     suspend fun respondApproval(
         envId: String,
         threadId: String,

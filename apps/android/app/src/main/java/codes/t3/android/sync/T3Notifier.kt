@@ -138,7 +138,7 @@ class T3Notifier(private val context: Context) {
         val openPending = threadPendingIntent(envId, threadId, notificationId, tag)
         val header = when (kind) {
             "user_input" -> "Question · $threadTitle"
-            "user_only" -> "Action needed · $threadTitle"
+            "user_only" -> "Needs input · $threadTitle"
             else -> "Approval · $threadTitle"
         }
         val body = prompt?.take(180)?.ifBlank { "Agent is waiting for your input" }

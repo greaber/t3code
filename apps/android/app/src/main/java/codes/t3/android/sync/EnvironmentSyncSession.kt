@@ -210,6 +210,22 @@ class EnvironmentSyncSession(
         return sock.call(tag, payload)
     }
 
+    internal suspend fun readUserCard(threadId: String, id: String): LiveUserCard? {
+        val socket = activeSocket ?: return null
+        // The list names the local card even when it falls outside the bounded timeline.
+        val result = socket.call(T3RpcMethods.GET_TURN_ITEM, buildJsonObject {
+            put("threadId", threadId)
+            put("itemId", id)
+        }) as? JsonObject ?: return null
+        val card = parseUserCard(result, threadId, id) ?: return null
+        return LiveUserCard(card) { tag, answer ->
+            check(activeSocket === socket && shellReady)
+            val row = db.threads().getById(envId, threadId)
+            check(row?.pendingRequestId == id && row.pendingRequestKind == "user_only")
+            socket.call(tag, answer)
+        }
+    }
+
     internal suspend fun submitAudio(
         prompt: AudioPrompt,
         destination: String,
@@ -585,6 +601,14 @@ class EnvironmentSyncSession(
             }
             if (!archiveOnly) db.environments().updateShellSequence(envId, sequence)
         }
+        if (!fromCache && notifiedRequests.isNotEmpty()) {
+            for (row in threads) {
+                val id = row.pendingRequestId ?: continue
+                if (row.sidebar.finishedDelegateCard(row.pendingRequestKind) && (row.threadId to id) in notifiedRequests) {
+                    clearResolvedAlert(row.threadId, id)
+                }
+            }
+        }
     }
 
     private fun clearDeletedThreadAlerts(threadId: String) {
@@ -597,6 +621,10 @@ class EnvironmentSyncSession(
     }
 
     private suspend fun maybeNotifyShellChange(previous: ThreadEntity?, next: ThreadEntity) {
+        if (next.sidebar.finishedDelegateCard(next.pendingRequestKind)) {
+            next.pendingRequestId?.let { clearResolvedAlert(next.threadId, it) }
+            return
+        }
         if (!isNotificationsEnabled()) return
         val (focusedEnv, focusedThread) = focusedThreadProvider()
         val isOnScreen = focusedEnv == envId && focusedThread == next.threadId
@@ -1198,5 +1226,6 @@ class EnvironmentSyncSession(
         updatedAt = updatedAt,
         createdAt = createdAt,
         lastVisitedAt = lastVisitedAt,
+        sidebar = sidebar,
     )
 }

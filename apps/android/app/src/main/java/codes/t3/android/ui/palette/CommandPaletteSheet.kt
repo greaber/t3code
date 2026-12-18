@@ -48,6 +48,7 @@ import kotlinx.coroutines.ensureActive
 fun CommandPaletteSheet(
     syncManager: T3SyncManager,
     threads: List<ThreadListRow>,
+    searchableThreads: List<ThreadListRow>,
     envById: Map<String, EnvironmentSummary>,
     onOpenThread: (envId: String, threadId: String) -> Unit,
     onNewThread: () -> Unit,
@@ -71,9 +72,9 @@ fun CommandPaletteSheet(
         mirrorHits = results
     }
 
-    val matchingThreads = remember(threads, query, routes.activeIds) {
+    val matchingThreads = remember(threads, searchableThreads, query, routes.activeIds) {
         val q = query.trim().lowercase()
-        threads.asSequence().filter { it.environmentId in routes.activeIds }.filter {
+        (if (q.isEmpty()) threads else searchableThreads).asSequence().filter { it.environmentId in routes.activeIds }.filter {
             q.isEmpty() || it.title.lowercase().contains(q) ||
                 it.threadId.lowercase().contains(q) ||
                 (it.branch?.lowercase()?.contains(q) == true) ||
