@@ -91,7 +91,7 @@ class WatcherTest(unittest.TestCase):
         self.host = self.enterContext(patch.object(
             watcher, "session_host", return_value=watcher.Host(self.base / "scope", 42, "100")))
         self.activity = self.enterContext(patch.object(watcher, "local_activity", return_value={}))
-        self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.log = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
         self.key = watcher.generation()
         self.now = 0
         self.activated = []
@@ -381,6 +381,33 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(b"commit\n", self.guarded(750, step))
         self.assertEqual([360], self.verified)
         self.assertFalse(self.activated)
+        self.assertEqual(1, self.log.getvalue().count("Waiting for a gap between commands."))
+
+    def test_unsupported_host_logs_once_and_recovery_requires_a_fresh_window(self):
+        self.turns()
+        self.host.side_effect = watcher.Cancel("Codex host is outside its durable scope.")
+
+        def step():
+            if self.now == 360:
+                self.host.side_effect = None
+
+        self.assertEqual(b"commit\n", self.guarded(660, step))
+        self.assertEqual([660], self.verified)
+        log = self.log.getvalue()
+        self.assertEqual(1, log.count("Codex host is outside its durable scope."))
+        self.assertEqual(1, log.count(f"Watching {self.identity[2]} ->"))
+
+    def test_distinct_sessions_need_distinct_host_scopes(self):
+        self.turns()
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('session2','custom','codex','running');
+            UPDATE orchestration_v2_projection_provider_threads SET provider_session_id='session2' WHERE thread_id='t2';
+        """)
+        with self.assertRaisesRegex(watcher.Cancel, "Shared Codex host scope"):
+            watcher.check(self.identity, allow_handoff=True)
+        hosts = (self.host.return_value, watcher.Host(self.base / "scope2", 73, "200"))
+        self.host.side_effect = hosts
+        self.assertEqual(hosts, watcher.check(self.identity, allow_handoff=True).hosts)
 
     def test_command_during_reservation_blocks_commit(self):
         self.turns()

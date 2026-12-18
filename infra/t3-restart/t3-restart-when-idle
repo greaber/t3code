@@ -560,17 +560,23 @@ def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, paus
                 start = None
             elif start is None:
                 start = now
-            state = "handoff" if candidate else "busy" if busy else "quiet"
+            stable = start is not None and now - start >= WINDOW
+            if candidate and stable:
+                if not busy.executing:
+                    break
+                state = "gap"
+            else:
+                state = "handoff" if candidate else "busy" if busy else "quiet"
             if state != last_state:
-                if candidate:
+                if state == "gap":
+                    print("Waiting for a gap between commands.", flush=True)
+                elif candidate:
                     print(f"Watching {len(candidate.turns)} Codex turns for {WINDOW // 60} stable minutes.", flush=True)
                 else:
                     print("Waiting on " + describe(busy) if busy else f"Starting {WINDOW // 60}-minute quiet window.",
                           flush=True)
                 last_state = state
-            if start is not None and now - start >= WINDOW and not (candidate and busy.executing):
-                if candidate:
-                    break
+            if stable and not candidate:
                 # A second snapshot edges the decision as close as possible to the CLI call.
                 if not probe(identity) and clock() - now < 5:
                     break
@@ -628,20 +634,25 @@ def record(key, action):
 
 
 def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.monotonic, pause=time.sleep):
-    last_reason = None
+    watching = last_reason = None
     while MARKER.exists():
         try:
             key = generation()
             held = disposition(key)
             require(not held, f"Current update {held}. Waiting for new staging.")
             identity = snapshot()[0]
-            print(f"Watching {identity[2]} -> {identity[3]}.", flush=True)
-            last_reason = None
+            if watching != (key, identity):
+                watching = (key, identity)
+                print(f"Watching {identity[2]} -> {identity[3]}.", flush=True)
+                last_reason = None
 
             def inspect(expected):
+                nonlocal last_reason
                 require(MARKER.exists() and key == generation() and not disposition(key),
                         "Staging changed or was cancelled. Resetting the quiet window.")
-                return probe(expected) if probe else check(expected, allow_handoff=True)
+                sample = probe(expected) if probe else check(expected, allow_handoff=True)
+                last_reason = None
+                return sample
 
             def once(expected, candidate=None):
                 # Claim this staging before requesting activation. Even if the service
