@@ -301,7 +301,6 @@ import {
   usePrimaryEnvironment,
 } from "../state/environments";
 import {
-  readThreadTurnItems,
   resolveThreadDetailRef,
   useEnvironmentSupportsServerBrowser,
   useProject,
@@ -1760,19 +1759,19 @@ export default function ChatView(props: ChatViewProps) {
   const loadEarlierPromptHistory = useStableCallback(
     async (gapSeamItemId: string | undefined, signal: AbortSignal) => {
       if (!routeThreadDetailRef) return null;
-      const result = await loadEarlierThreadHistory(
-        {
-          environmentId: routeThreadDetailRef.environmentId,
-          input: {
-            threadId: routeThreadDetailRef.threadId,
-            ...(gapSeamItemId === undefined ? {} : { gapSeamItemId }),
-          },
+      // The timeline owns the shared load. Cancelling recall must let it finish updating its cursor.
+      const result = await loadEarlierThreadHistory({
+        environmentId: routeThreadDetailRef.environmentId,
+        input: {
+          threadId: routeThreadDetailRef.threadId,
+          ...(gapSeamItemId === undefined ? {} : { gapSeamItemId }),
         },
-        { signal },
-      );
+      });
       if (signal.aborted || result._tag !== "Success" || result.value._tag === "error") return null;
       // The command can settle before React renders the merged rows.
-      const rows = readThreadTurnItems(routeThreadDetailRef).filter(isCompleteTurnItemRow);
+      const rows = appAtomRegistry
+        .get(environmentThreadDetails.quietVisibleTurnItemsAtom(routeThreadDetailRef))
+        .filter(isCompleteTurnItemRow);
       return {
         history: appAtomRegistry.get(environmentThreadDetails.historyAtom(routeThreadDetailRef)),
         entries: deriveTimelineEntriesFromVisibleTurnItems({
