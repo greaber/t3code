@@ -441,7 +441,7 @@ class ProtocolTests {
             turn.forEach { (key, value) -> put(key, value) }
             put("status", "cancelled")
         }, 1)!!
-        assertEquals("Question dismissed", dismissed.title)
+        assertEquals("Question closed", dismissed.title)
     }
 
     @Test

@@ -1111,7 +1111,7 @@ object T3ProtocolParser {
 
     internal fun questionTitle(status: String?) = when (status) {
         "completed" -> "Question answered"
-        "cancelled" -> "Question dismissed"
+        "cancelled" -> "Question closed"
         else -> "Question"
     }
 
