@@ -598,8 +598,8 @@ describe("CLIProxyAPI built-in management API", () => {
     Effect.gen(function* () {
       const api = yield* fixture({ cooldownStatus: 404 }).api;
       const result = yield* api.consume(config, "first.json", "credit");
-      expect(result.outcome).toBe("reset");
-      expect(result.warning).toContain("cooldown");
+      expect(result?.outcome).toBe("reset");
+      expect(result?.warning).toContain("cooldown");
     }),
   );
 

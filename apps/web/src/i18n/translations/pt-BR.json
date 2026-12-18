@@ -10479,7 +10479,6 @@
   "33638d35a13557cc": "Manter threads com PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Retomar após limites de uso",
-  "0006ed1573f8ab71": "Usar créditos de redefinição automaticamente",
   "20e3a8aab5f9426a": "Adiar até os limites serem redefinidos",
   "beef8e501e1ac466": "Opções de adiamento",
   "81cf438219f0a618": "Quebra de linha",
@@ -10587,7 +10586,10 @@
   "bee548d674abd0d2": "Redefinir a clonagem em pastas por host para o padrão",
   "ef27c4211844aef9": "Adiar",
   "4df30d44eb0b0728": "Retoma as threads automaticamente quando os limites de uso delas forem redefinidos. Você pode cancelar a retomada automática em cada thread.",
-  "ca5d9e8f5ff81593": "Usa um crédito de redefinição guardado quando o limite de uso de uma conta estiver quase esgotado e não for redefinido nas próximas 12 horas.",
+  "b7d286395abeaabb": "Para contas do Codex em um hub CLIProxyAPI: usa um crédito de redefinição guardado quando um limite de uso estiver quase esgotado e não for redefinido nas próximas 12 horas. Enquanto estiver ativado, este servidor verifica o hub a cada 5 minutos.",
+  "1277950415b9ab96": "Escolha um único servidor para alterar isto.",
+  "9f8f62deefc50100": "Esta conexão não pode gerenciar contas de provedores.",
+  "0006ed1573f8ab71": "Usar créditos de redefinição automaticamente",
   "0769f91ca46e3003": "Adia as threads até os limites de uso delas serem redefinidos. Ative a retomada automática para continuar o agente após a redefinição.",
   "7c27e91e75cce7a3": "Concluir automaticamente",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12201,7 +12203,6 @@
   "386e2a06d51a833b": "Esta conexão não tem permissão para alterar configurações no ambiente principal.",
   "685224e7178f4db7": "Reconecte o ambiente selecionado para alterar esta configuração.",
   "cf4b285ffd971f80": "Configuração do ambiente inteiro. Selecione um ambiente para alterá-la.",
-  "1277950415b9ab96": "Escolha um único servidor para alterar isto.",
   "dfd5b72fe7308d9e": "Salvo neste dispositivo. Selecione Todos os projetos para alterar.",
   "3f422c3ac528c1c1": "This app applies this setting to every environment. Change it under All environments.",
   "091be13f50490708": "Misto entre os ambientes selecionados",
@@ -12760,6 +12761,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "9bf18f6a3ea8b93f": [
+    "Uso automático de créditos de redefinição pausado para",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

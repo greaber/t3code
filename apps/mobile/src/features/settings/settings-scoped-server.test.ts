@@ -9,7 +9,6 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SettingsTarget } from "./settings-environment-filter";
 import {
   managedSettingReason,
-  perServerSettingReason,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
   resolveMobileSettingsTargets,
@@ -21,29 +20,8 @@ const secondId = "second" as EnvironmentId;
 const firstProject = "first-project" as ProjectId;
 const secondProject = "second-project" as ProjectId;
 
-describe("mobile per-server auto-use switch", () => {
-  it("changes one server at a time, and only with provider access there", () => {
-    const one = resolveMobileSettingsTargets([environment(firstId, DEFAULT_SERVER_SETTINGS)], null);
-    const both = resolveMobileSettingsTargets(
-      [
-        environment(firstId, DEFAULT_SERVER_SETTINGS),
-        environment(secondId, DEFAULT_SERVER_SETTINGS),
-      ],
-      null,
-    );
-    expect(perServerSettingReason(both, new Set([firstId, secondId]))).toBe(
-      "Choose one server to change this.",
-    );
-    expect(perServerSettingReason([], new Set())).toBe("Choose one server to change this.");
-    expect(perServerSettingReason(one, new Set())).toBe(
-      "This connection cannot manage provider accounts.",
-    );
-    expect(perServerSettingReason(one, new Set([firstId]))).toBeUndefined();
-  });
-});
-
 describe("mobile usage-limit settings across environments", () => {
-  it.each(["autoResumeLimitedThreads", "autoUseResetCredits", "snoozeLimitedThreads"] as const)(
+  it.each(["autoResumeLimitedThreads", "snoozeLimitedThreads"] as const)(
     "shows %s as mixed and can enable it everywhere without changing other settings",
     (key) => {
       const targets = resolveMobileSettingsTargets(
@@ -76,6 +54,32 @@ describe("mobile usage-limit settings across environments", () => {
       expect(uniformMobileSetting([], key)).toBeNull();
     },
   );
+});
+
+describe("mobile auto-use reset credits", () => {
+  it("is written to one server at a time", () => {
+    const one = resolveMobileSettingsTargets([environment(firstId, DEFAULT_SERVER_SETTINGS)], null);
+    const both = resolveMobileSettingsTargets(
+      [
+        environment(firstId, DEFAULT_SERVER_SETTINGS),
+        environment(secondId, DEFAULT_SERVER_SETTINGS),
+      ],
+      null,
+    );
+    expect(planMobileScopedSettingsPatch(one, false, { autoUseResetCredits: true })).toEqual([
+      { environmentId: firstId, patch: { autoUseResetCredits: true } },
+    ]);
+    expect(planMobileScopedSettingsPatch(both, false, { autoUseResetCredits: true })).toEqual([]);
+    expect(
+      planMobileScopedSettingsPatch(both, false, {
+        autoUseResetCredits: true,
+        snoozeLimitedThreads: true,
+      }),
+    ).toEqual([
+      { environmentId: firstId, patch: { snoozeLimitedThreads: true } },
+      { environmentId: secondId, patch: { snoozeLimitedThreads: true } },
+    ]);
+  });
 });
 
 function environment(environmentId: EnvironmentId, settings: ServerSettings): SettingsTarget {

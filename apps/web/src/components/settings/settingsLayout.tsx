@@ -339,7 +339,6 @@ export function SettingsRow({
   managed,
   preferenceStatus = true,
   writeScope = AuthSettingsWriteScope,
-  perServer = false,
   children,
   className,
   ...rowProps
@@ -361,10 +360,8 @@ export function SettingsRow({
   managed?: string | undefined;
   /** False on a row that repeats another row's setting, so its all-environments status shows once. */
   preferenceStatus?: boolean;
-  /** The scope a connection needs to save this row, when it is more than writing settings. */
+  /** The scope a connection needs to save this row, from the scopes its patch requires. */
   writeScope?: AuthEnvironmentScope;
-  /** A setting each server acts on by itself, so one change must not reach several servers. */
-  perServer?: boolean;
   children?: ReactNode;
 }) {
   const gt = useGT();
@@ -509,17 +506,15 @@ export function SettingsRow({
             )
           : environmentWide && control
             ? inertControl(gt("Environment-wide setting. Select an environment to change it."))
-            : perServer && control && (context?.connectedEnvironments.length ?? 0) > 1
-              ? inertControl(gt("Choose one server to change this."))
-              : deviceReadOnly && control
-                ? inertControl(gt("Saved on this device. Select All projects to change it."))
-                : environmentScopeFollows && control
-                  ? inertControl(
-                      gt(
-                        "This app applies this setting to every environment. Change it under All environments.",
-                      ),
-                    )
-                  : control;
+            : deviceReadOnly && control
+              ? inertControl(gt("Saved on this device. Select All projects to change it."))
+              : environmentScopeFollows && control
+                ? inertControl(
+                    gt(
+                      "This app applies this setting to every environment. Change it under All environments.",
+                    ),
+                  )
+                : control;
   const customized =
     context !== null &&
     settingKeys.some((key) =>

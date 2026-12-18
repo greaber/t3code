@@ -51,11 +51,12 @@ export const ServerProviderUsageLimits = Schema.Struct({
   zeroSpendCap: Schema.optional(Schema.Boolean),
   credentialFingerprint: Schema.optional(TrimmedNonEmptyString),
   resetCredits: Schema.optional(ServerProviderResetCredits),
-  /** The latest reset credit a server redeemed on its own for this login, kept for a week. */
+  /** The latest reset credit a server redeemed on its own here, or since when auto-use is paused. */
   autoResetCredit: Schema.optional(
     Schema.Struct({
       at: IsoDateTime,
       warning: Schema.optional(TrimmedNonEmptyString),
+      paused: Schema.optional(Schema.Literal(true)),
     }),
   ),
   externalUsage: Schema.optional(

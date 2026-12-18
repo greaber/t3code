@@ -1,4 +1,3 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -9,35 +8,6 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ResetCreditCoordinator from "./resetCreditCoordinator.ts";
 
 describe("ResetCreditCoordinator", () => {
-  it.effect(
-    "sends one key per credit and login from any coordinator, the same key a hub sends",
-    () =>
-      Effect.gen(function* () {
-        const redeemOnce = (credit: string) =>
-          Effect.gen(function* () {
-            const { redeem } = yield* ResetCreditCoordinator.ResetCreditCoordinator;
-            const keys = yield* Ref.make<ReadonlyArray<string>>([]);
-            const consume = (key: string) =>
-              Ref.update(keys, (seen) => [...seen, key]).pipe(Effect.as("reset" as const));
-            yield* redeem("~/.codex", consume, undefined, { account: "workspace-1", credit });
-            yield* redeem("~/.codex", consume, undefined, { account: "workspace-1", credit });
-            return yield* Ref.get(keys);
-          }).pipe(Effect.provide(ResetCreditCoordinator.layerTest));
-        const [first, second] = yield* redeemOnce("credit-1");
-        const [elsewhere] = yield* redeemOnce("credit-1");
-        const [next] = yield* redeemOnce("credit-2");
-        assert.strictEqual(first, second);
-        assert.strictEqual(first, elsewhere);
-        assert.notStrictEqual(first, next);
-        assert.strictEqual(
-          first,
-          yield* ResetCreditCoordinator.stableRedemptionId("workspace-1", "credit-1").pipe(
-            Effect.provide(NodeCrypto.layer),
-          ),
-        );
-      }),
-  );
-
   it.effect("re-sends the same idempotency key after a failed attempt, then clears it", () =>
     Effect.gen(function* () {
       const { redeem } = yield* ResetCreditCoordinator.ResetCreditCoordinator;

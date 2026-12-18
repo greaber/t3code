@@ -1,5 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { assert, expect, it } from "@effect/vitest";
+import { expect, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
   SecretProviderId,
@@ -10,17 +10,18 @@ import {
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import type { ServerSettings as ServerSettingsType } from "@t3tools/contracts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
 const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
@@ -258,15 +259,14 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
   let listsIdentity = true;
   const readAccount = Effect.gen(function* () {
     const sources = yield* UsageLimitSources.make;
-    const read = Effect.gen(function* () {
+    return Effect.gen(function* () {
       yield* sources.refresh;
       const [source] = yield* sources.current;
       return source?.accounts[0]?.usageLimits;
     });
-    return [read, sources.setAutoResetRecords] as const;
   });
   return Effect.gen(function* () {
-    const [read, setAutoResetRecords] = yield* readAccount;
+    const read = yield* readAccount;
     // Nothing to keep yet: the account stays listed as unreadable.
     expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
     refused = false;
@@ -275,22 +275,9 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
     expect(good?.unavailable).toBeUndefined();
     refused = true;
     expect(yield* read).toEqual(good);
-    // An automatic reset stays on its login through later readings.
-    const usedAt = "2026-06-10T00:06:00.000Z";
-    yield* setAutoResetRecords([
-      {
-        driver: ProviderDriverKind.make("codex"),
-        email: "first@example.com",
-        workspaceId: "account-a",
-        at: usedAt,
-      },
-    ]);
-    expect(yield* read).toEqual({ ...good, autoResetCredit: { at: usedAt } });
-    // The same auth file now holds another login, whose reading is unknown and has no reset.
+    // The same auth file now holds another login, whose reading is unknown.
     workspace = "account-b";
-    const switched = yield* read;
-    expect(switched).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
-    expect(switched?.autoResetCredit).toBeUndefined();
+    expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
     // A file that lists no login cannot show whether the next one is the same.
     listsIdentity = false;
     refused = false;
@@ -366,77 +353,6 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
     ]),
   );
 });
-
-const watchHubs = (clientAttached: boolean, asleepAtMinute: number | null) => {
-  const start = Date.parse("2026-11-13T12:00:00.000Z");
-  let suspended = false;
-  return Effect.gen(function* () {
-    yield* TestClock.setTime(start);
-    const listed = yield* Queue.unbounded<number>();
-    yield* UsageLimitSources.make.pipe(
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make((request) =>
-          Effect.gen(function* () {
-            if (new URL(request.url).pathname.endsWith("/auth-files")) {
-              yield* Queue.offer(listed, DateTime.toEpochMillis(yield* DateTime.now) - start);
-            }
-            return HttpClientResponse.fromWeb(request, Response.json({ files: [] }));
-          }),
-        ),
-      ),
-    );
-    const reads = [yield* Queue.take(listed)];
-    for (const minute of [5, 10, 15]) {
-      suspended = minute === asleepAtMinute;
-      yield* TestClock.adjust("5 minutes");
-      if (minute !== asleepAtMinute || clientAttached) reads.push(yield* Queue.take(listed));
-    }
-    assert.equal(yield* Queue.size(listed), 0);
-    return reads.map((at) => at / 60_000);
-  }).pipe(
-    Effect.provide([
-      ServerSettings.layerTest({
-        autoUseResetCredits: true,
-        usageLimitSources: {
-          [UsageLimitSourceId.make("hub")]: {
-            kind: "cliproxy",
-            url: "http://hub.test:8317",
-            managementKey: "management-secret",
-            enabled: true,
-          },
-        },
-      }),
-      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-        shouldRunScopeWork: () => Effect.succeed(clientAttached),
-        snapshot: Effect.sync(
-          () => ({ hostPower: { locked: "true", suspended, stale: false } }) as never,
-        ),
-      }),
-      Layer.succeed(SecretResolver.SecretResolver, {
-        label: (provider) => Effect.succeed(provider),
-        read: (references) => Effect.succeed(references.map(() => undefined)),
-        invalidate: () => Effect.void,
-      }),
-      NodeCrypto.layer,
-    ]),
-  );
-};
-
-it.effect(
-  "armed auto-use keeps reading hubs with no client attached, except while the host sleeps",
-  () =>
-    Effect.gen(function* () {
-      // A locked screen still reads every five minutes; the host asleep at 10 minutes does not.
-      assert.deepEqual(yield* watchHubs(false, 10), [0, 5, 15]);
-    }),
-);
-
-it.effect("reads hubs once per interval when a client and armed auto-use both want them", () =>
-  Effect.gen(function* () {
-    assert.deepEqual(yield* watchHubs(true, null), [0, 5, 10, 15]);
-  }),
-);
 
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");
 const at = (hours: number) => DateTime.formatIso(DateTime.makeUnsafe(NOW + hours * 3_600_000));
@@ -594,7 +510,7 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
           Layer.provide(
             Layer.mock(UsageLimitSources.UsageLimitSources)({
               current: Effect.sync(() => current),
-              refreshHubs: Effect.suspend(() => refresh),
+              refresh: Effect.suspend(() => refresh),
             }),
           ),
         ),
@@ -634,7 +550,7 @@ it.effect(
             Layer.provide(
               Layer.mock(UsageLimitSources.UsageLimitSources)({
                 current: Effect.sync(() => current),
-                refreshHubs: Effect.void,
+                refresh: Effect.void,
               }),
             ),
           ),
@@ -649,3 +565,195 @@ it.effect(
       expect(yield* lookup).toBeNull();
     }),
 );
+
+// A hub with one Codex and one Claude account; `log` names each request it answers.
+const fakeHub = () => {
+  const log: Array<string> = [];
+  const hooks: { onAuthFiles: () => void; gate: Deferred.Deferred<void> | null } = {
+    onAuthFiles: () => {},
+    gate: null,
+  };
+  const http = HttpClient.make((request) =>
+    Effect.gen(function* () {
+      const path = new URL(request.url).pathname;
+      const body =
+        request.body._tag === "Uint8Array"
+          ? (JSON.parse(new TextDecoder().decode(request.body.body)) as { url?: string })
+          : undefined;
+      const reply = (json: unknown) => HttpClientResponse.fromWeb(request, Response.json(json));
+      if (path.endsWith("/auth-files/models")) {
+        log.push("models");
+        return reply({ models: [] });
+      }
+      if (path.endsWith("/auth-files")) {
+        log.push("accounts");
+        hooks.onAuthFiles();
+        if (hooks.gate) yield* Deferred.await(hooks.gate);
+        return reply({
+          files: [
+            { id: "codex.json", auth_index: "a", provider: "codex", email: "me@example.com" },
+            { id: "claude.json", auth_index: "b", provider: "claude", email: "me@example.com" },
+          ],
+        });
+      }
+      const url = body?.url ?? "";
+      log.push(
+        url.includes("anthropic") ? "claude" : url.endsWith("/consume") ? "consume" : "codex",
+      );
+      const upstream = url.endsWith("/rate-limit-reset-credits")
+        ? { credits: [] }
+        : url.endsWith("/consume")
+          ? { code: "reset" }
+          : { plan_type: "pro", rate_limit: {} };
+      return reply({ status_code: 200, body: JSON.stringify(upstream) });
+    }),
+  );
+  return { log, hooks, http };
+};
+
+const hubSettings = (overrides: Partial<ServerSettingsType> = {}) =>
+  ServerSettings.layerTest({
+    usageLimitSources: {
+      [UsageLimitSourceId.make("hub")]: {
+        kind: "cliproxy",
+        url: "http://hub.test:8317",
+        managementKey: "management-secret",
+        enabled: true,
+      },
+    },
+    ...overrides,
+  });
+
+const secretsAndCrypto = [
+  Layer.succeed(SecretResolver.SecretResolver, {
+    label: (provider) => Effect.succeed(provider),
+    read: (references) => Effect.succeed(references.map(() => undefined)),
+    invalidate: () => Effect.void,
+  }),
+  NodeCrypto.layer,
+] as const;
+
+it.effect(
+  "a caller that stops waiting leaves its read running, and later requests share one",
+  () => {
+    const hub = fakeHub();
+    return Effect.gen(function* () {
+      const sources = yield* UsageLimitSources.make;
+      yield* TestClock.adjust("1 second");
+      const reads = () => hub.log.filter((entry) => entry === "accounts").length;
+      const before = reads();
+      const gate = yield* Deferred.make<void>();
+      hub.hooks.gate = gate;
+      // This caller starts a read the hub holds up, then gives up; two more arrive meanwhile.
+      const gaveUp = yield* sources.refresh.pipe(Effect.timeout("1 second"), Effect.forkChild);
+      const waiting = [
+        yield* Effect.forkChild(sources.refresh),
+        yield* Effect.forkChild(sources.refresh),
+      ];
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(gaveUp).pipe(Effect.result))._tag).toBe("Failure");
+      hub.hooks.gate = null;
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.joinAll(waiting);
+      // The abandoned read still finished, and one more served both later requests.
+      expect(reads() - before).toBe(2);
+    }).pipe(
+      Effect.provide([
+        hubSettings(),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+        }),
+        Layer.succeed(HttpClient.HttpClient, hub.http),
+        ...secretsAndCrypto,
+      ]),
+    );
+  },
+);
+
+it.effect(
+  "armed auto-use reads only Codex hub accounts, every 5 minutes, through a locked screen",
+  () => {
+    const hub = fakeHub();
+    let thermalState = "nominal";
+    return Effect.gen(function* () {
+      yield* UsageLimitSources.make;
+      yield* TestClock.adjust("1 second");
+      expect(hub.log).toEqual(expect.arrayContaining(["accounts", "codex", "claude", "models"]));
+      hub.log.length = 0;
+      // The client poll would run every minute; armed reads wait out their 5-minute floor.
+      yield* TestClock.adjust("4 minutes");
+      expect(hub.log).toEqual([]);
+      yield* TestClock.adjust("1 minute");
+      expect(hub.log).toEqual(["accounts", "codex", "codex"]);
+      hub.log.length = 0;
+      // A heat pause stops it; it reads again once the host cools.
+      thermalState = "critical";
+      yield* TestClock.adjust("5 minutes");
+      expect(hub.log).toEqual([]);
+      thermalState = "nominal";
+      yield* TestClock.adjust("1 minute");
+      expect(hub.log).toEqual(["accounts", "codex", "codex"]);
+    }).pipe(
+      Effect.provide([
+        hubSettings({
+          autoUseResetCredits: true,
+          backgroundActivity: { schemaVersion: 1, profile: "performance", overrides: {} },
+        }),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+          snapshot: Effect.sync(
+            () =>
+              ({
+                hostPower: {
+                  stale: false,
+                  suspended: false,
+                  locked: "true",
+                  thermalState,
+                  lowPowerMode: "false",
+                  onBattery: "false",
+                },
+              }) as never,
+          ),
+        }),
+        Layer.succeed(HttpClient.HttpClient, hub.http),
+        ...secretsAndCrypto,
+      ]),
+    );
+  },
+);
+
+it.effect("asks auto-use's final check after the account lookup, right before the spend", () => {
+  const hub = fakeHub();
+  return Effect.gen(function* () {
+    const sources = yield* UsageLimitSources.make;
+    yield* TestClock.adjust("1 second");
+    let armed = true;
+    hub.hooks.onAuthFiles = () => {
+      armed = false;
+    };
+    let settled = false;
+    const result = yield* sources.consumeResetCredit(
+      { sourceId: UsageLimitSourceId.make("hub"), accountId: "codex.json", creditId: "credit-1" },
+      {
+        stillWanted: Effect.sync(() => armed),
+        settled: () =>
+          Effect.sync(() => {
+            settled = true;
+          }),
+      },
+    );
+    // Disarmed while the hub listed its accounts: nothing reached /consume.
+    expect(result).toBeUndefined();
+    expect(settled).toBe(false);
+    expect(hub.log).not.toContain("consume");
+  }).pipe(
+    Effect.provide([
+      hubSettings(),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(false),
+      }),
+      Layer.succeed(HttpClient.HttpClient, hub.http),
+      ...secretsAndCrypto,
+    ]),
+  );
+});

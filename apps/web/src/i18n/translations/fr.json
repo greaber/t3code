@@ -10479,7 +10479,6 @@
   "33638d35a13557cc": "Garder les fils avec une PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Reprendre après les limites d’utilisation",
-  "0006ed1573f8ab71": "Utiliser automatiquement les crédits de réinitialisation",
   "20e3a8aab5f9426a": "Reporter jusqu’à la réinitialisation des limites",
   "beef8e501e1ac466": "Options de report",
   "81cf438219f0a618": "Retour à la ligne",
@@ -10587,7 +10586,10 @@
   "bee548d674abd0d2": "Réinitialiser le clonage dans les dossiers de l’hôte à la valeur par défaut",
   "ef27c4211844aef9": "Report",
   "4df30d44eb0b0728": "Reprend automatiquement les fils quand leurs limites d’utilisation sont réinitialisées. Vous pouvez annuler la reprise automatique dans chaque fil.",
-  "ca5d9e8f5ff81593": "Utilise un crédit de réinitialisation en réserve quand la limite d’utilisation d’un compte est presque épuisée et ne sera pas réinitialisée avant 12 heures.",
+  "b7d286395abeaabb": "Pour les comptes Codex sur un hub CLIProxyAPI : utilise un crédit de réinitialisation en réserve quand une limite d’utilisation est presque épuisée et ne sera pas réinitialisée avant 12 heures. Tant que c’est activé, ce serveur consulte le hub toutes les 5 minutes.",
+  "1277950415b9ab96": "Choisissez un seul serveur pour modifier ceci.",
+  "9f8f62deefc50100": "Cette connexion ne peut pas gérer les comptes des fournisseurs.",
+  "0006ed1573f8ab71": "Utiliser automatiquement les crédits de réinitialisation",
   "0769f91ca46e3003": "Reporte les fils jusqu’à la réinitialisation de leurs limites d’utilisation. Activez la reprise automatique pour que l’agent continue après la réinitialisation.",
   "7c27e91e75cce7a3": "Clôture automatique",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12201,7 +12203,6 @@
   "386e2a06d51a833b": "Cette connexion n’est pas autorisée à modifier les paramètres de l’environnement principal.",
   "685224e7178f4db7": "Reconnectez l’environnement sélectionné pour modifier ce paramètre.",
   "cf4b285ffd971f80": "Paramètre propre à l’environnement. Sélectionnez un environnement pour le modifier.",
-  "1277950415b9ab96": "Choisissez un seul serveur pour modifier ceci.",
   "dfd5b72fe7308d9e": "Enregistré sur cet appareil. Sélectionnez Tous les projets pour le modifier.",
   "3f422c3ac528c1c1": "This app applies this setting to every environment. Change it under All environments.",
   "091be13f50490708": "Varie selon les environnements sélectionnés",
@@ -12760,6 +12761,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "9bf18f6a3ea8b93f": [
+    "L’utilisation automatique des crédits de réinitialisation est en pause pour",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

@@ -31,8 +31,6 @@ export interface CodexRateLimitSnapshot {
 export interface CodexResetCreditsSummary {
   readonly availableCount: number;
   readonly credits?: ReadonlyArray<{
-    readonly id?: string | null;
-    readonly resetType?: string | null;
     readonly status: string;
     readonly expiresAt?: number | null;
   }> | null;
@@ -99,10 +97,6 @@ function codexRateLimitsToWindows(
   return windows;
 }
 
-/** A Codex reset refills the plan's rate-limit windows, not a workspace's monthly credit limit. */
-export const codexResetCreditRefills = (windowId: string) =>
-  windowId === "primary" || windowId === "secondary";
-
 function codexResetCreditsToContract(
   summary: CodexResetCreditsSummary | null | undefined,
 ): ServerProviderResetCredits | undefined {
@@ -113,21 +107,9 @@ function codexResetCreditsToContract(
     .filter((value): value is number => typeof value === "number");
   const nextExpiresAt =
     expiries.length > 0 ? isoFromEpochSeconds(Math.min(...expiries)) : undefined;
-  // Pinning the soonest-expiring rate-limit credit gives every redeemer of it the same key.
-  const expiry = (credit: { readonly expiresAt?: number | null }) => credit.expiresAt ?? Infinity;
-  const nextCreditId = (summary.credits ?? [])
-    .filter(
-      (credit) =>
-        credit.status === "available" &&
-        credit.id?.trim() &&
-        (credit.resetType == null || credit.resetType === "codexRateLimits"),
-    )
-    .sort((left, right) => expiry(left) - expiry(right))[0]
-    ?.id?.trim();
   return {
     availableCount: Math.max(0, summary.availableCount),
     ...(nextExpiresAt ? { nextExpiresAt } : {}),
-    ...(nextCreditId ? { nextCreditId } : {}),
   };
 }
 

@@ -10487,7 +10487,6 @@
   "33638d35a13557cc": "Behåll trådar med en PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Återuppta efter användningsgränser",
-  "0006ed1573f8ab71": "Använd återställningskrediter automatiskt",
   "20e3a8aab5f9426a": "Snooza tills gränserna återställs",
   "beef8e501e1ac466": "Snooze-alternativ",
   "81cf438219f0a618": "Radbrytning",
@@ -10595,7 +10594,10 @@
   "bee548d674abd0d2": "Återställ kloning till värdmappar till standard",
   "ef27c4211844aef9": "Snooza",
   "4df30d44eb0b0728": "Återuppta trådar automatiskt när deras användningsgränser återställs. Du kan avbryta automatisk återupptagning i varje tråd.",
-  "ca5d9e8f5ff81593": "Använd en sparad återställningskredit när ett kontos användningsgräns nästan är förbrukad och inte återställs inom de närmaste 12 timmarna.",
+  "b7d286395abeaabb": "För Codex-konton på en CLIProxyAPI-hubb: använd en sparad återställningskredit när en användningsgräns nästan är förbrukad och inte återställs inom de närmaste 12 timmarna. Så länge det är på kontrollerar den här servern hubben var 5:e minut.",
+  "1277950415b9ab96": "Välj en enda server för att ändra detta.",
+  "9f8f62deefc50100": "Den här anslutningen kan inte hantera leverantörskonton.",
+  "0006ed1573f8ab71": "Använd återställningskrediter automatiskt",
   "0769f91ca46e3003": "Snooza trådar tills deras användningsgränser återställs. Aktivera automatisk återupptagning för att fortsätta agenten efter återställningen.",
   "7c27e91e75cce7a3": "Markera som klar automatiskt",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12209,7 +12211,6 @@
   "386e2a06d51a833b": "Den här anslutningen saknar behörighet att ändra inställningar i den primära miljön.",
   "685224e7178f4db7": "Återanslut den valda miljön för att ändra inställningen.",
   "cf4b285ffd971f80": "Inställning för hela miljön. Välj en miljö för att ändra den.",
-  "1277950415b9ab96": "Välj en enda server för att ändra detta.",
   "dfd5b72fe7308d9e": "Sparad på den här enheten. Välj Alla projekt för att ändra den.",
   "3f422c3ac528c1c1": "This app applies this setting to every environment. Change it under All environments.",
   "091be13f50490708": "Blandat bland valda miljöer",
@@ -12768,6 +12769,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "9bf18f6a3ea8b93f": [
+    "Automatisk användning av återställningskrediter är pausad för",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

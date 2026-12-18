@@ -368,38 +368,22 @@ export const CodexDriver: ProviderDriver<
     // until the outcome, and bound the wait so a hung app-server cannot hold the account lock.
     // Auth overlays use effectiveHomePath; the continuation key would conflate them with shared homes.
     const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
-    const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = Effect.fn(
-      "CodexDriver.consumeResetCredit",
-    )(function* (requestedCreditId) {
-      const current = yield* snapshot.getSnapshot;
-      const nextCreditId = current.usageLimits?.resetCredits?.nextCreditId;
-      // A confirmation of a credit that is no longer next came from a stale view.
-      if (requestedCreditId !== undefined && requestedCreditId !== nextCreditId) {
-        return { outcome: "alreadyRedeemed" as const };
-      }
-      const creditId = nextCreditId;
-      const account = current.auth.workspaceId;
-      const outcome = yield* resetCreditCoordinator
-        .redeem(
-          accountKey,
-          (idempotencyKey) =>
-            Effect.gen(function* () {
-              const { client } = yield* withCodexAppServerClient({
-                binaryPath: effectiveConfig.binaryPath,
-                homePath: effectiveConfig.homePath,
-                launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-                cwd: process.cwd(),
-                environment: processEnv,
-              });
-              const response = yield* client.request("account/rateLimitResetCredit/consume", {
-                idempotencyKey,
-                ...(creditId ? { creditId } : {}),
-              });
-              return response.outcome;
-            }).pipe(Effect.scoped, Effect.timeout("20 seconds")),
-          undefined,
-          // Same key as a hub redeeming this credit for this ChatGPT account.
-          creditId && account ? { account, credit: creditId } : undefined,
+    const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = () =>
+      resetCreditCoordinator
+        .redeem(accountKey, (idempotencyKey) =>
+          Effect.gen(function* () {
+            const { client } = yield* withCodexAppServerClient({
+              binaryPath: effectiveConfig.binaryPath,
+              homePath: effectiveConfig.homePath,
+              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+              cwd: process.cwd(),
+              environment: processEnv,
+            });
+            const response = yield* client.request("account/rateLimitResetCredit/consume", {
+              idempotencyKey,
+            });
+            return response.outcome;
+          }).pipe(Effect.scoped, Effect.timeout("20 seconds")),
         )
         .pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -412,20 +396,25 @@ export const CodexDriver: ProviderDriver<
                 cause,
               }),
           ),
+          // An applied reset whose new limits cannot be read back is still an outcome, not a failure.
+          Effect.flatMap((outcome) =>
+            ResetCreditCoordinator.refreshAfterRedemption({
+              outcome,
+              getSnapshot: snapshot.getSnapshot,
+              refresh: snapshot.refresh,
+            }).pipe(
+              Effect.map((confirmed) =>
+                confirmed
+                  ? { outcome }
+                  : {
+                      outcome,
+                      warning:
+                        "The reset was applied, but Codex could not confirm the new limits. Refresh to check.",
+                    },
+              ),
+            ),
+          ),
         );
-      const confirmed = yield* ResetCreditCoordinator.refreshAfterRedemption({
-        outcome,
-        getSnapshot: snapshot.getSnapshot,
-        refresh: snapshot.refresh,
-      });
-      return confirmed
-        ? { outcome }
-        : {
-            outcome,
-            warning:
-              "The reset was applied, but Codex could not confirm the new limits. Refresh to check.",
-          };
-    });
 
     // `codex login` and `codex logout` rewrite auth.json outside T3.
     if (effectiveConfig.enabled) {

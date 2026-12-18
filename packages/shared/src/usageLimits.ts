@@ -216,7 +216,7 @@ function accountKey(
     : null;
 }
 
-export interface AccountReport {
+interface AccountReport {
   readonly driver: ServerProvider["driver"];
   readonly email?: string | undefined;
   readonly workspaceId?: string | undefined;
@@ -231,7 +231,7 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
 });
 
 // Include every enabled login, even unreadable workspaces.
-export function accountKeyResolver(reports: Iterable<AccountReport>) {
+function accountKeyResolver(reports: Iterable<AccountReport>) {
   const workspaces = new Map<string, Set<string>>();
   for (const report of reports) {
     const key = accountKey(report.driver, report.email, report.usageLimits);
@@ -467,47 +467,14 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
 /** How long Usage → Limits shows an automatic reset, and how long servers keep its record. */
 export const AUTO_RESET_NOTICE_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** A reset credit a server redeemed on its own, for the verified login it was spent on. */
-export interface AutoResetRecord {
-  readonly driver: ServerProvider["driver"];
-  readonly email: string;
-  readonly workspaceId?: string | undefined;
-  readonly at: string;
-  readonly warning?: string | undefined;
-}
-
-/** The latest record for this login. A report without an email names no verified login. */
-export function latestAutoReset(
-  records: readonly AutoResetRecord[],
-  report: AccountReport,
-): AutoResetRecord | undefined {
-  const email = report.email?.trim().toLowerCase();
-  if (!email) return undefined;
-  return records
-    .filter(
-      (record) =>
-        record.driver === report.driver &&
-        record.email.trim().toLowerCase() === email &&
-        // A record saved without a workspace could be any of the login's workspaces.
-        (record.workspaceId === undefined
-          ? report.workspaceId === undefined
-          : report.workspaceId === undefined || record.workspaceId === report.workspaceId),
-    )
-    .reduce<AutoResetRecord | undefined>(
-      (latest, record) =>
-        latest === undefined || Date.parse(record.at) > Date.parse(latest.at) ? record : latest,
-      undefined,
-    );
-}
-
-/** Accounts a server redeemed a reset credit for on its own in the last week, newest first. */
+/** Accounts a server redeemed a reset credit for on its own, or paused auto-use on, in the last week. */
 export function recentAutoResets(accounts: readonly LimitAccount[], now: number) {
   return accounts
     .flatMap((account) => {
       const notice = account.limits.autoResetCredit;
       const atMs = notice === undefined ? Number.NaN : Date.parse(notice.at);
       return notice !== undefined && Number.isFinite(atMs) && now - atMs < AUTO_RESET_NOTICE_MS
-        ? [{ account, at: notice.at, warning: notice.warning, atMs }]
+        ? [{ account, at: notice.at, warning: notice.warning, paused: notice.paused, atMs }]
         : [];
     })
     .sort((left, right) => right.atMs - left.atMs);

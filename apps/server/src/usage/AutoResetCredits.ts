@@ -1,20 +1,23 @@
 /**
- * With `autoUseResetCredits` on, redeems a banked Codex reset credit through a CLIProxyAPI hub
- * for a login whose long window is nearly spent. Direct sign-ins stay on the Use reset button:
- * their token ticks restamp a reading without refreshing every window.
+ * With `autoUseResetCredits` on, redeems a Codex reset credit through a CLIProxyAPI hub when an
+ * account's long window is nearly spent: one automatic credit per window generation, recorded
+ * before the hub is asked, so neither a crash nor a lagging reading can spend a second.
  */
 import {
   IsoDateTime,
-  ProviderDriverKind,
   TrimmedNonEmptyString,
-  type ProviderConsumeResetCreditOutcome,
-  type ServerProviderResetCredits,
+  UsageLimitSourceId,
+  type ProviderConsumeResetCreditResult,
   type ServerProviderUsageWindow,
+  type UsageLimitSourceAccount,
+  type UsageLimitSourceConsumeResetCreditInput,
+  type UsageLimitSourceError,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { routineSpan } from "@t3tools/shared/observability";
-import { AUTO_RESET_NOTICE_MS, type AutoResetRecord } from "@t3tools/shared/usageLimits";
+import { AUTO_RESET_NOTICE_MS } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -24,552 +27,452 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
-import { codexResetCreditRefills } from "../provider/codexUsageLimits.ts";
-import { CodexDriver } from "../provider/Drivers/CodexDriver.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as ResetCredits from "./ResetCredits.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
 const MINUTE_MS = 60 * 1000;
-const HOUR_MS = 60 * MINUTE_MS;
-/** Readings lag a running agent, so a window this full is treated as spent. */
-const AUTO_RESET_USED_PERCENT = 97;
+const SPENT_PERCENT = 97;
 /** A window this close to its own reset refills soon enough without spending a credit. */
-const AUTO_RESET_MIN_RESET_LEAD_MS = 12 * HOUR_MS;
-/** Reset times this close name one window: providers recompute them on every read. */
+const MIN_RESET_LEAD_MS = 12 * 60 * MINUTE_MS;
+/** Reset times this close name one window: the hub recomputes them on every read. */
 const GENERATION_TOLERANCE_MS = 5 * MINUTE_MS;
 const MAX_READING_AGE_MS = 15 * MINUTE_MS;
-const COOLDOWN_MS = 15 * MINUTE_MS;
 const REREAD_EVERY_MS = 5 * MINUTE_MS;
-const FIRST_RETRY_MS = 15 * MINUTE_MS;
-const MAX_RETRY_MS = 6 * HOUR_MS;
-const MAX_RECORDS = 50;
+const STILL_LIMITED = "Still limited after this reset; no second credit is used on this window.";
+/** A Codex reset refills the plan's windows, not a workspace's monthly credit limit. */
+const refills = (windowId: string) => windowId === "primary" || windowId === "secondary";
+const ALREADY_REDEEMED =
+  "The hub says this credit was already redeemed; no other credit is used on this window.";
+const PAUSED =
+  "Automatic reset credits are paused: T3 Code could not read or save auto-reset-credits.json.";
 
-type Reading = ResetCredits.ResetCreditReading;
-/** `limit` is a window at 100%; providers may refuse a reset until then. */
-type Stage = "near" | "limit";
-const stageOf = (usedPercent: number): Stage => (usedPercent >= 100 ? "limit" : "near");
-const resetMsOf = (window: ServerProviderUsageWindow) =>
-  window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
-const checkedMsOf = (reading: Reading) => Date.parse(reading.limits.checkedAt);
-const sameOrOlder = (resetMs: number, generation: number) =>
-  resetMs <= generation + GENERATION_TOLERANCE_MS;
-
-const WindowGuard = Schema.Struct({
-  /** No reading of a window generation (its reset time) at or before this spends again. */
-  spentThrough: Schema.optional(Schema.Number),
-  spentAtMs: Schema.optional(Schema.Number),
-  /** A refusal of one generation, settled until the window recovers or is replaced. */
-  answer: Schema.optional(
-    Schema.Struct({
-      outcome: Schema.Literals(["nothingToReset", "noCredit"]),
-      generation: Schema.Number,
-      stage: Schema.Literals(["near", "limit"]),
-      credits: Schema.String,
-      atMs: Schema.Number,
-    }),
-  ),
+/** One credit asked for, or spent by hand, on one hub account's window generation. */
+const Intent = Schema.Struct({
+  sourceId: UsageLimitSourceId,
+  /** The hub's auth file, which names the account however its login is later identified. */
+  accountId: TrimmedNonEmptyString,
+  workspaceId: Schema.optional(TrimmedNonEmptyString),
+  windowId: TrimmedNonEmptyString,
+  /** The window's reset time when the credit was asked for. */
+  generation: Schema.Number,
+  creditId: TrimmedNonEmptyString,
+  state: Schema.Literals(["pending", "spent", "refused"]),
+  stage: Schema.Literals(["near", "limit"]),
+  manual: Schema.optional(Schema.Literal(true)),
+  at: IsoDateTime,
+  warning: Schema.optional(TrimmedNonEmptyString),
+  stillLimited: Schema.optional(Schema.Literal(true)),
 });
-type WindowGuard = typeof WindowGuard.Type;
-
-export interface AutoResetGuard {
-  readonly windows: ReadonlyMap<string, WindowGuard>;
-  /** When the last attempt finished; only readings taken after it count. */
-  readonly lastAttemptAtMs?: number | undefined;
-  readonly failures: number;
-  readonly retryAtMs: number;
-  readonly rereadAtMs: number;
-}
-
-const emptyGuard: AutoResetGuard = { windows: new Map(), failures: 0, retryAtMs: 0, rereadAtMs: 0 };
-
-export interface AutoResetPlan {
-  readonly reading: Reading;
-  readonly windowId: string;
-  readonly creditId: string;
-  readonly credits: string;
-  /** When the reading that qualified the window was taken. */
-  readonly readAtMs: number;
-  readonly settles: ReadonlyArray<{
-    readonly windowId: string;
-    readonly generation: number;
-    readonly stage: Stage;
-  }>;
-}
-
-export interface AutoResetDecision {
-  readonly guard: AutoResetGuard;
-  readonly plan: AutoResetPlan | null;
-  /** The freshest hub reading is too old to spend on, so the hubs should be read again. */
-  readonly reread: boolean;
-  readonly wakeAtMs: number;
-}
-
-const creditsSignature = (credits: ServerProviderResetCredits) =>
-  `${credits.availableCount}|${credits.nextCreditId ?? ""}`;
-
-function creditFor(reading: Reading, windowId: string, nowMs: number) {
-  const credits = reading.limits.resetCredits;
-  if (!credits?.nextCreditId || credits.availableCount <= 0) return null;
-  if (!codexResetCreditRefills(windowId)) return null;
-  const expiresAtMs = credits.nextExpiresAt ? Date.parse(credits.nextExpiresAt) : Infinity;
-  if (expiresAtMs <= nowMs) return null;
-  return { creditId: credits.nextCreditId, expiresAtMs, signature: creditsSignature(credits) };
-}
-
-function pruneWindows(guard: AutoResetGuard, usable: ReadonlyArray<Reading>, nowMs: number) {
-  const windows = new Map<string, WindowGuard>();
-  for (const [windowId, entry] of guard.windows) {
-    const shown = (readings: ReadonlyArray<Reading>) =>
-      readings.flatMap((reading) => reading.limits.windows.filter(({ id }) => id === windowId));
-    let answer = entry.answer;
-    if (answer) {
-      const { atMs, generation } = answer;
-      const later = shown(usable.filter((reading) => checkedMsOf(reading) > atMs));
-      const replaced = later.some((window) => !sameOrOlder(resetMsOf(window), generation));
-      // Cleared only when no current reading still shows the window spent.
-      const recovered =
-        later.length > 0 &&
-        shown(usable).every((window) => window.usedPercent < AUTO_RESET_USED_PERCENT);
-      if (generation + GENERATION_TOLERANCE_MS <= nowMs || replaced || recovered) {
-        answer = undefined;
-      }
-    }
-    const spent =
-      entry.spentThrough !== undefined && entry.spentThrough + GENERATION_TOLERANCE_MS > nowMs;
-    if (spent || answer) {
-      windows.set(windowId, {
-        ...(spent ? { spentThrough: entry.spentThrough, spentAtMs: entry.spentAtMs } : {}),
-        ...(answer ? { answer } : {}),
-      });
-    }
-  }
-  return windows;
-}
-
-/**
- * At most one redemption per login and sweep, through a hub. The login's freshest hub reading
- * decides: a window qualifies once it is spent and its own reset is more than 12 hours away (an
- * unknown reset never qualifies), and no earlier answer settles that generation of the window.
- * Spending also needs that reading under 15 minutes old and newer than the last attempt.
- */
-export function planAutoReset(
-  readings: ReadonlyArray<Reading>,
-  previous: AutoResetGuard | undefined,
-  nowMs: number,
-): AutoResetDecision {
-  const guard = previous ?? emptyGuard;
-  const usable = readings.filter(
-    (reading) =>
-      reading.canRedeem &&
-      "sourceId" in reading.target &&
-      reading.driver === CodexDriver.driverKind &&
-      reading.limits.unavailable === undefined &&
-      Number.isFinite(checkedMsOf(reading)),
-  );
-  const windows = pruneWindows(guard, usable, nowMs);
-  const cooldowns = [...windows.values()].map((entry) => (entry.spentAtMs ?? 0) + COOLDOWN_MS);
-  const wakeAtMs = Math.min(...[guard.retryAtMs, ...cooldowns].filter((at) => at > nowMs));
-  const none = (reread = false, rereadAtMs = guard.rereadAtMs): AutoResetDecision => ({
-    guard: { ...guard, windows, rereadAtMs },
-    plan: null,
-    reread,
-    wakeAtMs: Math.min(wakeAtMs, rereadAtMs > nowMs ? rereadAtMs : Infinity),
-  });
-  if (guard.retryAtMs > nowMs) return none();
-  const freshest = usable.reduce<Reading | undefined>(
-    (best, reading) =>
-      best === undefined || checkedMsOf(reading) > checkedMsOf(best) ? reading : best,
-    undefined,
-  );
-  if (!freshest) return none();
-
-  const spent = freshest.limits.windows.filter(
-    (window) => window.usedPercent >= AUTO_RESET_USED_PERCENT,
-  );
-  const qualifying = spent.filter((window) => {
-    const resetMs = resetMsOf(window);
-    if (!Number.isFinite(resetMs) || resetMs - nowMs <= AUTO_RESET_MIN_RESET_LEAD_MS) return false;
-    const entry = windows.get(window.id);
-    if (entry?.spentThrough !== undefined && sameOrOlder(resetMs, entry.spentThrough)) return false;
-    return entry?.spentAtMs === undefined || nowMs >= entry.spentAtMs + COOLDOWN_MS;
-  });
-  if (qualifying.length === 0) return none();
-
-  const isFresh = (reading: Reading) =>
-    checkedMsOf(reading) > (guard.lastAttemptAtMs ?? Number.NEGATIVE_INFINITY) &&
-    nowMs - checkedMsOf(reading) <= MAX_READING_AGE_MS;
-  if (!isFresh(freshest)) {
-    return guard.rereadAtMs > nowMs ? none() : none(true, nowMs + REREAD_EVERY_MS);
-  }
-  const eligible = qualifying.flatMap((window) => {
-    const resetMs = resetMsOf(window);
-    const options = usable
-      .filter(isFresh)
-      .flatMap((reading) => {
-        const credit = creditFor(reading, window.id, nowMs);
-        return credit ? [{ reading, credit }] : [];
-      })
-      .toSorted((left, right) => left.credit.expiresAtMs - right.credit.expiresAtMs);
-    const [best] = options;
-    if (!best) return [];
-    const answer = windows.get(window.id)?.answer;
-    if (answer && sameOrOlder(resetMs, answer.generation)) {
-      const atLimit =
-        answer.outcome === "nothingToReset" &&
-        answer.stage === "near" &&
-        stageOf(window.usedPercent) === "limit";
-      const newCredit = answer.outcome === "noCredit" && best.credit.signature !== answer.credits;
-      if (!atLimit && !newCredit) return [];
-    }
-    return [{ window, ...best }];
-  });
-  // Across every window that qualifies, the credit that would lapse first.
-  const [chosen] = eligible.toSorted(
-    (left, right) => left.credit.expiresAtMs - right.credit.expiresAtMs,
-  );
-  if (!chosen) return none();
-  const settles = spent.flatMap((window) => {
-    const credit = creditFor(chosen.reading, window.id, nowMs);
-    const generation = resetMsOf(window);
-    return credit !== null &&
-      credit.creditId === chosen.credit.creditId &&
-      Number.isFinite(generation)
-      ? [{ windowId: window.id, generation, stage: stageOf(window.usedPercent) }]
-      : [];
-  });
-  return {
-    guard: { ...guard, windows },
-    plan: {
-      reading: chosen.reading,
-      windowId: chosen.window.id,
-      creditId: chosen.credit.creditId,
-      credits: chosen.credit.signature,
-      readAtMs: checkedMsOf(freshest),
-      settles,
-    },
-    reread: false,
-    wakeAtMs,
-  };
-}
-
-/**
- * `outcome` is null when the attempt failed, which backs off. A reset settles every window its
- * credit refills through that generation. `alreadyRedeemed` means the credit data was stale, so
- * the hub is read again instead. A refusal settles the generation until it recovers, reaches 100%
- * after "nothing to reset", or a new credit appears.
- */
-export function afterAutoReset(
-  previous: AutoResetGuard | undefined,
-  plan: AutoResetPlan,
-  outcome: ProviderConsumeResetCreditOutcome | null,
-  finishedAtMs: number,
-): AutoResetGuard {
-  const guard = previous ?? emptyGuard;
-  if (outcome === null) {
-    const failures = guard.failures + 1;
-    return {
-      ...guard,
-      lastAttemptAtMs: finishedAtMs,
-      failures,
-      retryAtMs: finishedAtMs + Math.min(FIRST_RETRY_MS * 2 ** (failures - 1), MAX_RETRY_MS),
-    };
-  }
-  const windows = new Map(guard.windows);
-  if (outcome !== "alreadyRedeemed") {
-    for (const settled of plan.settles) {
-      const entry = windows.get(settled.windowId) ?? {};
-      windows.set(
-        settled.windowId,
-        outcome === "reset"
-          ? {
-              spentThrough: Math.max(
-                entry.spentThrough ?? Number.NEGATIVE_INFINITY,
-                settled.generation,
-              ),
-              spentAtMs: finishedAtMs,
-            }
-          : {
-              ...entry,
-              answer: {
-                outcome,
-                generation: settled.generation,
-                stage: settled.stage,
-                credits: plan.credits,
-                atMs: finishedAtMs,
-              },
-            },
-      );
-    }
-  }
-  return { ...guard, windows, lastAttemptAtMs: finishedAtMs, failures: 0, retryAtMs: 0 };
-}
-
+type Intent = typeof Intent.Type;
 const StateJson = Schema.fromJsonString(
-  Schema.Struct({
-    version: Schema.Literal(1),
-    resets: Schema.Array(
-      Schema.Struct({
-        driver: ProviderDriverKind,
-        email: TrimmedNonEmptyString,
-        workspaceId: Schema.optional(TrimmedNonEmptyString),
-        at: IsoDateTime,
-        warning: Schema.optional(TrimmedNonEmptyString),
-      }),
-    ),
-    /** What each login has already spent or been refused, so a restart cannot repeat it. */
-    guards: Schema.optional(
-      Schema.Record(
-        Schema.String,
-        Schema.Struct({
-          lastAttemptAtMs: Schema.optional(Schema.Number),
-          windows: Schema.Record(Schema.String, WindowGuard),
-        }),
-      ),
-    ),
-  }),
+  Schema.Struct({ version: Schema.Literal(1), intents: Schema.Array(Intent) }),
 );
 const decodeState = Schema.decodeEffect(StateJson);
 const encodeState = Schema.encodeEffect(StateJson);
 
-const recentRecords = (records: ReadonlyArray<AutoResetRecord>, nowMs: number) =>
-  records
-    .filter((record) => nowMs - Date.parse(record.at) < AUTO_RESET_NOTICE_MS)
-    .slice(-MAX_RECORDS);
+type Stage = Intent["stage"];
+const stageOf = (window: ServerProviderUsageWindow): Stage =>
+  window.usedPercent >= 100 ? "limit" : "near";
+const resetMsOf = (window: ServerProviderUsageWindow | undefined) =>
+  window?.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
+/** False for a missing reset time, which never names a newer window. */
+const isNewer = (resetMs: number, generation: number) =>
+  resetMs > generation + GENERATION_TOLERANCE_MS;
+const sameAccount = (intent: Intent, sourceId: string, accountId: string) =>
+  intent.sourceId === sourceId && intent.accountId === accountId;
 
-const makeSweep = Effect.gen(function* () {
+export type HubResetAction =
+  | { readonly kind: "wait" }
+  | { readonly kind: "reread" }
+  /** A pending credit the hub's later reading shows was spent. */
+  | { readonly kind: "settle" }
+  /** A window still spent after its generation's credit: say so once, never spend again. */
+  | { readonly kind: "stillLimited"; readonly windowId: string }
+  | {
+      readonly kind: "redeem";
+      readonly creditId: string;
+      /** True when re-sending a pending credit, which the hub keys to the same request. */
+      readonly resend: boolean;
+      readonly windows: ReadonlyArray<Pick<Intent, "windowId" | "generation" | "stage">>;
+    };
+
+/**
+ * What auto-use should do for one Codex account on a hub. A window qualifies once it is at least
+ * 97% spent and its own reset is more than 12 hours away; an unknown reset never qualifies.
+ */
+export function planHubReset(
+  sourceId: string,
+  account: UsageLimitSourceAccount,
+  intents: ReadonlyArray<Intent>,
+  nowMs: number,
+): HubResetAction {
+  const limits = account.usageLimits;
+  const checkedMs = Date.parse(limits.checkedAt);
+  if (account.driver !== "codex" || limits.unavailable || !Number.isFinite(checkedMs)) {
+    return { kind: "wait" };
+  }
+  const mine = intents.filter((intent) => sameAccount(intent, sourceId, account.id));
+  const windowOf = (windowId: string) => limits.windows.find(({ id }) => id === windowId);
+  const credits = limits.resetCredits;
+
+  const pending = mine.filter((intent) => intent.state === "pending");
+  const [asked] = pending;
+  if (asked) {
+    // Only a reading taken after the request shows what the hub did with it.
+    if (pending.some((intent) => checkedMs <= Date.parse(intent.at))) return { kind: "reread" };
+    const settled = pending.some((intent) => {
+      const window = windowOf(intent.windowId);
+      return (
+        !window ||
+        window.usedPercent < SPENT_PERCENT ||
+        isNewer(resetMsOf(window), intent.generation)
+      );
+    });
+    if (settled) return { kind: "settle" };
+    return credits?.nextCreditId === asked.creditId
+      ? { kind: "redeem", creditId: asked.creditId, resend: true, windows: pending }
+      : { kind: "wait" };
+  }
+
+  const refillable = limits.windows.filter(
+    (window) =>
+      refills(window.id) &&
+      window.usedPercent >= SPENT_PERCENT &&
+      Number.isFinite(resetMsOf(window)),
+  );
+  const creditId = credits?.nextCreditId;
+  const creditUsable =
+    creditId !== undefined &&
+    credits !== undefined &&
+    credits.availableCount > 0 &&
+    (credits.nextExpiresAt === undefined || Date.parse(credits.nextExpiresAt) > nowMs);
+  for (const window of refillable) {
+    if (resetMsOf(window) - nowMs <= MIN_RESET_LEAD_MS) continue;
+    const sameGeneration = mine.filter(
+      (intent) => intent.windowId === window.id && !isNewer(resetMsOf(window), intent.generation),
+    );
+    const spent = sameGeneration.find((intent) => intent.state === "spent");
+    if (spent) {
+      if (!spent.manual && !spent.stillLimited && checkedMs > Date.parse(spent.at)) {
+        return { kind: "stillLimited", windowId: window.id };
+      }
+      continue;
+    }
+    const refused = sameGeneration.find((intent) => intent.state === "refused");
+    // A refusal holds until the window reaches its limit or another credit is offered.
+    if (
+      refused &&
+      refused.creditId === creditId &&
+      !(refused.stage === "near" && stageOf(window) === "limit")
+    ) {
+      continue;
+    }
+    if (!creditUsable) continue;
+    if (nowMs - checkedMs > MAX_READING_AGE_MS) return { kind: "reread" };
+    return {
+      kind: "redeem",
+      creditId,
+      resend: false,
+      windows: refillable.map((spentWindow) => ({
+        windowId: spentWindow.id,
+        generation: resetMsOf(spentWindow),
+        stage: stageOf(spentWindow),
+      })),
+    };
+  }
+  return { kind: "wait" };
+}
+
+/** Pending intents stay until settled; the rest go once their window has reset on its own. */
+const keepIntent = (intent: Intent, nowMs: number) =>
+  intent.state === "pending" ||
+  intent.generation + GENERATION_TOLERANCE_MS > nowMs ||
+  (!intent.manual &&
+    intent.state === "spent" &&
+    nowMs - Date.parse(intent.at) < AUTO_RESET_NOTICE_MS);
+
+export class AutoResetCredits extends Context.Service<
+  AutoResetCredits,
+  {
+    /** Use reset on a hub account. A reset also settles the account's current windows for auto-use. */
+    readonly redeemByHand: (
+      input: UsageLimitSourceConsumeResetCreditInput,
+    ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
+  }
+>()("t3/usage/AutoResetCredits") {}
+
+const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
-  const providers = yield* ProviderRegistry.ProviderRegistry;
   const sources = yield* UsageLimitSources.UsageLimitSources;
-  const resetCredits = yield* ResetCredits.ResetCredits;
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const statePath = path.join(config.stateDir, "auto-reset-credits.json");
   const due = DueHint.make();
+  let pausedAt: string | null = null;
+  let lastRereadMs = Number.NEGATIVE_INFINITY;
 
-  // A missing or unreadable file starts empty; it never stops the server.
-  const saved = yield* fileSystem.readFileString(statePath).pipe(
+  // Keeps interruption, so a stopping server is never mistaken for an unreadable record.
+  const pauseOn = <A>(fallback: A) =>
+    Effect.fn("AutoResetCredits.pause")(function* (cause: Cause.Cause<unknown>) {
+      if (Cause.hasInterruptsOnly(cause)) return yield* Effect.interrupt;
+      pausedAt ??= DateTime.formatIso(yield* DateTime.now);
+      yield* Effect.logWarning("usage.auto-reset-credit.paused", { cause });
+      return fallback;
+    });
+  let intents: ReadonlyArray<Intent> = yield* fileSystem.readFileString(statePath).pipe(
     Effect.flatMap(decodeState),
+    Effect.map((state) => state.intents),
     Effect.catchTags({
       PlatformError: (error) =>
-        error.reason._tag === "NotFound" ? Effect.undefined : Effect.fail(error),
+        error.reason._tag === "NotFound" ? Effect.succeed([]) : Effect.fail(error),
     }),
-    Effect.catchCauseIf(
-      (cause) => !Cause.hasInterruptsOnly(cause),
-      (cause) =>
-        Effect.logWarning("usage.auto-reset-credit.state-unreadable", { cause }).pipe(
-          Effect.as(undefined),
-        ),
-    ),
-  );
-  let records: ReadonlyArray<AutoResetRecord> = recentRecords(
-    saved?.resets ?? [],
-    DateTime.toEpochMillis(yield* DateTime.now),
-  );
-  const guards = new Map<string, AutoResetGuard>(
-    Object.entries(saved?.guards ?? {}).map(([account, entry]) => [
-      account,
-      {
-        ...emptyGuard,
-        lastAttemptAtMs: entry.lastAttemptAtMs,
-        windows: new Map(Object.entries(entry.windows)),
-      },
-    ]),
+    // An unreadable record could hide a credit already asked for, so auto-use stops instead.
+    Effect.catchCause(pauseOn<ReadonlyArray<Intent>>([])),
   );
 
-  const showRecords = Effect.suspend(() =>
-    Effect.all([sources.setAutoResetRecords(records), providers.setAutoResetRecords(records)], {
-      discard: true,
-    }),
+  /** Writes before anyone relies on it; a paused record is never overwritten. */
+  const save = Effect.fn("AutoResetCredits.save")(
+    function* (next: ReadonlyArray<Intent>) {
+      if (pausedAt !== null) return false;
+      const contents = yield* encodeState({ version: 1, intents: next });
+      yield* writeFileStringAtomically({ filePath: statePath, contents }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      intents = next;
+      return true;
+    },
+    Effect.catchCause(pauseOn(false)),
   );
-  const save = Effect.gen(function* () {
-    const contents = yield* encodeState({
-      version: 1,
-      resets: records,
-      guards: Object.fromEntries(
-        [...guards]
-          .filter(([, guard]) => guard.windows.size > 0 || guard.lastAttemptAtMs !== undefined)
-          .map(([account, guard]) => [
-            account,
-            {
-              ...(guard.lastAttemptAtMs === undefined
-                ? {}
-                : { lastAttemptAtMs: guard.lastAttemptAtMs }),
-              windows: Object.fromEntries(guard.windows),
-            },
-          ]),
-      ),
+
+  const showNotices = Effect.gen(function* () {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const latest = new Map<string, Intent>();
+    for (const intent of intents) {
+      if (intent.manual || intent.state !== "spent") continue;
+      if (nowMs - Date.parse(intent.at) >= AUTO_RESET_NOTICE_MS) continue;
+      const key = `${intent.sourceId}\u0000${intent.accountId}`;
+      const shown = latest.get(key);
+      if (!shown || Date.parse(intent.at) > Date.parse(shown.at)) latest.set(key, intent);
+    }
+    yield* sources.setAutoResetNotices({
+      resets: [...latest.values()].map((intent) => {
+        const warning = [intent.warning, intent.stillLimited ? STILL_LIMITED : undefined]
+          .filter(Boolean)
+          .join(" ");
+        return {
+          sourceId: intent.sourceId,
+          accountId: intent.accountId,
+          workspaceId: intent.workspaceId,
+          at: intent.at,
+          ...(warning ? { warning } : {}),
+        };
+      }),
+      paused: pausedAt === null ? undefined : { at: pausedAt, warning: PAUSED },
     });
-    yield* writeFileStringAtomically({ filePath: statePath, contents }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-    );
-  }).pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning("usage.auto-reset-credit.save-failed", { cause }),
-    ),
-  );
-  yield* showRecords;
+  });
 
-  yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
-  yield* forkParked(Stream.runForEach(sources.streamChanges, () => due.invalidate));
-
-  // Asked under the hub's lock, right before the redemption reaches it.
-  const stillWanted = (
-    account: string,
-    plan: AutoResetPlan,
-    accept: (validated: AutoResetPlan) => void,
-  ) =>
-    Effect.fn("AutoResetCredits.stillWanted")(
-      function* (settledAtMs: number | undefined) {
-        if (!(yield* settings.getSettings).autoUseResetCredits) return false;
-        const readings = (yield* resetCredits.readings).filter(
-          (reading) => reading.account === account,
-        );
-        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const validated = planAutoReset(readings, guards.get(account), nowMs).plan;
-        if (
-          validated === null ||
-          validated.windowId !== plan.windowId ||
-          validated.creditId !== plan.creditId ||
-          !ResetCredits.sameTarget(validated.reading.target, plan.reading.target) ||
-          // The login spent a credit after this reading was taken.
-          (settledAtMs !== undefined && validated.readAtMs <= settledAtMs)
-        ) {
-          return false;
-        }
-        accept(validated);
-        return true;
-      },
-      Effect.orElseSucceed(() => false),
+  const update = (change: (intent: Intent) => Intent) =>
+    Effect.andThen(
+      Effect.suspend(() => save(intents.map(change))),
+      showNotices,
     );
 
-  const redeem = Effect.fn("AutoResetCredits.redeem")(function* (
-    account: string,
-    plan: AutoResetPlan,
+  const autoRedeem = Effect.fn("AutoResetCredits.redeem")(function* (
+    sourceId: UsageLimitSourceId,
+    account: UsageLimitSourceAccount,
+    action: Extract<HubResetAction, { kind: "redeem" }>,
   ) {
-    const { reading } = plan;
-    if (!("sourceId" in reading.target)) return;
-    yield* Effect.annotateCurrentSpan({ driver: reading.driver, windowId: plan.windowId });
-    const details = { account: reading.label, driver: reading.driver, windowId: plan.windowId };
-    let validated = plan;
-    const result = yield* resetCredits
-      .consumeIf(
-        { ...reading.target, creditId: plan.creditId },
-        stillWanted(account, plan, (current) => {
-          validated = current;
-        }),
+    yield* Effect.annotateCurrentSpan({ windowId: action.windows[0]?.windowId });
+    const ours = (intent: Intent) =>
+      sameAccount(intent, sourceId, account.id) &&
+      intent.state === "pending" &&
+      intent.creditId === action.creditId;
+    // Asked inside the hub's lock, after the account lookup, right before the credit is spent.
+    const stillWanted = Effect.gen(function* () {
+      if (pausedAt !== null || !(yield* settings.getSettings).autoUseResetCredits) return false;
+      const current = (yield* sources.current)
+        .find((source) => source.id === sourceId)
+        ?.accounts.find(({ id }) => id === account.id);
+      if (!current) return false;
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const again = planHubReset(sourceId, current, intents, nowMs);
+      if (again.kind !== "redeem" || again.creditId !== action.creditId) return false;
+      if (again.resend) return true;
+      const at = DateTime.formatIso(yield* DateTime.now);
+      return yield* save([
+        ...intents,
+        ...again.windows.map((window): Intent => ({
+          sourceId,
+          accountId: account.id,
+          ...(current.workspaceId ? { workspaceId: current.workspaceId } : {}),
+          ...window,
+          creditId: action.creditId,
+          state: "pending",
+          at,
+        })),
+      ]);
+    }).pipe(Effect.orElseSucceed(() => false));
+    const settled = Effect.fn("AutoResetCredits.settled")(function* (
+      result: ProviderConsumeResetCreditResult,
+    ) {
+      const at = DateTime.formatIso(yield* DateTime.now);
+      const spent = result.outcome === "reset" || result.outcome === "alreadyRedeemed";
+      // An already redeemed credit may be our own earlier request, so it counts as spent.
+      const warning =
+        result.outcome === "alreadyRedeemed" ? ALREADY_REDEEMED : (result.warning ?? undefined);
+      yield* update((intent) =>
+        ours(intent)
+          ? {
+              ...intent,
+              state: spent ? "spent" : "refused",
+              at,
+              ...(warning ? { warning } : {}),
+            }
+          : intent,
+      );
+      yield* Effect.logInfo(
+        spent ? "usage.auto-reset-credit.redeemed" : "usage.auto-reset-credit.not-redeemed",
+        { source: sourceId, outcome: result.outcome, ...(warning ? { warning } : {}) },
+      );
+    });
+    yield* sources
+      .consumeResetCredit(
+        { sourceId, accountId: account.id, creditId: action.creditId },
+        {
+          stillWanted,
+          settled,
+        },
       )
       .pipe(
-        Effect.map((answer) => answer ?? ("skipped" as const)),
-        // A failure is retried with backoff, never on the next tick.
+        // A pending credit stays pending; the next reading of the hub decides what happened.
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
-            Effect.logWarning("usage.auto-reset-credit.failed", { ...details, cause }).pipe(
-              Effect.as(null),
-            ),
+            Effect.logWarning("usage.auto-reset-credit.failed", { source: sourceId, cause }),
         ),
       );
-    const finishedAt = yield* DateTime.now;
-    if (result === "skipped") {
-      // Whatever made the plan stale, the next one waits for a reading taken after now.
-      const guard = guards.get(account);
-      if (guard)
-        guards.set(account, { ...guard, lastAttemptAtMs: DateTime.toEpochMillis(finishedAt) });
-      return;
-    }
-    guards.set(
-      account,
-      afterAutoReset(
-        guards.get(account),
-        validated,
-        result?.outcome ?? null,
-        DateTime.toEpochMillis(finishedAt),
-      ),
-    );
-    if (result !== null && result.outcome === "reset" && reading.email !== undefined) {
-      // Only a verified login can carry the notice; an unnamed one could land on another account.
-      records = recentRecords(
-        [
-          ...records,
-          {
-            driver: reading.driver,
-            email: reading.email,
-            ...(reading.workspaceId ? { workspaceId: reading.workspaceId } : {}),
-            at: DateTime.formatIso(finishedAt),
-            ...(result.warning ? { warning: result.warning } : {}),
-          },
-        ],
-        DateTime.toEpochMillis(finishedAt),
-      );
-    }
-    yield* save;
-    if (result === null) return;
-    const answered = { ...details, ...(result.warning ? { warning: result.warning } : {}) };
-    if (result.outcome !== "reset") {
-      return yield* Effect.logInfo("usage.auto-reset-credit.not-redeemed", {
-        ...answered,
-        outcome: result.outcome,
-      });
-    }
-    yield* showRecords;
-    yield* Effect.logInfo("usage.auto-reset-credit.redeemed", answered);
   });
 
-  return Effect.fn("AutoResetCredits.sweep", { attributes: routineSpan })(function* () {
+  const sweep = Effect.fn("AutoResetCredits.sweep", { attributes: routineSpan })(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
+    if (pausedAt === null && intents.some((intent) => !keepIntent(intent, nowMs))) {
+      yield* save(intents.filter((intent) => keepIntent(intent, nowMs)));
+    }
     // Notices leave clients when they expire, armed or not.
-    const kept = recentRecords(records, nowMs);
-    if (kept.length !== records.length) {
-      records = kept;
-      yield* save;
-      yield* showRecords;
-    }
-    const nextExpiryMs = Math.min(
-      ...records.map((record) => Date.parse(record.at) + AUTO_RESET_NOTICE_MS),
-    );
-    if (!(yield* settings.getSettings).autoUseResetCredits) {
-      return yield* due.record(readVersion, nextExpiryMs, nowMs);
-    }
-    const byAccount = new Map<string, Array<Reading>>();
-    for (const reading of yield* resetCredits.readings) {
-      byAccount.set(reading.account, [...(byAccount.get(reading.account) ?? []), reading]);
+    yield* showNotices;
+    const expiries = intents.flatMap((intent) => [
+      intent.generation + GENERATION_TOLERANCE_MS,
+      Date.parse(intent.at) + AUTO_RESET_NOTICE_MS,
+    ]);
+    let wakeAtMs = Math.min(...expiries.filter((at) => at > nowMs));
+    if (pausedAt !== null || !(yield* settings.getSettings).autoUseResetCredits) {
+      return yield* due.record(readVersion, wakeAtMs, nowMs);
     }
     let acted = false;
     let reread = false;
-    let wakeAtMs = nextExpiryMs;
-    for (const [account, readings] of byAccount) {
-      const decision = planAutoReset(readings, guards.get(account), nowMs);
-      guards.set(account, decision.guard);
-      wakeAtMs = Math.min(wakeAtMs, decision.wakeAtMs);
-      reread ||= decision.reread;
-      if (decision.plan === null) continue;
-      acted = true;
-      yield* redeem(account, decision.plan);
+    for (const source of yield* sources.current) {
+      if (source.kind !== "cliproxy" || source.error) continue;
+      for (const account of source.accounts) {
+        const action = planHubReset(source.id, account, intents, nowMs);
+        if (action.kind === "reread") reread = true;
+        if (action.kind === "settle") {
+          acted = true;
+          yield* update((intent) =>
+            sameAccount(intent, source.id, account.id) && intent.state === "pending"
+              ? { ...intent, state: "spent" }
+              : intent,
+          );
+        }
+        if (action.kind === "stillLimited") {
+          acted = true;
+          yield* Effect.logWarning("usage.auto-reset-credit.still-limited", { source: source.id });
+          yield* update((intent) =>
+            sameAccount(intent, source.id, account.id) &&
+            intent.windowId === action.windowId &&
+            intent.state === "spent"
+              ? { ...intent, stillLimited: true }
+              : intent,
+          );
+        }
+        if (action.kind === "redeem") {
+          acted = true;
+          yield* autoRedeem(source.id, account, action);
+        }
+      }
     }
-    // One read of the hubs covers every login that needed one.
     if (reread) {
-      acted = true;
-      yield* sources.refreshHubs.pipe(Effect.timeout("30 seconds"), Effect.ignore);
+      if (nowMs - lastRereadMs >= REREAD_EVERY_MS) {
+        lastRereadMs = nowMs;
+        acted = true;
+        yield* sources.refreshCodexHubs.pipe(Effect.timeout("30 seconds"), Effect.ignore);
+      } else {
+        wakeAtMs = Math.min(wakeAtMs, lastRereadMs + REREAD_EVERY_MS);
+      }
     }
-    // A sweep that redeemed or re-read checks again on the next tick, against the readings after it.
+    // A sweep that acted checks again on the next tick, against what it changed.
     if (acted) return;
     yield* due.record(readVersion, wakeAtMs, nowMs);
   });
+
+  const redeemByHand = Effect.fn("AutoResetCredits.redeemByHand")(function* (
+    input: UsageLimitSourceConsumeResetCreditInput,
+  ) {
+    let before: UsageLimitSourceAccount | undefined;
+    const result = yield* sources.consumeResetCredit(input, {
+      stillWanted: Effect.map(sources.current, (current) => {
+        before = current
+          .find((source) => source.id === input.sourceId)
+          ?.accounts.find(({ id }) => id === input.accountId);
+        return true;
+      }),
+      settled: Effect.fn("AutoResetCredits.settledByHand")(function* (answer) {
+        if (!before || (answer.outcome !== "reset" && answer.outcome !== "alreadyRedeemed")) {
+          return;
+        }
+        const at = DateTime.formatIso(yield* DateTime.now);
+        const account = before;
+        // The windows this credit refilled, at the generation they had, are spent for auto-use.
+        yield* save([
+          ...intents,
+          ...account.usageLimits.windows.flatMap((window): ReadonlyArray<Intent> =>
+            refills(window.id) && Number.isFinite(resetMsOf(window))
+              ? [
+                  {
+                    sourceId: input.sourceId,
+                    accountId: input.accountId,
+                    ...(account.workspaceId ? { workspaceId: account.workspaceId } : {}),
+                    windowId: window.id,
+                    generation: resetMsOf(window),
+                    stage: stageOf(window),
+                    creditId: input.creditId,
+                    state: "spent",
+                    manual: true,
+                    at,
+                  },
+                ]
+              : [],
+          ),
+        ]);
+      }),
+    });
+    if (result === undefined) {
+      return yield* Effect.die(new Error("A redemption by hand was skipped."));
+    }
+    return result;
+  });
+
+  yield* showNotices;
+  yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  yield* forkParked(Stream.runForEach(sources.streamChanges, () => due.invalidate));
+  yield* (yield* Scheduler.Scheduler).register("auto-reset-credits", sweep());
+  return AutoResetCredits.of({ redeemByHand });
 });
 
-export const layer = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const sweep = yield* makeSweep;
-    const scheduler = yield* Scheduler.Scheduler;
-    yield* scheduler.register("auto-reset-credits", sweep());
-  }),
-);
+export const layer = Layer.effect(AutoResetCredits, make);

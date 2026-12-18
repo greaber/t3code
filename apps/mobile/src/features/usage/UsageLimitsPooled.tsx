@@ -546,15 +546,20 @@ export function UsageLimitsSection({
               </View>
               {autoResets
                 .filter(({ account }) => account.driver === pool.driver)
-                .map(({ account, at, warning }) => (
+                .map(({ account, at, warning, paused }) => (
                   <View key={account.key} className="gap-0.5 px-1">
                     <View className="flex-row items-center gap-1.5">
                       <SymbolView name="ticket" size={12} tintColorClassName="accent-icon" />
                       <Text className="shrink text-xs text-foreground-muted">
-                        {gt("Used a reset credit automatically for {account} · {elapsed} ago", {
-                          account: accountName(account, m),
-                          elapsed: relativeTime(at, now, m),
-                        })}
+                        {paused
+                          ? gt("Auto-use reset credits is paused for {account} · {elapsed} ago", {
+                              account: accountName(account, m),
+                              elapsed: relativeTime(at, now, m),
+                            })
+                          : gt("Used a reset credit automatically for {account} · {elapsed} ago", {
+                              account: accountName(account, m),
+                              elapsed: relativeTime(at, now, m),
+                            })}
                       </Text>
                     </View>
                     {warning ? (

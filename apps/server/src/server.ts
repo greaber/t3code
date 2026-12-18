@@ -144,7 +144,6 @@ import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegi
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as AutoResetCredits from "./usage/AutoResetCredits.ts";
-import * as ResetCredits from "./usage/ResetCredits.ts";
 import * as Scheduler from "./scheduling/Scheduler.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
@@ -789,8 +788,6 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ).pipe(Layer.provide(OrchestrationMilestones.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
-  // The same scheduler the orchestration runtime builds: layers memoize by reference.
-  AutoResetCredits.layer.pipe(Layer.provide(Scheduler.layer)),
   layerProviderInstallationRefresh,
   ProviderInstallation.layer,
   ReplayMarkers.layer,
@@ -816,7 +813,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
   Layer.provideMerge(layerPersistence),
   Layer.provideMerge(
-    ResetCredits.layer.pipe(
+    // The same scheduler the orchestration runtime builds: layers memoize by reference.
+    AutoResetCredits.layer.pipe(
+      Layer.provide(Scheduler.layer),
       Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
     ),
   ),

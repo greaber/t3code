@@ -671,17 +671,27 @@ function PoolSection({
         />
         {label}
       </h2>
-      {autoResets.map(({ account, at, warning }) => (
+      {autoResets.map(({ account, at, warning, paused }) => (
         <div key={account.key} className="flex flex-col gap-0.5 text-xs text-muted-foreground">
           <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
             <TicketIcon className="size-3.5 shrink-0" aria-hidden />
-            <T>
-              Used a reset credit automatically for{" "}
-              <Var>
-                <AccountName account={account} className="font-medium text-foreground" />
-              </Var>{" "}
-              · <Var>{formatDayAwareTimestamp(at, timestampFormat, now, undefined, m)}</Var>
-            </T>
+            {paused ? (
+              <T>
+                Auto-use reset credits is paused for{" "}
+                <Var>
+                  <AccountName account={account} className="font-medium text-foreground" />
+                </Var>{" "}
+                · <Var>{formatDayAwareTimestamp(at, timestampFormat, now, undefined, m)}</Var>
+              </T>
+            ) : (
+              <T>
+                Used a reset credit automatically for{" "}
+                <Var>
+                  <AccountName account={account} className="font-medium text-foreground" />
+                </Var>{" "}
+                · <Var>{formatDayAwareTimestamp(at, timestampFormat, now, undefined, m)}</Var>
+              </T>
+            )}
           </p>
           {warning ? <p className="ps-5">{warning}</p> : null}
         </div>

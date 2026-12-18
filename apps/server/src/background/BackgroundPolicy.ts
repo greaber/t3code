@@ -140,6 +140,14 @@ function isHostConstrained(
   return settings.pauseWhenOnBattery && hostPower.onBattery === "true";
 }
 
+/** Work a user armed to run unattended pauses for power and heat, not for a locked screen. */
+export function pausesArmedWork(
+  hostPower: HostPowerSnapshot,
+  settings: ResolvedBackgroundActivitySettings,
+): boolean {
+  return isHostConstrained(hostPower, { ...settings, pauseWhenHostLocked: false });
+}
+
 function isClientConstrained(
   lease: ClientActivityLease,
   settings: ResolvedBackgroundActivitySettings,

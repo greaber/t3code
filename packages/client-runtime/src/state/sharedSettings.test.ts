@@ -1,11 +1,16 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
-import { filterSharedServerPatch, splitSharedServerPatch } from "./sharedSettings.ts";
+import {
+  autoUseResetCreditsLock,
+  filterSharedServerPatch,
+  splitSharedServerPatch,
+} from "./sharedSettings.ts";
 
 describe("splitSharedServerPatch", () => {
   it("routes agentInstructions into the shared cross-environment patch", () => {
@@ -20,6 +25,19 @@ describe("splitSharedServerPatch", () => {
       sharedPatch: { agentInstructions: "Follow my global rules." },
       localPatch: { worktreesDirectory: "/tmp/wt", autoUseResetCredits: true },
     });
+  });
+});
+
+describe("autoUseResetCreditsLock", () => {
+  const online = EnvironmentId.make("online");
+  const offline = EnvironmentId.make("offline");
+
+  it("changes one server at a time, counting offline ones, with provider access there", () => {
+    // A server without provider access beside one with it, and one that is offline.
+    expect(autoUseResetCreditsLock([online, offline], new Set([online]))).toBe("chooseOneServer");
+    expect(autoUseResetCreditsLock([], new Set())).toBe("chooseOneServer");
+    expect(autoUseResetCreditsLock([offline], new Set([online]))).toBe("needsProviderAccess");
+    expect(autoUseResetCreditsLock([online], new Set([online]))).toBeNull();
   });
 });
 

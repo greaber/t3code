@@ -10,6 +10,7 @@ import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -21,7 +22,6 @@ import {
 } from "effect/http";
 
 import { codexPlanLabel } from "../provider/CodexProvider.ts";
-import { stableRedemptionId } from "../provider/resetCreditCoordinator.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
 import {
@@ -235,6 +235,27 @@ const decodeConsumeResponse = Schema.decodeUnknownEffect(
 
 const CODEX_BASE = "https://chatgpt.com/backend-api/wham";
 const CREDIT_URL = `${CODEX_BASE}/rate-limit-reset-credits`;
+
+const CREDIT_REDEEM_NAMESPACE = new Uint8Array([
+  0x6f, 0x1c, 0x2a, 0x9e, 0x2d, 0x4b, 0x4c, 0x1e, 0x9a, 0x7f, 0x3b, 0x8d, 0x5e, 0x0c, 0x1a, 0x42,
+]);
+
+// UUIDv5 per account and credit also deduplicates retries across T3 environments.
+const creditRedeemRequestId = Effect.fn("CliproxyApi.creditRedeemRequestId")(function* (
+  accountId: string,
+  creditId: string,
+) {
+  const digest = yield* Digest.Digest;
+  const name = new TextEncoder().encode(`${accountId}:${creditId}`);
+  const input = new Uint8Array(CREDIT_REDEEM_NAMESPACE.length + name.length);
+  input.set(CREDIT_REDEEM_NAMESPACE);
+  input.set(name, CREDIT_REDEEM_NAMESPACE.length);
+  const bytes = (yield* digest.digest(Digest.sha1, input).pipe(Effect.orDie)).slice(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Hex.encode(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+});
 
 type AuthFile = typeof AuthFile.Type;
 /** Sends one upstream request with the account's token, as GET or as a JSON POST of `data`. */
@@ -510,8 +531,10 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return { id: account.id, driver: provider.driver, ...reading };
   });
 
+  /** `codexOnly` reads only Codex accounts and skips model lists, for unattended polls. */
   const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (
     hub: CliproxyHub,
+    options?: { readonly codexOnly?: boolean },
   ): Effect.fn.Return<
     {
       readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
@@ -528,7 +551,9 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
     const readable = accounts.flatMap((account) => {
       const provider = HUB_PROVIDERS.get(account.provider);
-      return provider && !account.disabled ? [{ account, provider }] : [];
+      return provider && !account.disabled && (!options?.codexOnly || provider === CODEX_HUB)
+        ? [{ account, provider }]
+        : [];
     });
     const unreadProviders = [
       ...new Set(
@@ -549,10 +574,12 @@ export const makeCliproxyApi = Effect.gen(function* () {
         Effect.forEach(
           readable,
           ({ account }) =>
-            routedModels(hub, account).pipe(
-              Effect.timeoutOption("2 seconds"),
-              Effect.orElseSucceed(() => Option.none()),
-            ),
+            options?.codexOnly
+              ? Effect.succeedNone
+              : routedModels(hub, account).pipe(
+                  Effect.timeoutOption("2 seconds"),
+                  Effect.orElseSucceed(() => Option.none()),
+                ),
           { concurrency: "unbounded" },
         ),
       ],
@@ -567,11 +594,13 @@ export const makeCliproxyApi = Effect.gen(function* () {
     };
   });
 
+  /** `stillWanted` runs last, after the account lookup, right before the hub spends the credit. */
   const consume = Effect.fn("CliproxyApi.consume")(function* (
     hub: CliproxyHub,
     accountId: string,
     creditId: string,
-  ): Effect.fn.Return<ProviderConsumeResetCreditResult, UsageLimitSourceError> {
+    stillWanted: Effect.Effect<boolean> = Effect.succeed(true),
+  ): Effect.fn.Return<ProviderConsumeResetCreditResult | undefined, UsageLimitSourceError> {
     const operation = Effect.gen(function* () {
       const account = (yield* authFiles(hub)).find((account) => account.id === accountId);
       if (!account || account.disabled || account.provider !== "codex") {
@@ -579,18 +608,17 @@ export const makeCliproxyApi = Effect.gen(function* () {
           detail: "The Codex hub account is missing or disabled.",
         });
       }
+      const redeemRequestId = yield* creditRedeemRequestId(
+        account.id_token?.chatgpt_account_id ?? account.id,
+        creditId,
+      ).pipe(Effect.provideService(Digest.Digest, digest));
+      if (!(yield* stillWanted)) return undefined;
       const body = yield* apiCall(
         hub,
         account,
         CODEX_HUB.header(account),
         `${CREDIT_URL}/consume`,
-        {
-          redeem_request_id: yield* stableRedemptionId(
-            account.id_token?.chatgpt_account_id ?? account.id,
-            creditId,
-          ).pipe(Effect.provideService(Digest.Digest, digest)),
-          credit_id: creditId,
-        },
+        { redeem_request_id: redeemRequestId, credit_id: creditId },
       );
       const response = yield* decodeConsumeResponse(body);
       const outcome = (

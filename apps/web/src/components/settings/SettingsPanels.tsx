@@ -68,6 +68,7 @@ import {
 } from "./useScopedSettings";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
+import { autoUseResetCreditsLock } from "@t3tools/client-runtime/state/shared-settings";
 import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { AgentInstructionsSettings } from "./AgentInstructionsSettings";
@@ -128,7 +129,7 @@ import { PullRequestLinksOpenInAppSetting } from "./IntegrationsSettings";
 import { StorageCleanupSections } from "./StorageSettings";
 import { UpdateTrackSwitchDialog } from "./UpdateTrackSwitchDialog";
 import { environmentIdsKey } from "~/state/environmentAtomList";
-import { environmentSessionStatesAtom } from "~/state/session";
+import { environmentSessionStatesAtom, useEnvironmentsWithScope } from "~/state/session";
 import { useCheckProviderUpdates } from "../ProviderUpdatesAction";
 import { canUpdateServer } from "../ServerUpdateAction";
 import { downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
@@ -562,9 +563,6 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
       ? [gt("Resume after usage limits")]
       : []),
-    ...(settings.autoUseResetCredits !== DEFAULT_UNIFIED_SETTINGS.autoUseResetCredits
-      ? [gt("Auto-use reset credits")]
-      : []),
     ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
       ? [gt("Snooze until limits reset")]
       : []),
@@ -753,7 +751,6 @@ export function useSettingsRestore(onRestored?: () => void) {
           DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
         sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
         autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
-        autoUseResetCredits: DEFAULT_UNIFIED_SETTINGS.autoUseResetCredits,
         snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
         snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
         responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
@@ -1956,8 +1953,13 @@ export function ThreadsSettingsPanel() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const navigate = useNavigate();
-  const { environment, connectedEnvironments, target, scope } = useSettingsScope();
+  const { environment, environments, connectedEnvironments, target, scope } = useSettingsScope();
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+  const providerManagers = useEnvironmentsWithScope(environments, AuthProvidersManageScope);
+  const autoUseLock = autoUseResetCreditsLock(
+    environments.map(({ environmentId }) => environmentId),
+    providerManagers,
+  );
   const environmentId = environment?.environmentId ?? null;
   const hasServerTargets = connectedEnvironments.length > 0;
   const mixedResponseStreamingMode = useScopedSettingsMixed(["responseStreamingMode"]);
@@ -2102,13 +2104,20 @@ export function ThreadsSettingsPanel() {
         />
         <SettingsRow
           serverScoped
-          perServer
           writeScope={AuthProvidersManageScope}
           {...setting("auto-use-reset-credits")}
           description={gt(
-            "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
+            "For Codex accounts on a CLIProxyAPI hub: use a banked reset credit when a usage limit is nearly spent and won't reset for another 12 hours. While on, this server checks the hub every 5 minutes.",
           )}
           settingKeys={["autoUseResetCredits"]}
+          // Each armed server spends credits on its own.
+          managed={
+            autoUseLock === "chooseOneServer"
+              ? gt("Choose one server to change this.")
+              : autoUseLock === "needsProviderAccess"
+                ? gt("This connection cannot manage provider accounts.")
+                : undefined
+          }
           control={
             <ScopedSwitch
               settingKeys={["autoUseResetCredits"]}

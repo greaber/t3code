@@ -10477,7 +10477,6 @@
   "33638d35a13557cc": "Mantener los hilos con PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Reanudar tras los límites de uso",
-  "0006ed1573f8ab71": "Usar créditos de restablecimiento automáticamente",
   "20e3a8aab5f9426a": "Posponer hasta que se restablezcan los límites",
   "beef8e501e1ac466": "Opciones de posponer",
   "81cf438219f0a618": "Ajuste de línea",
@@ -10585,7 +10584,10 @@
   "bee548d674abd0d2": "Restablecer clonar en carpetas del host al valor predeterminado",
   "ef27c4211844aef9": "Posponer",
   "4df30d44eb0b0728": "Reanuda automáticamente los hilos cuando se restablecen sus límites de uso. Puedes cancelar la reanudación automática en cada hilo.",
-  "ca5d9e8f5ff81593": "Usa un crédito de restablecimiento acumulado cuando el límite de uso de una cuenta esté casi agotado y no se vaya a restablecer en las próximas 12 horas.",
+  "b7d286395abeaabb": "Para cuentas de Codex en un hub de CLIProxyAPI: usa un crédito de restablecimiento acumulado cuando un límite de uso esté casi agotado y no se vaya a restablecer en las próximas 12 horas. Mientras esté activado, este servidor consulta el hub cada 5 minutos.",
+  "1277950415b9ab96": "Elige un solo servidor para cambiar esto.",
+  "9f8f62deefc50100": "Esta conexión no puede gestionar las cuentas de proveedores.",
+  "0006ed1573f8ab71": "Usar créditos de restablecimiento automáticamente",
   "0769f91ca46e3003": "Pospone los hilos hasta que se restablezcan sus límites de uso. Activa la reanudación automática para que el agente continúe tras el restablecimiento.",
   "7c27e91e75cce7a3": "Resolver automáticamente",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12196,7 +12198,6 @@
   "386e2a06d51a833b": "Esta conexión no tiene permiso para cambiar los ajustes del entorno principal.",
   "685224e7178f4db7": "Vuelve a conectar el entorno seleccionado para cambiar este ajuste.",
   "cf4b285ffd971f80": "Ajuste de todo el entorno. Selecciona un entorno para cambiarlo.",
-  "1277950415b9ab96": "Elige un solo servidor para cambiar esto.",
   "dfd5b72fe7308d9e": "Guardado en este dispositivo. Selecciona Todos los proyectos para cambiarlo.",
   "3f422c3ac528c1c1": "This app applies this setting to every environment. Change it under All environments.",
   "091be13f50490708": "Varía entre los entornos seleccionados",
@@ -12755,6 +12756,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "9bf18f6a3ea8b93f": [
+    "El uso automático de créditos de restablecimiento está en pausa para",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

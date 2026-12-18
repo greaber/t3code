@@ -4,6 +4,7 @@ import {
   type AgentFeedbackMode,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
+  requiredScopesForServerSettingsPatch,
   isManagedSettingPath,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -17,7 +18,10 @@ import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
+import {
+  autoUseResetCreditsLock,
+  supportsSharedSettingsSync,
+} from "@t3tools/client-runtime/state/shared-settings";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useEnvironments } from "../../state/environments";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
@@ -31,7 +35,6 @@ import { planAutoSettleSettingsSync, type AutoSettleSettings } from "./autoSettl
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import {
   managedSettingReason,
-  perServerSettingReason,
   resolveMobileSettingsTargets,
   uniformMobileSetting,
 } from "./settings-scoped-server";
@@ -87,8 +90,11 @@ export function AutoSettleSettingsRows(props: {
   const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
-  const providerManagers = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
-  const messages = useMessages();
+  // The switch needs only the scopes its own patch does, not the page's settings scope.
+  const [autoUseScope = AuthProvidersManageScope] = requiredScopesForServerSettingsPatch({
+    autoUseResetCredits: true,
+  });
+  const autoUseWriters = useEnvironmentsWithScope(selectedTargets, autoUseScope);
   const projectSelected = selectedProjectKey !== null;
 
   const projectMembers = projectSelected
@@ -134,7 +140,10 @@ export function AutoSettleSettingsRows(props: {
   );
 
   const disabled = !canWriteSettings || props.pending;
-  const autoUseBlocked = perServerSettingReason(displayTargets, providerManagers, messages);
+  const autoUseLock = autoUseResetCreditsLock(
+    selectedTargets.map(({ environmentId }) => environmentId),
+    autoUseWriters,
+  );
   const disabledFor = (...keys: string[]) =>
     disabled || managedSettingReason(displayTargets, keys) !== undefined;
   const afterDays = referenceSettings.sidebarAutoSettleAfterDays;
@@ -157,13 +166,20 @@ export function AutoSettleSettingsRows(props: {
             icon="ticket"
             label={gt("Auto-use reset credits")}
             subtitle={
-              autoUseBlocked ??
-              gt(
-                "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
-              )
+              autoUseLock === "chooseOneServer"
+                ? gt("Choose one server to change this.")
+                : autoUseLock === "needsProviderAccess"
+                  ? gt("This connection cannot manage provider accounts.")
+                  : gt(
+                      "For Codex accounts on a CLIProxyAPI hub: use a banked reset credit when a usage limit is nearly spent and won't reset for another 12 hours. While on, this server checks the hub every 5 minutes.",
+                    )
             }
             value={uniformMobileSetting(displayTargets, "autoUseResetCredits")}
-            disabled={disabledFor("autoUseResetCredits") || autoUseBlocked !== undefined}
+            disabled={
+              props.pending ||
+              autoUseLock !== null ||
+              managedSettingReason(displayTargets, ["autoUseResetCredits"]) !== undefined
+            }
             onValueChange={(value) => writeToAll({ autoUseResetCredits: value })}
           />
           <SettingsSwitchRow

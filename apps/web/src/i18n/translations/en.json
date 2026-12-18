@@ -10488,7 +10488,6 @@
   "33638d35a13557cc": "Keep threads with a PR",
   "fdaff2840da7073b": "Auto-settle when a pull request merges or closes",
   "62127e7b5c0f57a3": "Resume after usage limits",
-  "0006ed1573f8ab71": "Auto-use reset credits",
   "20e3a8aab5f9426a": "Snooze until limits reset",
   "beef8e501e1ac466": "Snooze options",
   "81cf438219f0a618": "Word wrap",
@@ -10596,7 +10595,10 @@
   "bee548d674abd0d2": "Reset clone into host folders to default",
   "ef27c4211844aef9": "Snooze",
   "4df30d44eb0b0728": "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
-  "ca5d9e8f5ff81593": "Use a banked reset credit when an account's usage limit is nearly spent and won't reset for another 12 hours.",
+  "b7d286395abeaabb": "For Codex accounts on a CLIProxyAPI hub: use a banked reset credit when a usage limit is nearly spent and won't reset for another 12 hours. While on, this server checks the hub every 5 minutes.",
+  "1277950415b9ab96": "Choose one server to change this.",
+  "9f8f62deefc50100": "This connection cannot manage provider accounts.",
+  "0006ed1573f8ab71": "Auto-use reset credits",
   "0769f91ca46e3003": "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
   "7c27e91e75cce7a3": "Auto-settle",
   "9677fb95de88518a": "Settle a thread when its pull request merges or closes.",
@@ -12210,7 +12212,6 @@
   "386e2a06d51a833b": "This connection lacks permission to change settings on the primary environment.",
   "685224e7178f4db7": "Reconnect the selected environment to change this setting.",
   "cf4b285ffd971f80": "Environment-wide setting. Select an environment to change it.",
-  "1277950415b9ab96": "Choose one server to change this.",
   "dfd5b72fe7308d9e": "Saved on this device. Select All projects to change it.",
   "3f422c3ac528c1c1": "This app applies this setting to every environment. Change it under All environments.",
   "091be13f50490708": "Mixed across selected environments",
@@ -12769,6 +12770,22 @@
     {
       "i": 3,
       "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "9bf18f6a3ea8b93f": [
+    "Auto-use reset credits is paused for",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "· ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
       "v": "v"
     }
   ],

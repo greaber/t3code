@@ -1,4 +1,4 @@
-import type { ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
+import type { EnvironmentId, ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
 import { isModelSelectionProviderEnabled } from "@t3tools/shared/serverSettings";
 import * as Struct from "effect/Struct";
 
@@ -62,6 +62,20 @@ export function filterSharedServerPatch(
     patch = Struct.omit(patch, ["textGenerationModelSelection"]);
   }
   return settings ? patch : Struct.omit(patch, ["continueThreadsAfterServerUpdate"]);
+}
+
+/**
+ * Why the auto-use switch cannot change this selection. Each armed server spends credits on its
+ * own, so the switch changes exactly one server, counting servers that are offline, and needs
+ * the access Use reset needs there.
+ */
+export function autoUseResetCreditsLock(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+  canManageProviders: ReadonlySet<EnvironmentId>,
+): "chooseOneServer" | "needsProviderAccess" | null {
+  const [environmentId] = environmentIds;
+  if (environmentId === undefined || environmentIds.length > 1) return "chooseOneServer";
+  return canManageProviders.has(environmentId) ? null : "needsProviderAccess";
 }
 
 export function supportsSharedSettingsSync(environment: {
