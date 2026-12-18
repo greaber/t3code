@@ -103,8 +103,9 @@ internal class SidebarOrder {
             if (parent.key == thread.key) continue
             nested.add(thread.key)
             children.getOrPut(parent.key) { mutableListOf() }.add(thread)
-            if (thread.sidebar.parentEnvironmentId != null && thread.environmentId in connected &&
-                thread.running && thread.sidebar.blockedOnThreadWait != true
+            // A cached child still holds the parent until a fresh list confirms its return.
+            if (thread.sidebar.parentEnvironmentId != null && thread.sidebar.blockedOnThreadWait != true &&
+                (thread.running || thread.runtime == "idle")
             ) remote.add(parent.key)
         }
         val continuations = enabled.filter { it.archivedAt == null && it.key !in nested }.mapTo(hashSetOf()) { it.serverKey() }

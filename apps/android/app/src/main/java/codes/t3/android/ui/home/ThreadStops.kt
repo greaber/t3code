@@ -27,13 +27,15 @@ internal class ThreadStops {
             val key = t.key
             retained.add(key)
             val previous = seen[key]
-            // The upgraded cache and projection-only rows have not seen a list snapshot yet.
-            if (t.environmentId !in sidebar.connected || t.sidebar.sidebarStatus == null) {
+            val info = t.sidebar
+            val end = info.completedAt ?: 0L
+            // A cached shell is a baseline for replay. Only a current list may start the timer.
+            // Old databases and projection-only rows have no shell metadata to compare.
+            if (t.environmentId !in sidebar.connected || info.sidebarStatus == null) {
+                if (previous == null && info.sidebarStatus != null) seen[key] = Seen(end)
                 if (previous?.deadline != null) seen[key] = previous.copy(deadline = null)
                 continue
             }
-            val info = t.sidebar
-            val end = info.completedAt ?: 0L
             val snoozed = row.shelf == Shelf.Snoozed || info.snoozedUntil != null &&
                 end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
             val silent = row.nested || row.shelf == Shelf.Archived || t.settledOverride == "settled" ||

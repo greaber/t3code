@@ -31,6 +31,34 @@ class ThreadStopsTest {
         assertTrue(delivered.isEmpty())
     }
 
+    @Test fun aCachedActiveRunCompletingDuringReplayAlertsOnlyAfterTheListIsCurrent() {
+        see(0, running, connected = emptySet())
+        see(100, done(100), connected = emptySet())
+        see(6_000, done(100), connected = emptySet())
+        assertTrue(delivered.isEmpty())
+        assertEquals(12_000L, see(7_000, done(100)))
+        see(12_000, done(100))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun disconnectAndBackgroundWaitDoNotReleaseTheChildsHold() {
+        val child = running.copy(environmentId = "there", threadId = "child",
+            sidebar = SidebarInfo(parentEnvironmentId = "here", parentThreadId = "root", sidebarStatus = "running"))
+        val parent = done(200)
+        see(0, running, child)
+        see(200, parent, child)
+        see(1_000, parent, child, connected = setOf("here"))
+        see(7_000, parent, child, connected = setOf("here"))
+        val parked = child.copy(status = "completed", sidebar = child.sidebar.copy(sidebarStatus = "idle"))
+        see(8_000, parent, parked)
+        see(14_000, parent, parked)
+        assertTrue(delivered.isEmpty())
+        val finished = parked.copy(sidebar = parked.sidebar.copy(sidebarStatus = "completed"))
+        see(15_000, parent, finished)
+        see(20_000, parent, finished)
+        assertEquals(listOf("root"), delivered)
+    }
+
     @Test fun onlyNotifiesAfterAnUninterruptedStopAndOnlyOnce() {
         see(0, done(1))
         see(6_000, done(1))
