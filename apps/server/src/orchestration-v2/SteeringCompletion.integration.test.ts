@@ -58,6 +58,8 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
+const automatedUpdate =
+  "[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\n";
 
 it.effect.each(
   (
@@ -517,8 +519,13 @@ it.effect.each(
       }
       assert.equal(started.length, 2);
       assert.equal(started[1]?.message.messageId, messageId);
-      if (mailbox) assert.include(started[1]?.message.text ?? "", String(taskId));
-      else assert.equal(started[1]?.message.text, "fix the popover");
+      const received = started[1]?.message.text ?? "";
+      if (mailbox) {
+        assert.isTrue(received.startsWith(automatedUpdate));
+        assert.include(received, String(taskId));
+      } else {
+        assert.equal(received, `${question ? automatedUpdate : ""}fix the popover`);
+      }
       assert.deepEqual(started[1]?.message.attachments, [
         {
           type: "image",
@@ -863,7 +870,7 @@ it.effect.each([
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.deepEqual(
           steered,
-          steers ? [`${notification.summary}\nexit 0: built 12 files`] : [],
+          steers ? [`${automatedUpdate}${notification.summary}\nexit 0: built 12 files`] : [],
         );
         assert.lengthOf(started, 1);
         assert.equal(
@@ -872,6 +879,7 @@ it.effect.each([
         );
         const message = after.messages.find((candidate) => candidate.id === messageId);
         assert.deepEqual(message?.notification, notification);
+        assert.equal(message?.text, `${notification.summary}\nexit 0: built 12 files`);
         if (steers) assert.equal(message?.runId, started[0]?.runId);
         assert.deepEqual(after.thread.modelSelection, composerSelection);
       }).pipe(Effect.provide(layer));
@@ -4051,7 +4059,7 @@ it.effect("restarts by stopping the running turn when the provider cannot interr
       assert.deepEqual(steered, []);
       assert.deepEqual(yield* read(threadId), {
         queue: ["queued"],
-        started: ["first", "do this instead"],
+        started: ["first", `${automatedUpdate}do this instead`],
         stopRequested: true,
       });
     }).pipe(Effect.provide(layer));

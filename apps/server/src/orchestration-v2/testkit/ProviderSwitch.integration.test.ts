@@ -5644,6 +5644,9 @@ describe("orchestration v2 provider switching", () => {
     }),
   );
 
+  const delegatedWakePrefix = (taskId: string) =>
+    `[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\nDelegated task ${taskId}`;
+
   // regression: #44614 a delegated task's completion woke the scheduled fresh run's session
   it.live("wakes the thread's own session for a delegated task after a scheduled fresh run", () =>
     Effect.gen(function* () {
@@ -5786,7 +5789,7 @@ describe("orchestration v2 provider switching", () => {
           turnFor("user-first")!.nativeThreadId,
         );
         // The task belongs to the user's session; the scheduled side session never saw it.
-        const wake = turns.find((turn) => turn.text.startsWith(`Delegated task ${taskId}`));
+        const wake = turns.find((turn) => turn.text.startsWith(delegatedWakePrefix(taskId)));
         assert.equal(wake?.nativeThreadId, turnFor("user-first")!.nativeThreadId);
       }).pipe(
         Effect.provide(
@@ -5960,7 +5963,7 @@ describe("orchestration v2 provider switching", () => {
           turns.find((turn) => turn.text.endsWith("user-first"))!.nativeThreadId,
         );
         const wakeFor = (taskId: string) =>
-          turns.find((turn) => turn.text.startsWith(`Delegated task ${taskId}`));
+          turns.find((turn) => turn.text.startsWith(delegatedWakePrefix(taskId)));
         assert.equal(wakeFor(firstTask)?.nativeThreadId, scheduledThread);
         assert.equal(wakeFor(followUpTask)?.nativeThreadId, scheduledThread);
       }).pipe(

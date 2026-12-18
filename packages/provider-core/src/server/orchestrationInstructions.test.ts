@@ -44,8 +44,13 @@ describe("T3 device instructions", () => {
     // agent-device's DEVICE_IN_USE advice is to rerun with the owner's --session or close it first.
     assert.include(
       T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
-      "follow its advice once, but never reuse or close another session unless the user explicitly asked; if it still fails,",
+      "Never reuse or close another session without explicit user permission",
     );
+    assert.include(
+      T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+      "Never bypass disabled agent access or a held session",
+    );
+    assert.include(T3_CODE_DEVICE_TOOL_INSTRUCTIONS, "continue independent checks");
   });
 
   it("reach OpenCode and Cursor only when the session holds device access", () => {

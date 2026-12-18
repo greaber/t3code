@@ -3258,6 +3258,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (
               suggestion.length === 0 ||
               suggestion.startsWith("Delegated task") ||
+              suggestion.startsWith("[T3 Code automated ") ||
               repeatsAttachmentPrompt(context.input, suggestion)
             ) {
               return;

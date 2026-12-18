@@ -8,13 +8,20 @@ import type { ReviewGuideStackLayer } from "./textGeneration.ts";
 import type { TextGenerationPolicy } from "@t3tools/provider-core/server/textGenerationPolicy";
 
 const EARLIER_CONTENT_TRUNCATION_MARKER = "[Earlier content truncated]\n\n";
+const GIT_INSTRUCTION_LIMIT = 65_536;
 
 function policyInstruction(
   instruction: string | undefined,
-  heading = "Additional instructions:",
+  options?: { heading?: string; maxChars?: number },
 ): ReadonlyArray<string> {
   const trimmed = instruction?.trim();
-  return trimmed ? ["", heading, limitSection(trimmed, 20_000)] : [];
+  return trimmed
+    ? [
+        "",
+        options?.heading ?? "Additional instructions:",
+        limitSection(trimmed, options?.maxChars ?? 20_000),
+      ]
+    : [];
 }
 
 export interface CommitMessagePromptInput {
@@ -40,7 +47,7 @@ export function buildCommitMessagePrompt(input: CommitMessagePromptInput) {
       ? ["- branch must be a short semantic git branch fragment for this change"]
       : []),
     "- capture the primary user-visible or developer-visible change",
-    ...policyInstruction(input.policy?.commitInstructions),
+    ...policyInstruction(input.policy?.commitInstructions, { maxChars: GIT_INSTRUCTION_LIMIT }),
     "",
     `Branch: ${input.branch ?? "(detached)"}`,
     "",
@@ -122,7 +129,9 @@ export function buildPrContentPrompt(input: PrContentPromptInput) {
           "- when your instructions or the template ask for the model or harness that made the change, include that attribution and credit every model and harness listed under 'Change produced by' (comma-separated), never the model writing this description; otherwise add no attribution",
         ]
       : []),
-    ...policyInstruction(input.policy?.changeRequestInstructions),
+    ...policyInstruction(input.policy?.changeRequestInstructions, {
+      maxChars: GIT_INSTRUCTION_LIMIT,
+    }),
     ...(changeRequestTemplate
       ? ["", "Repository change request template:", limitSection(changeRequestTemplate, 8_000)]
       : []),
@@ -503,10 +512,9 @@ ${limitTitleMessage(forkSource.history, 8_000)}`;
 }
 
 function threadTitlePromptSuffix(input: ThreadTitlePromptInput): string {
-  const additionalInstructions = policyInstruction(
-    input.instructions,
-    "Title instructions from the user:",
-  );
+  const additionalInstructions = policyInstruction(input.instructions, {
+    heading: "Title instructions from the user:",
+  });
   const attachmentLines = (input.attachments ?? []).map(
     (attachment) => `- ${attachment.name} (${attachment.mimeType}, ${attachment.sizeBytes} bytes)`,
   );

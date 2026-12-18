@@ -4386,7 +4386,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect("does not suggest a sample that imitates a delegated task wake", () =>
+  it.effect.each(["legacy", "labeled"])("filters %s delegated task wake samples", (format) =>
     Effect.gen(function* () {
       const nativeThreadId = "suggest-wake-thread";
       const prompt = "Delegate the README check.";
@@ -4438,7 +4438,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ...completedAndSampled(
               "wake-turn-1",
               4,
-              "Delegated task (Read README) [completed]: Here is the first line of the README.",
+              (format === "labeled"
+                ? "[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\n"
+                : "") +
+                "Delegated task (Read README) [completed]: Here is the first line of the README.",
             ),
             ...second.slice(5, 7).map((entry) => withReplayRequestId(entry, 5)),
             ...completedAndSampled("wake-turn-2", 6, "add tests for subtract"),
@@ -7052,6 +7055,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const retries = outcome === "exhaust" ? 5 : outcome === "stop" ? 0 : 1;
       const questions = name === "delegated-question";
       const steeredText = questions ? "Which change should I use?" : "Use the smaller change.";
+      // The direct adapter receives the same labeled input as the orchestrator's replay below.
+      const providerSteerText = questions
+        ? `[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\n${steeredText}`
+        : steeredText;
       for (let attempt = 1; attempt <= retries; attempt++) {
         const startId =
           3 +
@@ -7203,7 +7210,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   ? {
                       threadId: nativeThreadId,
                       expectedTurnId: nativeTurnId(attempt),
-                      input: [{ type: "text", text: steeredText }],
+                      input: [{ type: "text", text: providerSteerText }],
                     }
                   : { threadId: nativeThreadId, turnId: nativeTurnId(attempt) },
               },
@@ -7319,7 +7326,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   ...turnInput,
                   ...(outcome === "after-steer" ? { appContext: [appNote] } : {}),
                   providerTurnId,
-                  message: { ...turnInput.message, text: steeredText },
+                  message: { ...turnInput.message, text: providerSteerText },
                 })
                 .pipe(Effect.forkScoped)
             : undefined;

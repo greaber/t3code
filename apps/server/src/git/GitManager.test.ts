@@ -59,6 +59,10 @@ import {
   fromRunner,
   decodeJsonReply,
 } from "@t3tools/provider-core/server/textGenerationOperations";
+import {
+  buildCommitMessagePrompt,
+  buildPrContentPrompt,
+} from "@t3tools/provider-core/server/textGenerationPrompts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -4068,6 +4072,50 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
 
       expect(committed).toEqual(["ci: run E2E on pull requests", "feat(web)!: a new layout"]);
     }),
+  );
+
+  it.effect(
+    "keeps repository guidance beyond 20 KB in both Git prompts and bounds large files",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const guide = NodePath.join(repoDir, "AGENTS.md");
+        const prompts: string[] = [];
+        const { manager } = yield* makeManager({
+          textGeneration: {
+            generateCommitMessage: (input) => {
+              prompts.push(
+                buildCommitMessagePrompt({ ...input, stagedSummary: "", stagedPatch: "" }).prompt,
+                buildPrContentPrompt({
+                  policy: input.policy,
+                  baseBranch: "main",
+                  headBranch: "feature",
+                  commitSummary: "",
+                  diffSummary: "",
+                  diffPatch: "",
+                }).prompt,
+              );
+              return Effect.succeed({ subject: "Update guidelines", body: "" });
+            },
+          },
+        });
+
+        NodeFS.writeFileSync(guide, "Guidance\n".repeat(2_600) + "Include verification details.");
+        yield* runStackedAction(manager, { cwd: repoDir, action: "commit" });
+        expect(prompts).toHaveLength(2);
+        for (const prompt of prompts) expect(prompt).toContain("Include verification details.");
+
+        NodeFS.writeFileSync(guide, "Use a scope.\n" + "🍏".repeat(40_000) + "Past the limit");
+        yield* runStackedAction(manager, { cwd: repoDir, action: "commit" });
+        expect(prompts).toHaveLength(4);
+        for (const prompt of prompts.slice(2)) {
+          expect(prompt).toContain("Use a scope.");
+          expect(prompt).toContain("[truncated]");
+          expect(prompt).not.toContain("�");
+          expect(prompt).not.toContain("Past the limit");
+        }
+      }),
   );
 
   it.effect("includes CLAUDE.md for Claude writers only when it differs from AGENTS.md", () =>
