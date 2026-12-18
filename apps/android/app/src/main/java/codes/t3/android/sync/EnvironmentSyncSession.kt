@@ -752,7 +752,7 @@ class EnvironmentSyncSession(
                     T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
                         val row = parsed.toEntity(envId, threadId)
                         if (row.type == "user_message" || row.type == "assistant_message") {
-                            db.threadItems().saveMessage(row, isFallback = false)
+                            db.threadItems().saveMessage(row, turnItemId = payload.getValue("id").jsonPrimitive.content)
                         } else if (row.type == "user_input_request" && row.status in setOf("waiting", "pending", "running")) {
                             val previous = db.threadItems().getById(envId, threadId, row.itemId)
                             if (previous?.status != "completed" && previous?.status != "cancelled") {
@@ -770,7 +770,7 @@ class EnvironmentSyncSession(
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseMessageAsTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
                         if (parsed.text.isNotEmpty() || parsed.title != null) {
-                            db.threadItems().saveMessage(parsed.toEntity(envId, threadId), isFallback = true)
+                            db.threadItems().saveMessage(parsed.toEntity(envId, threadId), turnItemId = null)
                         }
                     }
                 }

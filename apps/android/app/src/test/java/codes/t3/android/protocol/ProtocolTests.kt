@@ -306,6 +306,23 @@ class ProtocolTests {
     }
 
     @Test
+    fun userRoleMessagesFromAnAgentAreAttributedOnBothStreams() {
+        fun titles(metadata: String): List<String?> {
+            val obj = json.parseToJsonElement(
+                """{"id":"turn","messageId":"m","type":"user_message","role":"user","text":"Hello",$metadata}""",
+            ).jsonObject
+            return listOf(
+                T3ProtocolParser.parseTurnItem(obj, 1)!!.title,
+                T3ProtocolParser.parseMessageAsTurnItem(obj, 1)!!.title,
+            )
+        }
+        assertEquals(listOf("Agent", "Agent"), titles(""""createdBy":"agent","senderThreadId":"another""""))
+        assertEquals(listOf("Agent · Review", "Agent · Review"), titles(""""createdBy":"agent","linkedSender":{"title":"Review"}"""))
+        assertEquals(listOf("T3 Code", "T3 Code"), titles(""""createdBy":"agent","creationSource":"server""""))
+        assertEquals(listOf(null, null), titles(""""createdBy":"user""""))
+    }
+
+    @Test
     fun backgroundNotificationsKeepTheirDetailsWithoutEchoingTheAgentPromptAsMyMessage() {
         val message = json.parseToJsonElement(
             """{"id":"m","role":"user","text":"Internal wake","notification":{"summary":"Review finished"}}""",

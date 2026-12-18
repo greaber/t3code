@@ -636,6 +636,18 @@ object T3ProtocolParser {
         return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count)
     }
 
+    private fun userMessageTitle(obj: JsonObject): String? {
+        val audio = audioTitle(obj)
+        if (obj["createdBy"] != JsonPrimitive("agent") || obj["scheduledTaskId"] != null) return audio
+        val linked = obj["linkedSender"] as? JsonObject
+        val sender = when {
+            obj["creationSource"] == JsonPrimitive("server") -> "T3 Code"
+            else -> linked?.get("title")?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }?.let { "Agent · $it" } ?: "Agent"
+        }
+        return if (audio == null) sender else "$sender · $audio"
+    }
+
     private fun audioTitle(obj: JsonObject): String? {
         val files = obj["attachments"] as? JsonArray ?: return null
         val file = files.firstNotNullOfOrNull { element ->
@@ -700,7 +712,7 @@ object T3ProtocolParser {
                     ordinal = ordinal,
                     type = type,
                     role = "user",
-                    title = audioTitle(obj),
+                    title = userMessageTitle(obj),
                     text = text,
                     detailJson = null,
                     streaming = false,
@@ -1021,7 +1033,7 @@ object T3ProtocolParser {
             ordinal = fallbackOrdinal,
             type = if (role == "user") "user_message" else "assistant_message",
             role = role,
-            title = if (role == "user") audioTitle(obj) else null,
+            title = if (role == "user") userMessageTitle(obj) else null,
             text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             detailJson = null,
             streaming = obj["streaming"]?.jsonPrimitive?.booleanOrNull == true,

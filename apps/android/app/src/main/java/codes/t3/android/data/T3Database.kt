@@ -77,15 +77,15 @@ abstract class T3Database : RoomDatabase() {
 
         private val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // Refresh on next sync. Old rows lack assistant message IDs and may have
-                // truncated direct messages. Keep the offline copy until a snapshot arrives.
+                // Refresh on next sync. Old rows lack message IDs or sender attribution and
+                // can truncate direct messages. Keep the offline copy until a snapshot arrives.
                 db.execSQL(
                     """
                     UPDATE threads SET lastSyncedSequence = NULL
                     WHERE EXISTS (
                         SELECT 1 FROM thread_items i
                         WHERE i.environmentId = threads.environmentId AND i.threadId = threads.threadId
-                          AND (i.type IN ('assistant_message', 'notification', 'user_input_request')
+                          AND (i.type IN ('user_message', 'assistant_message', 'notification', 'user_input_request')
                                OR (i.type = 'dynamic_tool' AND (i.title LIKE '%send_to_user%' OR i.title = 'execute')))
                     )
                     """.trimIndent(),
