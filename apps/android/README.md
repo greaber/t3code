@@ -38,6 +38,8 @@ Choose an audio-capable Codex model, then tap **Record audio** in a new or exist
 
 When you open the app, it checks GitHub for updates. After a successful check it waits one hour before checking again in the same session. If the check failed it can retry after five minutes. A dot on the settings icon marks a new release. Open **Servers & settings → App Updates** to install it, check immediately or turn off automatic checks.
 
+If you close the installer, T3 can reuse the saved download when you try again. It checks the file against the release checksum first. Android still runs its usual installation checks.
+
 ## Pairing a Server
 
 ### Recommended: `t3-link` Mesh (PQ QUIC)
