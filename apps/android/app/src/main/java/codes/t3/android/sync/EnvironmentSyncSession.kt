@@ -136,7 +136,7 @@ class EnvironmentSyncSession(
     private val focus = MutableStateFlow<Focus?>(null)
     private val steering = android.util.LruCache<String, ThreadSteering>(64)
 
-    private val notifiedRequests = ConcurrentHashMap.newKeySet<String>()
+    private val notifiedRequests = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var activeSocket: EffectRpcSocket? = null
@@ -504,6 +504,7 @@ class EnvironmentSyncSession(
 
     private suspend fun removeThread(threadId: String) {
         updateSteering(threadId, null)
+        clearSupersededAlert(threadId, null)
         db.threads().delete(envId, threadId)
         db.threadItems().deleteByThread(envId, threadId)
         db.pendingRequests().deleteByThread(envId, threadId)
@@ -540,9 +541,20 @@ class EnvironmentSyncSession(
             }
             if (!archiveOnly) db.environments().updateShellSequence(envId, sequence)
         }
+        if (!fromCache && notifiedRequests.isNotEmpty()) {
+            threads.forEach { clearSupersededAlert(it.threadId, it.pendingRequestId) }
+        }
+    }
+
+    private fun clearSupersededAlert(threadId: String, pendingId: String?) {
+        val posted = notifiedRequests[threadId] ?: return
+        if (posted != pendingId && notifiedRequests.remove(threadId, posted)) {
+            notifier.cancelPendingRequest(envId, threadId, posted)
+        }
     }
 
     private suspend fun maybeNotifyShellChange(previous: ThreadEntity?, next: ThreadEntity) {
+        clearSupersededAlert(next.threadId, next.pendingRequestId)
         if (!isNotificationsEnabled()) return
         val (focusedEnv, focusedThread) = focusedThreadProvider()
         val isOnScreen = focusedEnv == envId && focusedThread == next.threadId
@@ -550,8 +562,7 @@ class EnvironmentSyncSession(
 
         // 1. New pending approval or user question
         if (next.hasPendingRequest && next.pendingRequestId != null) {
-            val key = "$envId:${next.threadId}:${next.pendingRequestId}"
-            if (notifiedRequests.add(key)) {
+            if (notifiedRequests.put(next.threadId, next.pendingRequestId) != next.pendingRequestId) {
                 notifier.notifyPendingRequest(
                     envId = envId,
                     threadId = next.threadId,
@@ -731,7 +742,8 @@ class EnvironmentSyncSession(
                 cursorAtSubscribe = thread?.lastSyncedSequence
                 val payload = buildJsonObject {
                     put("threadId", threadId)
-                    if (!target.reload && thread?.historyCursor != null && thread.lastSyncedSequence != null) {
+                    val needPolicy = thread?.activeRunId != null && steering.get(threadId) == null
+                    if (!target.reload && !needPolicy && thread?.historyCursor != null && thread.lastSyncedSequence != null) {
                         put("afterSequence", thread.lastSyncedSequence)
                     }
                     put("requestCompletionMarker", true)
@@ -838,7 +850,7 @@ class EnvironmentSyncSession(
             val requests = reqEntities.map { incoming ->
                 if (replacingFutureCursor || incoming.status != "pending") return@map incoming
                 val saved = db.pendingRequests().getById(envId, tid, incoming.requestId)
-                if (saved == null || saved.status == "pending") return@map incoming
+                if (saved == null || !saved.isTerminal) return@map incoming
                 T3ProtocolParser.requestItemId(saved.payloadJson)?.let { id ->
                     db.threadItems().getById(envId, tid, id)?.let { closedItems[id] = it }
                 }
@@ -857,22 +869,27 @@ class EnvironmentSyncSession(
                 source["thread"]?.jsonObject?.get("updatedAt")?.jsonPrimitive?.contentOrNull,
             )
             // A shell update can announce a new question after the window was read.
-            val current = replacingFutureCursor || shellSeq == null || shellSeq <= projection.snapshotSequence ||
+            val current = (shellSeq == null && !replacingFutureCursor) ||
+                (shellSeq != null && shellSeq <= projection.snapshotSequence) ||
                 (updated != null && thread != null && updated > thread.updatedAt)
             val pending = db.pendingRequests()
             if (replacingFutureCursor) pending.deleteByThread(envId, tid)
-            if (complete && current) pending.closePending(envId, tid)
+            // The thread cursor guards materialized forms. The global shell cursor may
+            // be further ahead due to unrelated activity and only guards a shell-only badge.
+            if (complete) pending.closePending(envId, tid)
             if (requests.isNotEmpty()) pending.upsertAll(requests)
             if (thread?.pendingRequestId != null && thread.pendingRequestKind != "user_only") {
                 if (complete && current && pending.getById(envId, tid, thread.pendingRequestId) == null) {
-                    // A badge can arrive without a matching local form. Keep a small terminal
-                    // record so replay of that same shell item cannot reopen the request.
+                    // An older shell replay cannot reopen an absent request, but a
+                    // later detail event still can. Only explicit resolutions are final.
                     pending.upsert(PendingRequestEntity(
                         envId, tid, thread.pendingRequestId, thread.pendingRequestKind.orEmpty(),
-                        "", null, null, "{}", "resolved", thread.updatedAt,
+                        "", null, null, "{}", "absent", thread.updatedAt,
                     ))
                 }
-                db.refreshResolvedRequest(envId, tid)
+            }
+            if (thread?.hasPendingRequest == true || requests.isNotEmpty()) {
+                db.reconcileRequestBadge(envId, tid, requests.firstOrNull { it.status == "pending" })
             }
             pending.trimClosed(envId, tid)
             db.threads().updateHistoryCursor(envId, projection.threadId, cursor)
@@ -943,7 +960,11 @@ class EnvironmentSyncSession(
                 if (payload != null) applyRequestUpdate(threadId, payload, isTurn = false)
             }
             "provider-session.attached", "provider-session.updated" -> {
-                payload?.let(ThreadSteering::fromSession)?.let { updateSteering(threadId, it) }
+                val policy = payload?.let(ThreadSteering::fromSession)
+                val current = steering.get(threadId)?.sessionId
+                if (policy != null && (type == "provider-session.attached" || current == null || current == policy.sessionId)) {
+                    updateSteering(threadId, policy)
+                }
             }
             "provider-session.detached" -> {
                 val detached = payload?.get("providerSessionId")?.jsonPrimitive?.contentOrNull
@@ -988,7 +1009,7 @@ class EnvironmentSyncSession(
         val existing = db.pendingRequests().getById(envId, threadId, parsed.requestId)
         val previous = existing?.let { runCatching { json.parseToJsonElement(it.payloadJson).jsonObject }.getOrNull() }
         val merged = if (existing == null) next else (if (isTurn) existing else next).copy(
-            status = if (existing.status != "pending") existing.status else next.status,
+            status = if (existing.isTerminal) existing.status else next.status,
             title = if (!isTurn && next.title == "Approval Required") existing.title else next.title,
             prompt = next.prompt ?: existing.prompt,
             reason = next.reason ?: existing.reason,
@@ -997,7 +1018,7 @@ class EnvironmentSyncSession(
             } else T3ProtocolParser.approvalPayload(payload, previous),
         )
         db.pendingRequests().upsert(merged)
-        if (merged.status != "pending") db.refreshResolvedRequest(envId, threadId)
+        db.reconcileRequestBadge(envId, threadId, merged)
     }
 
     private suspend fun acknowledgeOutbox(threadId: String, messageIds: List<String>) {

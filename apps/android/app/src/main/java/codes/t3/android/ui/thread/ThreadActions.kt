@@ -75,11 +75,16 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
 
     fun isResponding(key: ThreadKey, requestId: String) = responding[key to requestId] == true
 
-    fun respond(key: ThreadKey, requestId: String, action: suspend () -> Unit) {
+    fun respond(
+        key: ThreadKey,
+        requestId: String,
+        failure: String = "Could not confirm your response. Check the request before trying again.",
+        action: suspend () -> Unit,
+    ) {
         val request = key to requestId
         if (isResponding(key, requestId)) return
         responding[request] = true
-        perform("Could not confirm your response. Check the request before trying again.") {
+        perform(failure) {
             try {
                 action()
                 answers.remove(request)

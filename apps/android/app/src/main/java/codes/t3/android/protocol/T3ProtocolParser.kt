@@ -241,7 +241,7 @@ internal data class ThreadRuntime(val status: String, val activeRunId: String?) 
         status in activeStatuses && activeRunId != run.id &&
             (activeRunId != null || run.status == "queued" || run.cancelledBeforeStart) -> this
         (run.status == "queued" && !run.held) || hasQueue() -> ThreadRuntime("queued", null)
-        run.held -> ThreadRuntime("idle", null)
+        run.held -> ThreadRuntime(if (status == "failed") "failed" else "idle", null)
         else -> ThreadRuntime(run.status, null)
     }
 
@@ -604,7 +604,7 @@ object T3ProtocolParser {
         }
         val active = runs.asSequence().filter { it.status in ThreadRuntime.activeStatuses }.maxByOrNull { it.ordinal }
         val queued = runs.filter { it.status == "queued" }.sortedWith(compareBy({ it.queuePosition }, { it.ordinal }))
-        val latest = runs.asSequence().filterNot { it.cancelledBeforeStart }.maxByOrNull { it.ordinal } ?: runs.lastOrNull()
+        val latest = runs.asSequence().filterNot { it.cancelledBeforeStart || it.held }.maxByOrNull { it.ordinal }
         val deferred = runs.mapNotNullTo(HashSet()) {
             if (it.status == "queued" || it.cancelledBeforeStart) it.id else null
         }
@@ -675,8 +675,8 @@ object T3ProtocolParser {
             snapshotSequence = snapshotSequence,
             title = title,
             status = active?.status ?: when {
-                queued.isEmpty() -> latest?.status ?: "idle"
-                queued.all { it.held } -> "idle"
+                queued.isEmpty() -> latest?.status ?: runs.lastOrNull()?.status ?: "idle"
+                queued.all { it.held } -> if (latest?.status == "failed") "failed" else "idle"
                 else -> "queued"
             },
             activeRunId = active?.id,
@@ -1039,7 +1039,7 @@ object T3ProtocolParser {
                     "compaction" -> "Compaction"
                     else -> "Interrupted"
                 },
-                text = obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                text = obj[if (type == "compaction") "summary" else "message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 detailJson = if (type == "run_interrupt_request" || type == "compaction") {
                     obj["runId"]?.jsonPrimitive?.contentOrNull
                 } else null,

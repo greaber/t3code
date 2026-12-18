@@ -14,6 +14,7 @@ internal data class ThreadSteering(
 ) {
     companion object {
         fun fromSession(session: JsonObject): ThreadSteering? {
+            if (session.string("status") in setOf("error", "stopped")) return null
             val turns = (session["capabilities"] as? JsonObject)?.get("turns") as? JsonObject ?: return null
             return ThreadSteering(
                 sessionId = session.string("id") ?: return null,
@@ -50,8 +51,8 @@ internal fun ThreadRuntime.steerTarget(
     compacting: Boolean,
     policy: ThreadSteering?,
 ): String? {
-    if (!synced || stopping || policy?.supported == false) return null
-    if (waiting && policy?.whileWaiting == false) return null
-    if (compacting && policy?.duringCompaction != true) return null
+    if (!synced || stopping || policy?.supported != true) return null
+    if (waiting && !policy.whileWaiting) return null
+    if (compacting && !policy.duringCompaction) return null
     return steerTargetRunId
 }

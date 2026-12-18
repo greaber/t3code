@@ -657,7 +657,7 @@ internal fun ThreadScreen(
                                 running = runtime.interruptTargetRunId != null,
                                 enabled = syncStatus == null && canSendHere && !actions.isResponding(key, actionKey),
                                 onChange = { start ->
-                                    actions.respond(key, actionKey) {
+                                    actions.respond(key, actionKey, "Could not confirm the change to the queue.") {
                                         syncManager.updateQueuedRun(envId, threadId, runId, start)
                                     }
                                 },
@@ -936,14 +936,16 @@ internal fun groupTimelineItems(
     }
     flushWork()
     // Queued ordinals are delivery positions, independent of the conversation's turn ordinals.
+    var firstHeldRunId: String? = null
     for (item in queued) {
         val messageId = item.userMessageId() ?: continue
         if (messageId in userEntries) continue
+        if (firstHeldRunId == null && item.status == "held") firstHeldRunId = item.detailJson
         userEntries[messageId] = result.size
         result.add(TimelineDisplayEntry.Single(item))
     }
     return ThreadTimeline(
-        result, userEntries.keys, pendingRequests, queued.firstOrNull { it.status == "held" }?.detailJson,
+        result, userEntries.keys, pendingRequests, firstHeldRunId,
         stopping, compacting,
     )
 }

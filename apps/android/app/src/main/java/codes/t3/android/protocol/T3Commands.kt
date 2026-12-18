@@ -118,14 +118,13 @@ object T3Commands {
         put("threadId", threadId)
         put("runId", runId)
         put("reason", "Stopped from T3 Android")
-        put("holdQueue", true)
     }
 
     fun queuedRun(threadId: String, runId: String, start: Boolean): JsonObject = buildJsonObject {
-        put("type", if (start) "queued-run.start" else "queued-run.cancel")
+        put("type", if (start) "queue.resume" else "queued-run.cancel")
         put("commandId", newCommandId())
         put("threadId", threadId)
-        put("runId", runId)
+        if (!start) put("runId", runId)
     }
 
     fun respondApproval(

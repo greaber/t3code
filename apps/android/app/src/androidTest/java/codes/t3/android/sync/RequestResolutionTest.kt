@@ -128,6 +128,7 @@ class RequestResolutionTest {
         assertNull(db.pendingRequests().firstPending("server", "a"))
         session.handleThreadStreamItem("a", restored, cursorAtSubscribe = 40)
         assertEquals(12L, db.threads().getById("server", "a")?.lastSyncedSequence)
+        assertEquals("first", db.threads().getById("server", "a")?.pendingRequestId)
         assertEquals("first", db.pendingRequests().firstPending("server", "a")?.requestId)
         event(13, "runtime-request.updated", """{"id":"first","kind":"user_input","status":"resolved"}""")
         assertNull(db.pendingRequests().firstPending("server", "a"))
@@ -169,6 +170,53 @@ class RequestResolutionTest {
         assertEquals("new", db.threads().getById("server", "a")?.pendingRequestId)
         question("new", 10)
         assertEquals("pending", db.pendingRequests().getById("server", "a", "new")?.status)
+    }
+
+    @Test
+    fun restoringACursorKeepsANewerHomeQuestionAndItsForm() = runBlocking {
+        db.environments().upsert(EnvironmentEntity("server", "Test", "https://example.test", ""))
+        home("old")
+        question("old", 40)
+        session.applyShellItem(json("""
+            {"kind":"thread.updated","sequence":13,"thread":{"id":"a",
+             "pendingRuntimeRequest":{"id":"new","kind":"user_input","status":"pending"}}}
+        """))
+        session.handleThreadStreamItem("a", json("""
+            {"kind":"snapshot","snapshotSequence":12,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
+        """), cursorAtSubscribe = 40)
+        assertEquals("new", db.threads().getById("server", "a")?.pendingRequestId)
+        question("new", 13)
+        assertEquals("new", db.pendingRequests().firstPending("server", "a")?.requestId)
+        assertEquals("new", db.threads().getById("server", "a")?.pendingRequestId)
+    }
+
+    @Test
+    fun otherThreadsAdvancingTheShellDoNotKeepAnAgedOutFormOpen() = runBlocking {
+        db.environments().upsert(EnvironmentEntity("server", "Test", "https://example.test", ""))
+        home("old")
+        question("old", 1)
+        session.applyShellItem(json("""
+            {"kind":"thread.updated","sequence":100,"thread":{"id":"a","updatedAt":"2026-03-03T03:00:00Z"}}
+        """))
+        session.handleThreadStreamItem("a", json("""
+            {"kind":"snapshot","snapshotSequence":90,"historyCursor":"older","hasMoreHistory":true,
+             "projection":{"thread":{"id":"a","updatedAt":"2026-03-03T03:00:00Z"},"runtimeRequests":[]}}
+        """), cursorAtSubscribe = 1)
+        assertNull(db.pendingRequests().firstPending("server", "a"))
+        assertNull(db.threads().getById("server", "a")?.pendingRequestId)
+    }
+
+    @Test
+    fun anInferredClosureCannotHideALaterAuthoritativeQuestion() = runBlocking {
+        home("new")
+        session.handleThreadStreamItem("a", json("""
+            {"kind":"snapshot","snapshotSequence":9,"historyCursor":"older","hasMoreHistory":true,
+             "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
+        """))
+        question("new", 10)
+        assertEquals("new", db.pendingRequests().firstPending("server", "a")?.requestId)
+        assertEquals("new", db.threads().getById("server", "a")?.pendingRequestId)
     }
 
     @Test

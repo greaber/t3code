@@ -50,12 +50,30 @@ class ThreadQueueTest {
         assertEquals("idle", projection.status)
         val item = projection.items.single().toEntity("env", "thread")
         assertEquals("held", item.status)
+        val duplicate = item.copy(itemId = "turn-item:message:two", status = "completed")
+        val third = item.copy(itemId = "msg:three", detailJson = "c")
+        assertEquals("c", groupTimelineItems(listOf(duplicate, item, third)).firstHeldRunId)
         val run = T3ProtocolParser.parseRun(obj("""{"id":"b","status":"queued","userMessageId":"two","queueHeld":true}"""))!!
         assertEquals("idle", ThreadRuntime("queued", null).after(run) { false }.status)
         val slot = run.reconcilePrompt("env", "thread", null)
         assertEquals("held", item.copy(status = null).mergeMessage(slot, isFallback = true).status)
         assertEquals(null, run.copy(status = "cancelled").reconcilePrompt("env", "thread", item))
         assertEquals(null, run.copy(status = "running").reconcilePrompt("env", "thread", item)?.status)
+    }
+
+    @Test
+    fun automaticWakesNeverOfferCancelOrMaskTheFailedRun() {
+        val projection = requireNotNull(T3ProtocolParser.parseThreadProjection(obj("""
+            {
+              "thread":{"id":"thread"},
+              "runs":[{"id":"a","status":"failed"},{"id":"b","status":"queued","userMessageId":"two","queueHeld":true}],
+              "messages":[{"id":"two","runId":"b","role":"user","delegatedCompletion":{},"text":"Automatic wake"}]
+            }
+        """), 5))
+        assertEquals("failed", projection.status)
+        assertEquals(emptyList<String>(), projection.items.map { it.text })
+        val notice = obj("""{"id":"three","runId":"c","role":"user","notification":{},"text":"Internal prompt"}""")
+        assertEquals(null, T3ProtocolParser.parseMessageAsTurnItem(notice, 1))
     }
 
     @Test
@@ -112,15 +130,19 @@ class ThreadQueueTest {
         val policy = requireNotNull(ThreadSteering.fromProjection(projection, "a"))
         val disabled = requireNotNull(ThreadSteering.fromProjection(projection, null))
         assertEquals("current", policy.sessionId)
+        val retired = obj("""{"id":"old","providerInstanceId":"p","status":"stopped","capabilities":{"turns":{}}}""")
+        assertEquals(null, ThreadSteering.fromSession(retired))
         val active = ThreadRuntime("running", "a")
         assertEquals("a", active.steerTarget(true, false, false, false, policy))
         assertEquals(null, active.steerTarget(true, false, false, false, disabled))
+        assertEquals(null, active.steerTarget(true, false, false, false, null))
         assertEquals(null, active.steerTarget(false, false, false, false, policy))
         assertEquals(null, active.steerTarget(true, false, true, false, policy))
         assertEquals(null, active.steerTarget(true, false, false, true, policy))
         assertEquals(null, active.steerTarget(true, true, false, false, policy))
         val interrupted = obj("""{"id":"stop","runId":"a","type":"run_interrupt_request","status":"completed"}""")
-        val compacting = obj("""{"id":"compact","runId":"b","type":"compaction","status":"running"}""")
+        val compacting = obj("""{"id":"compact","runId":"b","type":"compaction","status":"running","summary":"Summary"}""")
+        assertEquals("Summary", T3ProtocolParser.parseTurnItem(compacting, 1)?.text)
         val timeline = groupTimelineItems(listOf(interrupted, compacting).map {
             requireNotNull(T3ProtocolParser.parseTurnItem(it, 1)).toEntity("env", "t")
         })
@@ -140,11 +162,11 @@ class ThreadQueueTest {
         val stop = T3Commands.runInterrupt("thread", "a")
         assertEquals("run.interrupt", stop["type"]?.jsonPrimitive?.content)
         assertEquals("a", stop["runId"]?.jsonPrimitive?.content)
-        assertEquals("true", stop["holdQueue"]?.jsonPrimitive?.content)
+        assertEquals(null, stop["holdQueue"])
         for (start in listOf(false, true)) {
             val command = T3Commands.queuedRun("thread", "b", start)
-            assertEquals(if (start) "queued-run.start" else "queued-run.cancel", command["type"]?.jsonPrimitive?.content)
-            assertEquals("b", command["runId"]?.jsonPrimitive?.content)
+            assertEquals(if (start) "queue.resume" else "queued-run.cancel", command["type"]?.jsonPrimitive?.content)
+            assertEquals(if (start) null else "b", command["runId"]?.jsonPrimitive?.content)
         }
     }
 
