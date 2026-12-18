@@ -114,6 +114,8 @@ function forAgent(settings: ServerSettings) {
   );
 }
 
+const isServerSettingsError = Schema.is(ServerSettingsError);
+
 const settingsError = (error: ServerSettingsError) => {
   switch (error.operation) {
     case "write-managed-setting":
@@ -169,7 +171,7 @@ export const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(funct
         if (
           error._tag === "DeviceOperationError" &&
           error.reason === "settings_failed" &&
-          error.cause instanceof ServerSettingsError &&
+          isServerSettingsError(error.cause) &&
           error.cause.operation === "write-managed-setting"
         )
           return yield* settingsError(error.cause);
