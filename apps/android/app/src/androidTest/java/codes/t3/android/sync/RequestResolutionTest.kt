@@ -49,7 +49,7 @@ class RequestResolutionTest {
     """)
 
     private suspend fun verifyEmptyBadge(detail: JsonObject, listSequence: Long) {
-        assertEquals(setOf("a"), session.takeBadgeChecks())
+        assertEquals(setOf("a"), session.takeBadgeChecks().keys)
         assertEquals(true, db.threads().getById("server", "a")?.hasPendingRequest)
         db.refreshRequestBadge("server", "a", { detail }, {
             json("""{"snapshotSequence":$listSequence,"threads":[{"id":"a","pendingRuntimeRequest":null}]}""")

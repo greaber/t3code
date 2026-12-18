@@ -139,7 +139,9 @@ class EnvironmentSyncSession(
     private val steering = android.util.LruCache<String, ThreadSteering>(64)
 
     private val notifiedRequests = ConcurrentHashMap.newKeySet<Pair<String, String>>()
-    private val badgeChecks = MutableStateFlow<Set<String?>>(emptySet())
+    // Keep a suppressed live request ID until the worker can verify it. A general
+    // refresh may be coalesced with the check but cannot erase that evidence.
+    private val badgeChecks = MutableStateFlow<Map<String?, String?>>(emptyMap())
 
     @Volatile
     private var activeSocket: EffectRpcSocket? = null
@@ -193,11 +195,11 @@ class EnvironmentSyncSession(
         focus.update { if (it?.id == threadId) Focus(threadId, reload = true) else it }
     }
 
-    private fun refreshBadges(threadId: String? = null) {
-        badgeChecks.update { it + threadId }
+    private fun refreshBadges(threadId: String? = null, suppressedId: String? = null) {
+        badgeChecks.update { it + (threadId to (suppressedId ?: it[threadId])) }
     }
 
-    internal fun takeBadgeChecks() = badgeChecks.getAndUpdate { emptySet() }
+    internal fun takeBadgeChecks() = badgeChecks.getAndUpdate { emptyMap() }
 
     fun notifyOutboxChanged() {
         outboxTrigger.trySend(Unit)
@@ -497,8 +499,10 @@ class EnvironmentSyncSession(
                         val incoming = parsed.toEntity(envId, previous?.lastSyncedSequence, previous?.historyCursor)
                         val row = db.withCurrentRequest(incoming, previous, sequence)
                         db.threads().upsert(row)
-                        if (row.pendingRequestId != incoming.pendingRequestId || row.hasPendingRequest && (
-                                row.archivedAt != null || row.isSubagent || previous?.pendingRequestId != row.pendingRequestId)
+                        if (row.pendingRequestId != incoming.pendingRequestId) {
+                            refreshBadges(row.threadId, incoming.pendingRequestId)
+                        } else if (row.hasPendingRequest && (row.archivedAt != null ||
+                                row.isSubagent || previous?.pendingRequestId != row.pendingRequestId)
                         ) refreshBadges(row.threadId)
                         // Retaining a local badge until verification is not a new server request.
                         val announced = if (incoming.pendingRequestId == row.pendingRequestId) row
@@ -565,7 +569,7 @@ class EnvironmentSyncSession(
                     hasDetail = it.threadId in badged,
                 )
                 if (!fromCache && it.pendingRequestId != null && row.pendingRequestId != it.pendingRequestId) {
-                    refreshBadges(it.threadId)
+                    refreshBadges(it.threadId, it.pendingRequestId)
                 }
                 row
             })
@@ -634,7 +638,7 @@ class EnvironmentSyncSession(
         while (true) {
             badgeChecks.first { it.isNotEmpty() }
             val checks = takeBadgeChecks()
-            val ids = checks.filterNotNullTo(mutableSetOf())
+            val ids = checks.keys.filterNotNullTo(mutableSetOf())
             // The deduplication set also remembers alerts the user swiped away.
             val posted = if (notifiedRequests.isEmpty()) emptySet() else notifier.activeRequests(envId)
             if (null in checks) {
@@ -663,6 +667,8 @@ class EnvironmentSyncSession(
                             loadArchive = { socket.call(T3RpcMethods.GET_ARCHIVED_SHELL_SNAPSHOT).jsonObject },
                             onDeleted = { clearDeletedThreadAlerts(id) },
                             alerted = posted.filter { it.first == id }.mapTo(mutableSetOf()) { it.second },
+                            suppressedId = checks[id],
+                            onConfirmed = { maybeNotifyShellChange(null, it) },
                         )
                     }
                     closed?.forEach { clearResolvedAlert(id, it) }

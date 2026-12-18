@@ -132,7 +132,9 @@ internal suspend fun T3Database.withCurrentRequest(
 ): ThreadEntity {
     val current = listBadge(thread, previous, liveSequence)
     // Match the server's approval priority even if the form arrived before its list row.
-    if (!hasDetail || current.hasPendingRequest && current.pendingRequestKind != "user_input") return current
+    if (!hasDetail || current.hasPendingRequest &&
+        current.pendingRequestKind != "user_input" && current.pendingRequestKind != "user_only"
+    ) return current
     val next = pendingRequests().firstPending(thread.environmentId, thread.threadId) ?: return current
     return if (current.hasPendingRequest && next.kind == "user_input") current
         else current.withBadge(next.requestId, next.kind)

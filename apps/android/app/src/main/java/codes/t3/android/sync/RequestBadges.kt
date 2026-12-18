@@ -91,7 +91,7 @@ private fun JsonObject.liveRows(threadId: String, after: Long): List<JsonObject>
 private suspend fun BadgeState.stillWaiting(
     threadId: String, alerted: Set<String>, loadFamily: suspend () -> JsonObject,
 ): Boolean {
-    if (!hasBadge || archivedAt != null || id == null || ahead.isNotEmpty() || alerted.any { it != id }) return false
+    if (!hasBadge || archivedAt != null || id == null || alerted.any { it != id }) return false
     val form = open.singleOrNull() ?: return false
     if (form.requestId != id || form.status != "pending") return false
     if (form.kind == "user_input") {
@@ -119,14 +119,19 @@ internal suspend fun T3Database.refreshRequestBadge(
     loadArchive: suspend () -> JsonObject? = { null },
     onDeleted: () -> Unit = {},
     alerted: Set<String> = emptySet(),
+    suppressedId: String? = null,
+    onConfirmed: suspend (ThreadEntity) -> Unit = {},
 ): Set<String> {
-    val before = withTransaction {
-        threads().getById(envId, threadId)?.let { badgeState(it) }
+    val (before, cursor) = withTransaction {
+        val thread = threads().getById(envId, threadId)
+        thread?.let { badgeState(it) } to thread?.lastSyncedSequence
     }
-    if (alerted.isEmpty() && (before == null ||
-            !before.hasBadge && before.open.isEmpty() && before.ahead.isEmpty())
-    ) return emptySet()
-    if (before?.stillWaiting(threadId, alerted, loadFamily) == true) return emptySet()
+    if (suppressedId == null) {
+        if (alerted.isEmpty() && (before == null ||
+                !before.hasBadge && before.open.isEmpty() && before.ahead.isEmpty())
+        ) return emptySet()
+        if (before?.stillWaiting(threadId, alerted, loadFamily) == true) return emptySet()
+    }
     val snapshot = try {
         reload()
     } catch (error: RpcFailureException) {
@@ -163,6 +168,8 @@ internal suspend fun T3Database.refreshRequestBadge(
     val summary = row["pendingRuntimeRequest"] ?: return emptySet()
     if (summary != JsonNull && (summary !is JsonObject || summary.isFallback())) return emptySet()
     val listed = T3ProtocolParser.parseThreadShell(row, forcedArchived = archived) ?: return emptySet()
+    val confirmed = suppressedId != null && listed.pendingRequestId == suppressedId &&
+        requests.any { it.requestId == suppressedId && it.status == "pending" }
 
     return withTransaction {
         val thread = threads().getById(envId, threadId)
@@ -174,9 +181,10 @@ internal suspend fun T3Database.refreshRequestBadge(
             }
         }
         val current = badgeState(thread)
-        // Another writer may have resolved a request, installed a form, or changed
-        // the archived location while these independent RPCs were in flight.
-        val unchanged = current == before && (thread.lastSyncedSequence ?: 0L) <= sequence
+        // A restored child may never enter batch sync. Keep applying fresh reads
+        // even after it is answered again, unless local replay moved in the meantime.
+        val rewind = cursor != null && cursor > sequence && cursor == thread.lastSyncedSequence
+        val unchanged = current == before && (rewind || (thread.lastSyncedSequence ?: 0L) <= sequence)
         val closed = mutableSetOf<String>()
         val ids = requests.mapTo(mutableSetOf()) { it.requestId }
         for (request in requests) {
@@ -187,7 +195,7 @@ internal suspend fun T3Database.refreshRequestBadge(
             // Only reverse one that predated both reads if the server moved backward
             // and both its detail and its list now report that same request as pending.
             val restored = unchanged && request.status == "pending" && listed.pendingRequestId == id &&
-                before.ahead.any { it.requestId == id && it.observedSequence > sequence }
+                (rewind || before.ahead.any { it.requestId == id && it.observedSequence > sequence })
             if (request.kind == "user_only" && request.status == "pending") {
                 // A restored link or secret needs its badge, never a local answer form.
                 if (restored && listed.pendingRequestKind == "user_only") {
@@ -224,5 +232,10 @@ internal suspend fun T3Database.refreshRequestBadge(
         reconcileRequestBadge(envId, threadId)
         pendingRequests().trimClosed(envId, threadId)
         closed
+    }.also {
+        if (confirmed) {
+            val rowAfterCheck = threads().getById(envId, threadId)
+            if (rowAfterCheck != null && rowAfterCheck.pendingRequestId == suppressedId) onConfirmed(rowAfterCheck)
+        }
     }
 }

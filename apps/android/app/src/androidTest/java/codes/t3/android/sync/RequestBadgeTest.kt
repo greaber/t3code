@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -302,7 +303,7 @@ class RequestBadgeTest {
         session.handleThreadStreamItem("thread", snapshot(fields = """"snapshotSequence":22"""))
         assertTrue(session.takeBadgeChecks().isEmpty())
         session.handleThreadStreamItem("thread", snapshot())
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         assertTrue(home().hasPendingRequest)
         checkBadge()
         assertTrue(pendingIds().isEmpty())
@@ -317,7 +318,7 @@ class RequestBadgeTest {
         assertFalse(home().hasPendingRequest)
         session.takeBadgeChecks()
         session.handleThreadStreamItem("thread", snapshot("[$question]"))
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         checkBadge()
         assertFalse(home().hasPendingRequest)
     }
@@ -411,7 +412,7 @@ class RequestBadgeTest {
         assertFalse(home().hasPendingRequest)
         shell(question, 25)
         assertTrue(home().hasPendingRequest)
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         event("A", "pending", 25)
         assertEquals(listOf("A"), pendingIds())
         event("A", "resolved", 26)
@@ -642,7 +643,7 @@ class RequestBadgeTest {
         session.applyShellItem(json("""
             {"kind":"thread.removed","sequence":23,"location":"active","threadId":"thread"}
         """))
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         assertTrue(home().hasPendingRequest)
     }
 
@@ -661,12 +662,12 @@ class RequestBadgeTest {
     fun anIndependentVerificationAheadOfTheRestoredServerCannotHideAQuestion() = runBlocking {
         verifyAnswerAheadOfReplay()
         shell(question, 35)
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         event("A", "pending", 20)
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         val pending = snapshot("[$question]", """"snapshotSequence":30,"historyCursor":"more"""")
         session.handleThreadStreamItem("thread", pending, cursorAtSubscribe = 20)
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
         assertFalse(home().hasPendingRequest)
         checkBadge(pending, family(question, sequence = 35))
         assertEquals(listOf("A"), pendingIds())
@@ -725,7 +726,7 @@ class RequestBadgeTest {
             {"kind":"thread.removed","sequence":23,"location":"active","threadId":"thread"}
         """))
         assertEquals("unverified", pending.getById("env", "thread", "A")?.status)
-        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertEquals(setOf("thread"), session.takeBadgeChecks().keys)
     }
 
     @Test
@@ -848,6 +849,113 @@ class RequestBadgeTest {
         session.handleThreadStreamItem("thread", mixed)
         assertTrue(home().hasPendingRequest)
         assertEquals(listOf("A"), pendingIds())
+    }
+
+    @Test
+    fun aRestoredSubagentApprovalCanReopenEvenWhenReplayReachedItsDecision() = runBlocking {
+        shell(approval)
+        session.handleThreadStreamItem("thread", json("""
+            {"kind":"event","sequence":100,"event":{"type":"runtime-request.updated",
+                "payload":{"id":"B","status":"resolved","kind":"command"}}}
+        """))
+        assertFalse(home().hasPendingRequest)
+        session.takeBadgeChecks()
+        session.applyShellSnapshot(json("""
+            {"snapshotSequence":35,"projects":[],"threads":[{"id":"thread",
+             "lineage":{"relationshipToParent":"subagent"},"pendingRuntimeRequest":$approval}]}
+        """), archiveOnly = false)
+        assertTrue(home().isSubagent)
+        assertFalse(home().hasPendingRequest)
+        val suppressedId = session.takeBadgeChecks()["thread"]
+        assertEquals("B", suppressedId)
+        db.refreshRequestBadge("env", "thread", { snapshot("[$approval]") }, { family(approval) },
+            suppressedId = suppressedId)
+        assertEquals(listOf("B"), pendingIds())
+        assertEquals("command", home().pendingRequestKind)
+        // The child can be approved elsewhere before it is opened on Android.
+        val resolved = snapshot("""[{"id":"B","kind":"command","status":"resolved"}]""",
+            """"snapshotSequence":23,"historyCursor":"more"""")
+        assertEquals(setOf("B"), checkBadge(resolved, family(sequence = 24)))
+        assertFalse(home().hasPendingRequest)
+        assertEquals(100L, db.threads().getById("env", "thread")?.lastSyncedSequence)
+    }
+
+    @Test
+    fun aSeparateClosedRequestDoesNotForceEveryWaitingFormToReload() = runBlocking {
+        waitingForm()
+        checkBadge(snapshot("""[$question,{"id":"B","status":"resolved","kind":"command"}]"""))
+        var reloads = 0
+        db.refreshRequestBadge("env", "thread", {
+            reloads++
+            snapshot("[$question]")
+        }, { family(question) })
+        assertEquals(0, reloads)
+        assertEquals(listOf("A"), pendingIds())
+    }
+
+    @Test
+    fun aQuestionHiddenByAnApprovalIsAnnouncedOnceConfirmed() = runBlocking {
+        shell(approval)
+        session.handleThreadStreamItem("thread", snapshot("[$approval]"))
+        session.takeBadgeChecks()
+        shell(question, 35)
+        assertEquals("command", home().pendingRequestKind)
+        session.reloadThread("thread")
+        val suppressed = session.takeBadgeChecks()["thread"]
+        assertEquals("A", suppressed)
+        val announcements = mutableListOf<String?>()
+        db.refreshRequestBadge("env", "thread", {
+            snapshot("""[$question,{"id":"B","kind":"command","status":"resolved"}]""",
+                """"snapshotSequence":35,"historyCursor":"more"""")
+        }, { family(question, sequence = 35) }, suppressedId = suppressed,
+            onConfirmed = { announcements.add(it.pendingRequestId) })
+        assertEquals(listOf("A"), announcements)
+        assertEquals("user_input", home().pendingRequestKind)
+    }
+
+    @Test
+    fun aCursorAdvancingDuringVerificationIsNotARestore() = runBlocking {
+        shell(question)
+        event("A", "resolved", 100)
+        shell(question, 14)
+        val suppressed = session.takeBadgeChecks()["thread"]
+        assertEquals("A", suppressed)
+        db.refreshRequestBadge("env", "thread", { snapshot("[$question]") }, {
+            session.handleThreadStreamItem("thread", json("""{"kind":"unknown-event","sequence":101}"""))
+            family(question)
+        }, suppressedId = suppressed, onConfirmed = { error("Do not announce a stale answer") })
+        assertTrue(pendingIds().isEmpty())
+        assertFalse(home().hasPendingRequest)
+    }
+
+    @Test
+    fun aRestoredLinkCardAtTheSavedCursorReturnsWithoutAnAnswerForm() = runBlocking {
+        shell(cardSummary("link"))
+        val firstDecision = cards(card("link", "link", "linked")).toMutableMap()
+        firstDecision["snapshotSequence"] = JsonPrimitive(100)
+        session.handleThreadStreamItem("thread", JsonObject(firstDecision))
+        assertFalse(home().hasPendingRequest)
+        session.takeBadgeChecks()
+        shell(cardSummary("link"), 17)
+        val waiting = cards(card("link", "link", "pending")).toMutableMap()
+        waiting["snapshotSequence"] = JsonPrimitive(16)
+        val id = session.takeBadgeChecks()["thread"]
+        assertEquals("link", id)
+        db.refreshRequestBadge("env", "thread", { JsonObject(waiting) },
+            { family(cardSummary("link"), sequence = 17) }, suppressedId = id)
+        assertTrue(home().hasPendingRequest)
+        assertEquals("user_only", home().pendingRequestKind)
+        assertTrue(pendingIds().isEmpty())
+        assertEquals(setOf("link"), checkBadge(cards(card("link", "link", "linked")), family()))
+        assertFalse(home().hasPendingRequest)
+    }
+
+    @Test
+    fun aLiveApprovalAlsoTakesPrecedenceOverAUserOnlyCard() = runBlocking {
+        shell(cardSummary("secret"))
+        session.handleThreadStreamItem("thread", snapshot("[$approval]"))
+        assertEquals(listOf("B"), pendingIds())
+        assertEquals("command", home().pendingRequestKind)
     }
 
     @Test
