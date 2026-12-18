@@ -8,6 +8,7 @@ import {
   isProviderNativeSubagentThread,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2LinkOrigin,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadSendResult,
@@ -58,7 +59,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { liveThreadsLayer } from "./McpToolAccess.testkit.ts";
+import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -216,28 +217,40 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
 );
 
 describe("orchestrator MCP toolkit", () => {
-  it.effect("round-trips t3_settings only for the local full-access thread", () => {
+  it.effect("round-trips t3_settings only for unfenced local full-access threads", () => {
     const environmentId = EnvironmentId.make("environment:mcp-settings");
     const name = "enableProviderUpdateChecks";
+    const trusted = ThreadId.make("thread:trusted");
+    const adopted = ThreadId.make("thread:import:adopted");
+    const restricted = ThreadId.make("thread:import:restricted");
+    const unrecorded = ThreadId.make("thread:unrecorded");
+    const peer = { sessionId: "peer", label: "Laptop" };
+    const origins = new Map<ThreadId, OrchestrationV2LinkOrigin>([
+      [trusted, { ...peer, access: "full-access" }],
+      [adopted, { ...peer, access: "auto", adopted: true }],
+      [restricted, { ...peer, access: "auto" }],
+      [unrecorded, peer],
+    ]);
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const invoke = (
         args: typeof EnvironmentToolkit.tools.t3_settings.parametersSchema.Type,
-        caller?: McpInvocationContext.McpClientCaller,
+        caller: ThreadId | McpInvocationContext.McpClientCaller = parentThreadId,
       ) =>
         server.callTool({ name: "t3_settings", arguments: args }).pipe(
           Effect.provideService(McpSchema.McpServerClient, client),
           Effect.provideService(McpInvocationContext.McpInvocationContext, {
             environmentId,
-            requestNamespace: caller?.sessionId ?? "local",
-            thread: caller
-              ? undefined
-              : {
-                  threadId: parentThreadId,
-                  providerSessionId: "local",
-                  providerInstanceId: codexInstanceId,
-                },
-            client: caller,
+            requestNamespace: typeof caller === "string" ? caller : caller.sessionId,
+            thread:
+              typeof caller === "string"
+                ? {
+                    threadId: caller,
+                    providerSessionId: caller,
+                    providerInstanceId: codexInstanceId,
+                  }
+                : undefined,
+            client: typeof caller === "string" ? undefined : caller,
             capabilities: new Set(["orchestration" as const]),
             issuedAt: 1,
           }),
@@ -264,12 +277,37 @@ describe("orchestrator MCP toolkit", () => {
         expect(error.message).toContain("Tool 't3_settings' not found");
       }
       expect((yield* invoke({ name })).structuredContent).toMatchObject({ name, value: false });
+
+      for (const [threadId, value] of [
+        [trusted, true],
+        [adopted, false],
+      ] as const) {
+        expect((yield* invoke({ name, value }, threadId)).structuredContent).toMatchObject({
+          name,
+          value,
+        });
+        expect((yield* invoke({ name })).structuredContent).toMatchObject({ name, value });
+      }
+      for (const threadId of [restricted, unrecorded]) {
+        for (const args of [{ name }, { name, value: true }]) {
+          const denied = yield* invoke(args, threadId);
+          expect(denied.isError).toBe(true);
+          const payload = denied.content[0];
+          expect(payload?.type === "text" && JSON.parse(payload.text)).toMatchObject({
+            code: "capability_denied",
+          });
+        }
+        expect((yield* invoke({ name })).structuredContent).toMatchObject({ name, value: false });
+      }
     }).pipe(
       Effect.provide(
         McpHttpServer.toolkitRegistration(EnvironmentToolkit, EnvironmentHandlers.layer).pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
           Layer.provide([
-            liveThreadsLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (threadId) =>
+                Effect.succeed({ ...liveThreadShell(threadId), linkOrigin: origins.get(threadId) }),
+            }),
             ThreadCommandExecutor.layer,
             ServerSettings.layerTest({ enableProviderUpdateChecks: true }),
             Layer.mock(ServerEnvironment.ServerEnvironment)({

@@ -60,6 +60,7 @@ import {
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -234,13 +235,28 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
+type CleanupEdit = NonNullable<ServerSettingsPatch["storageCleanup"]>;
+
+function editStorageCleanup(current: ServerSettings, storageCleanup: CleanupEdit) {
+  const { browserArtifactsAfterDays: _browser, logsAfterDays: _logs, ...rules } = storageCleanup;
+  if (current.worktreeCleanup === null || Object.keys(rules).length === 0)
+    return applyServerSettingsPatch(current, { storageCleanup });
+  return applyServerSettingsPatch(current, {
+    storageCleanup,
+    worktreeCleanup: {
+      mode: "custom",
+      rules: { ...resolveWorktreeCleanup(current, null), ...rules },
+    },
+  });
+}
+
 function editProjectOverrides(
   current: ServerSettings,
   projectId: ProjectId,
-  update: (entry: ProjectSettingsOverrides) => ProjectSettingsOverrides,
+  update: (entry: ProjectSettingsOverrides, current: ServerSettings) => ProjectSettingsOverrides,
 ): ServerSettings {
   const { [projectId]: previous, ...others } = current.projectSettingsOverrides;
-  const entry = update(previous ?? {});
+  const entry = update(previous ?? {}, current);
   return {
     ...current,
     projectSettingsOverrides:
@@ -336,10 +352,18 @@ export class ServerSettingsService extends Context.Service<
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Apply worktree rules to the current cleanup policy as well as storage defaults. */
+    readonly updateStorageCleanup: (
+      patch: CleanupEdit,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
     /** Change one project's overrides against the latest entry while holding the settings write lock. */
     readonly updateProjectOverrides: (
       projectId: ProjectId,
-      update: (entry: ProjectSettingsOverrides) => ProjectSettingsOverrides,
+      update: (
+        entry: ProjectSettingsOverrides,
+        current: ServerSettings,
+      ) => ProjectSettingsOverrides,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
@@ -414,6 +438,8 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),
+    updateStorageCleanup: (patch) =>
+      updateTestSettings((current) => Effect.succeed(editStorageCleanup(current, patch))),
     updateProjectOverrides: (projectId, update) =>
       updateTestSettings((current) =>
         Effect.succeed(editProjectOverrides(current, projectId, update)),
@@ -1727,6 +1753,10 @@ const make = Effect.gen(function* () {
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateStorageCleanup: (storageCleanup) =>
+      updateAndPersistSettings({ storageCleanup }, (current) =>
+        Effect.succeed(editStorageCleanup(current, storageCleanup)),
       ),
     updateProjectOverrides: (projectId, update) =>
       updateAndPersistSettings({}, (current) =>

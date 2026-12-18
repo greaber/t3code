@@ -1,6 +1,9 @@
 import {
   ClientServerSettingsPatch,
   type DeviceConfigureInput,
+  DisabledSkillsProjectOverride,
+  TrimmedNonEmptyString,
+  WorktreeSubmodules,
   SshDeviceHostConfigs,
   OrchestratorMcpFailure,
   ProjectSettingsOverrides,
@@ -9,6 +12,7 @@ import {
   ServerSettings,
   ServerUpsertKeybindingInput,
 } from "@t3tools/contracts";
+import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
@@ -23,8 +27,8 @@ type Input = typeof EnvironmentToolkit.tools.t3_settings.parametersSchema.Type;
 
 // Use the client patch codecs, but address a single project, provider or MCP server
 // through its own operation so a stale read cannot overwrite its siblings.
-const Preferences = ClientServerSettingsPatch.mapFields(
-  Struct.omit([
+const Preferences = Schema.Struct({
+  ...Struct.omit(ClientServerSettingsPatch.fields, [
     "projectSettingsOverrides",
     "projectScriptOverrides",
     "projectAutoPullOverrides",
@@ -36,8 +40,15 @@ const Preferences = ClientServerSettingsPatch.mapFields(
     "setModelsHidden",
     "setProviderModelOrder",
   ]),
-);
-const Overrides = ProjectSettingsOverrides.mapFields(Struct.omit(["mcpServers"]));
+  disabledSkills: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+});
+const Overrides = Schema.Struct({
+  ...Struct.omit(ProjectSettingsOverrides.fields, ["mcpServers"]),
+  disabledSkills: Schema.optionalKey(DisabledSkillsProjectOverride),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodules),
+  sourceControlWritingStyle: Preferences.fields.sourceControlWritingStyle,
+  worktreeCleanup: Preferences.fields.worktreeCleanup,
+});
 const Binding = Schema.Union([
   Schema.Struct({ upsert: ServerUpsertKeybindingInput }),
   Schema.Struct({ remove: ServerRemoveKeybindingInput }),
@@ -51,20 +62,26 @@ const environmentFields = {
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 const badValue = () => invalid("Invalid setting value. Omit value to inspect the input schema.");
-const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
-  schema: S,
-  raw: unknown,
-) =>
-  Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(raw).pipe(
-    Effect.mapError(badValue),
-  );
+function jsonDecoder<S extends Schema.Top & { readonly DecodingServices: never }>(schema: S) {
+  const codec = Schema.toCodecJson(schema);
+  const parse = Schema.decodeUnknownEffect(codec, { onExcessProperty: "error" });
+  return (raw: unknown) => parse(raw).pipe(Effect.mapError(badValue));
+}
+const decodeHosts = jsonDecoder(SshDeviceHostConfigs);
+const decodeOverride = jsonDecoder(Overrides);
+const decodePreference = jsonDecoder(Preferences);
+const decodeBinding = jsonDecoder(Binding);
+const decodeProvider = jsonDecoder(ProviderInstanceMutation);
 const encodeSettings = Schema.encodeSync(ServerSettings);
 const encodeBindings = Schema.encodeEffect(
   Schema.toCodecJson(Schema.Array(Keybindings.ResolvedKeybindingFromConfig)),
 );
 
+// Tolerant storage codecs can leave nested undefined fields. Omit those as the settings file does.
 function asValue(value: unknown) {
-  return value === undefined ? { unset: true } : { value };
+  return value === undefined
+    ? { unset: true }
+    : { value: JSON.parse(JSON.stringify(value)) as unknown };
 }
 function hasKey<T extends object>(fields: T, key: string): key is keyof T & string {
   return Object.hasOwn(fields, key);
@@ -82,10 +99,24 @@ function describe(name: string, schema: Schema.Top) {
 
 function forAgent(settings: ServerSettings) {
   return encodeSettings(
-    Settings.redactServerSettingsForClient(settings, {
-      secretReferences: true,
-      httpUsageLimitSources: true,
-    }),
+    Settings.redactServerSettingsForClient(
+      {
+        ...settings,
+        storageCleanup: { ...settings.storageCleanup, ...resolveWorktreeCleanup(settings, null) },
+      },
+      {
+        secretReferences: true,
+        httpUsageLimitSources: true,
+      },
+    ),
+  );
+}
+
+function isDeviceSetting(name: string) {
+  return (
+    name === "enableDeviceSupport" ||
+    name === "enableAgentDeviceAccess" ||
+    name === "deviceOnboardingCompleted"
   );
 }
 
@@ -109,7 +140,7 @@ export const prepareSetting = Effect.fn("EnvironmentToolkit.prepareSetting")(fun
     input.projectId === undefined &&
     !input.inherit
   ) {
-    const hosts = yield* decode(SshDeviceHostConfigs, input.value);
+    const hosts = yield* decodeHosts(input.value);
     const deviceHosts = yield* remoteSshDeviceHosts(hosts);
     return manageSetting(input, deviceHosts);
   }
@@ -137,20 +168,38 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
   if (projectId !== undefined) {
     if (!hasKey(Overrides.fields, name))
       return yield* invalid("Unknown project setting. Omit name to list settings.");
-    const change = value === undefined ? {} : yield* decode(Overrides, { [name]: value });
+    const change = value === undefined ? {} : yield* decodeOverride({ [name]: value });
     if (value !== undefined && change[name] === undefined) return yield* badValue();
     const saved = yield* (
       value === undefined && !inherit
         ? settings.getSettings
-        : settings.updateProjectOverrides(projectId, (entry) => {
+        : settings.updateProjectOverrides(projectId, (entry, current) => {
             const { [name]: _old, ...others } = entry;
-            return { ...others, ...change };
+            const { sourceControlWritingStyle, worktreeCleanup, ...rest } = change;
+            if (sourceControlWritingStyle) {
+              const base = entry.sourceControlWritingStyle ?? current.sourceControlWritingStyle;
+              return {
+                ...others,
+                sourceControlWritingStyle: { ...base, ...sourceControlWritingStyle },
+              };
+            }
+            if (worktreeCleanup?.mode === "custom") {
+              const rules = {
+                ...resolveWorktreeCleanup(current, projectId),
+                ...worktreeCleanup.rules,
+              };
+              return { ...others, worktreeCleanup: { mode: "custom", rules } };
+            }
+            if (worktreeCleanup !== undefined) return { ...others, worktreeCleanup };
+            return { ...others, ...rest };
           })
     ).pipe(Effect.mapError(unavailable));
     const override = forAgent(saved).projectSettingsOverrides?.[projectId]?.[name];
     return {
       ...describe(name, Overrides.fields[name]),
-      ...(override === undefined ? { inherited: true } : { inherited: false, value: override }),
+      ...(override === undefined
+        ? { inherited: true }
+        : { inherited: false, ...asValue(override) }),
     };
   }
   if (!hasKey(environmentFields, name))
@@ -158,7 +207,7 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
   const field = describe(name, environmentFields[name]);
   if (name === "keybindings") {
     const keys = yield* Keybindings.Keybindings;
-    const change = value === undefined ? undefined : yield* decode(Binding, value);
+    const change = value === undefined ? undefined : yield* decodeBinding(value);
     const saved = yield* (
       change === undefined
         ? keys.getSnapshot
@@ -174,26 +223,40 @@ const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(function* (
     return { ...field, ...asValue(forAgent(current)[name]) };
   }
   if (name === "providerInstances") {
-    const mutation = yield* decode(ProviderInstanceMutation, value);
+    const mutation = yield* decodeProvider(value);
     const saved = yield* settings
       .updateProviderInstance(mutation)
       .pipe(Effect.mapError(unavailable));
     return { ...field, ...asValue(forAgent(saved)[name]) };
   }
-  const patch = deviceHosts ? { deviceHosts } : yield* decode(Preferences, { [name]: value });
+  const patch = deviceHosts ? { deviceHosts } : yield* decodePreference({ [name]: value });
   if (patch[name] === undefined) return yield* badValue();
-  const configuration = deviceConfiguration(patch);
-  if (configuration) {
+  if (isDeviceSetting(name)) {
+    const configuration = deviceConfiguration(patch);
+    if (!configuration) return yield* badValue();
     const devices = yield* DeviceService.DeviceService;
-    const state = yield* devices.configure(configuration).pipe(Effect.mapError(unavailable));
+    const state = yield* devices.configure(configuration).pipe(
+      Effect.catch(() =>
+        Effect.gen(function* () {
+          const saved = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: `Device configuration failed. The saved setting ${name} is ${saved[name]}.`,
+          });
+        }),
+      ),
+    );
     const flags = {
       enableDeviceSupport: state.hostStatus !== "disabled",
       enableAgentDeviceAccess: state.agentAccessEnabled,
       deviceOnboardingCompleted: state.onboardingCompleted,
     };
-    if (hasKey(flags, name)) return { ...field, value: flags[name] };
-    return yield* badValue();
+    return { ...field, value: flags[name] };
   }
-  const saved = yield* settings.updateSettings(patch).pipe(Effect.mapError(unavailable));
+  const saved = yield* (
+    patch.storageCleanup
+      ? settings.updateStorageCleanup(patch.storageCleanup)
+      : settings.updateSettings(patch)
+  ).pipe(Effect.mapError(unavailable));
   return { ...field, ...asValue(forAgent(saved)[name]) };
 });

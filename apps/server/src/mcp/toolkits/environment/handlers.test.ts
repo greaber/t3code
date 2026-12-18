@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import {
   CALM_HOST_PRESSURE,
   DEFAULT_SERVER_SETTINGS,
+  DeviceOperationError,
   EnvironmentId,
   type Project,
   ProjectId,
@@ -12,12 +13,14 @@ import {
   ThreadId,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../../../config.ts";
 import * as DeviceService from "../../../device/DeviceService.ts";
@@ -416,6 +419,7 @@ it.effect(
   },
 );
 
+const isJson = Schema.is(Schema.Json);
 const callSetting = Effect.fnUntraced(function* (
   input: typeof EnvironmentToolkit.tools.t3_settings.parametersSchema.Type,
 ) {
@@ -574,9 +578,132 @@ it.effect("adds and removes a shortcut in the format returned by the tool", () =
     const rule = { key: "ctrl+alt+9", command: "terminal.toggle" };
     const added = yield* callSetting({ name: "keybindings", value: { upsert: rule } });
     expect(added).toMatchObject({ value: expect.arrayContaining([expect.objectContaining(rule)]) });
-    const removed = yield* callSetting({ name: "keybindings", value: { remove: rule } });
+    if (!("value" in added) || !Array.isArray(added.value)) throw new Error("Missing shortcuts");
+    const returned: unknown = added.value.find((row: { key: string }) => row.key === rule.key);
+    if (!isJson(returned)) throw new Error("Missing shortcut");
+    const removed = yield* callSetting({ name: "keybindings", value: { remove: returned } });
     expect(removed).toMatchObject({
       value: expect.not.arrayContaining([expect.objectContaining(rule)]),
     });
   }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("uses the same optional JSON fields for input and readback", () =>
+  Effect.gen(function* () {
+    const value = { include: [{ model: "test", provider: null }], exclude: null };
+    expect(yield* callSetting({ name: "usageModelFilter", value })).toMatchObject({
+      value: { include: [{ model: "test" }] },
+    });
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("rejects malformed skill exclusions without resetting the saved list", () =>
+  Effect.gen(function* () {
+    const name = "disabledSkills";
+    yield* callSetting({ name, value: ["git"] });
+    expect(yield* callSetting({ name, value: [1] })).toHaveProperty("code", "invalid_request");
+    expect(yield* callSetting({ name })).toMatchObject({ value: ["git"] });
+    for (const setting of [name, "worktreeSubmodules"]) {
+      const current = yield* callSetting({ name: setting, projectId });
+      expect(current).not.toHaveProperty("inputSchema", {});
+      expect(yield* callSetting({ name: setting, projectId, value: [1] })).toHaveProperty(
+        "code",
+        "invalid_request",
+      );
+    }
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("keeps effective project style fields during partial edits", () =>
+  Effect.gen(function* () {
+    const name = "sourceControlWritingStyle";
+    const style = { mode: "custom", followChangeRequestTemplates: false };
+    yield* callSetting({ name, value: style });
+    expect(
+      yield* callSetting({ name, projectId, value: { customInstructions: "project" } }),
+    ).toMatchObject({ value: { ...style, customInstructions: "project" } });
+    expect(
+      yield* callSetting({ name, projectId, value: { mode: "repo_conventions" } }),
+    ).toMatchObject({
+      value: {
+        mode: "repo_conventions",
+        followChangeRequestTemplates: false,
+        customInstructions: "project",
+      },
+    });
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("applies storage changes to the effective cleanup policy and preserves other rules", () =>
+  Effect.gen(function* () {
+    const settings = yield* Settings.ServerSettingsService;
+    const name = "storageCleanup";
+    yield* callSetting({
+      name: "worktreeCleanup",
+      value: { mode: "custom", rules: { worktreeOnDelete: true, worktreeAfterDays: 12 } },
+    });
+    expect(yield* callSetting({ name })).toMatchObject({
+      value: { worktreeOnDelete: true, worktreeAfterDays: 12 },
+    });
+    const scoped = { projectId, name: "worktreeCleanup" };
+    yield* callSetting({ ...scoped, value: { mode: "custom", rules: { worktreeOnMerge: true } } });
+    yield* callSetting({
+      ...scoped,
+      value: { mode: "custom", rules: { worktreeUnchanged: true } },
+    });
+    expect(yield* callSetting({ name, value: { worktreeOnDelete: false } })).toMatchObject({
+      value: { worktreeOnDelete: false, worktreeAfterDays: 12 },
+    });
+    expect(resolveWorktreeCleanup(yield* settings.getSettings, projectId)).toMatchObject({
+      worktreeOnDelete: true,
+      worktreeOnMerge: true,
+      worktreeUnchanged: true,
+      worktreeAfterDays: 12,
+    });
+    expect(resolveWorktreeCleanup(yield* settings.getSettings, null)).toMatchObject({
+      worktreeOnDelete: false,
+      worktreeAfterDays: 12,
+    });
+    yield* callSetting({ name: "worktreeCleanup", value: { mode: "off" } });
+    yield* callSetting({ name, value: { worktreeOnDelete: true } });
+    expect(resolveWorktreeCleanup(yield* settings.getSettings, null)).toMatchObject({
+      worktreeOnDelete: true,
+      worktreeAfterDays: null,
+      worktreeOnMerge: false,
+    });
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("reports saved device access even if the device service cannot start", () =>
+  Effect.gen(function* () {
+    const result = yield* callSetting({ name: "enableAgentDeviceAccess", value: true });
+    expect(result).toMatchObject({
+      code: "orchestration_error",
+      message: expect.stringContaining("enableAgentDeviceAccess is true"),
+    });
+    expect(JSON.stringify(result)).not.toContain("private error");
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+        Layer.provideMerge(
+          layerEnvironment({
+            getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              enableDeviceSupport: true,
+              enableAgentDeviceAccess: true,
+            },
+            configure: () =>
+              Effect.fail(
+                new DeviceOperationError({
+                  operation: "configure",
+                  reason: "command_failed",
+                  cause: "private error",
+                }),
+              ),
+          }),
+        ),
+      ),
+    ),
+  ),
 );
