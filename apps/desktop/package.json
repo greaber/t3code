@@ -1,6 +1,6 @@
 {
   "name": "@t3tools/desktop",
-  "version": "0.1.13-grant.14",
+  "version": "0.1.13-grant.15",
   "private": true,
   "type": "module",
   "main": "dist-electron/boot.cjs",

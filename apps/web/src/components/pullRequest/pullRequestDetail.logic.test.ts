@@ -1,5 +1,6 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import {
+  COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
   GitCommandError,
   ProjectId,
   type PullRequestCheck,
@@ -793,8 +794,10 @@ describe("fix findings handoff", () => {
     expect(resolve(false)).toContain("checkout prepared");
     expect(fix(true)).not.toMatch(/prepared/u);
     expect(resolve(true)).not.toMatch(/prepared/u);
-    expect(fix(true)).toContain("switching to it or checking it out first");
-    expect(resolve(true)).toContain("switch to it or check it out first");
+    for (const prompt of [fix(true), resolve(true)]) {
+      expect(prompt).toContain("separate worktree");
+      expect(prompt).not.toContain("switch");
+    }
   });
 
   it("bounds a hostile review body instead of attaching it whole", () => {
@@ -1337,7 +1340,13 @@ describe("adding a remark to the chat", () => {
     const sent = reviewCommentContextRecord(
       buildPullRequestCommentContext(
         { ...pullRequest, reviewThreads, reviewThreadsTruncated: false },
-        { kind: "comment", comment: { ...review, body: `Summary ${"x".repeat(15_990)}` } },
+        {
+          kind: "comment",
+          comment: {
+            ...review,
+            body: `Summary ${"x".repeat(COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS - 10)}`,
+          },
+        },
       )!,
     ).text;
     expect(sent).toContain(`Review: ${url}#pullrequestreview-9`);

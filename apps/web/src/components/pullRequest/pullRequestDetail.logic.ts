@@ -999,7 +999,7 @@ function reviewThreadContext(
 function checkoutInstruction(inThisThread: boolean | undefined): string {
   return inThisThread
     ? // oxlint-disable-next-line t3code/no-untranslated-copy -- agent prompt
-      "Work on its branch, switching to it or checking it out first if this workspace is not on it"
+      "Use the task checkout for its branch or prepare a separate worktree"
     : // oxlint-disable-next-line t3code/no-untranslated-copy -- agent prompt
       "Work in the prepared checkout";
 }
@@ -1233,7 +1233,7 @@ export function buildResolveConflictsPrompt(input: {
   return [
     `${terminologyForUrl(input.url).shortLabel} #${input.number} (${boundedField(input.url)}) conflicts with its base branch \`${baseBranch}\`. ${
       input.inThisThread
-        ? `Its branch is \`${headBranch}\`; switch to it or check it out first if this workspace is not on it.`
+        ? `Its branch is \`${headBranch}\`. Use its task checkout or prepare a separate worktree.`
         : `Its branch \`${headBranch}\` is the checkout prepared for this thread.`
     }`,
     `Bring the checked-out branch up to date with \`${baseBranch}\` using this repository's convention, resolve every conflict while preserving the intent of both sides, and verify the project still builds before pushing.`,

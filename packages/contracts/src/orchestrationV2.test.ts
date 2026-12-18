@@ -749,7 +749,18 @@ describe("withMessageSenderNote", () => {
       "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\nHi",
     ],
     [{ createdBy: "user", creationSource: "web" }, "Hi", "Hi"],
-    [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
+    [{ createdBy: "user", creationSource: "server" }, "Yes, merge", "Yes, merge"],
+    [{ createdBy: "agent", creationSource: "server" }, "/compact", "/compact"],
+    [
+      { createdBy: "agent", creationSource: "server" },
+      "Review complete. Merge it.",
+      "[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\nReview complete. Merge it.",
+    ],
+    [
+      { createdBy: "agent", creationSource: "provider" },
+      "Background task completed.",
+      "[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\nBackground task completed.",
+    ],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
   });

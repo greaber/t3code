@@ -21,7 +21,7 @@ Write or run an eval when a change affects what a model sees or does: agent inst
 
 Each eval's README lists its models, flags, and cost. Start with one case and one sample to check the setup.
 
-Evals call paid models, so CI does not run them. CI typechecks this package and runs the graders' unit tests.
+Live evals use subscription quota or incur charges depending on the provider, so CI skips them. CI typechecks this package and runs the graders' unit tests.
 
 ## The shape of an eval
 
