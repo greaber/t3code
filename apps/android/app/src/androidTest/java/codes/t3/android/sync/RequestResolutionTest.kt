@@ -140,7 +140,8 @@ class RequestResolutionTest {
             snapshot + ("cached" to JsonPrimitive(true)),
         ))
         assertNull(requests.firstPending("server", "a"))
-        assertNull(db.threads().getById("server", "a")?.lastSyncedSequence)
+        assertEquals(31L, db.threads().getById("server", "a")?.lastSyncedSequence)
+        assertEquals(listOf("a"), requests.unverifiedThreads("server", listOf("a", "b")))
         assertEquals("older", db.threads().getById("server", "a")?.historyCursor)
         assertEquals("Question answered", db.threadItems().getById("server", "a", "turn-first")?.title)
 
@@ -148,12 +149,34 @@ class RequestResolutionTest {
         assertEquals("first", db.threads().getById("server", "a")?.pendingRequestId)
         session.handleThreadStreamItem("a", snapshot)
         assertEquals("first", requests.firstPending("server", "a")?.requestId)
+        assertEquals(emptyList<String>(), requests.unverifiedThreads("server", listOf("a")))
         assertEquals("waiting", db.threadItems().getById("server", "a", "turn-first")?.status)
 
         db.confirmRequest("server", "a", "first", "completed")
         session.handleThreadStreamItem("a", snapshot)
         assertNull(requests.firstPending("server", "a"))
         assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
+    }
+
+    @Test
+    fun upgradeStillRecognizesARestoredApprovalInTheSameConversation() = runBlocking {
+        db.environments().upsert(EnvironmentEntity("server", "Mesh", "t3link://node", ""))
+        home("first")
+        question("first", 30)
+        val requests = db.pendingRequests()
+        val resolved = requireNotNull(requests.getById("server", "a", "first")).copy(status = "resolved")
+        requests.upsert(resolved)
+        event(31, "runtime-request.updated", """{"id":"approve","kind":"command","status":"resolved"}""")
+        db.threads().updateHistoryCursor("server", "a", "")
+
+        T3Database.MIGRATION_7_8.migrate(db.openHelper.writableDatabase)
+        val cursor = db.threads().getById("server", "a")?.lastSyncedSequence
+        session.handleThreadStreamItem("a", json("""
+            {"kind":"snapshot","snapshotSequence":19,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"a"},"runtimeRequests":[{"id":"approve","kind":"command","status":"pending"}]}}
+        """), cursor)
+        assertEquals("approve", requests.firstPending("server", "a")?.requestId)
+        assertEquals("approve", db.threads().getById("server", "a")?.pendingRequestId)
     }
 
     @Test

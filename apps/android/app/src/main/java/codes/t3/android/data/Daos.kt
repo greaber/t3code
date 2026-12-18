@@ -422,6 +422,12 @@ interface PendingRequestDao {
     @Query("DELETE FROM pending_requests WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)
 
+    @Query("""
+        SELECT DISTINCT threadId FROM pending_requests
+        WHERE environmentId = :envId AND threadId IN (:threadIds) AND status = 'unverified'
+    """)
+    suspend fun unverifiedThreads(envId: String, threadIds: List<String>): List<String>
+
     // A window includes all pending requests, but completed ones can age out.
     @Query("""
         UPDATE pending_requests SET status = 'absent'

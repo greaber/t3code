@@ -263,6 +263,8 @@ class ThreadScrollTest {
         compose.onNodeWithText("Review").performClick()
         compose.onNodeWithText("Verify build").assertIsDisplayed()
         runBlocking { requests.deleteByEnvironment(env) }
+        // The reply can already be composed behind the request while Room publishes its removal.
+        compose.waitUntil { compose.onAllNodesWithText("Review").fetchSemanticsNodes().isEmpty() }
         awaitText("Line")
         compose.onNodeWithText("Streaming…").assertIsDisplayed()
         runBlocking { items.upsert(reply.copy(text = reply.text + "After review\n".repeat(10))) }

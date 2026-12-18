@@ -629,10 +629,13 @@ class EnvironmentSyncSession(
         }
     }
 
+    // Ask for full detail to verify legacy answers. Keep the saved cursor for
+    // distinguishing a server restore from a late snapshot on every sync path.
     private suspend fun runServerBatchSync(
         socket: EffectRpcSocket,
         cursors: List<Pair<String, Long?>>,
     ) {
+        val recheck = db.pendingRequests().unverifiedThreads(envId, cursors.map { it.first })
         val payload = buildJsonObject {
             put("acceptBoundedSnapshot", true)
             put(
@@ -642,7 +645,7 @@ class EnvironmentSyncSession(
                         add(
                             buildJsonObject {
                                 put("threadId", tid)
-                                if (seq != null) put("afterSequence", seq)
+                                if (seq != null && tid !in recheck) put("afterSequence", seq)
                             },
                         )
                     }
@@ -693,13 +696,14 @@ class EnvironmentSyncSession(
         socket: EffectRpcSocket,
         cursors: List<Pair<String, Long?>>,
     ) {
+        val recheck = db.pendingRequests().unverifiedThreads(envId, cursors.map { it.first })
         for ((tid, afterSeq) in cursors.take(12)) {
             // Skip focused thread since `runFocusedThreadLoop` already holds a live subscription for it.
             if (tid == focus.value?.id) continue
             runCatching {
                 val payload = buildJsonObject {
                     put("threadId", tid)
-                    if (afterSeq != null) put("afterSequence", afterSeq)
+                    if (afterSeq != null && tid !in recheck) put("afterSequence", afterSeq)
                     put("requestCompletionMarker", true)
                     put("acceptBoundedSnapshot", true)
                 }
@@ -740,10 +744,13 @@ class EnvironmentSyncSession(
             liveSubscription(maxBackoffMs = 8_000L, onInterrupted = { setReady(false) }) {
                 val thread = db.threads().getById(envId, threadId)
                 cursorAtSubscribe = thread?.lastSyncedSequence
+                val recheck = db.pendingRequests().unverifiedThreads(envId, listOf(threadId)).isNotEmpty()
                 val payload = buildJsonObject {
                     put("threadId", threadId)
                     val needPolicy = thread?.activeRunId != null && steering.get(threadId) == null
-                    if (!target.reload && !needPolicy && thread?.historyCursor != null && thread.lastSyncedSequence != null) {
+                    if (!target.reload && !recheck && !needPolicy && thread?.historyCursor != null &&
+                        thread.lastSyncedSequence != null
+                    ) {
                         put("afterSequence", thread.lastSyncedSequence)
                     }
                     put("requestCompletionMarker", true)

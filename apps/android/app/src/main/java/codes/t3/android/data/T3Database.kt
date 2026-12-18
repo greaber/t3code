@@ -108,16 +108,6 @@ abstract class T3Database : RoomDatabase() {
                       AND environmentId IN (SELECT id FROM environments WHERE baseUrl LIKE 't3link://%')
                     """.trimIndent(),
                 )
-                db.execSQL(
-                    """
-                    UPDATE threads SET lastSyncedSequence = NULL
-                    WHERE EXISTS (
-                        SELECT 1 FROM pending_requests r
-                        WHERE r.environmentId = threads.environmentId AND r.threadId = threads.threadId
-                          AND r.status = 'unverified'
-                    )
-                    """.trimIndent(),
-                )
             }
         }
 
