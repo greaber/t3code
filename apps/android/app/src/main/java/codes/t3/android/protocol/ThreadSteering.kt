@@ -13,6 +13,11 @@ internal data class ThreadSteering(
     val duringCompaction: Boolean,
 ) {
     companion object {
+        fun afterUpdate(current: ThreadSteering?, session: JsonObject, attached: Boolean): ThreadSteering? {
+            if (!attached && current != null && current.sessionId != session.string("id")) return current
+            return fromSession(session)
+        }
+
         fun fromSession(session: JsonObject): ThreadSteering? {
             if (session.string("status") in setOf("error", "stopped")) return null
             val turns = (session["capabilities"] as? JsonObject)?.get("turns") as? JsonObject ?: return null

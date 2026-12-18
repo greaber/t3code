@@ -1,5 +1,6 @@
 package codes.t3.android.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -155,6 +156,8 @@ data class PendingRequestEntity(
     val payloadJson: String,
     val status: String,
     val createdAt: Long,
+    // A verification read can be newer than the thread's replay cursor.
+    @ColumnInfo(defaultValue = "0") val observedSequence: Long = 0,
 )
 
 @Entity(

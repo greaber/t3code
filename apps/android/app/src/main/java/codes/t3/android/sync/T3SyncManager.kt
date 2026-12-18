@@ -793,7 +793,11 @@ class T3SyncManager(private val appContext: Context) {
         if ((result as? JsonObject)?.get("queued")?.jsonPrimitive?.booleanOrNull == true) {
             throw CommandQueuedOffline()
         }
-        check(result.confirmsCommand(command.getValue("commandId").jsonPrimitive.content)) {
+        val response = command["type"]?.jsonPrimitive?.content in setOf("runtime-request.respond", "thread.user-input.dismiss")
+        check(
+            result.confirmsCommand(command.getValue("commandId").jsonPrimitive.content) &&
+                (!response || result.isLiveReceipt())
+        ) {
             "The server did not confirm the command."
         }
     }

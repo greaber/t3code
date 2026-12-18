@@ -14,7 +14,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 internal val JsonObject.isCachedSnapshot: Boolean
-    get() = this["cached"]?.jsonPrimitive?.booleanOrNull == true
+    get() = isFallback() || (this["snapshot"] as? JsonObject)?.isFallback() == true ||
+        (this["projection"] as? JsonObject)?.let {
+            it.isFallback() || (it["thread"] as? JsonObject)?.isFallback() == true
+        } == true
 
 internal fun JsonObject.canApplyThreadSnapshot(sequence: Long?, historyCursor: String?): Boolean {
     if (!isCachedSnapshot) return true
