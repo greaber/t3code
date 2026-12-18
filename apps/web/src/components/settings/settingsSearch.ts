@@ -627,6 +627,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("beta fast worktree checkout clone apfs copy-on-write cache macos speed")],
   },
   {
+    id: "voice-raw-audio",
+    title: msg("Raw audio"),
+    to: "/settings/voice",
+    searchTerms: [
+      msg(
+        "For supported models, the microphone records audio instead of dictating text. Finishing uploads it to the thread’s environment. Sending shares it with the model.",
+      ),
+    ],
+  },
+  {
     id: "voice-transcription-destination",
     title: msg("Transcribe with"),
     to: "/settings/voice",

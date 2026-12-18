@@ -20,6 +20,24 @@ export function resolveComposerDispatchMode(input: {
   return defaultAction;
 }
 
+// A Codex steer uses the running model. The composer selection only applies on the next turn.
+export function audioBlocksSteering(input: {
+  readonly recording: boolean;
+  readonly files: ReadonlyArray<{ readonly name: string }>;
+  readonly runs: ReadonlyArray<{
+    readonly id: string;
+    readonly modelSelection: { readonly instanceId: string; readonly model: string };
+  }>;
+  readonly activeRunId: string | null | undefined;
+  readonly selection: { readonly instanceId: string | null | undefined; readonly model: string };
+}): boolean {
+  if (!input.recording && !input.files.some((file) => /\.wav$/i.test(file.name))) return false;
+  const active = input.runs.find((run) => run.id === input.activeRunId)?.modelSelection;
+  return (
+    active?.instanceId !== input.selection.instanceId || active?.model !== input.selection.model
+  );
+}
+
 // Automatic compaction takes steers only where the provider says a steer leaves it running.
 export function compactionBlocksSteering(input: {
   readonly compactCommandIsActive: boolean;

@@ -290,8 +290,13 @@ export function LinkedThreadView(props: {
           locale,
         });
   const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const previousOffset = useRef(0);
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);
+  const loadEarlier = () => {
+    atEnd.current = false;
+    view?.loadEarlier();
+  };
   const showHistoryError =
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
@@ -335,12 +340,33 @@ export function LinkedThreadView(props: {
           className="flex-1"
           contentInsetAdjustmentBehavior="automatic"
           contentContainerClassName="gap-3 px-5 pb-3 pt-3"
-          // An earlier page lands above what is being read without moving it.
-          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+          // Anchor a message, even when the reader can see the history button.
+          maintainVisibleContentPosition={{
+            minIndexForVisible: view?.thread.historyCursor ? 1 : 0,
+          }}
           scrollEventThrottle={64}
           onScroll={({ nativeEvent }) => {
-            const { contentOffset, contentSize, layoutMeasurement } = nativeEvent;
-            atEnd.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
+            const { contentInset, contentOffset, contentSize, layoutMeasurement } = nativeEvent;
+            const maxOffset = Math.max(
+              0,
+              contentSize.height +
+                contentInset.top +
+                contentInset.bottom -
+                layoutMeasurement.height,
+            );
+            const offset = Math.min(maxOffset, Math.max(0, contentOffset.y + contentInset.top));
+            const movingUp = offset < previousOffset.current;
+            previousOffset.current = offset;
+            atEnd.current = !movingUp && !view?.history.loading && maxOffset - offset < 80;
+            if (
+              movingUp &&
+              offset <= layoutMeasurement.height &&
+              view?.thread.historyCursor &&
+              !view.history.loading &&
+              !view.history.failed
+            ) {
+              loadEarlier();
+            }
           }}
           onContentSizeChange={() => {
             // A page error can resize the top of a short feed whose reader is also near the end.
@@ -372,7 +398,7 @@ export function LinkedThreadView(props: {
                     label={gt("Load earlier")}
                     loading={view.history.loading}
                     disabled={view.history.loading}
-                    onPress={view.loadEarlier}
+                    onPress={loadEarlier}
                   />
                   {showHistoryError ? (
                     <Text

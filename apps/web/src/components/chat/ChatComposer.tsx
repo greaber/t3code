@@ -281,6 +281,7 @@ import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
 import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
 import {
+  audioBlocksSteering,
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
   type ComposerDispatchMode,
@@ -602,7 +603,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isRevertingCheckpoint = false,
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
-    canSteer,
+    canSteer: threadCanSteer,
     environmentUnavailable,
     environmentQueuesSends = false,
     activePendingApproval: incomingPendingApproval,
@@ -2052,7 +2053,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerApprovalState ||
     activePendingIsResponding ||
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
+  const canAttachAudio = !activePendingProgress && fileStagingLimit !== null;
+  const acceptsAudio =
+    canAttachAudio &&
+    multipleModelSelections === null &&
+    selectedProviderStatus?.models.some(
+      (model) => model.slug === selectedModel && model.supportsAudioInput,
+    ) === true;
   const speechInput = useEnvironmentSpeechInput({
+    canRecordAudio: acceptsAudio,
+    attachAudio: canAttachAudio
+      ? async (wav) => {
+          const file = new File([wav], `recording-${Date.now()}.wav`, { type: "audio/wav" });
+          const { staged } = await stageComposerAttachments([file]);
+          if (!staged) throw new Error(gt("Could not finish voice recording."));
+        }
+      : undefined,
     environmentId,
     projectId: activeProjectId,
     projectName,
@@ -2104,6 +2120,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
   });
   const { blocksSubmission: voiceInputActive, submitAfterDictation } = speechInput;
+  const canSteer =
+    threadCanSteer &&
+    !(
+      (phase === "running" || phase === "connecting") &&
+      audioBlocksSteering({
+        recording: speechInput.rawAudio && voiceInputActive,
+        files: composerFiles,
+        runs: activeThreadRuns,
+        activeRunId: activeThread?.runtime?.activeRunId,
+        selection: { instanceId: selectedInstanceId, model: selectedModel },
+      })
+    );
   // A compact footer gives the dictation capsule the whole row beside the send button.
   const dictationTakesFooter = isComposerFooterCompact && speechInput.state.phase !== "idle";
   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
@@ -3728,7 +3756,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           .filter((requestId) => !heldRequestIds.has(requestId)),
         prompt: promptRef.current,
         images: composerImagesRef.current,
-        files: composerFilesRef.current,
+        // Finishing a recording can submit before the effect that mirrors the draft into refs.
+        files: getComposerDraft(attachmentDraftTarget)?.files ?? [],
         terminalContexts: composerTerminalContextsRef.current,
         previewAnnotations: composerPreviewAnnotations,
         reviewComments: composerReviewComments,
@@ -3789,7 +3818,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       insertComposerTextAtEndStable,
       promptRef,
       composerImagesRef,
-      composerFilesRef,
+      attachmentDraftTarget,
+      getComposerDraft,
       composerTerminalContextsRef,
       composerPreviewAnnotations,
       composerReviewComments,
@@ -4377,10 +4407,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     keepFullHistory={props.keepFullHistory}
                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
                   >
-                    {speechInput.available ? (
+                    {speechInput.available || speechInput.state.phase === "error" ? (
                       <>
                         <ComposerSpeechRecordingPill
                           state={speechInput.state}
+                          rawAudio={speechInput.rawAudio}
                           progress={null}
                           finishShortcutLabel={dictationShortcutLabel}
                           cancelShortcutLabel="Esc"
@@ -4394,6 +4425,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         />
                         <ComposerSpeechButton
                           state={speechInput.state}
+                          rawAudio={speechInput.rawAudio}
                           shortcutLabel={dictationShortcutLabel}
                           disabled={dictationDisabled}
                           onStart={() => void speechInput.start()}

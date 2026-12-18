@@ -263,6 +263,7 @@ import {
   messageFoldRunId,
 } from "../../lib/threadActivity";
 import {
+  createHistoryPrefetch,
   historyGapSeamsByRow,
   type ThreadHistoryGapSeam,
 } from "@t3tools/client-runtime/state/threads";
@@ -3874,6 +3875,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     onHeaderMaterialVisibilityChange?.(visible);
   };
   const feedThreadKey = scopedThreadKey(props.environmentId, props.threadId);
+  const [historyPrefetch] = useState(createHistoryPrefetch);
   const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
   const [landedListKey, setLandedListKey] = useState<string | null>(null);
   // LegendList reports ready, and shows its rows, while rows measured during its initial scroll can
@@ -3895,7 +3897,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     onIsAtEndChange?.(settling || state.isAtEnd || state.isFollowingEnd);
   };
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
+  const scrollHistory = props.jumpToMessageId ? undefined : props.historyControls;
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const state = listRef.current?.getState();
+    if (state) historyPrefetch.onScroll(feedThreadKey, scrollHistory, state);
     reportHeaderMaterialVisibility(
       event.nativeEvent.contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
     );
@@ -3909,6 +3914,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     const stops = [
       state.listen("isAtEnd", handleMetricsChange),
       state.listen("isFollowingEnd", handleMetricsChange),
+      state.listen("isNearStart", historyPrefetch.reset),
       state.listen("totalSize", handleMetricsChange),
       state.listen("footerSize", handleMetricsChange),
       state.listen("headerSize", handleMetricsChange),
@@ -3916,7 +3922,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     return () => {
       for (const stop of stops) stop();
     };
-  }, [listRef, handleMetricsChange]);
+  }, [listRef, handleMetricsChange, historyPrefetch]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the landing fallback timer when the feed unmounts
   useEffect(
     () => () => {
@@ -4511,6 +4517,15 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             }}
             onLayout={handleMetricsChange}
             onItemSizeChanged={handleItemSizeChanged}
+            onStartReachedThreshold={1}
+            {...(scrollHistory
+              ? {
+                  onUserScroll: () =>
+                    historyPrefetch.onUserScroll(feedThreadKey, listRef.current?.getState()),
+                  onStartReached: () =>
+                    historyPrefetch.onStartReached(feedThreadKey, scrollHistory),
+                }
+              : {})}
             onScroll={handleScroll}
             scrollEventThrottle={16}
             ListHeaderComponent={

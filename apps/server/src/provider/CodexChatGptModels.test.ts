@@ -62,6 +62,7 @@ it.effect(
         {
           slug: "first",
           name: "Cached first",
+          supportsAudioInput: true,
           isCustom: false,
           capabilities: { optionDescriptors: [] },
         },
@@ -77,6 +78,7 @@ it.effect(
           ["first", "First from OpenAI"],
         ],
       );
+      assert.isFalse(a[1]!.supportsAudioInput);
       assert.deepEqual(a[1]!.capabilities, native[0]!.capabilities);
       assert.deepEqual(a[0]!.capabilities?.optionDescriptors, [
         {

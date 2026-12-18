@@ -1,6 +1,7 @@
 package codes.t3.android.ui.thread
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,7 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -50,6 +51,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FabPosition
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,17 +69,23 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -85,31 +94,43 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import codes.t3.android.R
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.protocol.AudioModel
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.ProviderSkillOption
 import codes.t3.android.protocol.ProviderSlashCommandOption
+import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.WorkspaceCatalog
+import codes.t3.android.protocol.audioModel
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.components.AudioPreview
+import codes.t3.android.ui.components.ComposerAudio
 import codes.t3.android.ui.components.ComposerCompletionLogic
 import codes.t3.android.ui.components.ComposerCompletionPanel
 import codes.t3.android.ui.components.MarkdownText
+import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
+import codes.t3.android.ui.components.BindComposerAudio
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -118,12 +139,24 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
 
+// A files or diff screen removes the composer from composition while its navigation entry stays alive.
+private class ThreadComposerDraft(envId: String, threadId: String) : ViewModel() {
+    val value = mutableStateOf(TextFieldValue(""))
+    val audio = ComposerAudio(viewModelScope, envId, threadId)
+    val sendingAudio = mutableStateOf(false)
+
+    override fun onCleared() {
+        audio.discard()
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ThreadScreen(
+internal fun ThreadScreen(
     envId: String,
     threadId: String,
     syncManager: T3SyncManager,
+    scrollPositions: ThreadScrollPositions,
     onBack: () -> Unit,
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
@@ -146,18 +179,18 @@ fun ThreadScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
-    val timeline by remember(db, envId, threadId) {
+    val rows by remember(db, envId, threadId) {
         combine(
             db.threadItems().observeByThread(envId, threadId).distinctUntilChanged(),
             db.pendingRequests().observePendingForThread(envId, threadId).distinctUntilChanged(),
             ::groupTimelineItems,
-        ).flowOn(Dispatchers.Default)
-    }.collectAsStateWithLifecycle(initialValue = ThreadTimeline())
+        ).combine(db.outbox().observeForThread(envId, threadId)) { timeline, queued ->
+            timeline to timeline.unconfirmed(queued)
+        }.flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = ThreadTimeline() to emptyList())
+    val (timeline, outbox) = rows
     val displayEntries = timeline.entries
     val pendingRequests = timeline.pendingRequests
-    val queued by remember(db, envId, threadId) { db.outbox().observeForThread(envId, threadId) }
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    val outbox = timeline.unconfirmed(queued)
 
     val env = allEnvironments.firstOrNull { it.id == envId }
     val otherOnlineEnvs = remember(allEnvironments, envId) {
@@ -179,7 +212,17 @@ fun ThreadScreen(
             .flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    var composerValue by remember { mutableStateOf(TextFieldValue("")) }
+    val draft = viewModel<ThreadComposerDraft>(key = "${envId.length}:$envId:$threadId") {
+        ThreadComposerDraft(envId, threadId)
+    }
+    var composerValue by draft.value
+    val audioModel = providers.audioModel(thread?.providerInstanceId, thread?.model)
+    val audio = draft.audio
+    BindComposerAudio(audio, audioModel)
+    var sendingAudio by draft.sendingAudio
+    BackHandler(enabled = sendingAudio) {
+        Toast.makeText(context, R.string.audio_sending, Toast.LENGTH_SHORT).show()
+    }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showResumeMirrorDialog by remember { mutableStateOf(false) }
@@ -188,23 +231,56 @@ fun ThreadScreen(
     var showPrSheet by remember { mutableStateOf(false) }
     var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
 
-    val listState = rememberLazyListState()
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
-    var loadingHistory by remember(envId, threadId) { mutableStateOf(false) }
-    var historyFailed by remember(envId, threadId, historyCursor) { mutableStateOf(false) }
-    val firstRequestIndex = displayEntries.size + if (historyCursor != null) 1 else 0
-    val request = pendingRequests.firstOrNull()
-    val tail = outbox.lastOrNull()?.commandId ?: pendingRequests.lastOrNull()?.requestId
-        ?: displayEntries.lastOrNull()?.key
-    var initialScroll by remember(envId, threadId) { mutableStateOf(true) }
+    val headerSize = if (historyCursor != null) 1 else 0
+    val scroll = rememberThreadScroll(scrollPositions, envId, threadId, timeline, outbox, headerSize)
+    val listState = scroll.list
+    var historyPage by remember(envId, threadId, historyCursor) { mutableStateOf(HistoryPage.Ready) }
+    fun loadHistory() {
+        val cursor = historyCursor ?: return
+        if (historyPage == HistoryPage.Loading) return
+        historyPage = HistoryPage.Loading
+        scope.launch {
+            historyPage = try {
+                syncManager.loadOlder(envId, threadId, cursor)
+                HistoryPage.Ready
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                HistoryPage.Failed
+            }
+        }
+    }
+    // A fling can reach the history button before the page arrives. Compose
+    // would keep that button pinned, skipping the whole page beneath it.
+    SideEffect {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        if (visible.firstOrNull()?.key != "older") return@SideEffect
+        val anchor = visible.getOrNull(1) ?: return@SideEffect
+        val newIndex = displayEntries.indexOfHistoryAnchor(anchor.key)
+        if (newIndex > 0) {
+            listState.requestScrollToItem(newIndex + headerSize, -anchor.offset)
+        }
+    }
 
-    // Only a new tail can move the viewport. Prepending history and reading a tall
-    // last card must never yank the reader back to the bottom.
-    LaunchedEffect(envId, threadId, tail) {
-        if (tail != null && !listState.isScrollInProgress && (initialScroll || !listState.canScrollForward)) {
-            val target = firstRequestIndex + pendingRequests.size + outbox.size - 1
-            listState.scrollToItem(target.coerceAtLeast(0))
-            initialScroll = displayEntries.isEmpty()
+    val firstRequestIndex = displayEntries.size + headerSize
+    val request = pendingRequests.firstOrNull()
+
+    // Observe the scroll edge, not the cursor. A short page of folded work can
+    // leave the reader inside the threshold after the cursor advances.
+    val prefetchHistory by rememberUpdatedState {
+        if (historyPage == HistoryPage.Ready) loadHistory()
+    }
+    if (displayEntries.isNotEmpty() && historyCursor != null) {
+        LaunchedEffect(listState) {
+            snapshotFlow {
+                val visible = listState.layoutInfo.visibleItemsInfo.size
+                visible > 0 && (
+                    (!listState.canScrollForward && !listState.canScrollBackward) ||
+                        (listState.isScrollInProgress && listState.lastScrolledBackward &&
+                            listState.firstVisibleItemIndex <= visible)
+                )
+            }.collect { nearStart -> if (nearStart) prefetchHistory() }
         }
     }
 
@@ -248,7 +324,7 @@ fun ThreadScreen(
                     titleContentColor = T3Colors.Foreground,
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, enabled = !sendingAudio) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -291,7 +367,7 @@ fun ThreadScreen(
                 },
                 actions = {
                     if (request != null) {
-                        TextButton(onClick = { scope.launch { listState.scrollToItem(firstRequestIndex) } }) {
+                        TextButton(onClick = { scope.launch { scroll.showRequest(firstRequestIndex) } }) {
                             Text(if (request.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
                         }
                     } else if (thread?.hasPendingRequest == true) {
@@ -426,10 +502,27 @@ fun ThreadScreen(
                 },
             )
         },
+        floatingActionButtonPosition = FabPosition.Center,
+        floatingActionButton = {
+            if (!scroll.following && listState.canScrollForward) {
+                FloatingActionButton(
+                    onClick = scroll::jumpToBottom,
+                    modifier = Modifier.size(48.dp).border(1.dp, T3Colors.Border, CircleShape),
+                    shape = CircleShape,
+                    containerColor = T3Colors.SurfaceElevated,
+                    contentColor = T3Colors.Accent,
+                ) {
+                    Icon(Icons.Outlined.ArrowDownward, stringResource(R.string.thread_jump_to_bottom))
+                }
+            }
+        },
         bottomBar = {
             ThreadComposerBar(
                 thread = thread,
                 isLive = isLive,
+                audio = audio,
+                audioModel = audioModel,
+                sendingAudio = sendingAudio,
                 value = composerValue,
                 onValueChange = { composerValue = it },
                 skills = mergedCatalog.skills,
@@ -455,7 +548,31 @@ fun ThreadScreen(
                     }
                 },
                 onSend = {
+                    if (sendingAudio || !audio.canSubmit(audioModel)) return@ThreadComposerBar
                     val textToSend = composerValue.text.trim()
+                    val recording = audio.prompt
+                    if (recording != null) {
+                        audio.stop()
+                        sendingAudio = true
+                        val options = thread?.modelOptionsJson
+                        val appContext = context.applicationContext
+                        draft.viewModelScope.launch {
+                            try {
+                                val queuedOffline = syncManager.sendAudio(envId, threadId, textToSend, options, recording)
+                                if (queuedOffline) Toast.makeText(appContext, R.string.audio_queued, Toast.LENGTH_LONG).show()
+                                composerValue = TextFieldValue("")
+                                audio.discard()
+                            } catch (err: Exception) {
+                                ensureActive()
+                                val message = (err as? RpcFailureException)?.message
+                                    ?: appContext.getString(R.string.audio_send_failed)
+                                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+                            } finally {
+                                sendingAudio = false
+                            }
+                        }
+                        return@ThreadComposerBar
+                    }
                     if (textToSend.isEmpty()) return@ThreadComposerBar
                     composerValue = TextFieldValue("")
                     val mode = if (isLive) activeDispatchMode else "start_immediately"
@@ -476,34 +593,21 @@ fun ThreadScreen(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
+                .nestedScroll(scroll)
                 .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (historyCursor != null) {
                 item(key = "older") {
                     TextButton(
-                        enabled = !loadingHistory,
+                        enabled = historyPage != HistoryPage.Loading,
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            if (loadingHistory) return@TextButton
-                            loadingHistory = true
-                            scope.launch {
-                                try {
-                                    syncManager.loadOlder(envId, threadId, historyCursor)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    historyFailed = true
-                                } finally {
-                                    loadingHistory = false
-                                }
-                            }
-                        },
+                        onClick = ::loadHistory,
                     ) {
-                        Text(when {
-                            loadingHistory -> "Loading earlier messages…"
-                            historyFailed -> "Couldn’t load earlier messages · Retry"
+                        Text(when (historyPage) {
+                            HistoryPage.Loading -> "Loading earlier messages…"
+                            HistoryPage.Failed -> "Couldn’t load earlier messages · Retry"
                             else -> "Load earlier messages"
                         })
                     }
@@ -528,8 +632,8 @@ fun ThreadScreen(
 
             items(items = displayEntries, key = { it.key }) { entry ->
                 when (entry) {
-                    is TimelineDisplayEntry.Single -> TimelineItemRow(item = entry.item)
-                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(steps = entry.items)
+                    is TimelineDisplayEntry.Single -> TimelineItemRow(entry.item, scroll)
+                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry, scroll)
                 }
             }
 
@@ -569,6 +673,8 @@ fun ThreadScreen(
                     },
                 )
             }
+            // Target the space after the final row, even when that row is taller than the screen.
+            item { Spacer(Modifier) }
         }
     }
 
@@ -682,6 +788,8 @@ fun ThreadScreen(
     }
 }
 
+private enum class HistoryPage { Ready, Loading, Failed }
+
 private val WORK_GROUP_TYPES = setOf(
     "reasoning",
     "command_execution",
@@ -702,6 +810,17 @@ internal sealed interface TimelineDisplayEntry {
 
     data class WorkGroup(val items: List<ThreadItemEntity>) : TimelineDisplayEntry {
         override val key: String get() = "work:${items.first().itemId}"
+    }
+}
+
+// Prepending tool calls can put the first visible step inside a different group.
+internal fun List<TimelineDisplayEntry>.indexOfHistoryAnchor(key: Any): Int {
+    val stepId = (key as? String)?.removePrefix("work:") ?: return -1
+    return indexOfFirst { entry ->
+        entry.key == key || when (entry) {
+            is TimelineDisplayEntry.Single -> entry.item.itemId == stepId
+            is TimelineDisplayEntry.WorkGroup -> entry.items.any { it.itemId == stepId }
+        }
     }
 }
 
@@ -767,8 +886,9 @@ internal fun groupTimelineItems(
 }
 
 @Composable
-private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
-    var expanded by remember(steps.first().itemId) { mutableStateOf(false) }
+private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadScrollState) {
+    val steps = group.items
+    val expanded = scroll.isExpanded(group.key) ?: steps.any { scroll.isExpanded(it.itemId) == true }
     val anyStreaming = steps.any { it.streaming }
     val summary = remember(steps) {
         val last = steps.lastOrNull { !it.title.isNullOrBlank() }?.title
@@ -782,7 +902,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable { expanded = !expanded }
+            .clickable { scroll.setExpanded(group.key, !expanded) }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -820,7 +940,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
         if (expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (step in steps) {
-                    CollapsibleWorkCard(item = step)
+                    CollapsibleWorkCard(step, scroll, group.key)
                 }
             }
         }
@@ -828,7 +948,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
 }
 
 @Composable
-private fun TimelineItemRow(item: ThreadItemEntity) {
+private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
     val context = LocalContext.current
     when (item.type) {
         "user_message" -> {
@@ -845,12 +965,15 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
                         .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
                         .padding(horizontal = 13.dp, vertical = 10.dp),
                 ) {
-                    SelectionContainer {
-                        Text(
-                            text = item.text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = T3Colors.Foreground,
-                        )
+                    item.title?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent) }
+                    if (item.text.isNotBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = item.text,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = T3Colors.Foreground,
+                            )
+                        }
                     }
                 }
                 if (item.text.isNotBlank()) {
@@ -908,7 +1031,7 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
 
         "reasoning", "command_execution", "file_change", "file_search", "web_search",
         "dynamic_tool", "subagent", "todo_list", "checkpoint" -> {
-            CollapsibleWorkCard(item = item)
+            CollapsibleWorkCard(item, scroll)
         }
 
         "error" -> {
@@ -975,15 +1098,17 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
 }
 
 @Composable
-private fun CollapsibleWorkCard(item: ThreadItemEntity) {
-    var expanded by remember(item.itemId) { mutableStateOf(item.type == "todo_list") }
+private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState, groupKey: String? = null) {
+    val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable { expanded = !expanded }
+            .clickable {
+                scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
+            }
             .padding(horizontal = 11.dp, vertical = 8.dp),
     ) {
         Row(
@@ -1245,6 +1370,9 @@ private fun OutboxMessageCard(
 private fun ThreadComposerBar(
     thread: ThreadEntity?,
     isLive: Boolean,
+    audio: ComposerAudio,
+    audioModel: AudioModel?,
+    sendingAudio: Boolean,
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     skills: List<ProviderSkillOption>,
@@ -1286,16 +1414,18 @@ private fun ThreadComposerBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val modelLabel = thread?.model?.takeIf { it.isNotBlank() } ?: "Select model"
-            PillButton(text = modelLabel, onClick = onOpenModelPicker)
+            PillButton(text = modelLabel, enabled = !audio.recording && !sendingAudio, onClick = onOpenModelPicker)
             val modeLabel = buildString {
                 append(thread?.runtimeMode ?: "full-access")
                 if (thread?.interactionMode == "plan") append(" · plan")
             }
-            PillButton(text = modeLabel, onClick = onOpenModePicker)
+            PillButton(text = modeLabel, enabled = !audio.recording && !sendingAudio, onClick = onOpenModePicker)
             Spacer(Modifier.weight(1f))
             if (isLive) {
                 PillButton(
-                    text = if (activeDispatchMode == "steer_active") "Steer" else "Queue",
+                    text = if (audio.hasAudio) stringResource(R.string.audio_queue)
+                        else if (activeDispatchMode == "steer_active") "Steer" else "Queue",
+                    enabled = !audio.hasAudio,
                     accent = true,
                     onClick = onToggleDispatchMode,
                 )
@@ -1310,7 +1440,7 @@ private fun ThreadComposerBar(
             }
         }
 
-        if (activeTrigger != null) {
+        if (activeTrigger != null && !sendingAudio) {
             ComposerCompletionPanel(
                 trigger = activeTrigger,
                 skills = skills,
@@ -1322,6 +1452,7 @@ private fun ThreadComposerBar(
             )
         }
 
+        AudioPreview(audio, audioModel, sendingAudio)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
@@ -1330,9 +1461,15 @@ private fun ThreadComposerBar(
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,
+                readOnly = sendingAudio,
+                trailingIcon = if (audioModel != null && !audio.hasAudio) {
+                    { RecordAudioButton(audio, audioModel) }
+                } else null,
                 placeholder = {
                     Text(
-                        if (isLive) {
+                        if (audio.hasAudio) {
+                            stringResource(R.string.audio_optional_text)
+                        } else if (isLive) {
                             if (activeDispatchMode == "steer_active") "Steer running agent…" else "Queue follow-up…"
                         } else {
                             "Message agent… ($ for skills, / for commands)"
@@ -1349,7 +1486,8 @@ private fun ThreadComposerBar(
                     unfocusedContainerColor = T3Colors.Background,
                 ),
             )
-            val canSend = value.text.isNotBlank()
+            val canSend = !sendingAudio && audio.canSubmit(audioModel) &&
+                (value.text.isNotBlank() || audio.prompt != null)
             IconButton(
                 onClick = onSend,
                 enabled = canSend,
@@ -1360,7 +1498,11 @@ private fun ThreadComposerBar(
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.Send,
-                    contentDescription = "Send",
+                    contentDescription = when {
+                        !audio.hasAudio -> "Send"
+                        isLive -> stringResource(R.string.audio_queue)
+                        else -> stringResource(R.string.audio_send)
+                    },
                     tint = if (canSend) Color(0xFF042016) else T3Colors.Subtle,
                     modifier = Modifier.size(20.dp),
                 )
@@ -1374,6 +1516,7 @@ private fun ThreadComposerBar(
 private fun PillButton(
     text: String,
     accent: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Text(
@@ -1383,10 +1526,11 @@ private fun PillButton(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
+            .alpha(if (enabled) 1f else 0.5f)
             .clip(RoundedCornerShape(8.dp))
             .background(if (accent) T3Colors.AccentSurface else T3Colors.SurfaceElevated)
             .border(1.dp, if (accent) T3Colors.Accent.copy(alpha = 0.4f) else T3Colors.Border, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
     )
 }
