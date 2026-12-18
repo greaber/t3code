@@ -940,7 +940,7 @@ private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadS
         if (expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (step in steps) {
-                    CollapsibleWorkCard(step, scroll)
+                    CollapsibleWorkCard(step, scroll, group.key)
                 }
             }
         }
@@ -1098,7 +1098,7 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
 }
 
 @Composable
-private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState) {
+private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState, groupKey: String? = null) {
     val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
     Column(
         modifier = Modifier
@@ -1106,7 +1106,9 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable { scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank()) }
+            .clickable {
+                scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
+            }
             .padding(horizontal = 11.dp, vertical = 8.dp),
     ) {
         Row(

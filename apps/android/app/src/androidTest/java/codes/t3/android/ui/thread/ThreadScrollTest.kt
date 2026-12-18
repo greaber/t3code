@@ -110,6 +110,21 @@ class ThreadScrollTest {
     }
 
     @Test
+    fun closingACommandThatBecamePartOfAGroupKeepsTheOtherStepsVisible() {
+        val work = reply.copy(type = "command_execution", title = "Build logs", text = "Compiling")
+        runBlocking { items.upsert(work) }
+        openThread()
+        awaitText("Build logs")
+        compose.onNodeWithText("Build logs").performClick()
+        runBlocking { items.upsert(work.copy(itemId = "test", ordinal = 2, title = "Tests")) }
+        awaitText("Worked")
+        compose.onNodeWithText("Compiling", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Build logs").performClick()
+        compose.onNodeWithText("Compiling", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText("Tests").assertIsDisplayed()
+    }
+
+    @Test
     fun reopensTheSameLineInsideAnExpandedGroupAndStep() {
         val work = reply.copy(type = "command_execution", title = "Build logs")
         val next = work.copy(itemId = "test", ordinal = 2, title = "Tests")

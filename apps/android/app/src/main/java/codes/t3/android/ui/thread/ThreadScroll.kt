@@ -69,8 +69,10 @@ internal class ThreadScrollState(index: Int, private val position: ReadingPositi
 
     fun isExpanded(key: String) = workExpansion[key]
 
-    fun setExpanded(key: String, expanded: Boolean, hasContent: Boolean = true) {
+    fun setExpanded(key: String, expanded: Boolean, hasContent: Boolean = true, groupKey: String? = null) {
         if (expanded && hasContent) following = false
+        // A newly formed group may be open only because this step was expanded.
+        if (groupKey != null) workExpansion[groupKey] = true
         workExpansion[key] = expanded
     }
 
