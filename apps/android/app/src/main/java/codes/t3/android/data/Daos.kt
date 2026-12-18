@@ -425,7 +425,7 @@ interface PendingRequestDao {
     // A window includes all pending requests, but completed ones can age out.
     @Query("""
         UPDATE pending_requests SET status = 'absent'
-        WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
+        WHERE environmentId = :envId AND threadId = :threadId AND status IN ('pending', 'unverified')
     """)
     suspend fun closePending(envId: String, threadId: String)
 

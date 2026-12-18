@@ -7,6 +7,8 @@ import codes.t3.android.data.T3Database
 import codes.t3.android.protocol.T3AuthClient
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -112,6 +114,81 @@ class RequestResolutionTest {
         assertEquals("resolved", db.pendingRequests().getById("server", "a", "first")?.status)
         assertEquals("Question answered", db.threadItems().getById("server", "a", "turn-first")?.title)
         assertEquals("next", db.pendingRequests().firstPending("server", "a")?.requestId)
+    }
+
+    @Test
+    fun upgradeRechecksOldMeshAnswersOnlyAgainstLiveDetail() = runBlocking {
+        db.environments().upsert(EnvironmentEntity("server", "Mesh", "t3link://node", ""))
+        home("first")
+        question("first", 31)
+        val requests = db.pendingRequests()
+        // 0.3.10 and 0.3.11 closed the local form for a queued response, even if it never arrived.
+        val first = requireNotNull(requests.getById("server", "a", "first"))
+        requests.upsert(first.copy(status = "resolved"))
+        val item = requireNotNull(db.threadItems().getById("server", "a", "turn-first"))
+        db.threadItems().upsert(item.copy(status = "completed", title = "Question answered"))
+        db.threads().updateHistoryCursor("server", "a", "older")
+        val snapshot = json("""
+            {"kind":"snapshot","snapshotSequence":31,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"a"},"visibleTurnItems":[{"item":{"id":"turn-first","status":"waiting",
+               "requestId":"first","type":"user_input_request","questions":[{"id":"q","question":"Which option?"}]}}],
+               "runtimeRequests":[{"id":"first","kind":"user_input","status":"pending"}]}}
+        """)
+
+        T3Database.MIGRATION_7_8.migrate(db.openHelper.writableDatabase)
+        session.handleThreadStreamItem("a", JsonObject(
+            snapshot + ("cached" to JsonPrimitive(true)),
+        ))
+        assertNull(requests.firstPending("server", "a"))
+        assertNull(db.threads().getById("server", "a")?.lastSyncedSequence)
+        assertEquals("older", db.threads().getById("server", "a")?.historyCursor)
+        assertEquals("Question answered", db.threadItems().getById("server", "a", "turn-first")?.title)
+
+        home("first")
+        assertEquals("first", db.threads().getById("server", "a")?.pendingRequestId)
+        session.handleThreadStreamItem("a", snapshot)
+        assertEquals("first", requests.firstPending("server", "a")?.requestId)
+        assertEquals("waiting", db.threadItems().getById("server", "a", "turn-first")?.status)
+
+        db.confirmRequest("server", "a", "first", "completed")
+        session.handleThreadStreamItem("a", snapshot)
+        assertNull(requests.firstPending("server", "a"))
+        assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
+    }
+
+    @Test
+    fun upgradeLeavesDirectAnswersAndMeshApprovalsAloneAndRetiresAbsentQuestions() = runBlocking {
+        db.environments().upsert(EnvironmentEntity("server", "Mesh", "t3link://node", ""))
+        db.environments().upsert(EnvironmentEntity("direct", "Direct", "https://example.test", ""))
+        home("first")
+        question("first", 31)
+        val requests = db.pendingRequests()
+        val resolved = requireNotNull(requests.getById("server", "a", "first")).copy(status = "resolved")
+        val thread = requireNotNull(db.threads().getById("server", "a"))
+        db.threads().upsert(thread.copy(environmentId = "direct"))
+        db.threads().upsert(thread.copy(threadId = "b"))
+        requests.upsertAll(listOf(
+            resolved,
+            resolved.copy(environmentId = "direct"),
+            resolved.copy(threadId = "b", kind = "command_approval"),
+            resolved.copy(threadId = "b", requestId = "cancelled", status = "cancelled"),
+            resolved.copy(threadId = "b", requestId = "waiting", status = "pending"),
+        ))
+
+        T3Database.MIGRATION_7_8.migrate(db.openHelper.writableDatabase)
+        assertEquals(31L, db.threads().getById("direct", "a")?.lastSyncedSequence)
+        assertEquals(31L, db.threads().getById("server", "b")?.lastSyncedSequence)
+        assertEquals("resolved", requests.getById("direct", "a", "first")?.status)
+        assertEquals("resolved", requests.getById("server", "b", "first")?.status)
+        assertEquals("cancelled", requests.getById("server", "b", "cancelled")?.status)
+        assertEquals("waiting", requests.firstPending("server", "b")?.requestId)
+
+        session.handleThreadStreamItem("a", json("""
+            {"kind":"snapshot","snapshotSequence":32,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
+        """))
+        assertEquals("absent", requests.getById("server", "a", "first")?.status)
+        assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
     }
 
     @Test
