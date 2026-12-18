@@ -1,0 +1,176 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Private Linux socket with a bounded lifetime independent of its client.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import * as NodeTimers from "node:timers";
+import * as NodeUtil from "node:util";
+import * as Effect from "effect/Effect";
+import type { RestartHold } from "../orchestration-v2/RestartAdmission.ts";
+import {
+  SERVICE_ENV_FILE,
+  SERVICE_RESTART_PENDING_FILE,
+  SERVICE_STATE_FILE,
+  compareExactServiceVersions,
+  isExactServiceVersion,
+  parseServiceState,
+} from "./serviceProtocol.ts";
+import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+
+interface Options {
+  readonly baseDir: string;
+  readonly stateDir: string;
+  readonly version: string;
+  readonly reserve: (runIds: readonly string[]) => Effect.Effect<RestartHold | undefined>;
+}
+
+function decode(line: string, version: string) {
+  const request = JSON.parse(line) as { pid?: unknown; targetVersion?: unknown; runIds?: unknown };
+  const { targetVersion, runIds } = request;
+  if (
+    request.pid !== process.pid ||
+    typeof targetVersion !== "string" ||
+    !isExactServiceVersion(targetVersion) ||
+    !isExactServiceVersion(version) ||
+    compareExactServiceVersions(targetVersion, version) <= 0 ||
+    !Array.isArray(runIds) ||
+    !runIds.length ||
+    !runIds.every((id: unknown) => typeof id === "string" && id.length > 0) ||
+    new Set(runIds).size !== runIds.length
+  )
+    return;
+  return { targetVersion, runIds: runIds as string[] };
+}
+
+export async function listenForRestart(
+  options: Options,
+  run: <A>(task: Effect.Effect<A>) => Promise<A>,
+  leaseMs = 30_000,
+) {
+  const dir = await NodeFSP.lstat(options.stateDir);
+  const path = NodePath.join(options.stateDir, `restart-${process.pid}.sock`);
+  if (
+    !dir.isDirectory() ||
+    dir.uid !== process.geteuid?.() ||
+    dir.mode & 0o077 ||
+    Buffer.byteLength(path) >= 108
+  )
+    throw new Error(
+      "Restart readiness requires a private state directory and a short socket path.",
+    );
+  // Replacing service.env can opt out of durable mode or change the launch identity.
+  const environment = NodePath.join(options.baseDir, SERVICE_ENV_FILE);
+  const stamp = async () => {
+    const file = await NodeFSP.lstat(environment, { bigint: true });
+    if (!file.isFile() || file.uid !== BigInt(dir.uid) || file.mode & 0o022n)
+      throw new Error("Untrusted service configuration");
+    return [file.dev, file.ino, file.ctimeNs].join(":");
+  };
+  const initial = await stamp();
+  const flags = NodeUtil.parseEnv(await NodeFSP.readFile(environment, "utf8"));
+  if (flags.T3CODE_DURABLE_CODEX !== "1" || flags.T3CODE_RESTART_READINESS !== "1")
+    throw new Error("Service restart reservations are disabled");
+  const runtime = NodePath.join(options.baseDir, "runtime");
+  const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
+  const selected = async (version: string) => {
+    const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
+    return (
+      state?.activeVersion === version &&
+      !state.update &&
+      (await stamp()) === initial &&
+      (
+        await NodeFSP.readFile(NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE), "utf8")
+      ).trim() === version
+    );
+  };
+
+  let current: NodeNet.Socket | undefined;
+  let closing = false;
+  let committed: { timer: NodeJS.Timeout; release: () => void } | undefined;
+  async function handle(socket: NodeNet.Socket) {
+    let release: (() => void) | undefined;
+    let hold: RestartHold | undefined;
+    try {
+      socket.setEncoding("utf8");
+      let text = "";
+      let target: string | undefined;
+      for await (const chunk of socket) {
+        text += String(chunk);
+        if (text.length > 65536) return;
+        if (!text.includes("\n")) continue;
+        if (text.indexOf("\n") !== text.length - 1) return;
+        if (!hold) {
+          const request = decode(text, options.version);
+          if (!request) return;
+          target = request.targetVersion;
+          release = await acquireServiceSelectionLock(statePath, {
+            waitForRetry: async () => {
+              throw new Error("Installation in progress");
+            },
+          });
+          if (closing || socket.destroyed || !(await selected(target))) return;
+          hold = await run(options.reserve(request.runIds));
+          if (!hold || closing || socket.destroyed) return;
+          text = "";
+          socket.write("ready\n");
+          continue;
+        }
+        if (
+          text !== "commit\n" ||
+          !target ||
+          !release ||
+          !(await selected(target)) ||
+          !(await run(hold.confirm)) ||
+          closing ||
+          socket.destroyed
+        )
+          return;
+        const reservation = hold;
+        const unlock = release;
+        // A lost acknowledgement must not strand the server in restart mode.
+        const timer = NodeTimers.setTimeout(() => {
+          committed = undefined;
+          unlock();
+          void run(reservation.cancel);
+        }, leaseMs);
+        committed = { timer, release: unlock };
+        socket.end("accepted\n");
+        return;
+      }
+    } finally {
+      if (!committed) {
+        try {
+          if (hold) await run(hold.cancel);
+        } finally {
+          release?.();
+        }
+      }
+    }
+  }
+  const server = NodeNet.createServer((socket) => {
+    socket.on("error", () => socket.destroy());
+    if (closing || committed || current) return socket.destroy();
+    current = socket;
+    const timeout = NodeTimers.setTimeout(() => socket.destroy(), 10_000);
+    void handle(socket)
+      .catch(() => socket.destroy())
+      .finally(() => {
+        NodeTimers.clearTimeout(timeout);
+        socket.destroy();
+        current = undefined;
+      });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+  return () => {
+    closing = true;
+    server.close();
+    current?.destroy();
+    if (committed) {
+      // Shutdown consumes the reservation. The provider finalizer parks the hosts.
+      NodeTimers.clearTimeout(committed.timer);
+      committed.release();
+    }
+  };
+}

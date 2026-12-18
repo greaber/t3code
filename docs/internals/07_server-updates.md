@@ -50,6 +50,14 @@ host. Only a planned service restart or launcher update can leave that host runn
 or unexpected loss of the server closes the host. Existing stdio sessions cannot be converted in
 place. The setting does not schedule an update or override an operator's idle checks.
 
+On managed Linux hosts the [idle watcher](../../scripts/ops/t3-restart-when-idle) can also request
+a handoff when both `T3CODE_DURABLE_CODEX=1` and `T3CODE_RESTART_READINESS=1` were loaded from
+`service.env`. The watcher accounts for work outside the provider, including terminals and upcoming
+jobs. Only the serving process knows whether it can preserve every live turn and tool connection.
+It must reserve all participating hosts and pause new dispatches before acknowledging the restart.
+A refusal or abandoned request releases those reservations. A confirmed restart still depends on
+the replacement starting in time with compatible configuration. Older helpers require ordinary idle activation.
+
 Treat all threads sharing one Codex process as a single handoff. The host can keep the native
 turns and MCP connections alive, but the outgoing server owns the callbacks and credentials.
 Reserve the original runs before reconciliation, wait for launcher commit before claiming the host,

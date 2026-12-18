@@ -1542,6 +1542,8 @@ describe("CodexAdapterV2 session initialize", () => {
                               Promise.reject(new Error("Unexpected MCP registration")),
                             unregister: () => Promise.resolve(),
                             close: () => Promise.resolve(),
+                            reserveRestart: () => Promise.resolve(false),
+                            cancelRestart: () => Promise.resolve(),
                             park: () => Promise.resolve(false),
                           },
                         }

@@ -198,16 +198,19 @@ async function bind(thread: Thread, target: Target, id: string) {
   return pending;
 }
 
-function waitForRegistration(thread: Thread, response: NodeHttp.ServerResponse) {
+function waitForRegistration(
+  thread: Thread,
+  response: NodeHttp.ServerResponse,
+  timeout?: AbortSignal,
+) {
   return new Promise<void>((resolve) => {
     const wake = () => {
-      timeout.removeEventListener("abort", wake);
+      timeout?.removeEventListener("abort", wake);
       thread.waiting.delete(wake);
       response.off("close", wake);
       resolve();
     };
-    const timeout = AbortSignal.timeout(RECONNECT_MS);
-    timeout.addEventListener("abort", wake);
+    timeout?.addEventListener("abort", wake);
     thread.waiting.add(wake);
     response.once("close", wake);
   });
@@ -222,6 +225,8 @@ export async function createCodexMcpRelay() {
   const threads = new Map<string, Thread>();
   const credentials = new Map<string, Thread>();
   const busy = new Set<NodeHttp.ServerResponse>();
+  let reserved = false;
+  const activeTarget = (thread: Thread) => (reserved ? undefined : thread.target);
 
   async function handle(request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) {
     const { method, headers } = request;
@@ -237,14 +242,21 @@ export async function createCodexMcpRelay() {
       return response.writeHead(404).end();
     }
 
-    if (method !== "GET") busy.add(response);
-    if (!thread.target) {
-      if (thread.waiting.size >= MAX_WAITING) return response.writeHead(503).end();
-      await waitForRegistration(thread, response);
+    // Calls admitted during a reservation haven't touched either target. Only the
+    // controller can end the hold, and parking starts the usual reconnect deadline.
+    const held = reserved;
+    let target = activeTarget(thread);
+    if (!held && method !== "GET") busy.add(response);
+    if (!target && thread.waiting.size >= MAX_WAITING) return response.writeHead(503).end();
+    while (!target) {
+      const timeout = reserved ? undefined : AbortSignal.timeout(RECONNECT_MS);
+      await waitForRegistration(thread, response, timeout);
+      if (response.destroyed) return;
+      if (timeout?.aborted || !credentials.has(thread.authorizationHeader))
+        return response.writeHead(503).end();
+      target = activeTarget(thread);
     }
-    const target = thread.target;
-    if (response.destroyed) return;
-    if (!target) return response.writeHead(503).end();
+    if (held && method !== "GET") busy.add(response);
 
     const client = new AbortController();
     response.once("close", () => client.abort());
@@ -347,8 +359,33 @@ export async function createCodexMcpRelay() {
     for (const wake of thread.waiting) wake();
   }
 
+  function canPark() {
+    if (busy.size > 0) return false;
+    for (const thread of threads.values()) {
+      if ([...thread.sessions.values()].includes(null)) return false;
+    }
+    return true;
+  }
+
+  function cancelRestart() {
+    if (!reserved) return;
+    reserved = false;
+    for (const thread of threads.values()) {
+      for (const wake of thread.waiting) wake();
+    }
+  }
+
   return {
     register({ threadId, endpoint: url, authorizationHeader }: Credential & { threadId: string }) {
+      let thread = threads.get(threadId);
+      if (reserved) {
+        if (
+          thread?.target?.endpoint === url &&
+          thread.target.authorizationHeader === authorizationHeader
+        )
+          return { endpoint, authorizationHeader: thread.authorizationHeader };
+        throw new Error("Codex restart reserved");
+      }
       if (
         !server.listening ||
         typeof threadId !== "string" ||
@@ -362,7 +399,6 @@ export async function createCodexMcpRelay() {
         unregister(threadId);
         throw new Error("Invalid Codex MCP target");
       }
-      let thread = threads.get(threadId);
       if (!thread) {
         thread = {
           authorizationHeader: `Bearer ${token()}`,
@@ -389,12 +425,16 @@ export async function createCodexMcpRelay() {
       return { endpoint, authorizationHeader: thread.authorizationHeader };
     },
     unregister,
+    reserveRestart(): boolean {
+      if (!canPark()) return false;
+      reserved = true;
+      return true;
+    },
+    cancelRestart,
     park(): boolean {
-      if (busy.size > 0) return false;
-      for (const thread of threads.values()) {
-        if ([...thread.sessions.values()].includes(null)) return false;
-      }
+      if (!canPark()) return false;
       for (const thread of threads.values()) detach(thread);
+      cancelRestart();
       return true;
     },
     close() {

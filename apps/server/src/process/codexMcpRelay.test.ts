@@ -177,6 +177,61 @@ it("accepts only local interface addresses for a server bound to a specific IP",
   expect((await call(previous, list)).status).toBe(401);
 });
 
+it("resumes a held tool call on its original session when the controller cancels", async () => {
+  const calls: Array<[string | string[] | undefined, string]> = [];
+  using target = await fixture(async (request, response) => {
+    const body = await NodeStreamConsumers.text(request);
+    calls.push([request.headers["mcp-session-id"], body]);
+    if (body === initialize) return negotiate(response, "original");
+    response.writeHead(204).end();
+  });
+  using relay = await setup();
+  const input = { threadId: "a", endpoint: target.endpoint, authorizationHeader: "Bearer a" };
+  const client = relay.register(input);
+  const headers = await open(client);
+  const deadline = new AbortController();
+  using _timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  expect(relay.reserveRestart()).toBe(true);
+  const pending = send(client, mutation, { ...headers, expect: "100-continue" });
+  await pending.admitted;
+  deadline.abort();
+  expect(() => relay.register({ ...input, threadId: "b" })).toThrow();
+  expect(() => relay.register({ ...input, authorizationHeader: "Bearer rotated" })).toThrow();
+  expect(relay.register(input)).toEqual(client);
+  relay.cancelRestart();
+  const response = await pending.result;
+  response.resume();
+  expect(response.statusCode).toBe(204);
+  expect(calls).toEqual([
+    [undefined, initialize],
+    ["original", mutation],
+  ]);
+});
+
+it("keeps a call held across back-to-back controller commands until it is revoked", async () => {
+  using target = await fixture((_request, response) => response.writeHead(204).end());
+  using relay = await setup();
+  const client = relay.register({
+    threadId: "a",
+    endpoint: target.endpoint,
+    authorizationHeader: "Bearer a",
+  });
+  expect(relay.reserveRestart()).toBe(true);
+  const pending = send(client, mutation, { expect: "100-continue" });
+  await pending.admitted;
+  // Multiple control frames can arrive in a single socket read.
+  relay.cancelRestart();
+  expect(relay.reserveRestart()).toBe(true);
+  const next = send(client, list, { expect: "100-continue" });
+  await next.admitted;
+  relay.unregister("a");
+  for (const request of [pending, next]) {
+    const reply = await request.result;
+    reply.resume();
+    expect(reply.statusCode).toBe(503);
+  }
+});
+
 it("rebinds a parked session once on the new port and sends each pending call once", async () => {
   const calls: Array<[string | undefined, string | string[] | undefined, string]> = [];
   using old = await fixture((request, response) => {
@@ -204,11 +259,12 @@ it("rebinds a parked session once on the new port and sends each pending call on
   });
   const headers = await open(client);
   expect((await call(client, initialized, headers)).status).toBe(202);
+  expect(relay.reserveRestart()).toBe(true);
+  const held = send(client, mutation, { ...headers, expect: "100-continue" });
+  await held.admitted;
   expect(relay.park()).toBe(true);
-  const queued = [list, mutation].map((body) =>
-    send(client, body, { ...headers, expect: "100-continue" }),
-  );
-  await Promise.all(queued.map((request) => request.admitted));
+  const queued = send(client, list, { ...headers, expect: "100-continue" });
+  await queued.admitted;
   expect(relay.park()).toBe(false);
   // The committed server can hold /mcp until all other threads finish adoption.
   const timeout = AbortSignal.timeout;
@@ -222,7 +278,7 @@ it("rebinds a parked session once on the new port and sends each pending call on
       authorizationHeader: "Bearer fresh",
     }),
   ).toEqual(client);
-  for (const pending of queued) {
+  for (const pending of [held, queued]) {
     const reply = await pending.result;
     expect(reply.headers["mcp-session-id"]).toBe(headers["mcp-session-id"]);
     expect(await NodeStreamConsumers.text(reply)).toBe("fresh result");
@@ -266,6 +322,7 @@ it("refuses an incompatible session and withholds the mutation if renegotiation 
   expect((await call(client, mutation, headers)).status).toBe(502);
   expect(bodies).toEqual([initialize, restore]);
   await open(client);
+  expect(relay.reserveRestart()).toBe(false);
   expect(relay.park()).toBe(false);
 });
 

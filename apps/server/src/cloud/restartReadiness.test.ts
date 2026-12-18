@@ -1,0 +1,109 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The external watcher speaks this protocol over a Unix socket.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import { listenForRestart } from "./restartReadiness.ts";
+
+const version = "0.1.13-grant.17";
+const targetVersion = "0.1.13-grant.18";
+const query = { pid: process.pid, targetVersion, runIds: ["run"] };
+async function setup() {
+  const baseDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-hold-"));
+  const runtime = NodePath.join(baseDir, "runtime");
+  await NodeFSP.mkdir(runtime);
+  const environment = NodePath.join(baseDir, "service.env");
+  await NodeFSP.writeFile(environment, "T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=1\n", {
+    mode: 0o600,
+  });
+  const marker = NodePath.join(runtime, ".restart-pending");
+  const selection = NodePath.join(runtime, "service-state.json");
+  await NodeFSP.writeFile(marker, targetVersion);
+  await NodeFSP.writeFile(selection, JSON.stringify({ protocol: 4, activeVersion: targetVersion }));
+  const calls: string[] = [];
+  let valid = true;
+  const cancelled = Promise.withResolvers<void>();
+  const stop = await listenForRestart(
+    {
+      baseDir,
+      stateDir: baseDir,
+      version,
+      reserve: (ids) =>
+        Effect.sync(() => {
+          calls.push(...ids);
+          return {
+            confirm: Effect.sync(() => valid),
+            cancel: Effect.sync(() => {
+              calls.push("cancelled");
+              cancelled.resolve();
+            }),
+          };
+        }),
+    },
+    Effect.runPromise,
+    300,
+  );
+  const connect = (request: unknown = query) => {
+    const socket = NodeNet.createConnection(NodePath.join(baseDir, `restart-${process.pid}.sock`));
+    const input = socket.setEncoding("utf8")[Symbol.asyncIterator]();
+    socket.write(JSON.stringify(request) + "\n");
+    return { socket, read: async () => (await input.next()).value };
+  };
+  return {
+    marker,
+    environment,
+    calls,
+    connect,
+    cancelled: cancelled.promise,
+    invalidate() {
+      valid = false;
+    },
+    async [Symbol.asyncDispose]() {
+      stop();
+      await NodeFSP.rm(baseDir, { force: true, recursive: true });
+    },
+  };
+}
+
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "rejects stale targets, mismatched identities and missing or duplicate runs before reservation",
+  async () => {
+    for (const invalid of [
+      { ...query, pid: 1 + process.pid },
+      { ...query, targetVersion: version },
+      { ...query, runIds: [] },
+      { ...query, runIds: ["run", "run"] },
+      { ...query, targetVersion: "0.1.13-grant.19" },
+    ]) {
+      await using fixture = await setup();
+      assert.isUndefined(await fixture.connect(invalid).read());
+      assert.deepEqual(fixture.calls, []);
+    }
+  },
+);
+
+it
+  .skipIf(HostProcess.Platform.defaultValue() !== "linux")
+  .each(["abandon", "restage", "disable", "busy", "accept"] as const)(
+  "rechecks a staged update and bounds the reservation on %s",
+  async (operation) => {
+    await using fixture = await setup();
+    const channel = fixture.connect();
+    assert.equal(await channel.read(), "ready\n");
+    if (operation === "abandon") channel.socket.end();
+    else {
+      if (operation === "restage") await NodeFSP.writeFile(fixture.marker, "0.1.13-grant.20");
+      if (operation === "disable")
+        await NodeFSP.writeFile(fixture.environment, "T3CODE_DURABLE_CODEX=0\n");
+      if (operation === "busy") fixture.invalidate();
+      channel.socket.write("commit\n");
+      assert.strictEqual(await channel.read(), operation === "accept" ? "accepted\n" : undefined);
+    }
+    await fixture.cancelled;
+    assert.deepEqual(fixture.calls, ["run", "cancelled"]);
+  },
+);

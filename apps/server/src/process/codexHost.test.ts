@@ -18,6 +18,7 @@ import {
   hostPaths,
   lockHost,
   openCodexHost,
+  readFrames,
   retireParkedCodexHost,
   type CodexHostConnection,
 } from "./codexHostClient.ts";
@@ -40,6 +41,29 @@ const target = {
   endpoint: "http://127.0.0.1:1234/mcp",
   authorizationHeader: "Bearer private",
 };
+
+const app = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
+const service = app + "/t3code.service";
+const scope = app + "/app-t3code.slice/app-t3code-agents.slice/t3code-codex-0123abcd.scope";
+
+function withCgroups(host = scope, controller = service) {
+  const helper = new URL("./codexHost.ts", import.meta.url).href;
+  return async (command: string) => ({
+    command,
+    args: [
+      "--input-type=module",
+      "-e",
+      `
+      import { runCodexHost } from ${JSON.stringify(helper)};
+      await runCodexHost(undefined, (path) => {
+        if (path === "/proc/self/cgroup") return ${JSON.stringify(host + "\n")};
+        if (path === "/proc/${process.pid}/cgroup" && ${!!controller}) return ${JSON.stringify(controller + "\n")};
+        throw new Error("Missing cgroup");
+      });
+    `,
+    ],
+  });
+}
 
 async function fixture() {
   const stateDir = await NodeFSP.mkdtemp(
@@ -297,9 +321,87 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     await expect(NodeFSP.stat(host.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("reserves only for the current controller with its original native socket", async () => {
+    await using test = await fixture();
+    const host = await test.open({ wrap: withCgroups() });
+    const original = await identify(host);
+    const outsider = NodeNet.createConnection(test.paths.control);
+    outsider.write(JSON.stringify({ type: "reserveRestart", controllerPid: process.pid }) + "\n");
+    expect(await NodeStreamConsumers.json(outsider)).toBe(false);
+    const credential = await host.register(target);
+    expect(await host.reserveRestart()).toBe(true);
+    await expect(host.register({ ...target, threadId: "other" })).rejects.toThrow();
+    await host.cancelRestart();
+    expect(await host.register(target)).toEqual(credential);
+    await host.register({ ...target, threadId: "other" });
+    expect(await host.reserveRestart()).toBe(true);
+    expect(await host.park({})).toBe(true);
+    expect(await host.reserveRestart()).toBe(false);
+    await host.close();
+    const adopted = await test.open({ adopt: true });
+    expect(await identify(adopted)).toEqual(original);
+    expect(await adopted.reserveRestart()).toBe(true);
+    await adopted.cancelRestart();
+    const moved = adopted.socketPath + ".moved";
+    await NodeFSP.rename(adopted.socketPath, moved);
+    try {
+      expect(await adopted.reserveRestart()).toBe(false);
+    } finally {
+      await NodeFSP.rename(moved, adopted.socketPath);
+    }
+  });
+
+  it("refuses automatic handoff without proof of a separate surviving scope", async () => {
+    await using test = await fixture();
+    for (const wrap of [
+      withCgroups(service),
+      withCgroups(service + "/app-t3code-agents.slice/t3code-codex-0123abcd.scope"),
+      withCgroups(scope.replace("agents.slice", "agents-0123456789ab.slice")),
+      withCgroups(scope, ""),
+      withCgroups(scope, "1:cpu:/t3code.service"),
+    ]) {
+      const host = await test.open({ wrap });
+      expect(await host.reserveRestart()).toBe(false);
+      expect(await host.park({})).toBe(true);
+      await host.close();
+      await test.retire();
+    }
+  });
+
+  it("never sends unknown commands to an adopted legacy helper", async () => {
+    await using test = await fixture();
+    await NodeFSP.mkdir(test.paths.directory, { mode: 0o700 });
+    const commands: string[] = [];
+    try {
+      await using native = NodeNet.createServer().listen(test.paths.native);
+      await using control = NodeNet.createServer((socket) => {
+        readFrames(socket, (frame) => {
+          const { type } = frame as { type: string };
+          commands.push(type);
+          if (type === "adopt") socket.write('{"metadata":{}}\n');
+          else if (type === "close") socket.end("true\n");
+          else socket.destroy();
+        });
+      }).listen(test.paths.control);
+      await Promise.all(
+        [native, control].map((server) => NodeEvents.EventEmitter.once(server, "listening")),
+      );
+      const host = await test.open({ adopt: true });
+      try {
+        expect(await host.reserveRestart()).toBe(false);
+        await host.cancelRestart();
+      } finally {
+        await host.close();
+      }
+      expect(commands).toEqual(["adopt", "close"]);
+    } finally {
+      await test.retire();
+    }
+  });
+
   it("keeps Codex alive for orderly shutdown when a tool call prevents parking", async () => {
     await using test = await fixture();
-    const host = await test.open();
+    const host = await test.open({ wrap: withCgroups() });
     const original = await identify(host);
     const arrived = Promise.withResolvers<NodeHttp.ServerResponse>();
     await using server = NodeHttp.createServer((_request, reply) => arrived.resolve(reply));
@@ -328,6 +430,7 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     });
     const reply = await arrived.promise;
     try {
+      expect(await host.reserveRestart()).toBe(false);
       expect(await host.park({})).toBe(false);
       expect(await identify(host)).toEqual(original);
       expect(await test.parked()).toBe(false);

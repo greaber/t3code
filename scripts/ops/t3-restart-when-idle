@@ -1,0 +1,626 @@
+#!/usr/bin/python3
+"""Report T3 update readiness. A user systemd path unit watches each staged update."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import time
+from typing import NamedTuple
+
+HOME = Path.home()
+BASE = HOME / ".t3"
+DATA = BASE / "userdata"
+RT = BASE / "runtime"
+UNIT = "t3-restart-when-idle"
+STATE = HOME / ".local" / "state" / UNIT
+MARKER = RT / ".restart-pending"
+WINDOW = 5 * 60
+SAMPLE = 30
+# Finish inside the server's 10s handshake and its 30s restart reservation.
+GUARD_BUDGET = 8
+
+
+class Cancel(Exception):
+    """The previous observation must no longer count toward the idle window."""
+
+
+def output(*args):
+    return subprocess.check_output(args, timeout=8, text=True, stderr=subprocess.PIPE).strip()
+
+
+def require(condition, reason):
+    if not condition:
+        raise Cancel(reason)
+
+
+def grant_version(version):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-grant\.(\d+)", version)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def snapshot():
+    info = dict(line.split("=", 1) for line in output(
+        "systemctl", "--user", "show", "t3code.service",
+        "--property=InvocationID,ActiveState,SubState,MainPID,ControlGroup,FragmentPath"
+    ).splitlines())
+    require(info["ActiveState"] == "active" and info["SubState"] == "running",
+            "The T3 service is no longer running normally.")
+    require(re.fullmatch(r"[a-f0-9]{32}", info["InvocationID"]), "Missing service identity.")
+    marker = MARKER
+    require(marker.is_file(), "No staged restart pending.")
+    version = marker.read_text().strip()
+    require(grant_version(version), "Unexpected version.")
+    selection = json.loads((RT / "service-state.json").read_text())
+    require(selection["activeVersion"] == version and not selection.get("update"),
+            "The selected version changed or another update is in progress.")
+    install = RT / "versions" / version
+    require((install / ".install-complete").read_text().strip() == version
+            and os.access(install / "t3", os.X_OK)
+            and str(install / "t3") in Path(info["FragmentPath"]).read_text(),
+            "The installed files and service do not match the staged update.")
+    server = json.loads((DATA / "server-runtime.json").read_text())
+    pid, port = int(server["pid"]), int(server["port"])
+    current = server["serverVersion"]
+    require(server["serviceManaged"] is True and current != version and 0 < port <= 65535
+            and int(info["MainPID"]) > 1 and pid > 1
+            and Path(f"/proc/{pid}/exe").readlink() == RT / "versions" / current / "t3"
+            and Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1] == info["MainPID"],
+            "The running server does not match the service.")
+    cgroup = Path("/sys/fs/cgroup") / info["ControlGroup"].lstrip("/")
+    require(cgroup.name == "t3code.service" and cgroup.is_dir(), "No T3 cgroup.")
+    identity = (info["InvocationID"], str(pid), current, version)
+    return identity, cgroup, port
+
+
+def work(db):
+    # Read a consistent snapshot. Never inspect prompts, messages or command output.
+    db.execute("PRAGMA query_only = ON")
+    db.execute("BEGIN")
+
+    def settled_before(thread_col, ts_col):
+        return f"""EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_threads t
+                WHERE t.thread_id = {thread_col}
+                    AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+                    AND {ts_col} < json_extract(t.payload_json, '$.settledAt')
+                    AND (
+                        json_extract(t.payload_json, '$.unsettledAt') IS NULL
+                        OR json_extract(t.payload_json, '$.settledAt') > json_extract(t.payload_json, '$.unsettledAt')
+                    )
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r2
+                WHERE r2.thread_id = {thread_col} AND r2.status = 'running'
+            )"""
+
+    # Also catch turns that both started and finished between two samples.
+    checks = {
+        "agent runs": f"""projection_runs r WHERE r.status NOT IN ('completed','cancelled','interrupted','failed','rolled_back')
+            AND NOT (
+                r.status = 'queued'
+                AND {settled_before('r.thread_id', 'r.requested_at')}
+            )""",
+        "provider turns": "projection_provider_turns WHERE status NOT IN ('completed','cancelled','interrupted','failed','rolled_back')",
+        "subagents or deliveries": f"""projection_subagents s WHERE (
+                s.status IN ('pending','running','waiting')
+                OR s.completion_delivery_state IN ('pending','claimed')
+            )
+            AND NOT (
+                s.status != 'running'
+                AND {settled_before('s.thread_id', 's.updated_at')}
+                AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs cr
+                    WHERE cr.thread_id = s.child_thread_id AND cr.status = 'running'
+                )
+            )""",
+        "pending requests": "projection_runtime_requests WHERE status = 'pending'",
+        "unfinished tools": f"""projection_turn_items ti WHERE ti.type IN ('command_execution','dynamic_tool','subagent')
+            AND ti.status IN ('pending','running','waiting')
+            AND NOT (
+                ti.type = 'subagent'
+                AND ti.status = 'waiting'
+                AND {settled_before('ti.thread_id', 'ti.updated_at')}
+                AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents s2
+                    JOIN orchestration_v2_projection_runs cr ON cr.thread_id = s2.child_thread_id
+                    WHERE s2.thread_id = ti.thread_id AND s2.run_id = ti.run_id AND cr.status = 'running'
+                )
+            )""",
+        "provider background work": """projection_provider_threads WHERE status='active'
+            OR json_array_length(payload_json,'$.pendingBackgroundTasks') > 0""",
+        "outbox work": "effect_outbox WHERE status IN ('pending','running')",
+        "launches": "thread_launch_workflows WHERE status NOT IN ('completed','failed','cancelled')",
+        "recent turns": """projection_runs WHERE
+            requested_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')
+            OR completed_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')""",
+    }
+    queries = {k: "orchestration_v2_" + v for k, v in checks.items()}
+    queries.update({
+        "workflows": "workflow_runs WHERE status NOT IN ('completed','stopped','skipped','cancelled')",
+        "webhooks": "scheduled_task_webhook_pending",
+        "tasks due soon": """scheduled_tasks WHERE enabled AND next_run_at IS NOT NULL AND
+            (julianday(next_run_at) IS NULL OR julianday(next_run_at) <= julianday('now','+5 minutes'))""",
+    })
+    return {k: n for k, query in queries.items()
+            if (n := db.execute("SELECT COUNT(*) FROM " + query).fetchone()[0])}
+
+
+class Handoff(NamedTuple):
+    turns: tuple
+    requests: tuple
+
+
+def handoff(db, busy):
+    # Account for every busy row in the same read transaction as work(). A
+    # single attempt may span several native turns, and a session several threads.
+    count = busy.get("agent runs")
+    if (not count or busy.keys() - {"agent runs", "provider turns", "provider background work",
+                                    "pending requests"}
+            or busy.get("provider turns") != count or busy.get("provider background work") != count):
+        return None
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    turns = tuple(cursor.execute("""
+        SELECT r.run_id, r.thread_id, t.provider_turn_id, p.provider_session_id,
+               p.provider_thread_id, p.provider_instance_id, a.attempt_id, a.root_node_id,
+               json_extract(a.payload_json,'$.nativeThreadId'),
+               json_extract(t.payload_json,'$.nativeTurnRef.nativeId'), t.started_at
+        FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_run_attempts a
+          ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+         AND a.root_node_id=json_extract(r.payload_json,'$.rootNodeId')
+         AND a.thread_id=r.thread_id AND a.run_id=r.run_id AND a.status='running'
+         AND a.provider_instance_id=r.provider_instance_id AND a.provider_thread_id=r.provider_thread_id
+        JOIN orchestration_v2_projection_provider_threads p
+          ON p.thread_id=r.thread_id AND p.provider_thread_id=r.provider_thread_id
+         AND p.provider_instance_id=r.provider_instance_id AND p.driver='codex' AND p.status='active'
+         AND json_extract(p.payload_json,'$.nativeThreadRef.driver')='codex'
+         AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=json_extract(a.payload_json,'$.nativeThreadId')
+         AND (json_type(p.payload_json,'$.pendingBackgroundTasks') IS NULL OR
+              (json_type(p.payload_json,'$.pendingBackgroundTasks')='array'
+               AND json_array_length(p.payload_json,'$.pendingBackgroundTasks')=0))
+        JOIN orchestration_v2_projection_provider_sessions s
+          ON s.provider_session_id=p.provider_session_id AND s.provider_instance_id=p.provider_instance_id
+         AND s.driver='codex' AND s.status IN ('ready','running','waiting')
+        JOIN orchestration_v2_projection_provider_turns t
+          ON t.thread_id=r.thread_id AND t.provider_thread_id=p.provider_thread_id
+         AND t.node_id=a.root_node_id AND t.run_attempt_id=a.attempt_id
+         AND t.status='running' AND t.completed_at IS NULL
+         AND json_extract(t.payload_json,'$.nativeTurnRef.driver')='codex'
+         AND json_extract(t.payload_json,'$.promptDropped') IS NOT 1
+        WHERE r.status='running' AND r.completed_at IS NULL
+          -- SQLite needs the exact predicate to use the partial recovery index.
+          AND r.status IN ('queued','preparing','starting','running','waiting')
+        ORDER BY r.run_id
+    """))
+    if (len(turns) != count or len({row["thread_id"] for row in turns}) != count
+            or not all(isinstance(value, str) and value for row in turns for value in row)):
+        return None
+    if db.execute("""
+        SELECT 1 FROM orchestration_v2_projection_turn_items i
+        WHERE i.status IN ('pending','running','waiting') AND (
+            i.type IN ('file_change','file_search','web_search','run_interrupt_request',
+                       'secret_request','link_request','handoff_request','feedback_request')
+            OR (i.type IN ('user_input_request','approval_request') AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+                JOIN orchestration_v2_projection_runs r ON r.thread_id=q.thread_id AND r.status='running'
+                WHERE q.status='pending' AND q.runtime_request_id=json_extract(i.payload_json,'$.requestId')
+                  AND q.thread_id=i.thread_id AND q.provider_turn_id=i.provider_turn_id
+                  AND r.run_id=i.run_id AND r.provider_thread_id=i.provider_thread_id
+                  AND (q.kind='user_input')=(i.type='user_input_request')
+            ))
+        ) LIMIT 1
+    """).fetchone():
+        return None
+    requests = tuple(db.execute("""
+        SELECT thread_id, provider_turn_id, json_extract(payload_json,'$.responseCapability.providerSessionId'),
+               runtime_request_id, kind, json_extract(payload_json,'$.nativeRequestRef.nativeId')
+        FROM orchestration_v2_projection_runtime_requests
+        WHERE status='pending' AND resolved_at IS NULL
+          AND kind IN ('user_input','command','file-change','permission')
+          AND json_extract(payload_json,'$.responseCapability.type')='live'
+          AND json_extract(payload_json,'$.nativeRequestRef.driver')='codex'
+        ORDER BY thread_id, runtime_request_id
+    """))
+    owners = {(t["thread_id"], t["provider_turn_id"], t["provider_session_id"]) for t in turns}
+    if (len(requests) != busy.get("pending requests", 0)
+            or any(req[:3] not in owners or not isinstance(req[-1], str) or not req[-1] for req in requests)):
+        return None
+    return Handoff(turns, requests)
+
+
+def continuing_host(proc, exe, scope):
+    # A rejoined helper still runs its original binary after an upgrade.
+    if (exe.name != "t3" or exe.parent.parent != RT / "versions"
+            or not grant_version(exe.parent.name)
+            or scope.parent.name != "app-t3code-agents.slice"
+            or not re.fullmatch(r"t3code-codex-[0-9a-f]{8}\.scope", scope.name)):
+        return False
+    try:
+        return (proc / "cmdline").read_bytes().split(b"\0")[1:] == [b"__codex-host", b""]
+    except OSError:
+        return False
+
+
+def agent_children(group, current):
+    # The provider CLIs may be kept warm after a turn. A command they left
+    # behind can still be killed at shutdown, even if its turn has finished.
+    root = group.parent / "app-t3code.slice"
+    if not root.exists():
+        return 0
+    runtime_t3 = RT / "versions" / current / "t3"
+    count = 0
+    for members in root.rglob("cgroup.procs"):
+        for pid in members.read_text().split():
+            proc = Path("/proc") / pid
+            try:
+                name = (proc / "comm").read_text().strip()
+                exe = (proc / "exe").readlink()
+                stat = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+            except FileNotFoundError:
+                continue
+            if stat[4] == "0":
+                if exe == runtime_t3 or continuing_host(proc, exe, members.parent):
+                    continue
+                try:
+                    parent = (Path("/proc") / stat[1] / "exe").readlink()
+                except (FileNotFoundError, PermissionError):
+                    # Detached commands may be reparented to an unreadable user
+                    # manager. Count them as busy until they actually exit.
+                    count += 1
+                    continue
+                if (parent == runtime_t3 or continuing_host(Path("/proc") / stat[1], parent, members.parent)) and name in ("node", "node-MainThread", "codex", "claude", "antigravity", "bun"):
+                    continue
+                if (name, parent.name) in (
+                    ("codex", "volta-shim"),
+                    ("codex", "node"),
+                    ("codex", "bun"),
+                    ("codex-code-mode", "codex"),
+                ):
+                    continue
+            count += 1
+    return count
+
+
+def is_warm_codex_app_server(proc, exe):
+    try:
+        args = [part.decode(errors="replace") for part in (proc / "cmdline").read_bytes().split(b"\0") if part]
+    except OSError:
+        return False
+    if "app-server" not in args:
+        return False
+    return exe.name in ("codex", "volta-shim", "node", "bun") and any(
+        "codex" in arg for arg in args[:3]
+    )
+
+
+def local_activity(group, port, current):
+    # Verify the server is listening, but do not block on idle UI or linked-peer
+    # WebSockets (clients reconnect automatically; active work is gated by DB + processes).
+    selector = f"( sport = :{port} )"
+    sockets = output("ss", "-Htan", selector).splitlines()
+    if not any(row.startswith("LISTEN") for row in sockets):
+        raise RuntimeError("no T3 listener")
+    busy = {}
+    # Look for terminals in the service, including an idle shell with no foreground command.
+    pids = {int(pid) for f in group.rglob("cgroup.procs")
+            for pid in f.read_text().split()}
+    if not pids:
+        raise RuntimeError("empty service cgroup")
+    for pid in pids:
+        proc = Path("/proc") / str(pid)
+        try:
+            exe = (proc / "exe").readlink()
+            stat_fields = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+            fds = list((proc / "fd").iterdir())
+        except FileNotFoundError:
+            continue
+        runtime = RT / "versions" / current
+        if exe != runtime / "t3" and not (
+                exe.is_relative_to(runtime / "resource-monitor") and exe.name == "t3-resource-monitor") and not (
+                is_warm_codex_app_server(proc, exe)):
+            busy["other service processes"] = busy.get("other service processes", 0) + 1
+        if int(stat_fields[4]) != 0:
+            busy["terminal"] = 1
+            break
+        for f in fds:
+            try:
+                target = str(f.readlink())
+            except FileNotFoundError:
+                continue
+            if target in ("/dev/ptmx", "/dev/pts/ptmx"):
+                busy["terminal"] = 1
+                break
+        if "terminal" in busy:
+            break
+    if children := agent_children(group, current):
+        busy["agent child processes"] = children
+    return busy
+
+
+def guard_socket(pid):
+    path = DATA / f"restart-{pid}.sock"
+    try:
+        directory = DATA.lstat()
+        endpoint = path.lstat()
+    except OSError:
+        return None
+    if (stat.S_ISDIR(directory.st_mode) and not directory.st_mode & 0o077
+            and stat.S_ISSOCK(endpoint.st_mode) and directory.st_uid == endpoint.st_uid == os.getuid()):
+        return path
+    return None
+
+
+def check(expected, *, allow_handoff=False):
+    identity, group, port = snapshot()
+    require(identity == expected, "The service or update changed. No restart.")
+    with contextlib.closing(sqlite3.connect((DATA / "statev2.sqlite").as_uri() + "?mode=ro",
+                                           uri=True, timeout=1)) as db:
+        busy = work(db)
+        candidate = None
+        if (allow_handoff and busy.get("agent runs") and guard_socket(identity[1])
+                and (current := grant_version(identity[2])) and current < grant_version(identity[3])):
+            candidate = handoff(db, busy)
+    activity = local_activity(group, port, identity[2])
+    if candidate and not activity:
+        return candidate
+    busy.update(activity)
+    return busy
+
+
+def describe(busy):
+    return ", ".join(f"{n} {name}" for name, n in busy.items()) or "quiet"
+
+
+def guarded_claim(identity, candidate, key, inspect, clock):
+    _, pid, _, target = identity
+    path = guard_socket(pid)
+    require(path, "No private restart socket. Waiting.")
+    command = RT / "versions" / target / "t3"
+    installed = command.stat()
+    result = json.loads(output(command, "__service-preflight", "--database-path", DATA / "statev2.sqlite",
+                               "--launcher-protocol", "4"))
+    require(isinstance(result, dict) and result.get("status") == "ready" and result.get("version") == target
+            and result.get("launcherProtocol") == 4 and type(result.get("codexHandoff")) is int
+            and result["codexHandoff"] == 1, "Staged runtime did not confirm Codex handoff. Waiting.")
+    require(path == guard_socket(pid), "Restart socket disappeared. Waiting.")
+    deadline = clock() + GUARD_BUDGET
+
+    def remaining():
+        seconds = deadline - clock()
+        require(seconds > 0, "Restart guard expired. No restart.")
+        return seconds
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        def exchange(message, expected):
+            peer.settimeout(remaining())
+            peer.sendall(message)
+            reply = b""
+            while reply != expected:
+                peer.settimeout(remaining())
+                part = peer.recv(32)
+                reply += part
+                require(part and expected.startswith(reply), "Server declined guarded restart.")
+            remaining()
+
+        peer.settimeout(2)
+        peer.connect(str(path))
+        creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        peer_pid, uid, _ = struct.unpack("iII", creds)
+        require((peer_pid, uid) == (int(pid), os.getuid()), "Unexpected restart socket owner.")
+        request = {"pid": int(pid), "targetVersion": target, "runIds": [t["run_id"] for t in candidate.turns]}
+        exchange(json.dumps(request).encode() + b"\n", b"ready\n")
+        # Close without committing on any change. Bound both the age of the final
+        # snapshot and the entire exchange, including time spent waiting on locks.
+        deadline = min(deadline, clock() + 5)
+        require(inspect(identity) == candidate, "Work changed during reservation. No restart.")
+        current = command.stat()
+        require(os.path.samestat(installed, current) and installed.st_ctime_ns == current.st_ctime_ns,
+                "The staged runtime changed. No restart.")
+        remaining()
+        record(key, "attempted")
+        exchange(b"commit\n", b"accepted\n")
+    remaining()
+
+
+def restart(identity):
+    target = identity[-1]
+    command = RT / "versions" / target / "t3"
+    # This runs outside T3's service. Use its normal managed restart, once only.
+    env = os.environ.copy()
+    env.pop("T3_BOOT_SERVICE_UNIT", None)
+    # Allow a managed restart to finish even if the watcher is stopped.
+    previous = signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        restart_and_verify(command, target, identity[1], env)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def restart_and_verify(command, target, old_pid, env):
+    subprocess.run([command, "service", "restart", "--base-dir", BASE],
+                   check=True, stdin=subprocess.DEVNULL, env=env)
+    for _ in range(90):
+        try:
+            server = json.loads((DATA / "server-runtime.json").read_text())
+            if (server["serverVersion"] == target and server["serviceManaged"] is True
+                    and str(server["pid"]) != old_pid and not MARKER.exists()
+                    and Path(f"/proc/{server['pid']}/exe").readlink() == command):
+                print(f"Running {target}. Finished.", flush=True)
+                return
+        except (OSError, KeyError, ValueError):
+            pass
+        time.sleep(2)
+    raise RuntimeError("Could not verify the new service. No automatic retry.")
+
+
+def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, pause=time.sleep):
+    start = previous = last_state = candidate = None
+    while True:
+        try:
+            busy = probe(identity)
+            now = clock()
+            turns = busy if isinstance(busy, Handoff) else None
+            if previous is None or now - previous > 2 * SAMPLE or candidate != turns:
+                start = None
+            candidate = turns
+            previous = now
+            if busy and not candidate:
+                start = None
+            elif start is None:
+                start = now
+            state = "handoff" if candidate else "busy" if busy else "quiet"
+            if state != last_state:
+                if candidate:
+                    print(f"Watching {len(candidate.turns)} Codex turns for {WINDOW // 60} stable minutes.", flush=True)
+                else:
+                    print("Waiting on " + describe(busy) if busy else f"Starting {WINDOW // 60}-minute quiet window.",
+                          flush=True)
+                last_state = state
+            if start is not None and now - start >= WINDOW:
+                if candidate:
+                    break
+                # A second snapshot edges the decision as close as possible to the CLI call.
+                if not probe(identity) and clock() - now < 5:
+                    break
+                start = None
+                last_state = None
+        except (OSError, sqlite3.Error, ValueError, KeyError, subprocess.SubprocessError, RuntimeError) as exc:
+            start = previous = None
+            if last_state != "uncertain":
+                print(f"Unable to confirm inactivity ({type(exc).__name__}). Resetting window.", flush=True)
+                last_state = "uncertain"
+        pause(SAMPLE)
+    if candidate:
+        activate(identity, candidate)
+    else:
+        activate(identity)
+
+
+def generation():
+    # The installer rewrites the marker even when staging the same version again.
+    with MARKER.open() as f:
+        version = f.read().strip()
+        meta = os.fstat(f.fileno())
+    return f"{version}:{meta.st_ino}:{meta.st_mtime_ns}"
+
+
+def disposition(key):
+    try:
+        record = (STATE / "last").read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    if len(record) != 2 or record[1] not in ("skipped", "attempted"):
+        raise ValueError("Invalid idle restart record")
+    return record[1] if record[0] == key else None
+
+
+def record(key, action):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(key == generation(), "The staged update changed.")
+        prior = disposition(key)
+        if action == "arm":
+            require(prior != "attempted", "Already attempted. Check the service before staging again.")
+            if prior == "skipped":
+                (STATE / "last").unlink()
+            return
+        require(not prior, f"This update was already {prior}.")
+        tmp = STATE / "last.tmp"
+        tmp.write_text(f"{key}\n{action}\n")
+        tmp.replace(STATE / "last")
+
+
+def follow(*, probe=None, activate=restart, clock=time.monotonic, pause=time.sleep):
+    last_reason = None
+    while MARKER.exists():
+        try:
+            key = generation()
+            held = disposition(key)
+            require(not held, f"Current update {held}. Waiting for new staging.")
+            identity = snapshot()[0]
+            print(f"Watching {identity[2]} -> {identity[3]}.", flush=True)
+            last_reason = None
+
+            def inspect(expected):
+                require(MARKER.exists() and key == generation() and not disposition(key),
+                        "Staging changed or was cancelled. Resetting the quiet window.")
+                return probe(expected) if probe else check(expected, allow_handoff=True)
+
+            def once(expected, candidate=None):
+                # Claim this exact staging before the CLI call. Even if the service
+                # fails to start or this process dies there must be no restart loop.
+                if candidate:
+                    print(f"Requesting guarded activation of {expected[3]}.", flush=True)
+                    guarded_claim(expected, candidate, key, inspect, clock)
+                else:
+                    record(key, "attempted")
+                    print(f"Quiet window and final check passed. Activating {expected[3]}.", flush=True)
+                try:
+                    activate(expected)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    print(f"Restart or verification failed ({type(exc).__name__}). Check service status. "
+                          "No retry for this staging.", flush=True)
+
+            watch(identity, probe=inspect, activate=once, clock=clock, pause=pause)
+        except Cancel as exc:
+            reason = str(exc)
+        except (OSError, sqlite3.Error, ValueError, KeyError, subprocess.SubprocessError, RuntimeError) as exc:
+            reason = f"Cannot confirm update state ({type(exc).__name__}). No restart."
+        else:
+            reason = None
+        if not MARKER.exists():
+            return
+        if reason and reason != last_reason:
+            print(reason, flush=True)
+            last_reason = reason
+        pause(SAMPLE)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--arm", action="store_true", help="resume a skipped staged update")
+    mode.add_argument("--cancel", action="store_true", help="skip the current staging only")
+    mode.add_argument("--follow", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.follow:
+        follow()
+        return
+    print("Automatic idle restart:", output("systemctl", "--user", "show", "-p", "ActiveState", "--value", UNIT + ".path"),
+          f"({WINDOW // 60} quiet minutes)")
+    if not MARKER.exists():
+        print("No staged restart pending.")
+        return
+    key = generation()
+    if args.cancel or args.arm:
+        record(key, "skipped" if args.cancel else "arm")
+        print("Skipped this update." if args.cancel else "Idle restart enabled for this update.")
+        return
+    identity = snapshot()[0]
+    print(f"Running {identity[2]}, staged {identity[3]}.")
+    held = disposition(key)
+    if held:
+        print(f"Automatic restart {held} for this staging.")
+    else:
+        print("Current sample:", describe(check(identity)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Cancel as exc:
+        print(exc, flush=True)
+    except (OSError, sqlite3.Error, ValueError, KeyError, subprocess.SubprocessError, RuntimeError) as exc:
+        sys.exit(f"Could not verify status ({type(exc).__name__}).")

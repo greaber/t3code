@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
 import { retireParkedCodexHost } from "../process/codexHostClient.ts";
+import { reserveAll, type RestartHold, type RestartParticipant } from "./RestartAdmission.ts";
 import { handoffTurn, type HandoffTurn } from "./ProviderHandoff.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
@@ -93,6 +94,7 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
       trigger: "startup" | "shutdown",
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly activateHandoffs: Effect.Effect<void, ProviderRuntimeRecoveryError>;
+    readonly reserveRestart?: (runIds: readonly string[]) => Effect.Effect<RestartHold | undefined>;
     readonly parkForUpdate?: Effect.Effect<void>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
@@ -214,48 +216,86 @@ export const make = Effect.gen(function* () {
       ),
     );
   };
+  const candidates = Effect.gen(function* () {
+    if (!outbox.hasPendingProviderControl) return;
+    const enabled = yield* settings.getSettings;
+    const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
+    const blocked = new Set<HandoffTurn["sessionId"]>();
+    for (const id of yield* projections.getRecoveryThreadIds("restart-continuations")) {
+      const projection = yield* projections.getRuntimeRecoveryProjection(id);
+      const turn = handoffTurn(projection);
+      if (
+        !turn ||
+        !resolveProjectSettings(enabled, projection.thread.projectId).settings
+          .continueThreadsAfterServerUpdate ||
+        (yield* outbox.hasPendingProviderControl(id)) ||
+        (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run))
+      ) {
+        if (
+          projection.runs.some(
+            (run) =>
+              run.status === "running" ||
+              run.status === "starting" ||
+              run.status === "waiting" ||
+              run.status === "preparing",
+          )
+        ) {
+          for (const session of projection.providerSessions) blocked.add(session.id);
+        }
+        continue;
+      }
+      const group = groups.get(turn.sessionId) ?? [];
+      group.push(turn);
+      groups.set(turn.sessionId, group);
+    }
+    for (const id of blocked) groups.delete(id);
+    return groups;
+  });
+  const reserveRestart = Effect.fn("ProviderRuntimeRecoveryService.reserveRestart")(function* (
+    runIds: readonly string[],
+  ) {
+    const { restartIdle, restartAdmission } = outbox;
+    if (
+      !durable ||
+      !manager?.hasParkedSession ||
+      !starter?.rejoin ||
+      !restartIdle ||
+      !restartAdmission ||
+      !runIds.length ||
+      new Set(runIds).size !== runIds.length
+    )
+      return;
+    const findParticipants = Effect.gen(function* () {
+      if (!(yield* restartIdle)) return;
+      const groups = yield* candidates;
+      if (!groups) return;
+      const remaining = new Set(runIds);
+      const participants: RestartParticipant[] = [];
+      for (const [id, turns] of groups) {
+        if (!turns.every((turn) => remaining.delete(turn.runId))) return;
+        const session = yield* manager.get(id);
+        if (Option.isNone(session) || !session.value.parkForRestart) return;
+        const reservation = session.value.restartReservation;
+        if (!reservation) return;
+        participants.push({
+          reserve: reservation.reserve(turns),
+          confirm: reservation.confirm(turns),
+          cancel: reservation.cancel,
+        });
+      }
+      if (remaining.size !== 0) return;
+      return participants;
+    });
+    return yield* reserveAll(restartAdmission, findParticipants, restartIdle);
+  });
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {
-      if (
-        !durable ||
-        !manager?.hasParkedSession ||
-        !starter?.rejoin ||
-        !outbox.hasPendingProviderControl
-      )
-        return;
-      const enabled = yield* settings.getSettings;
-      const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
-      const blocked = new Set<HandoffTurn["sessionId"]>();
-      for (const id of yield* projections.getRecoveryThreadIds("restart-continuations")) {
-        const projection = yield* projections.getRuntimeRecoveryProjection(id);
-        const turn = handoffTurn(projection);
-        if (
-          !turn ||
-          !resolveProjectSettings(enabled, projection.thread.projectId).settings
-            .continueThreadsAfterServerUpdate ||
-          (yield* outbox.hasPendingProviderControl(id)) ||
-          (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run))
-        ) {
-          if (
-            projection.runs.some(
-              (run) =>
-                run.status === "running" ||
-                run.status === "starting" ||
-                run.status === "waiting" ||
-                run.status === "preparing",
-            )
-          ) {
-            for (const session of projection.providerSessions) blocked.add(session.id);
-          }
-          continue;
-        }
-        const group = groups.get(turn.sessionId) ?? [];
-        group.push(turn);
-        groups.set(turn.sessionId, group);
-      }
+      if (!durable || !manager?.hasParkedSession || !starter?.rejoin) return;
+      const groups = yield* candidates;
+      if (!groups) return;
       for (const [id, turns] of groups) {
         const first = turns[0];
-        if (!first || blocked.has(id) || preserved.has(id)) continue;
+        if (!first || preserved.has(id)) continue;
         let ok = false;
         if (phase === "startup") {
           ok = yield* manager.hasParkedSession(first.providerThread.providerInstanceId, id);
@@ -1440,6 +1480,9 @@ export const make = Effect.gen(function* () {
     recover,
     activateHandoffs,
     ...(durable ? { parkForUpdate: collectHandoffs("shutdown") } : {}),
+    ...(durable && (yield* HostProcess.Environment).T3CODE_RESTART_READINESS === "1"
+      ? { reserveRestart }
+      : {}),
   });
 });
 

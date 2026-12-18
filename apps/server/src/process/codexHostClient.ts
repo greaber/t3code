@@ -34,6 +34,8 @@ export interface CodexHostConnection {
   readonly metadata: unknown;
   register(input: Credential & { threadId: string }): Promise<Credential>;
   unregister(threadId: string): Promise<void>;
+  reserveRestart(): Promise<boolean>;
+  cancelRestart(): Promise<void>;
   park(metadata: unknown): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -51,6 +53,8 @@ export type HostRequest =
   | { type: "adopt"; identity: string }
   | { type: "register"; input: Credential & { threadId: string } }
   | { type: "unregister"; threadId: string }
+  | { type: "reserveRestart"; controllerPid: number }
+  | { type: "cancelRestart" }
   | { type: "park"; metadata: unknown }
   | { type: "close" };
 
@@ -360,6 +364,8 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
     ) {
       throw new Error("Codex host unavailable or incompatible.");
     }
+    // Older helpers destroy the controller socket on an unknown command.
+    const canReserve = "restartReservation" in response && response.restartReservation === true;
     let closing: Promise<void> | undefined;
     const close = () => (closing ??= request({ type: "close" }).then(disconnect, disconnect));
     return {
@@ -382,6 +388,19 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
       async unregister(threadId) {
         if ((await request({ type: "unregister", threadId })) !== true)
           throw new Error("Codex MCP unregistration failed.");
+      },
+      async reserveRestart() {
+        if (!canReserve || closing) return false;
+        try {
+          return (await request({ type: "reserveRestart", controllerPid: process.pid })) === true;
+        } catch {
+          return false;
+        }
+      },
+      async cancelRestart() {
+        if (!canReserve || closing) return;
+        if ((await request({ type: "cancelRestart" })) !== true)
+          throw new Error("Codex restart cancellation failed.");
       },
       async park(metadata) {
         try {

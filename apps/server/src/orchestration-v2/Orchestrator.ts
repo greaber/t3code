@@ -17458,7 +17458,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // An accepted Stop must invalidate waiting retries before releasing the thread lock.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
-    const dispatch = dispatchCommandWithReceipt(...args);
+    const work = dispatchCommandWithReceipt(...args);
+    const dispatch =
+      effectOutbox.restartAdmission?.track(
+        work,
+        Effect.failSync(
+          () =>
+            new OrchestratorProjectionError({
+              threadId: commandThreadId(command),
+              cause: "A server update is starting. Retry when reconnected.",
+            }),
+        ),
+      ) ?? work;
     if (command.type !== "thread.stop") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) =>

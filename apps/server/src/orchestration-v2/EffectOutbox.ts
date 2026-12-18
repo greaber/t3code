@@ -18,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -31,6 +32,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { makeRestartAdmission } from "./RestartAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
@@ -236,6 +238,8 @@ export class EffectOutboxError extends Schema.TaggedError<EffectOutboxError>()(
 const isEffectOutboxError = Schema.is(EffectOutboxError);
 
 export interface EffectOutboxV2Shape {
+  readonly restartAdmission?: ReturnType<typeof makeRestartAdmission>;
+  readonly restartIdle?: Effect.Effect<boolean, EffectOutboxError>;
   readonly awaitAvailable: Effect.Effect<void>;
   readonly hasPendingProviderControl?: (
     threadId: ThreadId,
@@ -436,7 +440,22 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) => new EffectOutboxError({ operation, cause })),
       );
 
+    const environment = yield* HostProcess.Environment;
+    const restartAdmission =
+      (yield* HostProcess.Platform) === "linux" &&
+      environment.T3CODE_DURABLE_CODEX === "1" &&
+      environment.T3CODE_RESTART_READINESS === "1"
+        ? makeRestartAdmission()
+        : undefined;
     const service: EffectOutboxV2Shape = {
+      ...(restartAdmission ? { restartAdmission } : {}),
+      restartIdle: sql`SELECT 1 FROM orchestration_v2_effect_outbox
+        WHERE status IN ('pending','running') LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length === 0),
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
+        ),
+      ),
       enqueue: Effect.fn("EffectOutbox.enqueue")(
         function* (effects) {
           const now = yield* DateTime.now;
@@ -668,6 +687,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             });
           }
         },
+        (claim) => restartAdmission?.track(claim, Effect.succeedNone) ?? claim,
         Effect.mapError((cause) =>
           isEffectOutboxError(cause) ? cause : new EffectOutboxError({ operation: "claim", cause }),
         ),

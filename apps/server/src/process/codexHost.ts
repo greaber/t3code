@@ -51,7 +51,10 @@ function spawnCodex(config: HostBootstrap, path: string) {
   );
 }
 
-export async function runCodexHost(parkMs = 120_000) {
+export async function runCodexHost(
+  parkMs = 120_000,
+  readCgroup = (path: string) => NodeFS.readFileSync(path, "utf8"),
+) {
   const config = JSON.parse(await NodeStreamConsumers.text(process.stdin)) as HostBootstrap;
   const paths = hostPaths(config.key);
   const { lock, relay } = await prepareHost(paths);
@@ -96,6 +99,30 @@ export async function runCodexHost(parkMs = 120_000) {
   const ownsNativeSocket = () =>
     nativeInode !== undefined && ownedSocket(paths.native)?.ino === nativeInode;
 
+  function reserveRestart(controllerPid: number) {
+    if (!Number.isSafeInteger(controllerPid) || controllerPid <= 0) return false;
+    try {
+      const group = (pid: number | "self") =>
+        /^0::((?:\/[\w@:-][\w.@:-]*)+)\n?$/.exec(readCgroup(`/proc/${pid}/cgroup`))?.[1];
+      const service = group(controllerPid);
+      const host = group("self");
+      // AgentScope sweeps per-server slices on boot. Only the durable scope survives.
+      if (
+        !service?.endsWith(".service") ||
+        !host ||
+        host.startsWith(service + "/") ||
+        !/\/app-t3code-agents\.slice\/t3code-codex-[0-9a-f]{8}\.scope$/.test(host)
+      )
+        return false;
+      return ownsNativeSocket() && relay.reserveRestart();
+    } catch {
+      return false;
+    }
+  }
+
+  const handshake = (metadata: unknown) =>
+    JSON.stringify({ metadata, restartReservation: true }) + "\n";
+
   function ready(socket: NodeNet.Socket) {
     if (stopping || socket.destroyed || nativeInode !== undefined) return;
     const native = ownedSocket(paths.native);
@@ -110,7 +137,7 @@ export async function runCodexHost(parkMs = 120_000) {
       if (stopping) return;
       nativeInode = native.ino;
       NodeTimers.clearTimeout(deadline);
-      socket.write('{"metadata":null}\n');
+      socket.write(handshake(null));
     });
   }
 
@@ -139,7 +166,7 @@ export async function runCodexHost(parkMs = 120_000) {
       controller = socket.setTimeout(0);
       if (command.identity !== config.identity || !ownsNativeSocket()) return stop();
       NodeTimers.clearTimeout(deadline);
-      socket.write(JSON.stringify(parked) + "\n");
+      socket.write(handshake(parked.metadata));
       parked = undefined;
       return;
     }
@@ -149,8 +176,14 @@ export async function runCodexHost(parkMs = 120_000) {
       controller = undefined;
       return socket.end("true\n");
     }
+    if (command.type === "cancelRestart") {
+      relay.cancelRestart();
+      return socket.write("true\n");
+    }
     if (parked) return socket.write("false\n");
     switch (command.type) {
+      case "reserveRestart":
+        return socket.write(JSON.stringify(reserveRestart(command.controllerPid)) + "\n");
       case "register":
         try {
           return socket.write(JSON.stringify(relay.register(command.input)) + "\n");
