@@ -784,21 +784,29 @@ it.live("keeps a nested checkout until the thread using its task folder is delet
       const { taskFolder } = yield* create("feature");
       const nested = taskFolder.repositories[0]!.worktreePath;
       const taskFolders = yield* TaskFolders.TaskFolders;
-      const remove = taskFolders.removeWorktree({
-        cwd: api,
-        path: nested,
-        force: true,
-        projectCommands: "permitted",
-      });
+      const remove = (target: string) =>
+        taskFolders.removeWorktree({
+          cwd: api,
+          path: target,
+          force: true,
+          projectCommands: "permitted",
+        });
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
       const thread = makeThread(threadId, now, { worktreePath: taskFolder.root, archivedAt: now });
       yield* projections.apply(threadCreatedEvent("parent", thread));
       const file = path.join(nested, "draft.txt");
       yield* fileSystem.writeFileString(file, "unsaved work");
-      const removal = yield* Effect.exit(remove);
-      assert.isTrue(yield* fileSystem.exists(file));
-      assert.include((yield* Effect.flip(removal)).message, "still used by a thread");
+      const source = yield* create("longer-source-branch");
+      const link = path.join(source.taskFolder.root, "link-to-api");
+      yield* fileSystem.symlink(nested, link);
+      for (const target of [nested, link]) {
+        const occupants = yield* taskFolders.worktreeThreadIds(target);
+        const removal = yield* Effect.exit(remove(target));
+        assert.isTrue(yield* fileSystem.exists(file));
+        assert.include((yield* Effect.flip(removal)).message, "still used by a thread");
+        assert.deepEqual(occupants, [threadId]);
+      }
 
       yield* projections.apply({
         id: EventId.make("deleted"),
@@ -807,7 +815,7 @@ it.live("keeps a nested checkout until the thread using its task folder is delet
         occurredAt: now,
         payload: { ...thread, deletedAt: now },
       });
-      yield* remove;
+      yield* remove(nested);
       assert.isFalse(yield* fileSystem.exists(nested));
       assert.isTrue(yield* fileSystem.exists(taskFolder.root));
     }),

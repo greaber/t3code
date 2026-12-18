@@ -1677,10 +1677,11 @@ const make = Effect.gen(function* () {
 
   const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadIds")(function* (
     removedPaths: readonly string[],
-    folder: TaskFolder | null,
+    folders: readonly TaskFolder[],
   ) {
-    // A thread in another checkout of this task folder can also use this one.
-    const roots = folder ? [...removedPaths, ...(yield* withRealPath(folder.root))] : removedPaths;
+    // A link between task folders can be in use from a sibling checkout in either one.
+    const roots = [...removedPaths];
+    for (const folder of folders) roots.push(...(yield* withRealPath(folder.root)));
     const bindings = yield* projections
       .getThreadWorktreePaths({ includeArchived: true })
       .pipe(Effect.mapError(fail("read", "Could not list the threads' worktrees")));
@@ -1700,8 +1701,11 @@ const make = Effect.gen(function* () {
   const worktreeThreadIds: TaskFolders["Service"]["worktreeThreadIds"] = Effect.fn(
     "TaskFolders.worktreeThreadIds",
   )(function* (worktreePath) {
-    const folder = isNetworkPath(worktreePath) ? null : yield* store.findContaining(worktreePath);
-    return yield* findWorktreeThreadIds(yield* pathsToCheck(worktreePath, folder), folder);
+    const folders = isNetworkPath(worktreePath) ? [] : yield* store.findAllContaining(worktreePath);
+    return yield* findWorktreeThreadIds(
+      yield* pathsToCheck(worktreePath, folders[0] ?? null),
+      folders,
+    );
   });
 
   const removeWorktree: TaskFolders["Service"]["removeWorktree"] = Effect.fn(
@@ -1729,7 +1733,8 @@ const make = Effect.gen(function* () {
           });
         }
       }
-      const threadIds = yield* findWorktreeThreadIds(removedPaths, found);
+      const folders = yield* store.findAllContaining(target, resolvedPath);
+      const threadIds = yield* findWorktreeThreadIds(removedPaths, folders);
       if (threadIds.length > 0) {
         return yield* new TaskFolderError({
           operation: "remove",

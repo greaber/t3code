@@ -18,6 +18,11 @@ export class TaskFolderStore extends Context.Service<
   {
     /** The task folder that is, or contains, `target`. */
     readonly findContaining: (target: string) => Effect.Effect<TaskFolder | null, TaskFolderError>;
+    /** All task folders enclosing the named path or the checkout Git resolves it to. */
+    readonly findAllContaining: (
+      target: string,
+      resolvedPath?: string,
+    ) => Effect.Effect<ReadonlyArray<TaskFolder>, TaskFolderError>;
     readonly list: Effect.Effect<ReadonlyArray<TaskFolder>, TaskFolderError>;
     readonly put: (taskFolder: TaskFolder) => Effect.Effect<void, TaskFolderError>;
     readonly remove: (root: string) => Effect.Effect<void, TaskFolderError>;
@@ -79,7 +84,6 @@ const make = Effect.gen(function* () {
       SELECT ${selectColumns} FROM task_folders
       WHERE ${sql.in("root", candidates)} OR ${sql.in("real_root", candidates)}
       ORDER BY length(root) DESC
-      LIMIT 1
     `,
   });
 
@@ -93,16 +97,16 @@ const make = Effect.gen(function* () {
     Schema.fromJsonString(Schema.Array(TaskFolderRepository)),
   );
 
-  const findContaining: TaskFolderStore["Service"]["findContaining"] = Effect.fn(
-    "TaskFolderStore.findContaining",
-  )(function* (target) {
-    if (!path.isAbsolute(target)) return null;
+  const findAllContaining: TaskFolderStore["Service"]["findAllContaining"] = Effect.fn(
+    "TaskFolderStore.findAllContaining",
+  )(function* (target, resolvedPath) {
+    if (!path.isAbsolute(target)) return [];
     const named = path.resolve(target);
-    const candidates = [
-      ...new Set([...ancestors(named), ...ancestors(yield* realLocation(named))]),
-    ];
-    const rows = yield* findRows(candidates).pipe(Effect.mapError(failed));
-    return rows[0] ?? null;
+    const candidates = new Set([...ancestors(named), ...ancestors(yield* realLocation(named))]);
+    if (resolvedPath !== undefined) {
+      for (const ancestor of ancestors(resolvedPath)) candidates.add(ancestor);
+    }
+    return yield* findRows([...candidates]).pipe(Effect.mapError(failed));
   });
 
   const put: TaskFolderStore["Service"]["put"] = Effect.fn("TaskFolderStore.put")(function* (
@@ -129,7 +133,10 @@ const make = Effect.gen(function* () {
   }, Effect.mapError(failed));
 
   return TaskFolderStore.of({
-    findContaining,
+    findContaining: Effect.fn("TaskFolderStore.findContaining")(function* (target) {
+      return (yield* findAllContaining(target))[0] ?? null;
+    }),
+    findAllContaining,
     list: listRows(undefined).pipe(Effect.mapError(failed)),
     put,
     remove: Effect.fn("TaskFolderStore.remove")(function* (root) {

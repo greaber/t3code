@@ -9072,6 +9072,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           yield* endOrphanTurn(payload.threadId, payload.turn.id);
           const context = (yield* Ref.get(activeTurns)).get(payload.turn.id);
           if (context === undefined) {
+            // A child can finish while its stored turn history is unavailable.
+            yield* Ref.update(pendingSubagentTurns, (current) => {
+              const pending = current.get(payload.threadId);
+              if (!pending) return current;
+              const remaining = pending.filter((turn) => turn.nativeTurnId !== payload.turn.id);
+              if (remaining.length === pending.length) return current;
+              const updated = new Map(current);
+              if (remaining.length) updated.set(payload.threadId, remaining);
+              else updated.delete(payload.threadId);
+              return updated;
+            });
             return;
           }
           const nativeStatus = mapCodexTurnStatus(payload.turn.status);
@@ -10288,8 +10299,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
                 withAppServerDeadline("thread/resume"),
+                // Only an explicit rejection rules out a late goal turn from this load.
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    if (
+                      restartLoad !== undefined &&
+                      restartLoad !== stoppedLoad &&
+                      restartLoads.get(nativeThreadId) === restartLoad &&
+                      !restartLoad.loaded &&
+                      isCodexAppServerRequestError(error) &&
+                      error.operation === "receive-response" &&
+                      error.method === "thread/resume"
+                    )
+                      restartLoads.delete(nativeThreadId);
+                  }),
+                ),
                 Effect.flatMap(decodeCodexResumeMetadata),
-                // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>
                   Effect.suspend(() => {
                     if (previousRoot !== undefined) {

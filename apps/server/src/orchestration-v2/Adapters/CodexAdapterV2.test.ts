@@ -1591,7 +1591,7 @@ describe("CodexAdapterV2 session initialize", () => {
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
 
-  it.effect("keeps a shared host while another thread has an unsettled restart load", () =>
+  it.effect.each(["rejected", "undecodable"])("guards a shared host on %s resume", (reply) =>
     Effect.gen(function* () {
       const nativeThreadId = "goal-thread";
       const threadId = ThreadId.make("active");
@@ -1629,6 +1629,31 @@ describe("CodexAdapterV2 session initialize", () => {
               frame: { id: 5, method: "thread/goal/get", params: { threadId: nativeThreadId } },
             },
             { type: "emit_inbound", frame: { id: 5, result: { goal: null } } },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 6,
+                method: "thread/resume",
+                params: {
+                  threadId: "busy-thread",
+                  excludeTurns: true,
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame:
+                reply === "rejected"
+                  ? {
+                      id: 6,
+                      error: {
+                        code: -32600,
+                        message: "thread busy-thread already has an active writer",
+                      },
+                    }
+                  : { id: 6, result: {} },
+            },
           ]),
         }),
         (entry) =>
@@ -1690,7 +1715,28 @@ describe("CodexAdapterV2 session initialize", () => {
       yield* session.runtime.endRestartLoad!({ providerThread: other, runId });
       yield* Deferred.succeed(respond, undefined);
       yield* Fiber.join(resuming);
-      assert.isTrue(yield* session.runtime.parkForRestart(turns));
+      const busy = {
+        ...other,
+        id: ProviderThreadId.make("busy-provider-thread"),
+        nativeThreadRef: { ...other.nativeThreadRef, nativeId: "busy-thread" },
+      };
+      const failure = yield* session.runtime
+        .resumeThread({
+          providerThread: busy,
+          restartContinuationRunId: RunId.make("busy-run"),
+        })
+        .pipe(Effect.flip);
+      assert.equal(
+        failure._tag,
+        reply === "rejected"
+          ? "ProviderAdapterThreadInUseError"
+          : "ProviderAdapterResumeThreadError",
+      );
+      yield* session.runtime.endRestartLoad!({
+        providerThread: busy,
+        runId: RunId.make("busy-run"),
+      });
+      assert.equal(yield* session.runtime.parkForRestart(turns), reply === "rejected");
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -15671,6 +15717,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 prompt: RESUME_PROMPT,
               }),
               interaction("call-while-history-unavailable"),
+              childTurnStarted("turn-finished-before-recovery"),
+              childTurnCompleted("turn-finished-before-recovery"),
               interaction("call-codex-followup-after-restart"),
               childTurnStarted(RESUME_CHILD_TURN_2),
               childAgentMessage({
