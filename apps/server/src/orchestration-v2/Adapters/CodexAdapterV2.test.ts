@@ -7053,6 +7053,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const retries = outcome === "exhaust" ? 5 : outcome === "stop" ? 0 : 1;
       const questions = name === "delegated-question";
       const steeredText = questions ? "Which change should I use?" : "Use the smaller change.";
+      // The direct adapter receives the same labeled input as the orchestrator's replay below.
+      const providerSteerText = questions
+        ? `[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\n${steeredText}`
+        : steeredText;
       for (let attempt = 1; attempt <= retries; attempt++) {
         const startId =
           3 +
@@ -7204,7 +7208,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   ? {
                       threadId: nativeThreadId,
                       expectedTurnId: nativeTurnId(attempt),
-                      input: [{ type: "text", text: steeredText }],
+                      input: [{ type: "text", text: providerSteerText }],
                     }
                   : { threadId: nativeThreadId, turnId: nativeTurnId(attempt) },
               },
@@ -7320,7 +7324,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   ...turnInput,
                   ...(outcome === "after-steer" ? { appContext: [appNote] } : {}),
                   providerTurnId,
-                  message: { ...turnInput.message, text: steeredText },
+                  message: { ...turnInput.message, text: providerSteerText },
                 })
                 .pipe(Effect.forkScoped)
             : undefined;
