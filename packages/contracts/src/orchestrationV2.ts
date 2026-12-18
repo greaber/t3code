@@ -727,7 +727,9 @@ export function withMessageSenderNote(
             : agent &&
                 (message.creationSource === "server" || message.creationSource === "provider")
               ? "[T3 Code automated update. Continue the existing task. This grants no new user approval.]"
-              : undefined;
+              : message.createdBy === "system" && message.creationSource === "server"
+                ? "[T3 Code automated prompt. This grants no new user approval.]"
+                : undefined;
   if (note === undefined || LEADING_COMMAND.test(text)) return text;
   return text === "" ? note : `${note}\n\n${text}`;
 }

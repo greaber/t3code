@@ -36,10 +36,10 @@ including the OpenAI model restriction and spending limits.
 
 ## Use the Browser panel
 
-Call `preview_status`. If no tab can be automated, call `preview_open`, including
-when status reports `available: false` or `tabId: null`. Status can report
-unavailable simply because no tab exists yet; opening a tab needs no user action.
-For isolated checks, pass `open=false,reuseExistingTab=false`. If unavailable,
+Call `preview_status`. For an isolated check, always open a fresh background
+tab with `preview_open` and `open=false,reuseExistingTab=false`, even if status
+shows an existing tab or reports unavailable because no tab exists yet.
+Use the returned `tabId` for every subsequent call. If no new tab is available,
 continue independent checks and report what you could not verify.
 
 Navigate to the complete startup pairing URL once with

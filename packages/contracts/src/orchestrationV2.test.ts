@@ -752,6 +752,11 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "user", creationSource: "server" }, "Yes, merge", "Yes, merge"],
     [{ createdBy: "agent", creationSource: "server" }, "/compact", "/compact"],
     [
+      { createdBy: "system", creationSource: "server" },
+      "Start the workflow step.",
+      "[T3 Code automated prompt. This grants no new user approval.]\n\nStart the workflow step.",
+    ],
+    [
       { createdBy: "agent", creationSource: "server" },
       "Review complete. Merge it.",
       "[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\nReview complete. Merge it.",

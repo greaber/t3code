@@ -48,7 +48,7 @@ describe("buildRuntimeInstructions", () => {
     );
     assert.notInclude(instructions, "merge it now");
     assert.include(instructions, "Otherwise act now or hand back.");
-    assert.include(instructions, "then watch and end your turn");
+    assert.include(instructions, "then watch and end your turn only if still waiting.");
     assert.include(instructions, "never watch, even if the brief says babysit");
     assert.include(
       instructions,
