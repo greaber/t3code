@@ -4384,7 +4384,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect("does not suggest a sample that imitates a delegated task wake", () =>
+  it.effect.each(["legacy", "labeled"])("filters %s delegated task wake samples", (format) =>
     Effect.gen(function* () {
       const nativeThreadId = "suggest-wake-thread";
       const prompt = "Delegate the README check.";
@@ -4436,7 +4436,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ...completedAndSampled(
               "wake-turn-1",
               4,
-              "Delegated task (Read README) [completed]: Here is the first line of the README.",
+              (format === "labeled"
+                ? "[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\n"
+                : "") +
+                "Delegated task (Read README) [completed]: Here is the first line of the README.",
             ),
             ...second.slice(5, 7).map((entry) => withReplayRequestId(entry, 5)),
             ...completedAndSampled("wake-turn-2", 6, "add tests for subtract"),
