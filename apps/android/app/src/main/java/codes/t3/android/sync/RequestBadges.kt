@@ -2,6 +2,7 @@ package codes.t3.android.sync
 
 import androidx.room.withTransaction
 import codes.t3.android.data.PendingRequestEntity
+import codes.t3.android.data.RequestObservation
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.protocol.RpcFailureException
@@ -68,11 +69,13 @@ private data class BadgeState(
     val kind: String?,
     val archivedAt: Long?,
     val open: List<PendingRequestEntity>,
+    val ahead: List<RequestObservation>,
 )
 
 private suspend fun T3Database.badgeState(thread: ThreadEntity) = BadgeState(
     thread.hasPendingRequest, thread.pendingRequestId, thread.pendingRequestKind, thread.archivedAt,
     pendingRequests().openRequests(thread.environmentId, thread.threadId),
+    pendingRequests().decisionsAheadOfReplay(thread.environmentId, thread.threadId, thread.lastSyncedSequence ?: 0L),
 )
 
 private fun JsonObject.liveRows(threadId: String, after: Long): List<JsonObject>? {
@@ -81,6 +84,28 @@ private fun JsonObject.liveRows(threadId: String, after: Long): List<JsonObject>
     if (!isLiveReceipt("snapshotSequence") || getValue("snapshotSequence").jsonPrimitive.long < after) return null
     return (this["threads"] as? JsonArray)?.filterIsInstance<JsonObject>()
         ?.filter { it["id"] == JsonPrimitive(threadId) }
+}
+
+// Most foreground refreshes revisit the same actionable form. A matching list
+// row lets us leave it alone without fetching the thread's whole bounded window.
+private suspend fun BadgeState.stillWaiting(
+    threadId: String, alerted: Set<String>, loadFamily: suspend () -> JsonObject,
+): Boolean {
+    if (!hasBadge || archivedAt != null || id == null || ahead.isNotEmpty() || alerted.any { it != id }) return false
+    val form = open.singleOrNull() ?: return false
+    if (form.requestId != id || form.status != "pending") return false
+    if (form.kind == "user_input") {
+        if (T3ProtocolParser.parseQuestionsFromPayload(form.payloadJson).isEmpty()) return false
+    } else if (T3ProtocolParser.approvalOptions(form.payloadJson).isEmpty()) return false
+    val family = try {
+        loadFamily()
+    } catch (_: RpcFailureException) {
+        return false
+    }
+    val row = family.liveRows(threadId, form.observedSequence)?.singleOrNull() ?: return false
+    val summary = row["pendingRuntimeRequest"] as? JsonObject ?: return false
+    return !row.isFallback() && !summary.isFallback() && summary["id"] == JsonPrimitive(id) &&
+        summary["kind"] == JsonPrimitive(form.kind) && summary["userOnly"] != JsonPrimitive(true)
 }
 
 // Verification is deliberately independent of the timeline and its history cursor.
@@ -97,15 +122,18 @@ internal suspend fun T3Database.refreshRequestBadge(
 ): Set<String> {
     val before = withTransaction {
         threads().getById(envId, threadId)?.let { badgeState(it) }
-    } ?: return emptySet()
-    if (!before.hasBadge && before.open.isEmpty() && alerted.isEmpty()) return emptySet()
+    }
+    if (alerted.isEmpty() && (before == null ||
+            !before.hasBadge && before.open.isEmpty() && before.ahead.isEmpty())
+    ) return emptySet()
+    if (before?.stillWaiting(threadId, alerted, loadFamily) == true) return emptySet()
     val snapshot = try {
         reload()
     } catch (error: RpcFailureException) {
         if (!error.confirmsMissingThread(threadId)) throw error
         val removed = withTransaction {
-            val thread = threads().getById(envId, threadId) ?: return@withTransaction false
-            if (badgeState(thread) != before) return@withTransaction false
+            val thread = threads().getById(envId, threadId)
+            if (thread?.let { badgeState(it) } != before) return@withTransaction false
             removeThreadData(envId, threadId)
             true
         }
@@ -119,8 +147,9 @@ internal suspend fun T3Database.refreshRequestBadge(
     val detail = projection["thread"] as? JsonObject ?: return emptySet()
     if (detail["id"] != JsonPrimitive(threadId) || projection.isFallback() || detail.isFallback()) return emptySet()
     val raw = projection["runtimeRequests"] as? JsonArray ?: return emptySet()
-    val requests = T3ProtocolParser.parseRuntimeRequests(projection)
-    if (!requests.completeRequests(raw.size)) return emptySet()
+    val runtime = T3ProtocolParser.parseRuntimeRequests(projection)
+    if (!runtime.completeRequests(raw)) return emptySet()
+    val requests = runtime + projection.userCardResults(includeWaiting = true)
 
     var archived = (detail["archivedAt"] as? JsonPrimitive)?.contentOrNull != null
     var list = (if (archived) loadArchive() else loadFamily()) ?: return emptySet()
@@ -136,7 +165,14 @@ internal suspend fun T3Database.refreshRequestBadge(
     val listed = T3ProtocolParser.parseThreadShell(row, forcedArchived = archived) ?: return emptySet()
 
     return withTransaction {
-        val thread = threads().getById(envId, threadId) ?: return@withTransaction emptySet()
+        val thread = threads().getById(envId, threadId)
+        if (thread == null || before == null) {
+            // The active list can drop an idle child while its alert is still in the tray.
+            if (thread != null || before != null) return@withTransaction emptySet()
+            return@withTransaction requests.mapNotNullTo(mutableSetOf()) { request ->
+                request.requestId.takeIf { it in alerted && request.status != "pending" && listed.pendingRequestId != it }
+            }
+        }
         val current = badgeState(thread)
         // Another writer may have resolved a request, installed a form, or changed
         // the archived location while these independent RPCs were in flight.
@@ -147,7 +183,19 @@ internal suspend fun T3Database.refreshRequestBadge(
             val id = request.requestId
             if (!unchanged && (request.status != "pending" || current.id != id || current.open.any { it.requestId == id })) continue
             if (request.status != "pending" && listed.pendingRequestId == id) continue
-            val result = mergeRequest(request.toEntity(envId, threadId, sequence))
+            // A verification read can have seen a resolution ahead of timeline replay.
+            // Only reverse one that predated both reads if the server moved backward
+            // and both its detail and its list now report that same request as pending.
+            val restored = unchanged && request.status == "pending" && listed.pendingRequestId == id &&
+                before.ahead.any { it.requestId == id && it.observedSequence > sequence }
+            if (request.kind == "user_only" && request.status == "pending") {
+                // A restored link or secret needs its badge, never a local answer form.
+                if (restored && listed.pendingRequestKind == "user_only") {
+                    pendingRequests().forgetRestoredCard(envId, threadId, id)
+                }
+                continue
+            }
+            val result = mergeRequest(request.toEntity(envId, threadId, sequence), restored)
             if (request.status != "pending" && result.isTerminal &&
                 (id == current.id || id in alerted || current.open.any { it.requestId == id })
             ) closed += id

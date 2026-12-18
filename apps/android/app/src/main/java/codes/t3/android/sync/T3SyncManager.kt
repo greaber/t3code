@@ -57,6 +57,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import java.net.URLEncoder
 import okhttp3.OkHttpClient
@@ -541,8 +542,8 @@ class T3SyncManager(private val appContext: Context) {
         decision: String,
         feedback: String? = null,
     ) {
-        dispatchCommand(envId, T3Commands.respondApproval(threadId, requestId, decision, feedback))
-        closeRequest(envId, threadId, requestId, "completed")
+        val receipt = dispatchCommand(envId, T3Commands.respondApproval(threadId, requestId, decision, feedback))
+        closeRequest(envId, threadId, requestId, "completed", receipt)
     }
 
     suspend fun respondUserInput(
@@ -551,19 +552,20 @@ class T3SyncManager(private val appContext: Context) {
         requestId: String,
         answers: JsonObject,
     ) {
-        dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
-        closeRequest(envId, threadId, requestId, "completed")
+        val receipt = dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
+        closeRequest(envId, threadId, requestId, "completed", receipt)
     }
 
     suspend fun dismissUserInput(envId: String, threadId: String, requestId: String) {
-        dispatchCommand(envId, T3Commands.dismissUserInput(threadId, requestId))
-        closeRequest(envId, threadId, requestId, "cancelled")
+        val receipt = dispatchCommand(envId, T3Commands.dismissUserInput(threadId, requestId))
+        closeRequest(envId, threadId, requestId, "cancelled", receipt)
     }
 
     // The command can be acknowledged before the thread stream catches up.
-    private suspend fun closeRequest(envId: String, threadId: String, requestId: String, status: String) {
-        db.confirmRequest(envId, threadId, requestId, status)
-        notifier.cancelPendingRequest(envId, threadId, requestId)
+    private suspend fun closeRequest(envId: String, threadId: String, requestId: String, status: String, sequence: Long) {
+        db.confirmRequest(envId, threadId, requestId, status, sequence)
+        sessions[envId]?.clearResolvedAlert(threadId, requestId)
+            ?: notifier.cancelPendingRequest(envId, threadId, requestId)
     }
 
     suspend fun renameThread(envId: String, threadId: String, newTitle: String) {
@@ -788,7 +790,7 @@ class T3SyncManager(private val appContext: Context) {
         )
     }
 
-    private suspend fun dispatchCommand(envId: String, command: JsonObject) {
+    private suspend fun dispatchCommand(envId: String, command: JsonObject): Long {
         val result = callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
         if ((result as? JsonObject)?.get("queued")?.jsonPrimitive?.booleanOrNull == true) {
             throw CommandQueuedOffline()
@@ -800,6 +802,7 @@ class T3SyncManager(private val appContext: Context) {
         ) {
             "The server did not confirm the command."
         }
+        return result.jsonObject.getValue("sequence").jsonPrimitive.long
     }
 
     private suspend fun callRpc(envId: String, tag: String, payload: JsonElement): JsonElement {

@@ -546,6 +546,311 @@ class RequestBadgeTest {
     }
 
     @Test
+    fun aDelayedResolutionStrengthensAbsenceButDoesNotOverrideANewerPendingForm() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        checkBadge()
+        assertEquals("absent", db.pendingRequests().getById("env", "thread", "A")?.status)
+        event("A", "resolved", 18)
+        val closed = db.pendingRequests().getById("env", "thread", "A")!!
+        assertEquals("resolved", closed.status)
+        assertEquals(22L, closed.observedSequence)
+        shell(question, 25)
+        assertFalse(home().hasPendingRequest)
+        event("B", "pending", 30)
+        event("B", "resolved", 28)
+        assertEquals(listOf("B"), pendingIds())
+    }
+
+    private fun card(id: String, kind: String = "secret", result: String = "saved") =
+        """{"id":"$id","type":"${kind}_request","${kind}Status":"$result",
+            "status":"${if (result == "pending") "waiting" else "completed"}","nodeId":"node"}"""
+
+    private fun cardSummary(id: String) = """{"id":"$id","kind":"user_input","userOnly":true}"""
+
+    private fun cards(vararg items: String, cached: Boolean = false) = json("""
+        {"kind":"snapshot","snapshotSequence":22,"historyCursor":null,"hasMoreHistory":false,"cached":$cached,
+         "projection":{"thread":{"id":"thread"},"runtimeRequests":[],
+            "visibleTurnItems":[${items.joinToString(",") { """{"item":$it}""" }}]}}
+    """)
+
+    @Test
+    fun aCompletedCardRetiresOnlyItsOwnAlertAndSurvivesShellReplay() = runBlocking {
+        shell(cardSummary("secret"))
+        val page = cards(card("secret"), card("other", "link", "pending"))
+        val closed = db.refreshRequestBadge(
+            "env", "thread", { page }, { family(cardSummary("other")) }, alerted = setOf("secret", "other"),
+        )
+        assertEquals(setOf("secret"), closed)
+        assertEquals("other", db.threads().getById("env", "thread")?.pendingRequestId)
+        shell(cardSummary("secret"), 25)
+        assertEquals("other", db.threads().getById("env", "thread")?.pendingRequestId)
+        assertTrue(pendingIds().isEmpty())
+    }
+
+    @Test
+    fun cardEventsAndSnapshotsNeedAnExplicitLiveResult() = runBlocking {
+        shell(cardSummary("link"))
+        session.handleThreadStreamItem("thread", cards(card("link", "link", "linked"), cached = true))
+        assertTrue(home().hasPendingRequest)
+        session.handleThreadStreamItem("thread", json("""
+            {"kind":"event","sequence":23,"event":{"type":"turn-item.updated","payload":${card("link", "link", "linked")}}}
+        """))
+        assertFalse(home().hasPendingRequest)
+        shell(cardSummary("secret"), 24)
+        val page = cards(card("secret", "secret", "pending"))
+        assertTrue(checkBadge(page, family(cardSummary("secret"))).isEmpty())
+        assertTrue(home().hasPendingRequest)
+        session.handleThreadStreamItem("thread", json("""
+            {"kind":"snapshot","snapshotSequence":26,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"thread"},"runtimeRequests":[],"turnItems":[${card("secret")}]}}
+        """))
+        assertFalse(home().hasPendingRequest)
+        shell(cardSummary("secret"), 30)
+        assertFalse(home().hasPendingRequest)
+    }
+
+    @Test
+    fun aPostedAlertCanStillBeVerifiedAfterAnOmittedThreadLeavesHome() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        checkBadge()
+        session.applyShellItem(json("""
+            {"kind":"thread.removed","sequence":24,"threadId":"thread","location":"active"}
+        """))
+        assertTrue(db.threads().observeList().first().isEmpty())
+        suspend fun verify(page: JsonObject) = db.refreshRequestBadge(
+            "env", "thread", { page }, { family() }, alerted = setOf("A"),
+        )
+        assertTrue(verify(snapshot()).isEmpty())
+        assertTrue(verify(snapshot("[$question]")).isEmpty())
+        val closed = verify(snapshot("""[{"id":"A","kind":"user_input","status":"resolved"}]"""))
+        assertEquals(setOf("A"), closed)
+        assertTrue(db.threads().observeList().first().isEmpty())
+        assertTrue(pendingIds().isEmpty())
+    }
+
+    @Test
+    fun activeRemovalsStillCheckAnAlreadyArchivedQuestion() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        session.applyShellSnapshot(json("""
+            {"snapshotSequence":22,"projects":[],"threads":[{"id":"thread","pendingRuntimeRequest":$question}]}
+        """), archiveOnly = true)
+        assertTrue(home().archivedAt != null)
+        session.takeBadgeChecks()
+        session.applyShellItem(json("""
+            {"kind":"thread.removed","sequence":23,"location":"active","threadId":"thread"}
+        """))
+        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertTrue(home().hasPendingRequest)
+    }
+
+    private suspend fun verifyAnswerAheadOfReplay() {
+        shell(question)
+        event("A", "pending", 10)
+        val answered = snapshot("""[{"id":"A","kind":"user_input","status":"resolved"}]""",
+            """"snapshotSequence":100,"historyCursor":"more"""")
+        checkBadge(answered, family(sequence = 104))
+        assertEquals(10L, db.threads().getById("env", "thread")?.lastSyncedSequence)
+        assertFalse(home().hasPendingRequest)
+        session.takeBadgeChecks()
+    }
+
+    @Test
+    fun anIndependentVerificationAheadOfTheRestoredServerCannotHideAQuestion() = runBlocking {
+        verifyAnswerAheadOfReplay()
+        shell(question, 35)
+        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        event("A", "pending", 20)
+        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        val pending = snapshot("[$question]", """"snapshotSequence":30,"historyCursor":"more"""")
+        session.handleThreadStreamItem("thread", pending, cursorAtSubscribe = 20)
+        assertEquals(setOf("thread"), session.takeBadgeChecks())
+        assertFalse(home().hasPendingRequest)
+        checkBadge(pending, family(question, sequence = 35))
+        assertEquals(listOf("A"), pendingIds())
+        assertEquals(30L, db.pendingRequests().getById("env", "thread", "A")?.observedSequence)
+        assertTrue(home().hasPendingRequest)
+    }
+
+    @Test
+    fun aVerificationInFlightBeforeAnAnswerCannotLookLikeARestore() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        db.refreshRequestBadge("env", "thread", { snapshot("[$question]") }, {
+            val resolved = snapshot("""[{"id":"A","kind":"user_input","status":"resolved"}]""",
+                """"snapshotSequence":100,"historyCursor":"more"""")
+            checkBadge(resolved, family(sequence = 104))
+            family(question, sequence = 35)
+        })
+        assertFalse(home().hasPendingRequest)
+        assertTrue(pendingIds().isEmpty())
+    }
+
+    @Test
+    fun aDelayedListQuestionDoesNotHideASubagentApproval() = runBlocking {
+        val row = """{"id":"thread","lineage":{"relationshipToParent":"subagent"},"pendingRuntimeRequest":$question}"""
+        shell(question)
+        session.handleThreadStreamItem("thread", snapshot("[$question,$approval]"))
+        assertEquals("command", home().pendingRequestKind)
+        session.applyShellItem(json("""{"kind":"thread.updated","sequence":11,"thread":$row}"""))
+        assertTrue(home().isSubagent)
+        assertEquals("command", home().pendingRequestKind)
+        session.applyShellSnapshot(json("""
+            {"snapshotSequence":15,"threads":[$row],"projects":[]}
+        """), archiveOnly = false)
+        assertEquals("command", home().pendingRequestKind)
+        assertEquals("B", db.threads().getById("env", "thread")?.pendingRequestId)
+    }
+
+    @Test
+    fun anEmptyListDeltaPreservesAnEarlierDetailOnlyForm() = runBlocking {
+        event("A", "pending", 15)
+        assertTrue(db.threads().observeList().first().isEmpty())
+        shell()
+        assertTrue(home().hasPendingRequest)
+        assertEquals("A", db.threads().getById("env", "thread")?.pendingRequestId)
+    }
+
+    @Test
+    fun anActiveRemovalCannotDeleteAnUnverifiedRequest() = runBlocking {
+        shell()
+        event("A", "pending", 12)
+        val pending = db.pendingRequests()
+        pending.upsert(pending.getById("env", "thread", "A")!!.copy(status = "unverified"))
+        db.threads().upsert(db.threads().getById("env", "thread")!!.withBadge(null, null))
+        session.takeBadgeChecks()
+        session.applyShellItem(json("""
+            {"kind":"thread.removed","sequence":23,"location":"active","threadId":"thread"}
+        """))
+        assertEquals("unverified", pending.getById("env", "thread", "A")?.status)
+        assertEquals(setOf("thread"), session.takeBadgeChecks())
+    }
+
+    @Test
+    fun arrivalOfTheFormPreservesARequestsKnownCreationTime() = runBlocking {
+        shell()
+        session.handleThreadStreamItem("thread", json("""
+            {"kind":"event","sequence":10,"event":{"type":"runtime-request.updated",
+                "payload":{"id":"A","kind":"command","status":"pending","createdAt":"2026-03-03T03:00:00Z"}}}
+        """))
+        val dao = db.pendingRequests()
+        val timestamp = dao.getById("env", "thread", "A")!!.createdAt
+        assertTrue(timestamp > 0L)
+        session.handleThreadStreamItem("thread", json("""
+            {"kind":"event","sequence":11,"event":{"type":"turn-item.updated",
+                "payload":{"type":"approval_request","id":"turn-A","requestId":"A","status":"waiting"}}}
+        """))
+        assertEquals(timestamp, dao.getById("env", "thread", "A")!!.createdAt)
+    }
+
+    @Test
+    fun aLocalAnswerReceiptAlsoSurvivesReplayUntilAConfirmedRestore() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        db.confirmRequest("env", "thread", "A", "completed", sequence = 100)
+        event("A", "pending", 11)
+        assertFalse(home().hasPendingRequest)
+        assertEquals(100L, db.pendingRequests().getById("env", "thread", "A")?.observedSequence)
+        checkBadge(snapshot("[$question]"), family(question))
+        assertEquals(listOf("A"), pendingIds())
+        assertTrue(home().hasPendingRequest)
+    }
+
+    private suspend fun waitingForm() {
+        shell(question)
+        session.handleThreadStreamItem("thread", json("""
+            {"kind":"event","sequence":11,"event":{"type":"turn-item.updated",
+             "payload":{"type":"user_input_request","id":"turn-A","requestId":"A","status":"waiting",
+                "questions":[{"id":"q","question":"Which option?"}]}}}
+        """))
+    }
+
+    @Test
+    fun aMatchingLiveListAndFormNeedNoAdditionalDetailDownload() = runBlocking {
+        waitingForm()
+        var lists = 0
+        var snapshots = 0
+        repeat(10) {
+            db.refreshRequestBadge("env", "thread", {
+                snapshots++
+                snapshot("[$question]")
+            }, {
+                lists++
+                family(question)
+            }, alerted = setOf("A"))
+        }
+        assertEquals(10, lists)
+        assertEquals(0, snapshots)
+        assertTrue(home().hasPendingRequest)
+        assertEquals(listOf("A"), pendingIds())
+    }
+
+    @Test
+    fun theFirstListReadCannotClearAFormEvenIfItIsEmpty() = runBlocking {
+        waitingForm()
+        val calls = mutableListOf<String>()
+        val closed = db.refreshRequestBadge("env", "thread", {
+            calls.add("detail")
+            snapshot()
+        }, {
+            calls.add("list")
+            if (calls.size == 1) family() else family(question)
+        })
+        assertEquals(listOf("list", "detail", "list"), calls)
+        assertTrue(closed.isEmpty())
+        assertEquals(listOf("A"), pendingIds())
+        assertTrue(home().hasPendingRequest)
+    }
+
+    @Test
+    fun aDifferentOutstandingAlertRequiresCheckingDetailEvenWithAMatchingForm() = runBlocking {
+        waitingForm()
+        val closed = db.refreshRequestBadge("env", "thread", {
+            snapshot("""[$question,{"id":"B","status":"resolved","kind":"command"}]""")
+        }, { family(question) }, alerted = setOf("A", "B"))
+        assertEquals(setOf("B"), closed)
+        assertEquals(listOf("A"), pendingIds())
+    }
+
+    @Test
+    fun aRestoredLinkCardIsNotTreatedAsAnAndroidQuestion() = runBlocking {
+        shell(cardSummary("link"))
+        checkBadge(cards(card("link", "link", "linked")))
+        assertFalse(home().hasPendingRequest)
+        shell(cardSummary("link"), 31)
+        val waiting = cards(card("link", "link", "pending"))
+        val earlier = JsonObject(waiting + ("snapshotSequence" to Json.parseToJsonElement("15")))
+        checkBadge(earlier, family(cardSummary("link"), sequence = 31))
+        assertTrue(home().hasPendingRequest)
+        assertEquals("user_only", home().pendingRequestKind)
+        assertTrue(pendingIds().isEmpty())
+    }
+
+    @Test
+    fun aRestoredQuestionCanReopenAfterALaterGlobalShellRevivesItsBadge() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        checkBadge(snapshot(fields = """"snapshotSequence":100,"historyCursor":"more""""), family(sequence = 104))
+        shell(question, 125)
+        assertTrue(home().hasPendingRequest)
+        checkBadge(snapshot("[$question]"), family(question, sequence = 126))
+        assertEquals(listOf("A"), pendingIds())
+    }
+
+    @Test
+    fun aCachedRequestWithinLiveDetailCannotResolveAForm() = runBlocking {
+        shell(question)
+        event("A", "pending", 10)
+        val mixed = snapshot("""[{"id":"A","kind":"user_input","status":"resolved","cached":true}]""")
+        assertTrue(checkBadge(mixed).isEmpty())
+        session.handleThreadStreamItem("thread", mixed)
+        assertTrue(home().hasPendingRequest)
+        assertEquals(listOf("A"), pendingIds())
+    }
+
+    @Test
     fun aSnapshotWithoutTheFormKeepsTheQuestionAndApprovalPayloads() = runBlocking {
         shell()
         event("A", "pending", 10)

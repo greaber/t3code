@@ -24,6 +24,8 @@ data class ThreadCursorRow(
     val updatedAt: Long,
 )
 
+data class RequestObservation(val requestId: String, val status: String, val observedSequence: Long)
+
 data class EnvironmentSummary(
     val id: String,
     val label: String,
@@ -403,7 +405,7 @@ interface PendingRequestDao {
         """
         SELECT * FROM pending_requests
         WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
-        ORDER BY kind = 'user_input', createdAt, requestId LIMIT 1
+        ORDER BY kind = 'user_input', createdAt DESC, requestId DESC LIMIT 1
         """,
     )
     suspend fun firstPending(envId: String, threadId: String): PendingRequestEntity?
@@ -440,6 +442,19 @@ interface PendingRequestDao {
         AND status IN ('pending', 'unverified') ORDER BY requestId
     """)
     suspend fun openRequests(envId: String, threadId: String): List<PendingRequestEntity>
+
+    @Query("""
+        SELECT requestId, status, observedSequence FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND observedSequence > :cursor
+        AND status <> 'pending' ORDER BY requestId
+    """)
+    suspend fun decisionsAheadOfReplay(envId: String, threadId: String, cursor: Long): List<RequestObservation>
+
+    @Query("""
+        DELETE FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId
+        AND requestId = :id AND kind = 'user_only' AND status <> 'pending'
+    """)
+    suspend fun forgetRestoredCard(envId: String, threadId: String, id: String)
 
     // Drop older form contents, but retain the IDs and decisions to reject delayed replays.
     @Query("""
