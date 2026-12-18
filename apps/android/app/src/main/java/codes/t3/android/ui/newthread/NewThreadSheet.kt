@@ -44,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -93,7 +94,7 @@ fun NewThreadSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val db = syncManager.db
-    val servers by remember(db) { db.environments().observeAll() }
+    val servers by remember(db) { db.environments().observeSummaries() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val activeIds by syncManager.activeEnvironmentIds.collectAsStateWithLifecycle()
     val environments = remember(servers, activeIds) { servers.filter { it.id in activeIds } }
@@ -123,8 +124,13 @@ fun NewThreadSheet(
     val selectedProject = remember(envProjects, selectedProjectId) {
         envProjects.firstOrNull { it.projectId == selectedProjectId }
     }
-    val providers = remember(selectedEnv?.providersJson) {
-        val raw = selectedEnv?.providersJson ?: return@remember emptyList<ProviderOption>()
+    val providerJson = key(selectedEnvId) {
+        val json by remember(db, selectedEnvId) { db.environments().observeProvidersJson(selectedEnvId) }
+            .collectAsStateWithLifecycle(initialValue = null)
+        json
+    }
+    val providers = remember(providerJson) {
+        val raw = providerJson ?: return@remember emptyList<ProviderOption>()
         runCatching {
             T3AuthClient.DefaultJson.decodeFromString(ListSerializer(ProviderOption.serializer()), raw)
         }.getOrDefault(emptyList())

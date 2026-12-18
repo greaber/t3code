@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
 import codes.t3.android.R
 import codes.t3.android.T3Application
@@ -218,6 +219,32 @@ class ThreadScrollTest {
         runBlocking { items.upsert(reply.copy(itemId = "new", ordinal = 3, text = "Newest", streaming = false)) }
         awaitText("Newest")
         compose.onNodeWithText("Newest").assertIsDisplayed()
+    }
+
+    @Test
+    fun closingAReviewedRequestFollowsRepliesDeliveredInTheSameRefresh() {
+        runBlocking {
+            items.upsert(reply)
+            requests.upsert(PendingRequestEntity(
+                env, "thread", "req", "approval", "Verify build", "Change\n".repeat(90),
+                null, "{}", "pending", 1,
+            ))
+        }
+        openThread()
+        awaitText("Review")
+        compose.onNodeWithText("Review").performClick()
+        compose.onNodeWithText("Verify build").assertIsDisplayed()
+
+        runBlocking {
+            app.syncManager.db.withTransaction {
+                requests.deleteByEnvironment(env)
+                items.upsertAll((2..40).map {
+                    reply.copy(itemId = "added-$it", ordinal = it, text = "Reply $it", streaming = false)
+                })
+            }
+        }
+        compose.waitUntil { compose.onAllNodesWithText("Review").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("Reply 40").assertIsDisplayed()
     }
 
     @Test

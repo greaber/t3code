@@ -8,6 +8,7 @@ import codes.t3.android.protocol.T3ProtocolParser
 // Shell, detail and command receipts travel independently. A terminal record
 // closes only the matching request, even if a different form has since opened.
 internal suspend fun T3Database.withCurrentRequest(thread: ThreadEntity): ThreadEntity {
+    if (thread.pendingRequestKind == "user_only") return thread
     val requestId = thread.pendingRequestId ?: return thread
     val known = pendingRequests().getById(thread.environmentId, thread.threadId, requestId) ?: return thread
     if (known.status !in setOf("resolved", "cancelled", "expired")) return thread

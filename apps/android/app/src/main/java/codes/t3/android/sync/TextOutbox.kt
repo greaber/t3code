@@ -1,7 +1,10 @@
 package codes.t3.android.sync
 
+import androidx.room.withTransaction
 import codes.t3.android.data.OutboxDao
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.T3Database
+import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3Commands
 import kotlinx.coroutines.CancellationException
@@ -36,11 +39,40 @@ internal fun JsonObject.outboxMessageIds(): List<String> {
     }
 }
 
+// An accepted send and its timeline echo travel on independent streams. Match
+// by message ID so the real turn replaces this text without an empty interval.
+internal suspend fun T3Database.acceptText(item: OutboxEntity) = withTransaction {
+    if (outbox().deleteSent(item.commandId) != 1) return@withTransaction
+    val messages = threadItems()
+    val key = "msg:${item.messageId}"
+    val current = messages.getById(item.environmentId, item.threadId, key)
+    if (current != null) {
+        if (current.text.isEmpty()) messages.upsert(current.copy(text = item.text))
+        return@withTransaction
+    }
+    messages.upsert(ThreadItemEntity(
+        environmentId = item.environmentId,
+        threadId = item.threadId,
+        itemId = key,
+        ordinal = messages.getMaxOrdinal(item.environmentId, item.threadId) + 1,
+        type = "user_message",
+        role = "user",
+        title = null,
+        text = item.text,
+        detailJson = null,
+        streaming = false,
+        status = null,
+        createdAt = item.createdAt,
+        updatedAt = 0,
+    ))
+}
+
 internal suspend fun runTextOutbox(
     envId: String,
     outbox: OutboxDao,
     wake: ReceiveChannel<Unit>,
     probe: suspend () -> Unit,
+    onAccepted: suspend (OutboxEntity) -> Unit,
     dispatch: suspend (JsonObject) -> JsonElement,
 ) {
     outbox.recoverInterrupted(envId)
@@ -72,7 +104,7 @@ internal suspend fun runTextOutbox(
                 currentCoroutineContext().ensureActive()
                 val result = item.deliver(dispatch)
                 if (result == null) {
-                    outbox.deleteSent(item.commandId)
+                    onAccepted(item)
                     continue
                 }
                 outbox.finishAttempt(item.commandId, result.status, result.error)
@@ -111,6 +143,7 @@ private suspend fun OutboxEntity.deliver(dispatch: suspend (JsonObject) -> JsonE
         val reason = failure.reason(commandId)
         return when {
             reason == "NodeAsleep" -> Undelivered("queued")
+            reason in temporaryBackendErrors -> Undelivered("confirming")
             reason == "OrchestratorCommandPreviouslyRejectedError" ||
                 reason == "OrchestratorCommandRejectedError" -> Undelivered("rejected", error ?: failure.message)
             // The first dispatch error can precede *or follow* a commit. Ask once
@@ -142,13 +175,15 @@ private val unrecordedRefusals = setOf(
     "OrchestratorRuntimeModeAboveCeilingError",
 )
 
+private val temporaryBackendErrors = setOf("LocalBackendDisconnected", "LocalBackendUnavailable", "UpstreamDisconnected")
+
 private fun RpcFailureException.reason(commandId: String): String? {
     if (tag == "defect") return null
     val failure = (if (rawCause is JsonArray) rawCause.singleOrNull() else rawCause) as? JsonObject
     if (failure?.get("_tag") != JsonPrimitive("Fail")) return null
     val error = failure["error"] as? JsonObject ?: return null
-    if (error["_tag"] == JsonPrimitive("NodeAsleep")) return "NodeAsleep"
-    if (error["_tag"] == JsonPrimitive("EnvironmentAuthorizationError")) return "EnvironmentAuthorizationError"
+    val name = (error["_tag"] as? JsonPrimitive)?.contentOrNull
+    if (name == "NodeAsleep" || name == "EnvironmentAuthorizationError" || name in temporaryBackendErrors) return name
     if (error["_tag"] != JsonPrimitive("OrchestrationV2DispatchCommandError") ||
         error["commandId"] != JsonPrimitive(commandId) || error["commandType"] != JsonPrimitive("message.dispatch")
     ) return null

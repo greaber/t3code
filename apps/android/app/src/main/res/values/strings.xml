@@ -4,6 +4,7 @@
     <string name="thread_agent_update">Agent update</string>
     <string name="thread_partial_answer">Partial answer</string>
     <string name="thread_queued">Queued</string>
+    <string name="thread_paused">Paused</string>
     <string name="thread_output_loading">Loading output…</string>
     <string name="thread_no_output">No output</string>
     <string name="thread_output_unavailable">Output unavailable. Close and reopen to retry.</string>

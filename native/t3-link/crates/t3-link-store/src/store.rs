@@ -85,6 +85,86 @@ pub struct ClusterStore {
     mem_blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
+// Capture before requesting a live snapshot. A restored backend can legitimately
+// rewind a cursor, but a delayed request must not regress a concurrent cache write.
+// Unsolicited pushes have no read boundary and keep strict sequence ordering.
+#[derive(Clone, Copy)]
+pub struct SnapshotWriter<'a> {
+    pub store: &'a ClusterStore,
+    started_ms: u64,
+}
+
+impl<'a> From<&'a ClusterStore> for SnapshotWriter<'a> {
+    fn from(store: &'a ClusterStore) -> Self {
+        Self {
+            store,
+            started_ms: 0,
+        }
+    }
+}
+
+impl SnapshotWriter<'_> {
+    pub fn save_shell_snapshot(&self, node_id: &str, payload_json: &str) -> Result<(), StoreError> {
+        let conn = self.store.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO shell_cache (node_id, payload_json, updated_unix_ms)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(node_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_unix_ms = excluded.updated_unix_ms
+            WHERE coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'),
+                           json_extract(excluded.payload_json, '$.values[0].snapshot.snapshotSequence'), -1)
+               >= coalesce(json_extract(shell_cache.payload_json, '$.snapshotSequence'),
+                           json_extract(shell_cache.payload_json, '$.values[0].snapshot.snapshotSequence'), -1)
+               OR (shell_cache.updated_unix_ms < ?4
+                   AND coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'),
+                                json_extract(excluded.payload_json, '$.values[0].snapshot.snapshotSequence')) IS NOT NULL)
+            "#,
+            params![node_id, payload_json, now_unix_ms() as i64, self.started_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_thread_snapshot(
+        &self,
+        node_id: &str,
+        thread_id: &str,
+        payload_json: &str,
+    ) -> Result<bool, StoreError> {
+        let (title, body) = extract_thread_index_text(payload_json);
+        let conn = self.store.conn.lock().expect("store mutex poisoned");
+        // A unary projection has no cursor and cannot replace a resumable snapshot.
+        let changed = conn.execute(
+            r#"
+            INSERT INTO thread_cache (node_id, thread_id, payload_json, updated_unix_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(node_id, thread_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_unix_ms = excluded.updated_unix_ms
+            WHERE coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'), -1)
+               >= coalesce(json_extract(thread_cache.payload_json, '$.snapshotSequence'), -1)
+               OR (thread_cache.updated_unix_ms < ?5 AND json_extract(excluded.payload_json, '$.snapshotSequence') IS NOT NULL)
+            "#,
+            params![node_id, thread_id, payload_json, now_unix_ms() as i64, self.started_ms as i64],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let _ = conn.execute(
+            "DELETE FROM thread_search_fts WHERE node_id = ?1 AND thread_id = ?2",
+            params![node_id, thread_id],
+        );
+        if !title.is_empty() || !body.is_empty() {
+            let _ = conn.execute(
+                "INSERT INTO thread_search_fts (node_id, thread_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+                params![node_id, thread_id, title, body],
+            );
+        }
+        Ok(true)
+    }
+}
+
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -342,23 +422,15 @@ impl ClusterStore {
         Ok(out)
     }
 
+    pub fn snapshot_writer(&self) -> SnapshotWriter<'_> {
+        SnapshotWriter {
+            store: self,
+            started_ms: now_unix_ms(),
+        }
+    }
+
     pub fn save_shell_snapshot(&self, node_id: &str, payload_json: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            r#"
-            INSERT INTO shell_cache (node_id, payload_json, updated_unix_ms)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(node_id) DO UPDATE SET
-                payload_json = excluded.payload_json,
-                updated_unix_ms = excluded.updated_unix_ms
-            WHERE coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'),
-                           json_extract(excluded.payload_json, '$.values[0].snapshot.snapshotSequence'), -1)
-               >= coalesce(json_extract(shell_cache.payload_json, '$.snapshotSequence'),
-                           json_extract(shell_cache.payload_json, '$.values[0].snapshot.snapshotSequence'), -1)
-            "#,
-            params![node_id, payload_json, now_unix_ms() as i64],
-        )?;
-        Ok(())
+        SnapshotWriter::from(self).save_shell_snapshot(node_id, payload_json)
     }
 
     // A mirror or another subscriber may have advanced the shell during enrichment.
@@ -395,35 +467,9 @@ impl ClusterStore {
         thread_id: &str,
         payload_json: &str,
     ) -> Result<(), StoreError> {
-        let (title, body) = extract_thread_index_text(payload_json);
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        // A unary projection has no cursor and cannot replace a resumable snapshot.
-        let changed = conn.execute(
-            r#"
-            INSERT INTO thread_cache (node_id, thread_id, payload_json, updated_unix_ms)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(node_id, thread_id) DO UPDATE SET
-                payload_json = excluded.payload_json,
-                updated_unix_ms = excluded.updated_unix_ms
-            WHERE coalesce(json_extract(excluded.payload_json, '$.snapshotSequence'), -1)
-               >= coalesce(json_extract(thread_cache.payload_json, '$.snapshotSequence'), -1)
-            "#,
-            params![node_id, thread_id, payload_json, now_unix_ms() as i64],
-        )?;
-        if changed == 0 {
-            return Ok(());
-        }
-        let _ = conn.execute(
-            "DELETE FROM thread_search_fts WHERE node_id = ?1 AND thread_id = ?2",
-            params![node_id, thread_id],
-        );
-        if !title.is_empty() || !body.is_empty() {
-            let _ = conn.execute(
-                "INSERT INTO thread_search_fts (node_id, thread_id, title, body) VALUES (?1, ?2, ?3, ?4)",
-                params![node_id, thread_id, title, body],
-            );
-        }
-        Ok(())
+        SnapshotWriter::from(self)
+            .save_thread_snapshot(node_id, thread_id, payload_json)
+            .map(|_| ())
     }
 
     pub fn get_thread_snapshot(
@@ -952,6 +998,42 @@ mod tests {
         store.mark_outbox_delivered("cmd-1").unwrap();
         assert!(store.list_pending_outbox(Some("macbook")).unwrap().is_empty());
         assert_eq!(store.list_nodes().unwrap()[0].pending_outbox, 0);
+    }
+
+    #[test]
+    fn only_a_new_read_can_recover_a_restored_server_cursor() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let stale = store.snapshot_writer();
+        let fresh = r#"{"snapshotSequence":40,"projection":{"thread":{"title":"Before"}}}"#;
+        let restored = r#"{"snapshotSequence":12,"projection":{"thread":{"title":"Restored"}}}"#;
+        store.save_shell_snapshot("n", fresh).unwrap();
+        store.save_thread_snapshot("n", "t", fresh).unwrap();
+        stale.save_shell_snapshot("n", restored).unwrap();
+        assert!(!stale.save_thread_snapshot("n", "t", restored).unwrap());
+        assert_eq!(store.get_shell_snapshot("n").unwrap().unwrap().0, fresh);
+        let read = SnapshotWriter {
+            store: &store,
+            started_ms: now_unix_ms() + 1,
+        };
+        read.save_shell_snapshot("n", restored).unwrap();
+        assert!(read.save_thread_snapshot("n", "t", restored).unwrap());
+        assert!(
+            !read
+                .save_thread_snapshot("n", "t", r#"{"projection":{}}"#)
+                .unwrap()
+        );
+        assert_eq!(store.get_shell_snapshot("n").unwrap().unwrap().0, restored);
+        assert_eq!(
+            store.get_thread_snapshot("n", "t").unwrap().unwrap().0,
+            restored
+        );
+        assert_eq!(
+            store
+                .search_threads("Restored", Some("n"), 2)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

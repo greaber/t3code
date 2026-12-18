@@ -39,6 +39,26 @@ class ThreadQueueTest {
     )
 
     @Test
+    fun aHeldPromptIsPausedAcrossSnapshotsAndLiveUpdates() {
+        val projection = requireNotNull(T3ProtocolParser.parseThreadProjection(obj("""
+            {
+              "thread":{"id":"thread"},
+              "runs":[{"id":"b","status":"queued","userMessageId":"two","queueHeld":true}],
+              "messages":[{"id":"two","runId":"b","role":"user","text":"Paused until resumed"}]
+            }
+        """), 5))
+        assertEquals("idle", projection.status)
+        val item = projection.items.single().toEntity("env", "thread")
+        assertEquals("held", item.status)
+        val run = T3ProtocolParser.parseRun(obj("""{"id":"b","status":"queued","userMessageId":"two","queueHeld":true}"""))!!
+        assertEquals("idle", ThreadRuntime("queued", null).after(run) { false }.status)
+        val slot = run.reconcilePrompt("env", "thread", null)
+        assertEquals("held", item.copy(status = null).mergeMessage(slot, isFallback = true).status)
+        assertEquals(null, run.copy(status = "cancelled").reconcilePrompt("env", "thread", item))
+        assertEquals(null, run.copy(status = "running").reconcilePrompt("env", "thread", item)?.status)
+    }
+
+    @Test
     fun queuedAndCancelledFollowUpsNeverTakeTheRunningTarget() {
         for (status in listOf("queued", "cancelled")) {
             val projected = snapshot("running", status)
@@ -79,15 +99,53 @@ class ThreadQueueTest {
     }
 
     @Test
-    fun steeringRequiresARunningTargetAndStopAppliesToTheWholeThread() {
+    fun steeringChecksLiveSessionCapabilitiesAndTheCurrentRunOnly() {
+        val projection = obj("""
+            {"thread":{"activeProviderThreadId":"old"},"runs":[{"id":"a","providerThreadId":"live"}],
+             "providerThreads":[{"id":"old","providerSessionId":"previous"},{"id":"live","providerSessionId":"current"}],
+             "providerSessions":[
+                {"id":"current","providerInstanceId":"p","capabilities":{"turns":{
+                    "supportsActiveSteering":false,"supportsInterrupt":true,
+                    "supportsSteeringByInterruptRestart":true,"activeSteeringRefusedWhileAwaitingUser":true}}},
+                {"id":"previous","providerInstanceId":"p","capabilities":{"turns":{"supportsActiveSteering":false}}}]}
+        """)
+        val policy = requireNotNull(ThreadSteering.fromProjection(projection, "a"))
+        val disabled = requireNotNull(ThreadSteering.fromProjection(projection, null))
+        assertEquals("current", policy.sessionId)
+        val active = ThreadRuntime("running", "a")
+        assertEquals("a", active.steerTarget(true, false, false, false, policy))
+        assertEquals(null, active.steerTarget(true, false, false, false, disabled))
+        assertEquals(null, active.steerTarget(false, false, false, false, policy))
+        assertEquals(null, active.steerTarget(true, false, true, false, policy))
+        assertEquals(null, active.steerTarget(true, false, false, true, policy))
+        assertEquals(null, active.steerTarget(true, true, false, false, policy))
+        val interrupted = obj("""{"id":"stop","runId":"a","type":"run_interrupt_request","status":"completed"}""")
+        val compacting = obj("""{"id":"compact","runId":"b","type":"compaction","status":"running"}""")
+        val timeline = groupTimelineItems(listOf(interrupted, compacting).map {
+            requireNotNull(T3ProtocolParser.parseTurnItem(it, 1)).toEntity("env", "t")
+        })
+        assertEquals(setOf("a"), timeline.stopping)
+        assertEquals(setOf("b"), timeline.compacting)
+    }
+
+    @Test
+    fun steeringRequiresARunningTargetAndStopCannotAffectALaterRun() {
         for (state in listOf("starting", "waiting", "preparing", "queued", "completed")) {
             assertEquals(null, ThreadRuntime(state, "a").steerTargetRunId)
         }
         assertEquals(null, ThreadRuntime("running", null).steerTargetRunId)
         assertEquals("a", ThreadRuntime("running", "a").steerTargetRunId)
-        val stop = T3Commands.threadStop("thread")
-        assertEquals("thread.stop", stop["type"]?.jsonPrimitive?.content)
-        assertEquals(null, stop["runId"])
+        assertEquals(null, ThreadRuntime("queued", "b").interruptTargetRunId)
+        assertEquals("a", ThreadRuntime("waiting", "a").interruptTargetRunId)
+        val stop = T3Commands.runInterrupt("thread", "a")
+        assertEquals("run.interrupt", stop["type"]?.jsonPrimitive?.content)
+        assertEquals("a", stop["runId"]?.jsonPrimitive?.content)
+        assertEquals("true", stop["holdQueue"]?.jsonPrimitive?.content)
+        for (start in listOf(false, true)) {
+            val command = T3Commands.queuedRun("thread", "b", start)
+            assertEquals(if (start) "queued-run.start" else "queued-run.cancel", command["type"]?.jsonPrimitive?.content)
+            assertEquals("b", command["runId"]?.jsonPrimitive?.content)
+        }
     }
 
     @Test
@@ -103,6 +161,7 @@ class ThreadQueueTest {
         )) {
             val msg = obj("""{"id":"two","runId":"b","role":"user",$content}""")
             val fallback = T3ProtocolParser.parseMessageAsTurnItem(msg, 101)!!.toEntity("env", "thread")
+            assertEquals(null, cancelled.reconcilePrompt("env", "thread", fallback.copy(detailJson = null)))
             val row = fallback.mergeMessage(placeholder, isFallback = true)
             assertEquals(queued.reconcilePrompt("env", "thread", fallback), row)
             val edited = fallback.copy(text = "Edited", updatedAt = 2).mergeMessage(row, isFallback = true)

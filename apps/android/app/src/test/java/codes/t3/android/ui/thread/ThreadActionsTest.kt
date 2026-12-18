@@ -29,6 +29,31 @@ class ThreadActionsTest {
     @Before fun init() = Dispatchers.setMain(StandardTestDispatcher())
     @After fun reset() = Dispatchers.resetMain()
 
+    @Test fun questionEditsSurviveNavigationAndFailedSubmissionOnlyForThatRequest() = runTest {
+        fun draft(key: ThreadKey, id: String) = actions.questionDraft(key, id, emptyList())
+        val response = draft(first, "q")
+        response.choices.value = mapOf("a" to listOf("yes"))
+        response.custom.value = mapOf("b" to "my answer")
+        assertTrue(draft(other, "q").choices.value.isEmpty())
+        assertTrue(draft(first, "new").custom.value.isEmpty())
+        actions.respond(first, "q") { error("Offline") }
+        runCurrent()
+        assertEquals(listOf("yes"), draft(first, "q").choices.value["a"])
+        assertEquals("my answer", draft(first, "q").custom.value["b"])
+        actions.respond(first, "q") {}
+        runCurrent()
+        assertTrue(draft(first, "q").custom.value.isEmpty())
+    }
+
+    @Test fun switchingThreadsDoesNotChangeAQueuedDraftIntoASteer() {
+        actions.toggleDispatch(first)
+        actions.edit(first, draft)
+        assertTrue(actions.prefersSteer(other))
+        assertFalse(actions.prefersSteer(first))
+        actions.retainEnvironments(setOf("personal"))
+        assertTrue(actions.prefersSteer(first))
+    }
+
     @Test fun threadSwitchKeepsTextAndCursorScopedToTheirServer() {
         actions.edit(first, draft)
         actions.edit(other, TextFieldValue("different"))
@@ -57,6 +82,16 @@ class ThreadActionsTest {
         runCurrent()
         assertEquals(TextFieldValue(), actions.value(first))
         assertEquals(listOf(draft.text, "Next message"), sent)
+    }
+
+    @Test fun offlineReceiptIsReportedAsQueuedAndKeepsTheUnconfirmedAnswer() = runTest {
+        val answer = actions.questionDraft(first, "q", emptyList())
+        val queued = codes.t3.android.sync.CommandQueuedOffline()
+        actions.respond(first, "q") { throw queued }
+        runCurrent()
+        assertEquals(queued.message, errors.single())
+        assertEquals(answer, actions.questionDraft(first, "q", emptyList()))
+        assertFalse(actions.isResponding(first, "q"))
     }
 
     @Test fun failureKeepsDraftAndResponsesStayLockedAcrossScreensUntilCompletion() = runTest {

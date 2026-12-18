@@ -3,11 +3,14 @@ package codes.t3.android.ui.thread
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import codes.t3.android.protocol.UserQuestion
+import codes.t3.android.sync.CommandQueuedOffline
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -20,11 +23,21 @@ internal fun threadActions(): ThreadActions {
 
 internal data class ThreadKey(val environmentId: String, val threadId: String)
 
+internal class QuestionDraft(questions: List<UserQuestion>) {
+    val choices = mutableStateOf(mapOf<String, List<String>>())
+    val custom = mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
+}
+
 // Owned above the navigation graph. Leaving a screen must not cancel an action the user submitted.
 internal class ThreadActions(private val showError: (String) -> Unit) : ViewModel() {
     private val drafts = mutableStateMapOf<ThreadKey, TextFieldValue>()
     private val sending = mutableStateMapOf<ThreadKey, Boolean>()
+    private val queueMode = mutableStateMapOf<ThreadKey, Boolean>()
     private val responding = mutableStateMapOf<Pair<ThreadKey, String>, Boolean>()
+    private val answers = mutableMapOf<Pair<ThreadKey, String>, QuestionDraft>()
+
+    fun questionDraft(key: ThreadKey, requestId: String, questions: List<UserQuestion>): QuestionDraft =
+        answers.getOrPut(key to requestId) { QuestionDraft(questions) }
 
     fun value(key: ThreadKey) = drafts[key] ?: TextFieldValue()
 
@@ -34,6 +47,14 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
 
     fun retainEnvironments(ids: Set<String>) {
         drafts.keys.filterNot { it.environmentId in ids }.forEach { drafts.remove(it) }
+        queueMode.keys.filterNot { it.environmentId in ids }.forEach { queueMode.remove(it) }
+        answers.keys.removeAll { it.first.environmentId !in ids }
+    }
+
+    fun prefersSteer(key: ThreadKey) = queueMode[key] != true
+
+    fun toggleDispatch(key: ThreadKey) {
+        if (prefersSteer(key)) queueMode[key] = true else queueMode.remove(key)
     }
 
     fun isSending(key: ThreadKey) = sending[key] == true
@@ -61,6 +82,7 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
         perform("Could not confirm your response. Check the request before trying again.") {
             try {
                 action()
+                answers.remove(request)
             } finally {
                 responding.remove(request)
             }
@@ -73,6 +95,10 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
                 action()
             } catch (error: Exception) {
                 ensureActive()
+                if (error is CommandQueuedOffline) {
+                    showError(error.message.orEmpty())
+                    return@launch
+                }
                 val reason = error.takeUnless { it is CancellationException }?.message
                 showError(if (reason.isNullOrBlank()) failure else "$failure $reason")
             }

@@ -232,14 +232,16 @@ data class ParsedThreadProjection(
 )
 
 internal data class ThreadRuntime(val status: String, val activeRunId: String?) {
-    val steerTargetRunId get() = activeRunId?.takeIf { status == "running" && it.isNotBlank() }
+    val interruptTargetRunId get() = activeRunId?.takeIf { status in activeStatuses && it.isNotBlank() }
+    val steerTargetRunId get() = interruptTargetRunId?.takeIf { status == "running" }
     val isLive get() = status in activeStatuses || status == "queued"
 
     inline fun after(run: ParsedRun, hasQueue: () -> Boolean): ThreadRuntime = when {
         run.status in activeStatuses -> ThreadRuntime(run.status, run.id)
         status in activeStatuses && activeRunId != run.id &&
             (activeRunId != null || run.status == "queued" || run.cancelledBeforeStart) -> this
-        run.status == "queued" || hasQueue() -> ThreadRuntime("queued", null)
+        (run.status == "queued" && !run.held) || hasQueue() -> ThreadRuntime("queued", null)
+        run.held -> ThreadRuntime("idle", null)
         else -> ThreadRuntime(run.status, null)
     }
 
@@ -255,7 +257,10 @@ internal data class ParsedRun(
     val ordinal: Int,
     val queuePosition: Int,
     val started: Boolean,
+    val queueHeld: Boolean = false,
 ) {
+    val held get() = status == "queued" && queueHeld
+    val promptStatus get() = if (held) "held" else "queued"
     val cancelledBeforeStart get() = status == "cancelled" && !started
 }
 
@@ -574,6 +579,7 @@ object T3ProtocolParser {
             ordinal = ordinal,
             queuePosition = obj["queuePosition"]?.jsonPrimitive?.intOrNull ?: ordinal,
             started = obj["startedAt"]?.jsonPrimitive?.contentOrNull != null,
+            queueHeld = obj["queueHeld"]?.jsonPrimitive?.booleanOrNull == true,
         )
     }
 
@@ -639,7 +645,7 @@ object T3ProtocolParser {
                 if (message["role"] != JsonPrimitive("user") || message["runId"] != JsonPrimitive(run.id) ||
                     !represented.add("msg:$id")
                 ) return@mapNotNull null
-                parseMessageAsTurnItem(message, run.queuePosition)?.copy(status = "queued")
+                parseMessageAsTurnItem(message, run.queuePosition)?.copy(status = run.promptStatus)
             }
         }
 
@@ -668,7 +674,11 @@ object T3ProtocolParser {
             threadId = threadId,
             snapshotSequence = snapshotSequence,
             title = title,
-            status = active?.status ?: queued.firstOrNull()?.status ?: latest?.status ?: "idle",
+            status = active?.status ?: when {
+                queued.isEmpty() -> latest?.status ?: "idle"
+                queued.all { it.held } -> "idle"
+                else -> "queued"
+            },
             activeRunId = active?.id,
             items = items,
             requests = parsedRequests,
@@ -1019,14 +1029,20 @@ object T3ProtocolParser {
                 createdAt = createdAt,
                 updatedAt = updatedAt,
             )
-            "system_notice", "run_interrupt_request", "run_interrupt_result" -> ParsedTurnItem(
+            "system_notice", "run_interrupt_request", "run_interrupt_result", "compaction" -> ParsedTurnItem(
                 itemId = id,
                 ordinal = ordinal,
                 type = type,
                 role = "system",
-                title = if (type == "system_notice") "Notice" else "Interrupted",
+                title = when (type) {
+                    "system_notice" -> "Notice"
+                    "compaction" -> "Compaction"
+                    else -> "Interrupted"
+                },
                 text = obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                detailJson = null,
+                detailJson = if (type == "run_interrupt_request" || type == "compaction") {
+                    obj["runId"]?.jsonPrimitive?.contentOrNull
+                } else null,
                 streaming = false,
                 status = status,
                 createdAt = createdAt,

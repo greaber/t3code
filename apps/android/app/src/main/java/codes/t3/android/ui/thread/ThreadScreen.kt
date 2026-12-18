@@ -78,7 +78,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -108,6 +107,7 @@ import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.data.isQueuedPrompt
 import codes.t3.android.protocol.AudioModel
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
@@ -117,7 +117,9 @@ import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadRuntime
+import codes.t3.android.protocol.steerTarget
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.protocol.audioModel
 import codes.t3.android.sync.MirrorRoutes
@@ -202,9 +204,10 @@ internal fun ThreadScreen(
 
     val env = allEnvironments.firstOrNull { it.id == envId }
     val currentThread by syncManager.currentThread.collectAsStateWithLifecycle()
+    val synced = currentThread?.takeIf { it.environmentId == envId && it.threadId == threadId }
     val syncStatus = when {
         env != null && env.connectionState != "connected" -> "Offline"
-        currentThread != (envId to threadId) -> "Syncing…"
+        synced == null -> "Syncing…"
         else -> null
     }
     val routes by syncManager.mirrorRoutes.collectAsStateWithLifecycle(initialValue = MirrorRoutes())
@@ -245,7 +248,7 @@ internal fun ThreadScreen(
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showPrSheet by remember { mutableStateOf(false) }
-    var preferSteer by remember(envId, threadId) { mutableStateOf(true) }
+    val preferSteer = actions.prefersSteer(key)
 
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
     val headerSize = if (historyCursor != null) 1 else 0
@@ -303,7 +306,15 @@ internal fun ThreadScreen(
 
     val runtime = ThreadRuntime(thread?.status ?: "idle", thread?.activeRunId)
     val isLive = runtime.isLive
-    val steerTargetRunId = runtime.steerTargetRunId?.takeIf { preferSteer }
+    val stopping = runtime.activeRunId in timeline.stopping
+    val availableTarget = runtime.steerTarget(
+        synced = syncStatus == null && canSendHere,
+        stopping = stopping,
+        waiting = pendingRequests.isNotEmpty() || thread?.hasPendingRequest == true,
+        compacting = runtime.activeRunId in timeline.compacting,
+        policy = synced?.steering?.takeIf { it.instanceId == thread?.providerInstanceId },
+    )
+    val steerTargetRunId = availableTarget?.takeIf { preferSteer }
     val activeDispatchMode = if (steerTargetRunId == null) "queue_after_active" else "steer_active"
     val workspaceCwd = thread?.worktreePath ?: project?.workspaceRoot
     val activeProvider = remember(providers, thread?.providerInstanceId, thread?.model) {
@@ -539,13 +550,15 @@ internal fun ThreadScreen(
                 slashCommands = mergedCatalog.slashCommands,
                 catalogLoading = catalogLoading || mergedCatalog.slashCommandsPending,
                 activeDispatchMode = activeDispatchMode,
-                canSteer = runtime.steerTargetRunId != null,
-                onToggleDispatchMode = { preferSteer = !preferSteer },
+                canSteer = availableTarget != null,
+                onToggleDispatchMode = { actions.toggleDispatch(key) },
                 onOpenModelPicker = { showModelSheet = true },
                 onOpenModePicker = { showModeSheet = true },
+                canStop = canSendHere && syncStatus == null && !stopping && runtime.interruptTargetRunId != null,
                 onStop = {
+                    val runId = runtime.interruptTargetRunId ?: return@ThreadComposerBar
                     actions.perform("Could not confirm Stop. Check the current run.") {
-                        syncManager.stopThread(envId, threadId)
+                        syncManager.stopRun(envId, threadId, runId)
                     }
                 },
                 onSend = {
@@ -633,7 +646,24 @@ internal fun ThreadScreen(
 
             items(items = displayEntries, key = { it.key }) { entry ->
                 when (entry) {
-                    is TimelineDisplayEntry.Single -> TimelineItemRow(entry.item, scroll, syncManager::commandOutput)
+                    is TimelineDisplayEntry.Single -> {
+                        val row = entry.item
+                        TimelineItemRow(row, scroll, syncManager::commandOutput)
+                        val runId = row.detailJson
+                        if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
+                            val actionKey = "queue:$runId"
+                            QueuedPromptActions(
+                                firstHeld = timeline.firstHeldRunId == runId,
+                                running = runtime.interruptTargetRunId != null,
+                                enabled = syncStatus == null && canSendHere && !actions.isResponding(key, actionKey),
+                                onChange = { start ->
+                                    actions.respond(key, actionKey) {
+                                        syncManager.updateQueuedRun(envId, threadId, runId, start)
+                                    }
+                                },
+                            )
+                        }
+                    }
                     is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry, scroll, syncManager::commandOutput)
                 }
             }
@@ -662,6 +692,7 @@ internal fun ThreadScreen(
                 PendingRequestCard(
                     request = req,
                     submitting = actions.isResponding(key, req.requestId),
+                    questionDraft = { actions.questionDraft(key, req.requestId, it) },
                     onDismissQuestion = {
                         submit { syncManager.dismissUserInput(envId, threadId, req.requestId) }
                     },
@@ -678,7 +709,7 @@ internal fun ThreadScreen(
             items(items = outbox, key = { "outbox:${it.commandId}" }) { entry ->
                 OutboxMessageCard(
                     entry = entry,
-                    runningRunId = runtime.steerTargetRunId,
+                    runningRunId = availableTarget,
                     onRetry = { asFollowUp ->
                         actions.perform("Could not retry the message.") {
                             syncManager.retryOutboxMessage(entry, asFollowUp)
@@ -834,6 +865,9 @@ internal data class ThreadTimeline(
     val entries: List<TimelineDisplayEntry> = emptyList(),
     val userMessageIds: Set<String> = emptySet(),
     val pendingRequests: List<PendingRequestEntity> = emptyList(),
+    val firstHeldRunId: String? = null,
+    val stopping: Set<String> = emptySet(),
+    val compacting: Set<String> = emptySet(),
 ) {
     // The server can echo an accepted message before the command reply removes its outbox card.
     fun unconfirmed(queued: List<OutboxEntity>) = queued.filterNot { it.messageId in userMessageIds }
@@ -858,6 +892,8 @@ internal fun groupTimelineItems(
     val userEntries = mutableMapOf<String, Int>()
     val queued = mutableListOf<ThreadItemEntity>()
     val workBuf = mutableListOf<ThreadItemEntity>()
+    val stopping = mutableSetOf<String>()
+    val compacting = mutableSetOf<String>()
 
     fun flushWork() {
         if (workBuf.isEmpty()) return
@@ -870,7 +906,12 @@ internal fun groupTimelineItems(
     }
 
     for (item in items) {
-        if (item.status == "queued" && item.type == "user_message") {
+        if (item.type == "run_interrupt_request") {
+            if (item.status != "cancelled") item.detailJson?.let(stopping::add)
+            continue
+        }
+        if (item.type == "compaction" && item.status == "running") item.detailJson?.let(compacting::add)
+        if (item.isQueuedPrompt) {
             if (item.text.isNotBlank() || item.title != null) queued.add(item)
             continue
         }
@@ -901,7 +942,10 @@ internal fun groupTimelineItems(
         userEntries[messageId] = result.size
         result.add(TimelineDisplayEntry.Single(item))
     }
-    return ThreadTimeline(result, userEntries.keys, pendingRequests)
+    return ThreadTimeline(
+        result, userEntries.keys, pendingRequests, queued.firstOrNull { it.status == "held" }?.detailJson,
+        stopping, compacting,
+    )
 }
 
 @Composable
@@ -971,6 +1015,23 @@ internal fun WorkGroupCard(
 }
 
 @Composable
+private fun QueuedPromptActions(
+    firstHeld: Boolean, running: Boolean, enabled: Boolean, onChange: (start: Boolean) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        if (firstHeld) {
+            Text("Sending a new message also resumes the queue.", style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+        }
+        Row {
+            TextButton(onClick = { onChange(false) }, enabled = enabled) { Text("Cancel message") }
+            if (firstHeld && !running) {
+                TextButton(onClick = { onChange(true) }, enabled = enabled) { Text("Resume queue") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TimelineItemRow(
     item: ThreadItemEntity,
     scroll: ThreadScrollState,
@@ -992,8 +1053,9 @@ private fun TimelineItemRow(
                         .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
                         .padding(horizontal = 13.dp, vertical = 10.dp),
                 ) {
-                    if (item.status == "queued") {
-                        Text(stringResource(R.string.thread_queued), style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent)
+                    if (item.isQueuedPrompt) {
+                        val label = if (item.status == "held") R.string.thread_paused else R.string.thread_queued
+                        Text(stringResource(label), style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent)
                     }
                     item.title?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent) }
                     if (item.text.isNotBlank()) {
@@ -1283,6 +1345,7 @@ internal fun PendingRequestCard(
     onReload: () -> Unit,
     onApprove: (decision: String) -> Unit,
     onAnswerQuestions: (JsonObject) -> Unit,
+    questionDraft: (List<UserQuestion>) -> QuestionDraft = ::QuestionDraft,
 ) {
     Column(
         modifier = Modifier
@@ -1338,10 +1401,9 @@ internal fun PendingRequestCard(
                 TextButton(onClick = onReload) { Text("Reload question") }
                 return@Column
             }
-            var choices by rememberSaveable(request.requestId) { mutableStateOf(mapOf<String, List<String>>()) }
-            var custom by rememberSaveable(request.requestId) {
-                mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
-            }
+            val draft = remember(request.environmentId, request.threadId, request.requestId) { questionDraft(questions) }
+            var choices by draft.choices
+            var custom by draft.custom
             val answers = T3Commands.userInputAnswers(questions, choices, custom)
             for (q in questions) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1373,7 +1435,7 @@ internal fun PendingRequestCard(
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(opt.label, fontWeight = FontWeight.Medium)
-                                if (opt.description.isNotBlank()) {
+                                if (opt.description.isNotBlank() && opt.description.trim() != opt.label.trim()) {
                                     Text(opt.description, style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
                                 }
                             }
@@ -1531,6 +1593,7 @@ private fun ThreadComposerBar(
     onToggleDispatchMode: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onOpenModePicker: () -> Unit,
+    canStop: Boolean,
     onStop: () -> Unit,
     onSend: () -> Unit,
 ) {
@@ -1578,11 +1641,11 @@ private fun ThreadComposerBar(
                     accent = true,
                     onClick = onToggleDispatchMode,
                 )
-                IconButton(onClick = onStop, modifier = Modifier.size(30.dp)) {
+                IconButton(onClick = onStop, enabled = canStop, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Outlined.StopCircle,
-                        contentDescription = "Stop thread",
-                        tint = T3Colors.Destructive,
+                        contentDescription = "Stop run",
+                        tint = if (canStop) T3Colors.Destructive else T3Colors.Muted,
                         modifier = Modifier.size(22.dp),
                     )
                 }

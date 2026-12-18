@@ -2,6 +2,7 @@ package codes.t3.android.sync
 
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
+import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.T3Database
 import codes.t3.android.protocol.T3AuthClient
 import kotlinx.coroutines.runBlocking
@@ -44,6 +45,26 @@ class RequestResolutionTest {
         {"type":"user_input_request","id":"turn-$id","requestId":"$id","status":"waiting",
          "questions":[{"id":"q","question":"Which option?"}]}
     """)
+
+    @Test
+    fun aColdMirrorHitWithoutAHomeRowCanShowHistoryWithoutRevivingADeletedThread() = runBlocking {
+        val cached = json("""
+            {"kind":"snapshot","cached":true,"snapshotSequence":22,"historyCursor":"earlier","hasMoreHistory":true,
+             "projection":{"thread":{"id":"a","projectId":"project","title":"Archived conversation","archivedAt":"2026-03-03T03:00:00Z"},
+               "messages":[{"id":"one","role":"assistant","text":"Mirrored text"}]}}
+        """)
+        session.handleThreadStreamItem("a", cached)
+        val thread = db.threads().getById("server", "a")
+        assertEquals("Archived conversation", thread?.title)
+        assertEquals("earlier", thread?.historyCursor)
+        assertEquals(22L, thread?.lastSyncedSequence)
+        assertEquals("Mirrored text", db.threadItems().getById("server", "a", "msg:one")?.text)
+        session.handleThreadStreamItem("b", json("""
+            {"kind":"snapshot","cached":true,"snapshotSequence":23,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"b","deletedAt":"2026-03-03T03:00:00Z"}}}
+        """))
+        assertNull(db.threads().getById("server", "b"))
+    }
 
     @Test
     fun aConfirmedAnswerKeepsANewerQuestionAndClosesTheMatchingHistoryItem() = runBlocking {
@@ -91,6 +112,76 @@ class RequestResolutionTest {
         assertEquals("resolved", db.pendingRequests().getById("server", "a", "first")?.status)
         assertEquals("Question answered", db.threadItems().getById("server", "a", "turn-first")?.title)
         assertEquals("next", db.pendingRequests().firstPending("server", "a")?.requestId)
+    }
+
+    @Test
+    fun aRestoredServerReplacesAnAheadCursorButNotEventsAfterSubscription() = runBlocking {
+        home("first")
+        question("first", 38)
+        event(40, "runtime-request.updated", """{"id":"first","kind":"user_input","status":"resolved"}""")
+        val restored = json("""
+            {"kind":"snapshot","snapshotSequence":12,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"a","title":"Restored"},"runtimeRequests":[{"id":"first","kind":"user_input","status":"pending"}]}}
+        """)
+        session.handleThreadStreamItem("a", restored, cursorAtSubscribe = 38)
+        assertEquals(40L, db.threads().getById("server", "a")?.lastSyncedSequence)
+        assertNull(db.pendingRequests().firstPending("server", "a"))
+        session.handleThreadStreamItem("a", restored, cursorAtSubscribe = 40)
+        assertEquals(12L, db.threads().getById("server", "a")?.lastSyncedSequence)
+        assertEquals("first", db.pendingRequests().firstPending("server", "a")?.requestId)
+        event(13, "runtime-request.updated", """{"id":"first","kind":"user_input","status":"resolved"}""")
+        assertNull(db.pendingRequests().firstPending("server", "a"))
+        assertEquals(13L, db.threads().getById("server", "a")?.lastSyncedSequence)
+    }
+
+    @Test
+    fun aBoundedSnapshotReplacesAnAgedOutQuestionButNotAUserOnlyCard() = runBlocking {
+        home("first")
+        question("first", 1)
+        val snapshot = json("""
+            {"kind":"snapshot","snapshotSequence":9,"historyCursor":"older","hasMoreHistory":true,
+             "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
+        """)
+        session.handleThreadStreamItem("a", snapshot)
+        assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
+        home("first")
+        assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
+        session.applyShellItem(json("""
+            {"kind":"thread.updated","sequence":10,"thread":{"id":"a",
+             "pendingRuntimeRequest":{"id":"link","kind":"user_input","userOnly":true,"status":"pending"}}}
+        """))
+        session.handleThreadStreamItem("a", snapshot)
+        assertEquals("link", db.threads().getById("server", "a")?.pendingRequestId)
+    }
+
+    @Test
+    fun anOlderWindowCannotResolveANewShellQuestionInTheSameMillisecond() = runBlocking {
+        db.environments().upsert(EnvironmentEntity("server", "Test", "https://example.test", ""))
+        session.applyShellItem(json("""
+            {"kind":"thread.updated","sequence":10,"thread":{"id":"a","updatedAt":"2026-03-03T03:00:00Z",
+             "pendingRuntimeRequest":{"id":"new","kind":"user_input","status":"pending"}}}
+        """))
+        val earlier = json("""
+            {"kind":"snapshot","snapshotSequence":9,"historyCursor":null,"hasMoreHistory":false,
+             "projection":{"thread":{"id":"a","updatedAt":"2026-03-03T03:00:00Z"},"runtimeRequests":[]}}
+        """)
+        session.handleThreadStreamItem("a", earlier)
+        assertEquals("new", db.threads().getById("server", "a")?.pendingRequestId)
+        question("new", 10)
+        assertEquals("pending", db.pendingRequests().getById("server", "a", "new")?.status)
+    }
+
+    @Test
+    fun queuePromotionPreservesMessagePositionUntilItsTurnArrives() = runBlocking {
+        home("first")
+        question("first", 1)
+        event(2, "turn-item.updated", """{"id":"previous","type":"assistant_message","ordinal":80,"text":"Previous"}""")
+        event(3, "run.updated", """{"id":"b","status":"queued","userMessageId":"two","ordinal":2}""")
+        event(4, "message.updated", """{"id":"two","role":"user","runId":"b","text":"Follow up"}""")
+        event(5, "run.updated", """{"id":"b","status":"starting","userMessageId":"two","ordinal":2}""")
+        val item = requireNotNull(db.threadItems().getById("server", "a", "msg:two"))
+        assertEquals(81, item.ordinal)
+        assertNull(item.status)
     }
 
     @Test

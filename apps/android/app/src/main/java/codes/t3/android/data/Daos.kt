@@ -5,7 +5,9 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import java.net.URI
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 data class ShellCursorRow(
     val threadId: String,
@@ -25,7 +27,23 @@ data class EnvironmentSummary(
     val id: String,
     val label: String,
     val connectionState: String,
+    val baseUrl: String = "",
 )
+
+internal fun List<EnvironmentSummary>.distinguishServers(): List<EnvironmentSummary> {
+    val counts = groupingBy { it.label }.eachCount()
+    val labeled = map { row ->
+        if (counts[row.label] == 1) return@map row
+        val origin = runCatching { URI(row.baseUrl) }.getOrNull()
+        val host = origin?.host ?: return@map row
+        val endpoint = if (origin.port < 0) host else "$host:${origin.port}"
+        row.copy(label = if (row.label == host) endpoint else "${row.label} · $endpoint")
+    }
+    val repeated = labeled.groupingBy { it.label }.eachCount()
+    return labeled.mapIndexed { index, row ->
+        if (repeated[row.label] == 1) row else row.copy(label = "${row.label} (${index + 1})")
+    }
+}
 
 data class ThreadListRow(
     val environmentId: String,
@@ -108,8 +126,10 @@ interface EnvironmentDao {
     @Query("SELECT * FROM environments WHERE id = :id")
     suspend fun getById(id: String): EnvironmentEntity?
 
-    @Query("SELECT id, label, connectionState FROM environments ORDER BY createdAt ASC")
-    fun observeSummaries(): Flow<List<EnvironmentSummary>>
+    @Query("SELECT id, label, connectionState, baseUrl FROM environments ORDER BY createdAt, id")
+    fun observeServerRows(): Flow<List<EnvironmentSummary>>
+
+    fun observeSummaries(): Flow<List<EnvironmentSummary>> = observeServerRows().map { it.distinguishServers() }
 
     @Query("SELECT providersJson FROM environments WHERE id = :id")
     fun observeProvidersJson(id: String): Flow<String?>
@@ -402,17 +422,21 @@ interface PendingRequestDao {
     @Query("DELETE FROM pending_requests WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)
 
-    @Transaction
-    suspend fun replaceForThread(
-        envId: String,
-        threadId: String,
-        requests: List<PendingRequestEntity>,
-    ) {
-        deleteByThread(envId, threadId)
-        if (requests.isNotEmpty()) {
-            upsertAll(requests)
-        }
-    }
+    // A window includes all pending requests, but completed ones can age out.
+    @Query("""
+        UPDATE pending_requests SET status = 'resolved'
+        WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
+    """)
+    suspend fun closePending(envId: String, threadId: String)
+
+    @Query("""
+        DELETE FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId
+        AND status != 'pending' AND requestId NOT IN (
+            SELECT requestId FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId
+            AND status != 'pending' ORDER BY createdAt DESC, requestId DESC LIMIT 32
+        )
+    """)
+    suspend fun trimClosed(envId: String, threadId: String)
 }
 
 @Dao
@@ -454,6 +478,7 @@ interface OutboxDao {
         DELETE FROM outbox_messages WHERE environmentId = :envId AND EXISTS (
             SELECT 1 FROM thread_items i WHERE i.environmentId = :envId AND i.threadId = outbox_messages.threadId
             AND i.type = 'user_message' AND i.itemId = 'msg:' || outbox_messages.messageId
+            AND (i.text != '' OR i.title IS NOT NULL)
         )
         """,
     )
@@ -484,7 +509,7 @@ interface OutboxDao {
     suspend fun finishAttempt(commandId: String, status: String, error: String?)
 
     @Query("DELETE FROM outbox_messages WHERE commandId = :commandId AND status = 'sending'")
-    suspend fun deleteSent(commandId: String)
+    suspend fun deleteSent(commandId: String): Int
 
     @Query(
         """

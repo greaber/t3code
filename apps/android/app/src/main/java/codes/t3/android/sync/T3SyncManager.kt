@@ -25,6 +25,7 @@ import codes.t3.android.protocol.T3RpcMethods
 import codes.t3.android.protocol.ThreadLaunchAttempt
 import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.ThreadRuntime
+import codes.t3.android.protocol.ThreadSteering
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
@@ -114,8 +115,8 @@ class T3SyncManager(private val appContext: Context) {
     private val _currentLists = MutableStateFlow(emptySet<String>())
     val currentLists = _currentLists.asStateFlow()
 
-    private val _currentThread = MutableStateFlow<Pair<String, String>?>(null)
-    val currentThread = _currentThread.asStateFlow()
+    private val _currentThread = MutableStateFlow<SyncedThread?>(null)
+    internal val currentThread = _currentThread.asStateFlow()
 
     private val _connectionSummary = MutableStateFlow(0 to 0)
     val connectionSummary: StateFlow<Pair<Int, Int>> = _connectionSummary.asStateFlow()
@@ -372,7 +373,7 @@ class T3SyncManager(private val appContext: Context) {
         _connectionSummary.value = connected to total
         _currentLists.value = sessions.filterValues { it.hasCurrentList() }.keys
         _currentThread.value = focusedThread.first?.let { envId ->
-            sessions[envId]?.currentThreadId()?.let { envId to it }
+            sessions[envId]?.currentThread()
         }
     }
 
@@ -520,8 +521,13 @@ class T3SyncManager(private val appContext: Context) {
         }
     }
 
-    suspend fun stopThread(envId: String, threadId: String) {
-        dispatchCommand(envId, T3Commands.threadStop(threadId))
+    suspend fun stopRun(envId: String, threadId: String, runId: String) {
+        // A replayed thread-wide stop could interrupt a later run on another device.
+        dispatchCommand(envId, T3Commands.runInterrupt(threadId, runId))
+    }
+
+    suspend fun updateQueuedRun(envId: String, threadId: String, runId: String, start: Boolean) {
+        dispatchCommand(envId, T3Commands.queuedRun(threadId, runId, start))
     }
 
     internal suspend fun commandOutput(item: ThreadItemEntity) = item.readCommandOutput { tag, payload ->
@@ -785,7 +791,7 @@ class T3SyncManager(private val appContext: Context) {
     private suspend fun dispatchCommand(envId: String, command: JsonObject) {
         val result = callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
         if ((result as? JsonObject)?.get("queued")?.jsonPrimitive?.booleanOrNull == true) {
-            error("Queued offline. Wait for the server to reconnect before trying again.")
+            throw CommandQueuedOffline()
         }
         check(result.confirmsCommand(command.getValue("commandId").jsonPrimitive.content)) {
             "The server did not confirm the command."
@@ -797,3 +803,9 @@ class T3SyncManager(private val appContext: Context) {
         return session.callRpc(tag, payload)
     }
 }
+
+internal data class SyncedThread(val environmentId: String, val threadId: String, val steering: ThreadSteering?)
+
+internal class CommandQueuedOffline : IllegalStateException(
+    "Queued offline. Check the conversation when the server reconnects before trying again.",
+)

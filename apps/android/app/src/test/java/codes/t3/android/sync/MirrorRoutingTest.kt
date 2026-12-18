@@ -1,6 +1,7 @@
 package codes.t3.android.sync
 
 import codes.t3.android.data.EnvironmentSummary
+import codes.t3.android.data.distinguishServers
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -14,6 +15,19 @@ class MirrorRoutingTest {
     private val servers = listOf(desktop, sleeping, meshDesktop)
     private val enabled = servers.map { it.id }
     private val canonical = mapOf(desktop.id to "server-desktop", meshDesktop.id to "server-desktop")
+
+    @Test
+    fun serversWithTheSameLabelShowDifferentPortsWithoutUrlCredentials() {
+        val a = desktop.copy(label = "host", baseUrl = "http://host:9211")
+        val b = a.copy(id = "env:b", baseUrl = "http://name@host:9212/a?pair=ignore")
+        val c = a.copy(id = "env:c")
+        assertEquals(
+            listOf("host:9211", "host:9212", "Laptop"),
+            listOf(a,b,sleeping).distinguishServers().map { it.label },
+        )
+        assertEquals(2, listOf(a,c).distinguishServers().distinctBy { it.label }.size)
+        assertEquals(listOf(a), listOf(a).distinguishServers())
+    }
 
     @Test
     fun disablingMeshOnlySuspendsMeshSessionsAndRestoresEnabledServers() {

@@ -284,7 +284,7 @@ internal fun HomeScreen(
             )
         },
         floatingActionButton = {
-            if (environments.isNotEmpty()) {
+            if (activeIds.isNotEmpty()) {
                 FloatingActionButton(
                     onClick = onOpenNewThread,
                     containerColor = T3Colors.Accent,

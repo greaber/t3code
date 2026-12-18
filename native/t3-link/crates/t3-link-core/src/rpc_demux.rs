@@ -12,7 +12,7 @@ use t3_link_proto::rpc::{
     synthetic_queued_command_exit,
 };
 use t3_link_proto::wire::StreamOpen;
-use t3_link_store::ClusterStore;
+use t3_link_store::{ClusterStore, store::SnapshotWriter};
 use t3_link_transport::mux::{MuxRecvStream, MuxSendStream, MuxSession};
 use tokio::sync::{Mutex, mpsc};
 
@@ -62,6 +62,7 @@ pub async fn handle_inbound_rpc_stream(
         return;
     };
 
+    let cache = store.map(ClusterStore::snapshot_writer);
     let mut sub = match bridge.start_request(&req_val, ws_query).await {
         Ok(s) => s,
         Err(err) => {
@@ -83,8 +84,8 @@ pub async fn handle_inbound_rpc_stream(
             maybe_resp = sub.rx.recv() => {
                 let Some(resp) = maybe_resp else { break; };
                 let restored = rewrite_envelope_id(&resp, &orig_id);
-                if let Some(st) = store {
-                    maybe_cache_rpc_response(st, node_id, rpc_tag, thread_id_for_cache.as_deref(), &restored);
+                if let Some(st) = cache {
+                    cache_incoming_response(st, node_id, rpc_tag, thread_id_for_cache.as_deref(), &restored);
                 }
                 let is_exit = restored.get("_tag").and_then(Value::as_str) == Some("Exit")
                     || restored.get("_tag").and_then(Value::as_str) == Some("Defect");
@@ -126,8 +127,14 @@ pub async fn handle_inbound_rpc_stream(
     // If caller half-closed after sending a unary request, finish draining remaining response frames.
     while let Some(resp) = sub.rx.recv().await {
         let restored = rewrite_envelope_id(&resp, &orig_id);
-        if let Some(st) = store {
-            maybe_cache_rpc_response(st, node_id, rpc_tag, thread_id_for_cache.as_deref(), &restored);
+        if let Some(st) = cache {
+            cache_incoming_response(
+                st,
+                node_id,
+                rpc_tag,
+                thread_id_for_cache.as_deref(),
+                &restored,
+            );
         }
         let is_exit = restored.get("_tag").and_then(Value::as_str) == Some("Exit")
             || restored.get("_tag").and_then(Value::as_str) == Some("Defect");
@@ -293,6 +300,7 @@ async fn run_single_client_rpc(
     mut ctrl_rx: mpsc::Receiver<Value>,
     out_tx: &mpsc::Sender<String>,
 ) {
+    let cache = store.map(ClusterStore::snapshot_writer);
     let thread_id_for_cache = extract_thread_id(rpc_tag, raw_request.get("payload"));
 
     match target {
@@ -322,8 +330,8 @@ async fn run_single_client_rpc(
                             break;
                         };
                         let restored = rewrite_envelope_id(&resp, req_id);
-                        if let Some(st) = store {
-                            maybe_cache_rpc_response(st, node_label, rpc_tag, thread_id_for_cache.as_deref(), &restored);
+                        if let Some(st) = cache {
+                            cache_incoming_response(st, node_label, rpc_tag, thread_id_for_cache.as_deref(), &restored);
                         }
                         let is_exit = matches!(restored["_tag"].as_str(), Some("Exit" | "Defect"));
                         if let Ok(text) = serde_json::to_string(&restored)
@@ -414,16 +422,7 @@ async fn run_single_client_rpc(
             }
 
             let forward_ctrl = async {
-                while let Some(ctrl) = ctrl_rx.recv().await {
-                    let result = write_json_frame(&mut send, &ctrl, false).await;
-                    if ctrl["_tag"] == "Interrupt" {
-                        break;
-                    }
-                    if result.is_err() {
-                        send_subscription_loss(rpc_tag, req_id, out_tx).await;
-                        return;
-                    }
-                }
+                forward_controls(&mut send, &mut ctrl_rx).await;
                 let _ = send.finish_stream().await;
             };
 
@@ -431,10 +430,27 @@ async fn run_single_client_rpc(
                 biased;
                 _ = forward_ctrl => {}
                 _ = forward_remote_responses(
-                    &mut recv, store, &target_node, rpc_tag,
+                    &mut recv, cache, &target_node, rpc_tag,
                     thread_id_for_cache.as_deref(), req_id, out_tx,
                 ) => {}
             }
+        }
+    }
+}
+
+async fn forward_controls(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ctrl_rx: &mut mpsc::Receiver<Value>,
+) {
+    // The peer may finish reading immediately after writing its last chunk and
+    // Exit. A late Ack can fail while valid replies are still buffered.
+    let mut writable = true;
+    while let Some(ctrl) = ctrl_rx.recv().await {
+        if writable {
+            writable = write_json_frame(send, &ctrl, false).await.is_ok();
+        }
+        if ctrl["_tag"] == "Interrupt" {
+            break;
         }
     }
 }
@@ -492,7 +508,7 @@ fn mark_legacy_cached_chunk(rpc_tag: &str, envelope: &mut Value) -> bool {
 
 async fn forward_remote_responses(
     recv: &mut (impl tokio::io::AsyncRead + Unpin),
-    store: Option<&ClusterStore>,
+    cache: Option<SnapshotWriter<'_>>,
     target_node: &str,
     rpc_tag: &str,
     thread_id: Option<&str>,
@@ -506,8 +522,8 @@ async fn forward_remote_responses(
         let text = if mark_legacy_cached_chunk(rpc_tag, &mut val) {
             val.to_string()
         } else {
-            if let Some(st) = store {
-                maybe_cache_rpc_response(st, target_node, rpc_tag, thread_id, &val);
+            if let Some(st) = cache {
+                cache_incoming_response(st, target_node, rpc_tag, thread_id, &val);
             }
             let Ok(text) = String::from_utf8(bytes) else {
                 break;
@@ -587,6 +603,16 @@ pub fn extract_thread_id(rpc_tag: &str, payload: Option<&Value>) -> Option<Strin
 
 pub fn maybe_cache_rpc_response(
     store: &ClusterStore,
+    node_id: &str,
+    rpc_tag: &str,
+    thread_id: Option<&str>,
+    envelope: &Value,
+) {
+    cache_incoming_response(store.into(), node_id, rpc_tag, thread_id, envelope);
+}
+
+fn cache_incoming_response(
+    store: SnapshotWriter<'_>,
     node_id: &str,
     rpc_tag: &str,
     thread_id: Option<&str>,
@@ -802,6 +828,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_late_ack_on_a_closed_request_half_does_not_drop_the_buffered_reply() {
+        let (mut send, closed) = tokio::io::duplex(128);
+        drop(closed);
+        let (ctrl, mut controls) = mpsc::channel(2);
+        ctrl.send(json!({"_tag":"Ack", "requestId":"2"}))
+            .await
+            .unwrap();
+        let (out, mut replies) = mpsc::channel(4);
+        let mut wire = vec![];
+        let chunk = json!({"_tag":"Chunk","requestId":"2","values":[{"kind":"thread.snapshot"}]});
+        let exit = json!({"_tag":"Exit","requestId":"2","exit":{"_tag":"Success"}});
+        write_json_frame(&mut wire, &chunk, false).await.unwrap();
+        write_json_frame(&mut wire, &exit, false).await.unwrap();
+        let mut recv = wire.as_slice();
+        let tag = "orchestration.syncThreads";
+        tokio::select! {
+            biased;
+            _ = forward_controls(&mut send, &mut controls) => panic!("a failed Ack cancelled the response"),
+            _ = forward_remote_responses(&mut recv, None, "n", tag, None, "2", &out) => {}
+        }
+        let mut next = || serde_json::from_str::<Value>(&replies.try_recv().unwrap()).unwrap();
+        assert_eq!(next(), chunk);
+        assert_eq!(next(), exit);
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn abrupt_end_fails_the_subscription_once_and_a_new_stream_can_complete() {
         let (out, mut replies) = mpsc::channel(8);
         let live = json!({"_tag": "Chunk", "requestId": "1", "values": [{"kind": "synchronized"}]});
@@ -886,7 +939,7 @@ mod tests {
             let (out, mut replies) = mpsc::channel(4);
             forward_remote_responses(
                 &mut wire.as_slice(),
-                Some(&store),
+                Some(store.snapshot_writer()),
                 "n",
                 tag,
                 Some("t"),

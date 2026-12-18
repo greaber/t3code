@@ -38,7 +38,7 @@ class TextOutboxTest {
         dispatch: suspend (JsonObject) -> JsonElement,
     ) = backgroundScope.launch {
         wake.trySend(Unit)
-        runTextOutbox("env", rows, wake, probe, dispatch)
+        runTextOutbox("env", rows, wake, probe, { rows.deleteSent(it.commandId) }, dispatch)
     }
 
     @Test
@@ -215,6 +215,25 @@ class TextOutboxTest {
     }
 
     @Test
+    fun aLocalServerRestartRetriesWithTheSameIdsBeforeLaterMessages() = runTest {
+        val tags = listOf("LocalBackendDisconnected", "LocalBackendUnavailable", "UpstreamDisconnected")
+        val sent = mutableListOf<JsonObject>()
+        start { command ->
+            val tag = tags.getOrNull(sent.size)
+            sent.add(command)
+            if (tag != null) {
+                val cause = Json.parseToJsonElement("""[{"_tag":"Fail","error":{"_tag":"$tag"}}]""")
+                throw RpcFailureException("1", "Restarting", cause)
+            }
+            accepted
+        }
+        assertEquals("one", rows.removed.receive())
+        assertEquals("two", rows.removed.receive())
+        assertEquals(List(4) { sent.first() }, sent.dropLast(1))
+        assertEquals("two", sent.last().commandId)
+    }
+
+    @Test
     fun unknownFailuresAndUnrecordedModeLimitsKeepTheSameIds() = runTest {
         start { command ->
             if (command.commandId == "one") throw failure("OrchestratorCommandPreviouslyRejectedError", "other")
@@ -260,9 +279,10 @@ class TextOutboxTest {
             entries.remove(commandId)
             return 1
         }
-        override suspend fun deleteSent(commandId: String) {
-            entries.remove(commandId)
+        override suspend fun deleteSent(commandId: String): Int {
+            if (entries.remove(commandId) == null) return 0
             removed.send(commandId)
+            return 1
         }
         override suspend fun deleteByEnvironment(envId: String) = error("Unexpected server removal")
         override fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>> =
