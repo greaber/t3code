@@ -946,6 +946,26 @@ it("sends a WAV with the original text, without a transcription destination or c
   }
 });
 
+it("keeps a voice note with its thread while a question takes over the composer", async () => {
+  setup();
+  chooseRawAudio(true);
+  try {
+    const attach = vi.fn(async () => {});
+    await using screen = await render(<Probe ownerKey="thread" persistent attachAudio={attach} />);
+    await act(() => mocks.voice.start());
+    await screen.rerender(<Probe ownerKey="question" canRecordAudio={false} />);
+    expect(attach).not.toHaveBeenCalled();
+    await screen.rerender(<Probe ownerKey="thread" persistent attachAudio={attach} />);
+    expect(mocks.voice.state.phase).toBe("recording");
+    using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array(160).buffer));
+    await act(() => mocks.voice.stop());
+    await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce());
+    expect(mocks.transcribeCalls).toEqual([]);
+  } finally {
+    chooseRawAudio(false);
+  }
+});
+
 it("keeps a raw recording when the transcription connection changes", async () => {
   setup({ destination: "env-a" });
   chooseRawAudio(true);
