@@ -702,6 +702,19 @@ describe("serverSettings helpers", () => {
     expect(Object.keys(removed.secretProviders)).toEqual([work]);
   });
 
+  it("replaces and clears the usage filter without retaining old selectors", () => {
+    const patch = (current: ServerSettings, usageModelFilter: unknown) =>
+      applyServerSettingsPatch(current, decodeServerSettingsPatch({ usageModelFilter }));
+    const include = { include: [{ model: "first" }] };
+    const exclude = { exclude: [{ model: "second" }] };
+    const filtered = patch(DEFAULT_SERVER_SETTINGS, include);
+    expect(filtered.usageModelFilter).toEqual(include);
+    const changed = patch(filtered, exclude);
+    expect(changed.usageModelFilter).toEqual(exclude);
+    expect(applyServerSettingsPatch(changed, {}).usageModelFilter).toEqual(exclude);
+    expect(patch(changed, null).usageModelFilter).toBeUndefined();
+  });
+
   it("replaces and removes individual usage prices without clobbering other models", () => {
     const prices = { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 };
     const current = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {

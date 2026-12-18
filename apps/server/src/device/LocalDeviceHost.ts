@@ -412,6 +412,40 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     return `${Option.getOrUndefined(info.value.mtime)?.getTime()}:${info.value.size}`;
   });
 
+  const hubNodeExecutable = Effect.fn("LocalDeviceHost.hubNodeExecutable")(function* (
+    nodePath: string,
+    env: NodeJS.ProcessEnv,
+  ) {
+    // Packaged servers find Node on PATH, where Volta can keep a launcher alive above
+    // the hub. On POSIX a non-detached child's scope signals only the direct child.
+    if (hostPlatform === "win32" || !(yield* HostProcess.IsExecutable)) return nodePath;
+    const failed = (cause: unknown) =>
+      new DeviceHost.DeviceHostError({
+        hostId,
+        step: "resolving the device hub's Node executable",
+        cause,
+      });
+    const result = yield* runner
+      .run({
+        command: nodePath,
+        args: ["-p", "process.execPath"],
+        cwd: workingDirectory,
+        env,
+        timeout: Duration.seconds(5),
+      })
+      .pipe(Effect.mapError(failed));
+    const executable = result.stdout.replace(/\r?\n$/, "");
+    if (
+      result.code !== 0 ||
+      result.stdoutInvalidUtf8 ||
+      !path.isAbsolute(executable) ||
+      /[\0\r\n]/.test(executable)
+    ) {
+      return yield* failed(result);
+    }
+    return executable;
+  });
+
   const spawnHub = Effect.fn("LocalDeviceHost.spawnHub")(function* (
     hubTool: DeviceToolPaths,
     nodePath: string,
@@ -425,6 +459,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     // The hub records its token in this folder, kept with the rest of the server's state.
     const hubStateDir = path.join(config.stateDir, "device", "hub");
     yield* fs.makeDirectory(hubStateDir, { recursive: true, mode: 0o700 }).pipe(Effect.ignore);
+    const hubEnv = { ...env, EXPO_DEVICE_HUB_STATE_DIR: hubStateDir };
+    const executable = yield* hubNodeExecutable(nodePath, hubEnv);
     const port = yield* net.reserveLoopbackPort("127.0.0.1").pipe(
       Effect.mapError(
         (cause) =>
@@ -442,7 +478,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       const child = yield* spawner
         .spawn(
           ChildProcess.make(
-            nodePath,
+            executable,
             [
               ...deviceHubNodeArgs(hubTool.entryPath, hostPlatform),
               "--port",
@@ -461,7 +497,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
               shell: false,
               stdout: "pipe",
               stderr: "pipe",
-              env: { ...env, EXPO_DEVICE_HUB_STATE_DIR: hubStateDir },
+              env: hubEnv,
             },
           ),
         )

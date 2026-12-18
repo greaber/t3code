@@ -12,8 +12,13 @@ import {
   ServerSettingsPatch,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { ChildProcessSpawner } from "effect/process";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as DeviceService from "../../../device/DeviceService.ts";
+import * as Keybindings from "../../../keybindings.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -66,7 +71,7 @@ const Machine = Schema.Struct({
 const EnvironmentReadTool = Tool.make("t3_environment_read", {
   ...shared,
   description:
-    "Read this server's identity, preferences and current machine load. To pick the least loaded machine, read each linked environment and compare `machine`. Providers and models: `orchestrator_capabilities`.",
+    "Read identity, preferences and load. Compare `machine` across linked hosts. Models: orchestrator_capabilities.",
   parameters: Schema.Struct({ environmentId: OrchestratorMcpEnvironmentTarget }),
   success: Schema.Struct({
     environmentId: ExecutionEnvironmentDescriptor.fields.environmentId,
@@ -83,7 +88,7 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
 const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update", {
   ...shared,
   description:
-    "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it.",
+    "Patch server preferences. Full-access/default only. Clear customInstructions with ''.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     defaultThreadEnvMode: ServerSettingsPatch.fields.defaultThreadEnvMode,
@@ -94,6 +99,36 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
   }),
   success: Schema.Struct(PreferenceFields),
 }).annotate(Tool.Destructive, true);
+const SettingsTool = Tool.make("t3_settings", {
+  ...shared,
+  description:
+    "Local full-access thread: omit name to list settings, give name for value and schema, add value to save. Use devices = enableDeviceSupport (off also clears enableAgentDeviceAccess). projectId selects overrides (inherit:true clears one). Use secret references. Themes: t3_theme_set. MCP: t3_mcp_server_update.",
+  parameters: Schema.Struct({
+    name: Schema.optionalKey(TrimmedNonEmptyString),
+    value: Schema.optionalKey(Schema.Json),
+    projectId: Schema.optionalKey(ProjectId),
+    inherit: Schema.optionalKey(Schema.Boolean),
+  }).annotate({ parseOptions: { onExcessProperty: "error" } }),
+  success: Schema.Struct({
+    names: Schema.optionalKey(Schema.Array(Schema.String)),
+    name: Schema.optionalKey(Schema.String),
+    value: Schema.optionalKey(Schema.Unknown),
+    inputSchema: Schema.optionalKey(Schema.Unknown),
+    inherited: Schema.optionalKey(Schema.Boolean),
+    unset: Schema.optionalKey(Schema.Boolean),
+  }),
+  dependencies: [
+    ...shared.dependencies,
+    Project.ProjectService,
+    DeviceService.DeviceService,
+    Keybindings.Keybindings,
+    FileSystem.FileSystem,
+    Path.Path,
+    ChildProcessSpawner.ChildProcessSpawner,
+  ],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 // A secret is never a plain value: settings.json holds plain values as written.
 const McpValueRead = Schema.Union([Schema.String, Schema.Struct({ stored: Schema.Boolean })]);
 const McpValueWrite = Schema.Union([
@@ -122,8 +157,7 @@ const mcpShared = {
 };
 const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
   ...mcpShared,
-  description:
-    "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`.",
+  description: "List MCP servers or one project's overrides. Secrets show as {stored}.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -137,7 +171,7 @@ const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
 const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
   ...mcpShared,
   description:
-    "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server.",
+    "Set or remove (server:null) an MCP server. Full-access/default only. Use command/args/env or url/headers/oauth for a registered client. Secrets: `${ENV_VAR}`, {secretRef,prefix?} from request_secret or {stored:true} to keep. projectId scopes the change and allows {enabled} alone for inherited servers.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -151,7 +185,7 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
 const NodeExecTool = Tool.make("t3_node_exec", {
   ...shared,
   description:
-    "Run a command on a `t3-link` cluster node by node id, environmentId, or capability tag (e.g. `tag:gpu`, `tag:macos`). Requires `T3CODE_CLUSTER_HUB_URL` and `exec_enabled = true` on the target node. Live full-access or default caller only.",
+    "Run on a t3-link node by id, environmentId or tag (tag:gpu). Needs full-access/default, T3CODE_CLUSTER_HUB_URL and target exec_enabled.",
   parameters: Schema.Struct({
     target: TrimmedNonEmptyString,
     command: Schema.NonEmptyArray(Schema.String),
@@ -169,6 +203,7 @@ const NodeExecTool = Tool.make("t3_node_exec", {
 export const EnvironmentToolkit = Toolkit.make(
   EnvironmentReadTool,
   EnvironmentPreferencesTool,
+  SettingsTool,
   McpServersReadTool,
   McpServerUpdateTool,
   NodeExecTool,

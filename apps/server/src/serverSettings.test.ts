@@ -2391,6 +2391,43 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect(
+    "persists simultaneous project edits against the latest entry and retains unknown overrides",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const projectId = ProjectId.make("project-a");
+        yield* fs.writeFileString(
+          config.settingsPath,
+          `{ "projectSettingsOverrides": { "project-a": { "addedByNewerServer": 3 } } }`,
+        );
+        yield* Effect.all(
+          [
+            service.updateProjectOverrides(projectId, (entry) => ({
+              ...entry,
+              enableAgentDeviceAccess: true,
+            })),
+            service.updateProjectOverrides(projectId, (entry) => ({
+              ...entry,
+              defaultAutoPull: false,
+            })),
+            service.updateProjectMcpServer(projectId, "docs", { enabled: false }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath));
+        assert.deepEqual(persisted.projectSettingsOverrides[projectId], {
+          addedByNewerServer: 3,
+          enableAgentDeviceAccess: true,
+          defaultAutoPull: false,
+          mcpServers: { docs: { enabled: false } },
+        });
+        assert.isFalse((yield* service.getSettings).projectAutoPullOverrides[projectId]);
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("sets one MCP server in a project's overrides and keeps the rest of the entry", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;

@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CALM_HOST_PRESSURE,
@@ -18,6 +19,9 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../../../config.ts";
+import * as DeviceService from "../../../device/DeviceService.ts";
+import * as Keybindings from "../../../keybindings.ts";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -36,6 +40,7 @@ const threadId = ThreadId.make("thread:preferences");
 const projectId = ProjectId.make("project:preferences");
 
 const layerEnvironment = (overrides: {
+  readonly configure?: DeviceService.DeviceService["Service"]["configure"];
   readonly getThreadShell: ThreadManagement.ThreadManagementService["Service"]["getThreadShell"];
   readonly updateSettings?: Settings.ServerSettingsService["Service"]["updateSettings"];
   readonly updateProjectMcpServer?: Settings.ServerSettingsService["Service"]["updateProjectMcpServer"];
@@ -44,6 +49,11 @@ const layerEnvironment = (overrides: {
 }) =>
   Layer.mergeAll(
     ThreadCommandExecutor.layer,
+    NodeServices.layer,
+    Layer.mock(Keybindings.Keybindings)({}),
+    Layer.mock(DeviceService.DeviceService)(
+      overrides.configure ? { configure: overrides.configure } : {},
+    ),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId,
       requestNamespace: "provider:preferences",
@@ -100,47 +110,54 @@ const layerEnvironment = (overrides: {
     }),
   );
 
-it.effect("refuses a preferences update when the caller's turn ends while it waits", () =>
-  Effect.gen(function* () {
-    const caller = yield* Ref.make<OrchestrationV2ThreadShell>(liveThreadShell(threadId));
-    const updates = yield* Ref.make(0);
-    const checked = yield* Deferred.make<void>();
-    const layerDependencies = layerEnvironment({
-      getThreadShell: () =>
-        Ref.get(caller).pipe(Effect.tap(() => Deferred.succeed(checked, undefined))),
-      updateSettings: () =>
-        Ref.update(updates, (count) => count + 1).pipe(Effect.as(DEFAULT_SERVER_SETTINGS)),
-    });
-    yield* Effect.gen(function* () {
-      const toolkit = yield* EnvironmentToolkit;
-      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-      const held = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      const holder = yield* executor
-        .withLock(
-          threadId,
-          Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
-        )
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(held);
-      const update = yield* toolkit
-        .handle("t3_environment_preferences_update", { newWorktreesStartFromOrigin: true })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.forkChild);
-      yield* Deferred.await(checked);
-      yield* Ref.update(caller, (shell) => ({ ...shell, activeRunId: null }));
-      yield* Deferred.succeed(release, undefined);
-      yield* Fiber.join(holder);
-      const result = yield* Fiber.join(update);
-      expect(result.at(-1)?.result).toMatchObject({ code: "parent_not_active" });
-      expect(yield* Ref.get(updates)).toBe(0);
-    }).pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
-          Layer.provideMerge(layerDependencies),
+it.effect.each(["t3_environment_preferences_update", "t3_settings"] as const)(
+  "refuses %s when the caller's turn ends while it waits",
+  (tool) =>
+    Effect.gen(function* () {
+      const caller = yield* Ref.make<OrchestrationV2ThreadShell>(liveThreadShell(threadId));
+      const updates = yield* Ref.make(0);
+      const checked = yield* Deferred.make<void>();
+      const layerDependencies = layerEnvironment({
+        getThreadShell: () =>
+          Ref.get(caller).pipe(Effect.tap(() => Deferred.succeed(checked, undefined))),
+        updateSettings: () =>
+          Ref.update(updates, (count) => count + 1).pipe(Effect.as(DEFAULT_SERVER_SETTINGS)),
+      });
+      yield* Effect.gen(function* () {
+        const toolkit = yield* EnvironmentToolkit;
+        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const held = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const holder = yield* executor
+          .withLock(
+            threadId,
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(held);
+        const update = yield* toolkit
+          .handle(
+            tool,
+            tool === "t3_settings"
+              ? { name: "newWorktreesStartFromOrigin", value: true }
+              : { newWorktreesStartFromOrigin: true },
+          )
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.forkChild);
+        yield* Deferred.await(checked);
+        yield* Ref.update(caller, (shell) => ({ ...shell, activeRunId: null }));
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(holder);
+        const result = yield* Fiber.join(update);
+        expect(result.at(-1)?.result).toMatchObject({ code: "parent_not_active" });
+        expect(yield* Ref.get(updates)).toBe(0);
+      }).pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+            Layer.provideMerge(layerDependencies),
+          ),
         ),
-      ),
-    );
-  }),
+      );
+    }),
 );
 
 it.effect("t3_environment_read tells agents how loaded the machine is", () =>
@@ -170,7 +187,7 @@ it.effect("t3_environment_read tells agents how loaded the machine is", () =>
   ),
 );
 
-it("keeps agent feedback out of the preferences agents read and write", () => {
+it("keeps agent feedback out of the general environment summary and legacy preferences tool", () => {
   expect(
     EnvironmentHandlers.preferences({
       ...DEFAULT_SERVER_SETTINGS,
@@ -348,3 +365,218 @@ it.effect("t3_mcp_server_update with projectId switches the environment's server
     ),
   );
 });
+
+it.effect(
+  "lets a full-access thread switch devices back on and off through the device service",
+  () => {
+    const calls: unknown[] = [];
+    return Effect.gen(function* () {
+      const toolkit = yield* EnvironmentToolkit;
+      for (const [name, value] of [
+        ["enableDeviceSupport", true],
+        ["enableAgentDeviceAccess", true],
+        ["enableDeviceSupport", false],
+      ] as const) {
+        const result = yield* toolkit
+          .handle("t3_settings", { name, value })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(result.at(-1)?.result).toMatchObject({ name, value });
+      }
+      expect(calls).toEqual([
+        { enabled: true, onboardingCompleted: true },
+        { agentAccessEnabled: true },
+        { enabled: false, agentAccessEnabled: false },
+      ]);
+    }).pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+          Layer.provideMerge(
+            layerEnvironment({
+              getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+              configure: (input) =>
+                Effect.sync(() => {
+                  calls.push(input);
+                  return {
+                    hosts: [],
+                    hostStatus: input.enabled === false ? ("disabled" as const) : ("idle" as const),
+                    hostStatuses: {},
+                    devices: [],
+                    sessions: [],
+                    onboardingCompleted: true,
+                    agentAccessEnabled: input.agentAccessEnabled ?? false,
+                    hubBasePath: "/hub",
+                    revision: 1,
+                  };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+const callSetting = Effect.fnUntraced(function* (
+  input: typeof EnvironmentToolkit.tools.t3_settings.parametersSchema.Type,
+) {
+  const toolkit = yield* EnvironmentToolkit;
+  const results = yield* toolkit
+    .handle("t3_settings", input)
+    .pipe(Stream.unwrap, Stream.runCollect);
+  const last = results.at(-1);
+  if (!last) throw new Error("Missing tool result");
+  return last.result;
+});
+const withSettings = (modes: Parameters<typeof liveThreadShell>[1] = {}) =>
+  McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+    Layer.provideMerge(
+      Layer.merge(
+        layerEnvironment({
+          getThreadShell: () => Effect.succeed(liveThreadShell(threadId, modes)),
+        }),
+        Layer.merge(
+          Settings.layerTest({ cloudSpeechCredentials: { openai: "fake-test-token" } }),
+          Keybindings.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-settings-tool-" })),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  );
+
+it.effect("lists settings with an input schema per key and redacts stored credentials", () =>
+  Effect.gen(function* () {
+    for (const project of [{}, { projectId }]) {
+      const listing = yield* callSetting(project);
+      if (!("names" in listing) || !listing.names) throw new Error("Missing settings list");
+      expect(listing.names).toContain("enableAgentDeviceAccess");
+      expect(listing.names).not.toContain("mcpServers");
+      for (const name of listing.names) {
+        const response = yield* callSetting({ ...project, name });
+        expect(response, name).toMatchObject({ name, inputSchema: expect.any(Object) });
+        expect(JSON.stringify(response)).not.toContain("fake-test-token");
+      }
+    }
+    const saved = yield* callSetting({
+      name: "cloudSpeechCredentials",
+      value: { openai: "fake-saved-token" },
+    });
+    expect(saved).toMatchObject({ name: "cloudSpeechCredentials" });
+    expect(JSON.stringify(saved)).not.toContain("fake-saved-token");
+  }).pipe(Effect.provide(withSettings())),
+);
+it.effect(
+  "updates typed preferences and individual provider instances while preserving adjacent values",
+  () =>
+    Effect.gen(function* () {
+      const preferences = yield* Settings.ServerSettingsService;
+      expect(yield* callSetting({ name: "agentFeedback", value: { mode: "auto" } })).toMatchObject({
+        value: { mode: "auto" },
+      });
+      expect(
+        yield* callSetting({ name: "automaticGitFetchInterval", value: 600000 }),
+      ).toMatchObject({ value: 600000 });
+      const filter = { include: [{ model: "selected" }] };
+      expect(yield* callSetting({ name: "usageModelFilter", value: filter })).toMatchObject({
+        value: filter,
+      });
+      expect(yield* callSetting({ name: "usageModelFilter", value: null })).toMatchObject({
+        unset: true,
+      });
+      expect(yield* callSetting({ name: "deviceHosts", value: [] })).toMatchObject({ value: [] });
+      const add = {
+        operation: "upsert",
+        instanceId: "alternate",
+        instance: { driver: "codex", displayName: "Second" },
+      };
+      expect(yield* callSetting({ name: "providerInstances", value: add })).toMatchObject({
+        value: { alternate: add.instance },
+      });
+      expect(
+        yield* callSetting({
+          name: "providerInstances",
+          value: { operation: "remove", instanceId: add.instanceId },
+        }),
+      ).toMatchObject({ name: "providerInstances" });
+      const settings = yield* preferences.getSettings;
+      expect(settings.providerInstances).not.toHaveProperty("alternate");
+      expect(settings.agentFeedback.mode).toBe("auto");
+      expect(settings.cloudSpeechCredentials.openai).toBe("fake-test-token");
+    }).pipe(Effect.provide(withSettings())),
+);
+it.effect(
+  "inherits one project setting without erasing sibling overrides or treating null as inheritance",
+  () =>
+    Effect.gen(function* () {
+      const setting = { projectId, name: "defaultModelSelection" };
+      expect(yield* callSetting({ ...setting, value: null })).toMatchObject({
+        inherited: false,
+        value: null,
+      });
+      expect(
+        yield* callSetting({ projectId, name: "enableAgentDeviceAccess", value: true }),
+      ).toMatchObject({ inherited: false, value: true });
+      expect(yield* callSetting({ ...setting, inherit: true })).toMatchObject({ inherited: true });
+      expect(yield* callSetting({ projectId, name: "enableAgentDeviceAccess" })).toMatchObject({
+        value: true,
+      });
+      expect(yield* callSetting({ name: "enableAgentDeviceAccess" })).toMatchObject({
+        value: false,
+      });
+      expect(
+        yield* callSetting({ projectId, name: "enableAgentDeviceAccess", inherit: true }),
+      ).toMatchObject({ inherited: true });
+      const settings = yield* Settings.ServerSettingsService;
+      expect((yield* settings.getSettings).projectSettingsOverrides).toEqual({});
+    }).pipe(Effect.provide(withSettings())),
+);
+it.effect(
+  "refuses unknown, malformed and ambiguous patches without reflecting submitted values",
+  () =>
+    Effect.gen(function* () {
+      for (const input of [
+        { name: "__proto__" },
+        { name: "toString" },
+        { value: "bad" },
+        { name: "enableDeviceSupport", value: 2 },
+        { name: "agentFeedback", value: { mode: "auto", typo: "never-echo" } },
+        { name: "agentFeedback", inherit: true },
+        { name: "mcpServers", value: {} },
+        { name: "projectSettingsOverrides", value: {} },
+        { projectId, name: "defaultModelSelection", inherit: true, value: null },
+        { projectId, name: "enableDeviceSupport", value: true },
+      ] as const) {
+        const result = yield* callSetting(input);
+        expect(result, input.name).toMatchObject({ code: "invalid_request" });
+        expect(JSON.stringify(result)).not.toContain("never-echo");
+      }
+      const unknown = yield* callSetting({
+        projectId: ProjectId.make("project:missing"),
+        name: "enableAgentBrowserAccess",
+        value: true,
+      });
+      expect(unknown).toHaveProperty("code");
+    }).pipe(Effect.provide(withSettings())),
+);
+it.effect.each([{ runtimeMode: "approval-required" }, { interactionMode: "plan" }] as const)(
+  "settings require a live full-access default thread (%j)",
+  (modes) =>
+    Effect.gen(function* () {
+      for (const input of [{}, { name: "agentFeedback", value: { mode: "auto" } }]) {
+        expect(yield* callSetting(input)).toHaveProperty("code");
+      }
+    }).pipe(Effect.provide(withSettings(modes))),
+);
+
+it.effect("adds and removes a shortcut in the format returned by the tool", () =>
+  Effect.gen(function* () {
+    const rule = { key: "ctrl+alt+9", command: "terminal.toggle" };
+    const added = yield* callSetting({ name: "keybindings", value: { upsert: rule } });
+    expect(added).toMatchObject({ value: expect.arrayContaining([expect.objectContaining(rule)]) });
+    const removed = yield* callSetting({ name: "keybindings", value: { remove: rule } });
+    expect(removed).toMatchObject({
+      value: expect.not.arrayContaining([expect.objectContaining(rule)]),
+    });
+  }).pipe(Effect.provide(withSettings())),
+);

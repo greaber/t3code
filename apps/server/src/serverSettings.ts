@@ -234,6 +234,20 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
+function editProjectOverrides(
+  current: ServerSettings,
+  projectId: ProjectId,
+  update: (entry: ProjectSettingsOverrides) => ProjectSettingsOverrides,
+): ServerSettings {
+  const { [projectId]: previous, ...others } = current.projectSettingsOverrides;
+  const entry = update(previous ?? {});
+  return {
+    ...current,
+    projectSettingsOverrides:
+      Object.keys(entry).length === 0 ? others : { ...others, [projectId]: entry },
+  };
+}
+
 /** `settings` with one server in a project's overrides set, or removed with `null`; the rest is kept. */
 function setProjectMcpServer(
   settings: ServerSettings,
@@ -241,18 +255,10 @@ function setProjectMcpServer(
   name: McpServerName,
   server: McpServerProjectOverride | null,
 ): ServerSettings {
-  const entry = settings.projectSettingsOverrides[projectId];
-  const { [name]: _replaced, ...others } = entry?.mcpServers ?? {};
-  return {
-    ...settings,
-    projectSettingsOverrides: {
-      ...settings.projectSettingsOverrides,
-      [projectId]: {
-        ...entry,
-        mcpServers: server === null ? others : { ...others, [name]: server },
-      },
-    },
-  };
+  return editProjectOverrides(settings, projectId, (entry) => {
+    const { [name]: _replaced, ...others } = entry.mcpServers ?? {};
+    return { ...entry, mcpServers: server === null ? others : { ...others, [name]: server } };
+  });
 }
 
 const secretProviderConfigGuards = new Map(
@@ -330,6 +336,12 @@ export class ServerSettingsService extends Context.Service<
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Change one project's overrides against the latest entry while holding the settings write lock. */
+    readonly updateProjectOverrides: (
+      projectId: ProjectId,
+      update: (entry: ProjectSettingsOverrides) => ProjectSettingsOverrides,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
     readonly updateProjectMcpServer: (
       projectId: ProjectId,
@@ -401,6 +413,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateProjectOverrides: (projectId, update) =>
+      updateTestSettings((current) =>
+        Effect.succeed(editProjectOverrides(current, projectId, update)),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateTestSettings((currentSettings) =>
@@ -1711,6 +1727,10 @@ const make = Effect.gen(function* () {
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateProjectOverrides: (projectId, update) =>
+      updateAndPersistSettings({}, (current) =>
+        Effect.succeed(editProjectOverrides(current, projectId, update)),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateAndPersistSettings({}, (current) =>
