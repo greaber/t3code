@@ -102,6 +102,28 @@ class ThreadScrollTest {
     }
 
     @Test
+    fun reopensTheSameLineInsideAnExpandedGroupAndStep() {
+        val work = reply.copy(type = "command_execution", title = "Build logs")
+        val next = work.copy(itemId = "test", ordinal = 2, title = "Tests")
+        runBlocking { items.upsertAll(listOf(work, next)) }
+        openThread()
+        awaitText("Worked")
+        compose.onNodeWithText("Worked", substring = true).performClick()
+        compose.onNodeWithText("Build logs").performClick()
+        compose.onNode(hasScrollToIndexAction()).performSemanticsAction(SemanticsActions.ScrollBy) {
+            it(0f, 900f)
+        }
+        fun outputTop() = compose.onNodeWithText("Line", substring = true, useUnmergedTree = true)
+            .getUnclippedBoundsInRoot().top
+        val saved = outputTop()
+        compose.runOnIdle { visible = false }
+        compose.waitForIdle()
+        compose.runOnIdle { visible = true }
+        awaitText("Worked")
+        assertEquals(saved, outputTop())
+    }
+
+    @Test
     fun keepsTheReadingPositionAcrossUpdatesAndReopeningUntilJumpToBottom() {
         runBlocking { items.upsert(reply) }
         openThread()

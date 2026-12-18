@@ -632,8 +632,8 @@ internal fun ThreadScreen(
 
             items(items = displayEntries, key = { it.key }) { entry ->
                 when (entry) {
-                    is TimelineDisplayEntry.Single -> TimelineItemRow(entry.item, scroll::pauseFollowing)
-                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry.items, scroll::pauseFollowing)
+                    is TimelineDisplayEntry.Single -> TimelineItemRow(entry.item, scroll)
+                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry, scroll)
                 }
             }
 
@@ -886,8 +886,9 @@ internal fun groupTimelineItems(
 }
 
 @Composable
-private fun WorkGroupCard(steps: List<ThreadItemEntity>, onExpand: () -> Unit) {
-    var expanded by remember(steps.first().itemId) { mutableStateOf(false) }
+private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadScrollState) {
+    val steps = group.items
+    val expanded = scroll.isExpanded(group.key) ?: steps.any { scroll.isExpanded(it.itemId) == true }
     val anyStreaming = steps.any { it.streaming }
     val summary = remember(steps) {
         val last = steps.lastOrNull { !it.title.isNullOrBlank() }?.title
@@ -901,10 +902,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>, onExpand: () -> Unit) {
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable {
-                if (!expanded) onExpand()
-                expanded = !expanded
-            }
+            .clickable { scroll.setExpanded(group.key, !expanded) }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -942,7 +940,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>, onExpand: () -> Unit) {
         if (expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (step in steps) {
-                    CollapsibleWorkCard(step, onExpand)
+                    CollapsibleWorkCard(step, scroll)
                 }
             }
         }
@@ -950,7 +948,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>, onExpand: () -> Unit) {
 }
 
 @Composable
-private fun TimelineItemRow(item: ThreadItemEntity, onExpand: () -> Unit) {
+private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
     val context = LocalContext.current
     when (item.type) {
         "user_message" -> {
@@ -1033,7 +1031,7 @@ private fun TimelineItemRow(item: ThreadItemEntity, onExpand: () -> Unit) {
 
         "reasoning", "command_execution", "file_change", "file_search", "web_search",
         "dynamic_tool", "subagent", "todo_list", "checkpoint" -> {
-            CollapsibleWorkCard(item, onExpand)
+            CollapsibleWorkCard(item, scroll)
         }
 
         "error" -> {
@@ -1100,18 +1098,15 @@ private fun TimelineItemRow(item: ThreadItemEntity, onExpand: () -> Unit) {
 }
 
 @Composable
-private fun CollapsibleWorkCard(item: ThreadItemEntity, onExpand: () -> Unit) {
-    var expanded by remember(item.itemId) { mutableStateOf(item.type == "todo_list") }
+private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState) {
+    val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable {
-                if (!expanded && item.text.isNotBlank()) onExpand()
-                expanded = !expanded
-            }
+            .clickable { scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank()) }
             .padding(horizontal = 11.dp, vertical = 8.dp),
     ) {
         Row(

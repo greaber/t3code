@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -15,28 +16,46 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import codes.t3.android.data.OutboxEntity
 
-internal data class ReadingPosition(val key: String, val offset: Int)
+internal data class ReadingPosition(
+    val key: String,
+    val offset: Int,
+    val workExpansion: Map<String, Boolean>,
+)
 
 // Keep only positions away from the end. A new visit otherwise opens at the latest content.
 internal class ThreadScrollPositions : LruCache<Pair<String, String>, ReadingPosition>(100)
 
 internal class ThreadScrollState(index: Int, position: ReadingPosition?) : NestedScrollConnection {
     val list = LazyListState(index, position?.offset ?: 0)
+    // The pixel offset inside a work group is meaningful only with the same steps open.
+    private val workExpansion = mutableStateMapOf<String, Boolean>().apply {
+        if (position != null) putAll(position.workExpansion)
+    }
     var following by mutableStateOf(position == null)
         private set
 
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-        if (consumed.y > 0f) pauseFollowing()
+        if (consumed.y > 0f) following = false
         if (consumed.y < 0f && !list.canScrollForward) following = true
         return Offset.Zero
     }
 
-    fun pauseFollowing() {
-        following = false
+    fun readingPosition(): ReadingPosition? {
+        if (following || !list.canScrollForward) return null
+        val row = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "older" } ?: return null
+        val key = row.key as? String ?: return null
+        return ReadingPosition(key, -row.offset, workExpansion.toMap())
+    }
+
+    fun isExpanded(key: String) = workExpansion[key]
+
+    fun setExpanded(key: String, expanded: Boolean, hasContent: Boolean = true) {
+        if (expanded && hasContent) following = false
+        workExpansion[key] = expanded
     }
 
     suspend fun showRequest(index: Int) {
-        pauseFollowing()
+        following = false
         list.scrollToItem(index)
         following = !list.canScrollForward
     }
@@ -81,16 +100,10 @@ internal fun rememberThreadScroll(
     }
     if (count == 0) return scroll
 
-    val list = scroll.list
     DisposableEffect(scroll) {
         onDispose {
-            val row = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "older" }
-            val rowKey = row?.key as? String
-            if (!scroll.following && list.canScrollForward && rowKey != null) {
-                positions.put(key, ReadingPosition(rowKey, -row.offset))
-            } else {
-                positions.remove(key)
-            }
+            val saved = scroll.readingPosition()
+            if (saved == null) positions.remove(key) else positions.put(key, saved)
         }
     }
     LaunchedEffect(scroll) { scroll.followBottom() }
