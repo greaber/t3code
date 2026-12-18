@@ -90,6 +90,23 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
     providerTurn.nativeTurnRef.driver !== providerThread.driver
   )
     return;
+  const commands = new Set<string>();
+  for (const item of projection.turnItems) {
+    if (item.type !== "command_execution" || !isOrchestrationV2WorkActive(item.status)) continue;
+    const native = item.nativeItemRef;
+    if (
+      item.status !== "running" ||
+      item.threadId !== thread.id ||
+      item.runId !== run.id ||
+      item.providerThreadId !== providerThread.id ||
+      item.providerTurnId !== providerTurn.id ||
+      !native?.nativeId ||
+      native.driver !== providerThread.driver ||
+      commands.has(native.nativeId)
+    )
+      return;
+    commands.add(native.nativeId);
+  }
   const requests = projection.runtimeRequests.filter(
     (request) => request.status === "pending" && request.responseCapability.type === "live",
   );
@@ -105,6 +122,7 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
   )
     return;
   return {
+    runningCommandIds: [...commands].sort(),
     requests,
     run,
     threadId: thread.id,

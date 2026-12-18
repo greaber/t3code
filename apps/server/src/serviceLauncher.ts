@@ -1097,6 +1097,7 @@ async function terminateChild(
   child: NodeChildProcess.ChildProcess,
   signal: NodeJS.Signals,
   overIpc: boolean,
+  graceMs = TERMINATE_GRACE_MS,
 ): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   if (overIpc) {
@@ -1104,7 +1105,7 @@ async function terminateChild(
   } else {
     child.kill(signal);
   }
-  const force = setTimeout(() => child.kill("SIGKILL"), TERMINATE_GRACE_MS);
+  const force = setTimeout(() => child.kill("SIGKILL"), graceMs);
   try {
     await waitForExit(child);
   } finally {
@@ -1313,8 +1314,12 @@ export class Launcher {
     this.#servingLock = undefined;
   }
 
-  #terminate(child: NodeChildProcess.ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
-    return terminateChild(child, signal, this.#stopChildOverIpc);
+  #terminate(
+    child: NodeChildProcess.ChildProcess,
+    signal: NodeJS.Signals = "SIGTERM",
+    graceMs?: number,
+  ) {
+    return terminateChild(child, signal, this.#stopChildOverIpc, graceMs);
   }
 
   // Diagnostics are best-effort: a full log filesystem must not stop the launcher waiting for space.
@@ -1360,14 +1365,14 @@ export class Launcher {
     await this.#completion.promise.catch(() => undefined);
   }
 
-  async #finishStop(signal: NodeJS.Signals) {
+  async #finishStop(signal: NodeJS.Signals, graceMs?: number) {
     // Let in-progress updates start replacements first; replacements observe the marker and own pre-activation tunnel cleanup.
     this.#stopping = true;
     // An exit-78 transition queued before this one may have started the owner poll.
     this.#clearTimer();
     const child = this.#child?.process;
     this.#child = null;
-    if (child !== undefined) await this.#terminate(child, signal);
+    if (child !== undefined) await this.#terminate(child, signal, graceMs);
     this.#done = true;
     this.#completion.resolve();
   }
@@ -1656,7 +1661,9 @@ export class Launcher {
     }
     this.#stopRequested = true;
     this.#stopSignal.abort();
-    await this.#finishStop("SIGTERM");
+    // Give the reserved hosts time to park even during a slow worker teardown.
+    // The launcher has up to 15s to dispatch inside the 30s reservation.
+    await this.#finishStop("SIGTERM", 15_000);
   }
 
   async #handleMessage(child: ManagedChild, message: ServiceLauncherChildMessage): Promise<void> {

@@ -267,6 +267,7 @@ export const make = Effect.gen(function* () {
       new Set(runIds).size !== runIds.length
     )
       return;
+    const commands = new Map<string, readonly string[]>();
     const findParticipants = Effect.gen(function* () {
       if (!(yield* restartIdle)) return;
       const groups = yield* candidates;
@@ -275,6 +276,7 @@ export const make = Effect.gen(function* () {
       const participants: RestartParticipant[] = [];
       for (const [id, turns] of groups) {
         if (!turns.every((turn) => remaining.delete(turn.runId))) return;
+        for (const turn of turns) commands.set(turn.runId, turn.runningCommandIds ?? []);
         const session = yield* manager.get(id);
         if (Option.isNone(session) || !session.value.parkForRestart) return;
         const reservation = session.value.restartReservation;
@@ -302,7 +304,17 @@ export const make = Effect.gen(function* () {
       if (!groups) return false;
       const remaining = new Set(runIds);
       for (const group of groups.values()) {
-        for (const turn of group) if (!remaining.delete(turn.runId)) return false;
+        for (const turn of group) {
+          const expected = commands.get(turn.runId);
+          const running = turn.runningCommandIds ?? [];
+          if (
+            !remaining.delete(turn.runId) ||
+            !expected ||
+            expected.length !== running.length ||
+            expected.some((id, i) => id !== running[i])
+          )
+            return false;
+        }
       }
       return remaining.size === 0;
     });

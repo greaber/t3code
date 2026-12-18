@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercise the actual helper boundary with disposable Linux processes.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -14,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vi } from "vite-plus/test";
 
 import {
+  canParkCodexSnapshot,
   hasParkedCodexHost,
   hostKey,
   hostPaths,
@@ -287,6 +289,36 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     } finally {
       await NodeFSP.rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it("declines an incompressible snapshot before asking the host to park", () => {
+    const positions = NodeCrypto.randomBytes(13 * 1024 * 1024).toString("base64");
+    expect(canParkCodexSnapshot([{ positions }])).toBe(false);
+  });
+
+  it("checks each control frame at its boundary across fragmented and coalesced reads", () => {
+    const socket = new NodeNet.Socket();
+    const lengths: number[] = [];
+    readFrames(socket, (frame) => lengths.push(typeof frame === "string" ? frame.length : -1));
+    const limit = 16 * 1024 * 1024;
+    const prefix = '"' + "a".repeat(limit - 2);
+    socket.emit("data", prefix);
+    socket.emit("data", '"\n"ok"\n' + prefix);
+    expect(lengths).toEqual([limit - 2, 2]);
+    expect(socket.destroyed).toBe(false);
+    socket.emit("data", 'b"\n');
+    expect(socket.destroyed).toBe(true);
+    expect(lengths).toEqual([limit - 2, 2]);
+  });
+
+  it("parks and reclaims position data that would exceed one control frame", async () => {
+    await using test = await fixture();
+    const host = await test.open();
+    const metadata = [{ positions: "command-position".repeat(1_100_000) }];
+    expect(await host.park(metadata)).toBe(true);
+    await host.close();
+    const next = await test.open({ adopt: true });
+    expect(next.metadata).toEqual(metadata);
   });
 
   it("only lets one controller reclaim a parked native process and its relay", async () => {

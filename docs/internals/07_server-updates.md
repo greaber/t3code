@@ -71,6 +71,11 @@ Reserve the original runs before reconciliation, wait for launcher commit before
 then bind fresh per-thread credentials and callbacks before opening command admission. Otherwise
 a failed trial can steal the rollback server's session or a reply can reach a missing callback.
 
+A native foreground command belongs to the surviving Codex process. Reattach to its
+original item and process handle. If it finished during the outage, recover its result
+from paged history. A single multi-day turn can exceed a socket frame. Settled transport
+retries must carry their earlier turn IDs and remaining retry budget across updates.
+
 Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
 child work, managed authentication or a disabled continuation preference can prevent handoff.
 Those cases retain ordinary shutdown recovery. After a failed claim, T3 reconciles the affected
