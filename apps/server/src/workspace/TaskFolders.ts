@@ -1034,7 +1034,7 @@ const make = Effect.gen(function* () {
         verdicts.clear();
       }
     }
-    // Teardown can take minutes. A thread may have joined before Git gets its turn.
+    // Teardown can take minutes. Check again before Git gets its turn.
     if (input.checkUnused) yield* input.checkUnused;
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       if (!(yield* exists(checkout.worktreePath))) {
@@ -1689,30 +1689,30 @@ const make = Effect.gen(function* () {
     const found = yield* store.findContaining(target);
     const taskFolder =
       found !== null && (target === found.root || target === found.projectPath) ? found : null;
-    // A project added through a symbolic link into the worktree only matches once resolved.
-    const removedPaths = (yield* Effect.forEach(
-      taskFolder === null
-        ? [target]
-        : [taskFolder.root, ...taskFolder.repositories.map((entry) => entry.worktreePath)],
-      withRealPath,
-    )).flat();
-    const shells = yield* projects
-      .listShells()
-      .pipe(Effect.mapError(fail("remove", "Could not check which projects use the worktree")));
-    for (const project of shells) {
-      const projectPaths = yield* withRealPath(path.resolve(project.workspaceRoot));
-      const inside = removedPaths.some((removedPath) =>
-        projectPaths.some((projectPath) => isSameOrInsideProjectPath(removedPath, projectPath)),
-      );
-      if (inside) {
-        return yield* new TaskFolderError({
-          operation: "remove",
-          detail: `The worktree is still used by the project "${project.title}".`,
-        });
-      }
-    }
-    // A client can attach a thread after the orphan check or before a forced retry.
+    // A project or thread can join while teardown waits or before a forced retry.
     const checkUnused = Effect.gen(function* () {
+      // A project added through a symbolic link into the worktree only matches once resolved.
+      const removedPaths = (yield* Effect.forEach(
+        taskFolder === null
+          ? [target]
+          : [taskFolder.root, ...taskFolder.repositories.map((entry) => entry.worktreePath)],
+        withRealPath,
+      )).flat();
+      const shells = yield* projects
+        .listShells()
+        .pipe(Effect.mapError(fail("remove", "Could not check which projects use the worktree")));
+      for (const project of shells) {
+        const projectPaths = yield* withRealPath(path.resolve(project.workspaceRoot));
+        const inside = removedPaths.some((removedPath) =>
+          projectPaths.some((projectPath) => isSameOrInsideProjectPath(removedPath, projectPath)),
+        );
+        if (inside) {
+          return yield* new TaskFolderError({
+            operation: "remove",
+            detail: `The worktree is still used by the project "${project.title}".`,
+          });
+        }
+      }
       // A thread at the task folder root can use any checkout underneath it.
       const threadIds = yield* worktreeThreadIds(found?.root ?? target);
       if (threadIds.length > 0) {

@@ -1728,42 +1728,51 @@ const afterWaitingItsTurn = <A, E, R, E1, E2, R2>(
     return yield* Fiber.await(waiting);
   });
 
-it.live("keeps a task folder when a thread attaches while manual teardown waits", () =>
-  withState((state) =>
-    Effect.gen(function* () {
-      const { fileSystem, project, ran, writeLayout, createFor } = yield* layoutProject;
-      yield* writeLayout("create", "remove");
-      state.workspaceRoot = project;
-      yield* approveLayoutCommands;
-      const worktreePath = (yield* createFor("pending"))!.worktree.path;
-      const taskFolders = yield* TaskFolders.TaskFolders;
-      const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const checked = yield* Deferred.make<void>();
-      state.onWorktreePathsRead = Deferred.succeed(checked, undefined).pipe(Effect.asVoid);
-      const removal = yield* afterWaitingItsTurn(
-        state,
-        createFor("holding"),
-        taskFolders.removeWorktree({
-          cwd: project,
-          path: worktreePath,
-          force: true,
-          projectCommands: "permitted",
-        }),
-        Effect.gen(function* () {
-          yield* Deferred.await(checked);
-          yield* projections.apply(
-            threadCreatedEvent(
-              "attached",
-              makeThread(threadId, yield* DateTime.now, { worktreePath }),
-            ),
-          );
-        }),
-      );
-      assert.isFalse(yield* ran("remove"));
-      assert.isTrue(yield* fileSystem.exists(worktreePath));
-      assert.include((yield* Effect.flip(removal)).message, "still used by a thread");
-    }),
-  ),
+it.live.each(["thread", "project"] as const)(
+  "keeps a task folder when a %s attaches while manual teardown waits",
+  (owner) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, project, ran, writeLayout, createFor } = yield* layoutProject;
+        yield* writeLayout("create", "remove");
+        state.workspaceRoot = project;
+        yield* approveLayoutCommands;
+        const worktreePath = (yield* createFor("pending"))!.worktree.path;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const checked = yield* Deferred.make<void>();
+        state.onWorktreePathsRead = Deferred.succeed(checked, undefined).pipe(Effect.asVoid);
+        const removal = yield* afterWaitingItsTurn(
+          state,
+          createFor("holding"),
+          taskFolders.removeWorktree({
+            cwd: project,
+            path: worktreePath,
+            force: true,
+            projectCommands: "permitted",
+          }),
+          Effect.gen(function* () {
+            yield* Deferred.await(checked);
+            if (owner === "project") {
+              state.otherProjectRoots = [worktreePath];
+              return;
+            }
+            yield* projections.apply(
+              threadCreatedEvent(
+                "attached",
+                makeThread(threadId, yield* DateTime.now, { worktreePath }),
+              ),
+            );
+          }),
+        );
+        assert.isFalse(yield* ran("remove"));
+        assert.isTrue(yield* fileSystem.exists(worktreePath));
+        assert.include(
+          (yield* Effect.flip(removal)).message,
+          owner === "thread" ? "still used by a thread" : "still used by the project",
+        );
+      }),
+    ),
 );
 
 it.live(
