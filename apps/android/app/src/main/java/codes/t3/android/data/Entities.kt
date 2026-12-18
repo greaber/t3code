@@ -1,5 +1,7 @@
 package codes.t3.android.data
 
+import androidx.room.ColumnInfo
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -50,6 +52,17 @@ data class ProjectEntity(
     val updatedAt: Long,
 )
 
+// The shell and thread streams share event sequence numbers but arrive independently.
+data class RequestSummary(
+    @ColumnInfo(defaultValue = "0") val requestSequence: Long,
+    val pendingRequestId: String? = null,
+    val pendingRequestKind: String? = null,
+    @ColumnInfo(defaultValue = "0") val pendingRequestUserOnly: Boolean = false,
+    val hasPendingRequest: Boolean = pendingRequestId != null,
+    @ColumnInfo(defaultValue = "-1") val requestShellSequence: Long = -1,
+    @ColumnInfo(defaultValue = "-1") val requestClearedThrough: Long = -1,
+)
+
 @Entity(
     tableName = "threads",
     primaryKeys = ["environmentId", "threadId"],
@@ -75,9 +88,7 @@ data class ThreadEntity(
     val activeRunId: String?,
     val latestVisibleMessageText: String?,
     val latestVisibleMessageRole: String?,
-    val hasPendingRequest: Boolean,
-    val pendingRequestKind: String?,
-    val pendingRequestId: String?,
+    @Embedded val request: RequestSummary,
     val hasActionablePlan: Boolean,
     val pinnedAt: Long?,
     val archivedAt: Long?,

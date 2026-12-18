@@ -410,6 +410,28 @@ class ProtocolTests {
     }
 
     @Test
+    fun shellUpdatesReplaceTheWholePendingRequest() {
+        fun parse(fields: String) = T3ProtocolParser.parseThreadShell(
+            json.parseToJsonElement("""{"id":"thread"$fields}""").jsonObject,
+        )!!
+        val question = parse(""","pendingRuntimeRequest":{"id":"req","kind":"user_input"}""")
+        assertTrue(question.hasPendingRequest)
+        assertEquals("req", question.pendingRequestId)
+        assertEquals("user_input", question.pendingRequestKind)
+
+        for (fields in listOf(
+            "",
+            ""","pendingRuntimeRequest":null""",
+            ""","pendingRuntimeRequest":{"id":"req","kind":"user_input","status":"resolved"}""",
+        )) {
+            val cleared = parse(fields)
+            assertEquals(fields, false, cleared.hasPendingRequest)
+            assertEquals(fields, null, cleared.pendingRequestId)
+            assertEquals(fields, null, cleared.pendingRequestKind)
+        }
+    }
+
+    @Test
     fun liveQuestionUsesTheRuntimeRequestIdAndClosesWhenResolved() {
         val turn = json.parseToJsonElement(
             """{"id":"turn:question","type":"user_input_request","requestId":"req:abc","status":"waiting",

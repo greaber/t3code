@@ -457,7 +457,10 @@ class T3SyncManager(private val appContext: Context) {
     }
 
     suspend fun forceResync(envId: String) {
-        db.environments().updateShellSequence(envId, null)
+        db.withTransaction {
+            db.environments().updateShellSequence(envId, null)
+            db.threads().resetSyncSequences(envId)
+        }
         sessions[envId]?.triggerReconnectNow()
     }
 
@@ -524,29 +527,24 @@ class T3SyncManager(private val appContext: Context) {
         requestId: String,
         answers: JsonObject,
     ) {
-        dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
-        closeQuestion(envId, threadId, requestId, "completed")
+        submitQuestion(envId, threadId, requestId, T3Commands.respondUserInput(threadId, requestId, answers), "completed")
     }
 
     suspend fun dismissUserInput(envId: String, threadId: String, requestId: String) {
-        dispatchCommand(envId, T3Commands.dismissUserInput(threadId, requestId))
-        closeQuestion(envId, threadId, requestId, "cancelled")
+        submitQuestion(envId, threadId, requestId, T3Commands.dismissUserInput(threadId, requestId), "cancelled")
     }
 
-    // The command can be acknowledged before the thread stream catches up.
-    private suspend fun closeQuestion(envId: String, threadId: String, requestId: String, status: String) {
-        db.withTransaction {
-            val request = db.pendingRequests().getById(envId, threadId, requestId) ?: return@withTransaction
-            if (request.kind != "user_input") return@withTransaction
-            if (request.status == "pending") {
-                db.pendingRequests().upsert(request.copy(status = "resolved"))
-            }
-            val id = T3ProtocolParser.questionItemId(request.payloadJson) ?: return@withTransaction
-            val item = db.threadItems().getById(envId, threadId, id) ?: return@withTransaction
-            if (item.type == "user_input_request" && item.status in setOf("waiting", "pending", "running")) {
-                db.threadItems().upsert(item.copy(status = status, title = T3ProtocolParser.questionTitle(status)))
-            }
-        }
+    private suspend fun submitQuestion(
+        envId: String,
+        threadId: String,
+        requestId: String,
+        command: JsonObject,
+        status: String,
+    ) {
+        val session = sessions[envId] ?: throw IllegalStateException("Server is not connected")
+        val receipt = session.callRpc(T3RpcMethods.DISPATCH_COMMAND, command)
+        val sequence = (receipt as? JsonObject)?.get("sequence")?.jsonPrimitive?.longOrNull
+        session.closeQuestion(threadId, requestId, status, sequence)
     }
 
     suspend fun renameThread(envId: String, threadId: String, newTitle: String) {

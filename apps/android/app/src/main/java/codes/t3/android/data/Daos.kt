@@ -1,6 +1,7 @@
 package codes.t3.android.data
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -13,6 +14,7 @@ data class ShellCursorRow(
     val historyCursor: String?,
     val archivedAt: Long?,
     val isSubagent: Boolean,
+    @Embedded val request: RequestSummary,
 )
 
 data class ThreadCursorRow(
@@ -214,7 +216,8 @@ interface ThreadDao {
         """
         UPDATE threads
         SET lastSyncedSequence = :sequence
-        WHERE environmentId = :envId AND threadId = :threadId AND lastSyncedSequence IS NOT :sequence
+        WHERE environmentId = :envId AND threadId = :threadId
+          AND (lastSyncedSequence IS NULL OR lastSyncedSequence < :sequence)
         """,
     )
     suspend fun updateSyncedSequence(envId: String, threadId: String, sequence: Long)
@@ -242,8 +245,24 @@ interface ThreadDao {
     @Query("UPDATE threads SET historyCursor = :cursor WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun updateHistoryCursor(envId: String, threadId: String, cursor: String)
 
-    @Query("SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent FROM threads WHERE environmentId = :envId")
+    @Query(
+        """
+        SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent,
+               hasPendingRequest, pendingRequestId, pendingRequestKind, pendingRequestUserOnly,
+               requestSequence, requestShellSequence, requestClearedThrough
+        FROM threads WHERE environmentId = :envId
+        """,
+    )
     suspend fun getShellCursors(envId: String): List<ShellCursorRow>
+
+    @Query(
+        """
+        UPDATE threads SET lastSyncedSequence = NULL, requestSequence = 0,
+                           requestShellSequence = -1, requestClearedThrough = -1
+        WHERE environmentId = :envId
+        """,
+    )
+    suspend fun resetSyncSequences(envId: String)
 
     @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId IN (:ids)")
     suspend fun removeShellRows(envId: String, ids: List<String>)
@@ -317,6 +336,23 @@ interface ThreadItemDao {
 
 @Dao
 interface PendingRequestDao {
+    @Query(
+        """
+        UPDATE pending_requests SET status = 'resolved'
+        WHERE environmentId = :envId AND threadId IN (:threadIds) AND status = 'pending'
+        """,
+    )
+    suspend fun resolvePending(envId: String, threadIds: List<String>)
+
+    @Query(
+        """
+        SELECT * FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
+        ORDER BY (kind = 'user_input'), createdAt DESC, requestId DESC LIMIT 1
+        """,
+    )
+    suspend fun firstPending(envId: String, threadId: String): PendingRequestEntity?
+
     @Query("SELECT * FROM pending_requests WHERE status = 'pending' ORDER BY createdAt ASC")
     fun observeAllPending(): Flow<List<PendingRequestEntity>>
 
