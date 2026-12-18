@@ -34,6 +34,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorDispatchError,
+  OrchestratorRestartPendingError,
 } from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
@@ -244,55 +245,61 @@ it.effect("retains claimed copies when dispatch failure may have been accepted",
   }).pipe(Effect.provide(layerIntakeTest)),
 );
 
-it.effect("releases claimed copies when the command was already rejected", () =>
-  Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    const pendingId = ChatAttachmentId.make(createPendingAttachmentId()!);
-    NodeFS.writeFileSync(
-      NodePath.join(config.attachmentsDir, `${pendingId}.png`),
-      new Uint8Array([1, 2, 3]),
-    );
-    const result = yield* dispatchCommand({
-      type: "runtime-request.respond",
-      commandId: CommandId.make("answer-rejected"),
-      threadId: ThreadId.make("thread-rejected"),
-      requestId: RuntimeRequestId.make("request-rejected"),
-      answers: { q: ["one"] },
-      attachmentsByQuestionId: {
-        q: [
-          {
-            type: "image",
-            id: pendingId,
-            name: "screen.png",
-            mimeType: "image/png",
-            sizeBytes: 3,
-          },
-        ],
-      },
-    }).pipe(
-      Effect.provide(
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadRecords: noPendingRuntimeRequests,
-          dispatch: (command) =>
-            Effect.fail(
-              new OrchestratorCommandPreviouslyRejectedError({
-                commandId: command.commandId,
-                commandType: command.type,
-                detail: "rejected earlier",
-              }),
-            ),
-        }),
-      ),
-      Effect.result,
-    );
-    expect(result._tag).toBe("Failure");
-    expect(
-      NodeFS.readdirSync(config.attachmentsDir).filter((entry) =>
-        entry.startsWith("thread-rejected-"),
-      ),
-    ).toEqual([]);
-    expect(NodeFS.existsSync(NodePath.join(config.attachmentsDir, `${pendingId}.png`))).toBe(true);
-  }).pipe(Effect.provide(layerIntakeTest)),
+it.effect.each(["already rejected", "refused during a restart"] as const)(
+  "releases claimed copies when the command was %s",
+  (failure) =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const pendingId = ChatAttachmentId.make(createPendingAttachmentId()!);
+      NodeFS.writeFileSync(
+        NodePath.join(config.attachmentsDir, `${pendingId}.png`),
+        new Uint8Array([1, 2, 3]),
+      );
+      const result = yield* dispatchCommand({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("answer-rejected"),
+        threadId: ThreadId.make("thread-rejected"),
+        requestId: RuntimeRequestId.make("request-rejected"),
+        answers: { q: ["one"] },
+        attachmentsByQuestionId: {
+          q: [
+            {
+              type: "image",
+              id: pendingId,
+              name: "screen.png",
+              mimeType: "image/png",
+              sizeBytes: 3,
+            },
+          ],
+        },
+      }).pipe(
+        Effect.provide(
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: noPendingRuntimeRequests,
+            dispatch: (command) =>
+              Effect.fail(
+                failure === "already rejected"
+                  ? new OrchestratorCommandPreviouslyRejectedError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      detail: "rejected earlier",
+                    })
+                  : new OrchestratorRestartPendingError({ commandId: command.commandId }),
+              ),
+          }),
+        ),
+        Effect.result,
+      );
+      expect(result._tag).toBe("Failure");
+      expect(
+        NodeFS.readdirSync(config.attachmentsDir).filter((entry) =>
+          entry.startsWith("thread-rejected-"),
+        ),
+      ).toEqual([]);
+      expect(NodeFS.existsSync(NodePath.join(config.attachmentsDir, `${pendingId}.png`))).toBe(
+        true,
+      );
+    }).pipe(Effect.provide(layerIntakeTest)),
 );
 
 it.effect("releases claimed copies when dispatch replays an earlier accepted response", () =>

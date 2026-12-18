@@ -30,6 +30,7 @@ const ioError = (method: "read" | "write", cause: unknown) =>
 export const connectCodexSocket = Effect.fn("CodexSocket.connect")(function* (
   socketPath: string,
   options: CodexClient.CodexAppServerClientOptions,
+  awaitAdmission: Effect.Effect<void> = Effect.void,
 ) {
   const opened = yield* Deferred.make<void, CodexSocketConnectError>();
   const { socket, messages } = yield* Effect.acquireRelease(
@@ -69,6 +70,7 @@ export const connectCodexSocket = Effect.fn("CodexSocket.connect")(function* (
     chunkSize: 1,
     onError: (cause) => ioError("read", cause),
   }).pipe(
+    Stream.tap(() => awaitAdmission),
     Stream.mapEffect((message) => {
       const record = typeof message === "string" ? message.trimEnd() : "";
       if (!record || record.includes("\n")) {

@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeSea from "node:sea";
 import * as NodeTimers from "node:timers";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
 interface Launch {
@@ -34,6 +35,8 @@ export interface CodexHostConnection {
   readonly metadata: unknown;
   register(input: Credential & { threadId: string }): Promise<Credential>;
   unregister(threadId: string): Promise<void>;
+  reserveRestart(): Promise<boolean>;
+  cancelRestart(): Promise<void>;
   park(metadata: unknown): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -51,6 +54,8 @@ export type HostRequest =
   | { type: "adopt"; identity: string }
   | { type: "register"; input: Credential & { threadId: string } }
   | { type: "unregister"; threadId: string }
+  | { type: "reserveRestart"; controllerPid: number }
+  | { type: "cancelRestart" }
   | { type: "park"; metadata: unknown }
   | { type: "close" };
 
@@ -133,31 +138,45 @@ export function lockHost(paths: HostPaths) {
   });
 }
 
-function confirmStale(path: string) {
-  return new Promise<void>((resolve, reject) => {
+function socketIsLive(path: string) {
+  return new Promise<boolean>((resolve, reject) => {
     const probe = NodeNet.createConnection(path);
     probe.setTimeout(5_000, () => probe.destroy(new Error("Codex host probe timed out.")));
     probe.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ECONNREFUSED") resolve();
+      // A listener may have removed its socket after the inode check.
+      if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve(false);
       else reject(error);
     });
     probe.once("connect", () => {
       probe.destroy();
-      reject(new Error("Codex host socket is still live."));
+      resolve(true);
     });
   });
 }
 
-export async function removeHostDirectory(paths: HostPaths) {
+export async function removeHostDirectory(paths: HostPaths, stoppingInode?: number) {
   const dir = privateDirectory(paths.directory);
   if (!dir) return;
+  // The wrapper can exit first. Give only our own listener time to stop and
+  // possibly unlink its socket before checking all remaining entries.
+  if (stoppingInode !== undefined) {
+    for (let delay = 15; delay <= 1_000; delay *= 2) {
+      const native = ownedSocket(paths.native);
+      if (!native) break;
+      if (native.ino !== stoppingInode) throw new Error("Codex host socket changed.");
+      if (!(await socketIsLive(paths.native))) break;
+      await NodeTimersPromises.setTimeout(delay);
+      if (privateDirectory(paths.directory)?.ino !== dir.ino)
+        throw new Error("Codex host directory changed.");
+    }
+  }
   const stale = [];
   for (const name of NodeFS.readdirSync(paths.directory)) {
     const path = `${paths.directory}/${name}`;
     const file = (path === paths.control || path === paths.native) && inspectSocket(path);
     if (!file) throw new Error("Unexpected Codex host directory entry.");
-    // A wrapper can exit before the app server it launched. Never unlink a live listener.
-    if (file.stat) await confirmStale(path);
+    if (file.stat && (await socketIsLive(path)))
+      throw new Error("Codex host socket is still live.");
     stale.push({ path, entry: file.entry });
   }
   if (privateDirectory(paths.directory)?.ino !== dir.ino)
@@ -239,7 +258,11 @@ function connect(paths: HostPaths) {
     throw new Error("Unsafe Codex host socket.");
   }
   const socket = NodeNet.createConnection(paths.control);
-  const pending: Array<{ resolve(value: unknown): void; reject(reason: Error): void }> = [];
+  const pending: Array<{
+    probe: boolean;
+    resolve(value: unknown): void;
+    reject(reason: Error): void;
+  }> = [];
   const disconnected = new Error("Codex host disconnected.");
   socket.on("close", () => {
     for (const waiter of pending.splice(0)) waiter.reject(disconnected);
@@ -247,7 +270,7 @@ function connect(paths: HostPaths) {
   readFrames(socket, (frame) => {
     const waiter = pending.shift();
     if (!waiter) return socket.destroy();
-    if (!pending.length) socket.setTimeout(0);
+    if (!waiter.probe && !pending.some((item) => !item.probe)) socket.setTimeout(0);
     waiter.resolve(frame);
   });
   socket.on("timeout", () => socket.destroy());
@@ -255,8 +278,9 @@ function connect(paths: HostPaths) {
     new Promise<unknown>((resolve, reject) => {
       if (socket.destroyed) return reject(disconnected);
       const data = JSON.stringify(command);
-      pending.push({ resolve, reject });
-      socket.setTimeout(15_000);
+      const probe = command.type === "reserveRestart" || command.type === "cancelRestart";
+      pending.push({ probe, resolve, reject });
+      if (!probe) socket.setTimeout(15_000);
       socket.write(data + "\n");
     });
   return {
@@ -265,6 +289,19 @@ function connect(paths: HostPaths) {
       socket.destroy();
     },
   };
+}
+
+// Disconnecting the owner would stop Codex. Time out only the caller and leave the
+// request in the FIFO so its late reply cannot satisfy a different command.
+function restartProbe(reply: Promise<unknown>) {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), 1_000);
+    const finish = (value: unknown) => {
+      clearTimeout(timer);
+      resolve(value === true);
+    };
+    void reply.then(finish, () => finish(false));
+  });
 }
 
 export async function hasParkedCodexHost(stateDir: string, sessionId: string): Promise<boolean> {
@@ -360,8 +397,12 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
     ) {
       throw new Error("Codex host unavailable or incompatible.");
     }
+    // Older helpers destroy the controller socket on an unknown command.
+    const canReserve = "restartReservation" in response && response.restartReservation === true;
     let closing: Promise<void> | undefined;
     const close = () => (closing ??= request({ type: "close" }).then(disconnect, disconnect));
+    let reserving: Promise<boolean> | undefined;
+    let cancelling: Promise<boolean> | undefined;
     return {
       socketPath: paths.native,
       metadata: response.metadata,
@@ -382,6 +423,28 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
       async unregister(threadId) {
         if ((await request({ type: "unregister", threadId })) !== true)
           throw new Error("Codex MCP unregistration failed.");
+      },
+      async reserveRestart() {
+        if (!canReserve || closing || reserving || cancelling) return false;
+        const probe = restartProbe(request({ type: "reserveRestart", controllerPid: process.pid }));
+        reserving = probe;
+        if (!(await probe) || reserving !== probe || closing) return false;
+        reserving = undefined;
+        return true;
+      },
+      async cancelRestart() {
+        if (!canReserve || closing) return;
+        // Admission reopens before the coordinator cancels every attempted reserve.
+        // Send even after a timeout, in order, and block new probes until acknowledged.
+        reserving = undefined;
+        if (!cancelling) {
+          const reply = request({ type: "cancelRestart" }).then((result) => {
+            if (result === true) cancelling = undefined;
+            return result;
+          });
+          cancelling = restartProbe(reply);
+        }
+        if (!(await cancelling)) throw new Error("Codex restart cancellation failed.");
       },
       async park(metadata) {
         try {

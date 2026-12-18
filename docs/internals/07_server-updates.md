@@ -54,6 +54,17 @@ host. Only a planned service restart or launcher update can leave that host runn
 or unexpected loss of the server closes the host. Existing stdio sessions cannot be converted in
 place. The setting does not schedule an update or override an operator's idle checks.
 
+On managed Linux hosts the [idle watcher](../../infra/t3-restart/t3-restart-when-idle) can also request
+a handoff when both `T3CODE_DURABLE_CODEX=1` and `T3CODE_RESTART_READINESS=1` were loaded from
+`service.env`. The watcher accounts for work outside the provider, including terminals and upcoming
+jobs. Only the serving process knows whether it can preserve every live turn and tool connection.
+It must reserve every host and pause dispatches, terminal launches and settings writes together.
+A refusal or abandonment before commit releases the reservations. After commit only the launcher
+that owns this server can act on its time-limited request. The launcher checks systemd will start
+the staged executable on exit. The watcher only verifies the result, since a delayed restart by
+service name could stop a different server. Rejoining still depends on timely startup and compatible
+configuration. Older launchers and helpers require ordinary idle activation.
+
 Treat all threads sharing one Codex process as a single handoff. The host can keep the native
 turns and MCP connections alive, but the outgoing server owns the callbacks and credentials.
 Reserve the original runs before reconciliation, wait for launcher commit before claiming the host,

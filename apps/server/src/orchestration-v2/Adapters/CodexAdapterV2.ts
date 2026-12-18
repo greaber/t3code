@@ -113,6 +113,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Function from "effect/Function";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -1703,8 +1704,9 @@ const ParkedTurns = Schema.Array(
 const isParkedTurns = Schema.is(ParkedTurns);
 
 // A parked descriptor crosses a JSON boundary, which drops omitted optional fields.
+const parkedValue = (input: unknown): unknown => JSON.parse(JSON.stringify(input));
 const matchesParkedValue = (saved: unknown, current: unknown) =>
-  Equal.equals(saved, JSON.parse(JSON.stringify(current)) as unknown);
+  Equal.equals(saved, parkedValue(current));
 
 interface ActiveCodexTurnContext {
   promptPending?: boolean;
@@ -2087,7 +2089,10 @@ export interface CodexAppServerClientFactoryShape {
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
-    CodexClient.CodexAppServerClient["Service"] & { readonly host?: CodexHost.CodexHostConnection },
+    CodexClient.CodexAppServerClient["Service"] & {
+      readonly host?: CodexHost.CodexHostConnection;
+      readonly intake?: Latch.Latch;
+    },
     ProviderAdapter.ProviderAdapterOpenSessionError,
     Scope.Scope
   >;
@@ -2539,7 +2544,12 @@ export const layerAppServerClientFactory: Layer.Layer<
               }),
               (connection) => Effect.promise(() => connection.close()).pipe(Effect.ignoreCause),
             );
-            return { ...(yield* connectCodexSocket(host.socketPath, clientOptions)), host };
+            const intake = yield* Latch.make(true);
+            return {
+              ...(yield* connectCodexSocket(host.socketPath, clientOptions, intake.await)),
+              host,
+              intake,
+            };
           });
           return yield* client.pipe(
             Effect.mapError(
@@ -9923,8 +9933,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }
         });
 
-        const parkForRestart = Effect.fn("CodexAdapterV2.parkForRestart")(function* (
+        const restartSnapshot = Effect.fn("CodexAdapterV2.restartSnapshot")(function* (
           turns: readonly ProviderAdapter.RunningProviderTurn[],
+          automated = false,
         ) {
           const active = yield* Ref.get(activeTurns);
           if (
@@ -9948,7 +9959,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ) ||
             (yield* Ref.get(settledTurns)).size
           )
-            return false;
+            return undefined;
           const pending = yield* Ref.get(pendingRuntimeRequests);
           const expected = new Set<string>();
           for (const turn of turns) {
@@ -9959,20 +9970,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (callback.type === "approval" ? callback.requestKind : callback.type) !==
                   request.kind
               )
-                return false;
+                return undefined;
               expected.add(request.id);
             }
           }
-          if (expected.size !== pending.size) return false;
+          if (expected.size !== pending.size) return undefined;
           const snapshots: Array<(typeof ParkedTurns.Type)[number]> = [];
           for (const turn of turns) {
             const nativeTurnId = turn.providerTurn.nativeTurnRef?.nativeId;
             const nativeThreadId = turn.providerThread.nativeThreadRef?.nativeId;
-            if (!nativeTurnId || !nativeThreadId) return false;
+            if (!nativeTurnId || !nativeThreadId) return undefined;
             const ctx = active.get(nativeTurnId);
             if (
               !ctx ||
               ctx.subagent ||
+              (automated &&
+                (ctx.runningWebSearchItems.size ||
+                  ctx.runningCompactionItemIds.size ||
+                  (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId)?.size ||
+                  (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)) ||
               ctx.turnRetryPending ||
               ctx.promptPending ||
               ctx.input.runId !== turn.runId ||
@@ -9982,7 +9998,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ctx.providerThread.id !== turn.providerThread.id ||
               ctx.providerThread.nativeThreadRef?.nativeId !== nativeThreadId
             )
-              return false;
+              return undefined;
             const usage = usageStateForThread(nativeThreadId);
             snapshots.push({
               fileChanges: Array.from(ctx.fileChangeKindsByItem, ([id, changes]) => ({
@@ -10006,6 +10022,49 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               })),
             });
           }
+          return snapshots;
+        });
+
+        const intake = client.intake;
+        const restartReservation =
+          host && intake
+            ? {
+                reserve: Effect.fn("CodexAdapterV2.reserveRestart")(function* (
+                  turns: readonly ProviderAdapter.RunningProviderTurn[],
+                ) {
+                  if (!(yield* restartSnapshot(turns, true))) return false;
+                  yield* intake.close;
+                  return yield* Effect.promise(() => host.reserveRestart()).pipe(
+                    Effect.catchCause(() => Effect.succeed(false)),
+                  );
+                }),
+                confirm: (turns: readonly ProviderAdapter.ReservableProviderTurn[]) =>
+                  restartSnapshot(turns, true).pipe(
+                    Effect.flatMap((snapshot) =>
+                      !snapshot ||
+                      !snapshot.every((saved, index) => {
+                        const next = turns[index];
+                        return (
+                          next !== undefined &&
+                          matchesParkedValue(parkedValue(saved.policy), next.runtimePolicy) &&
+                          matchesParkedValue(parkedValue(saved.selection), next.modelSelection)
+                        );
+                      })
+                        ? Effect.succeed(false)
+                        : Effect.promise(() => host.reserveRestart()),
+                    ),
+                  ),
+                cancel: Effect.promise(() => host.cancelRestart()).pipe(
+                  Effect.ensuring(intake.open),
+                  Effect.ignoreCause({ log: true }),
+                ),
+              }
+            : undefined;
+        const parkForRestart = Effect.fn("CodexAdapterV2.parkForRestart")(function* (
+          turns: readonly ProviderAdapter.RunningProviderTurn[],
+        ) {
+          const snapshots = yield* restartSnapshot(turns);
+          if (!host || !snapshots) return false;
           return yield* Effect.promise(() => host.park(snapshots)).pipe(
             Effect.catchCause(() => Effect.succeed(false)),
           );
@@ -10141,6 +10200,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           ...(host ? { parkForRestart, rejoinTurn } : {}),
+          ...(restartReservation ? { restartReservation } : {}),
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
           providerSessionId: input.providerSessionId,

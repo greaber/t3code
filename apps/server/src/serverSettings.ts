@@ -51,6 +51,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as ServerConfig from "./config.ts";
+import { RestartAdmission } from "./orchestration-v2/RestartAdmission.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
@@ -1442,11 +1443,12 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const restartAdmission = yield* RestartAdmission;
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
-    writeSemaphore.withPermits(1)(
+  ): Effect.Effect<ServerSettings, ServerSettingsError> => {
+    const write = writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
         if (Option.isSome(parseFailure)) {
@@ -1522,6 +1524,21 @@ const make = Effect.gen(function* () {
         return resolved;
       }),
     );
+
+    return (
+      restartAdmission?.track(
+        write,
+        Effect.failSync(
+          () =>
+            new ServerSettingsError({
+              settingsPath,
+              operation: "write-file",
+              cause: "A server update is starting. Retry when reconnected.",
+            }),
+        ),
+      ) ?? write
+    );
+  };
 
   const withSettingsSnapshot: ServerSettingsService["Service"]["withSettingsSnapshot"] = (use) =>
     writeSemaphore.withPermits(1)(getMaterializedSettings.pipe(Effect.flatMap(use)));

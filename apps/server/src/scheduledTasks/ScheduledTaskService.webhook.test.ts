@@ -24,6 +24,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
+import { makeRestartAdmission, RestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -274,6 +275,206 @@ const withService = <A, E>(
         : Layer.succeed(SqlClient.SqlClient, options.sql),
     ),
   );
+
+it.effect.each(["scheduled", "manual"] as const)(
+  "restart admission preserves a due task and protects a %s dispatch",
+  (trigger) =>
+    Effect.gen(function* () {
+      const admission = makeRestartAdmission();
+      const workers = new Map<string, Effect.Effect<void>>();
+      let release: Deferred.Deferred<void> | undefined;
+      yield* withService(
+        ({ service, launches }) =>
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              yield* webhookTaskInput({ schedule: { type: "interval", everyMs: 60_000 } }),
+            );
+            const tick = workers.get("scheduled-tasks")!;
+            const manual = service.runNow({ id: task.id });
+            yield* TestClock.adjust("1 minute");
+            assert.isTrue(yield* admission.pause);
+            yield* tick;
+            assert.include((yield* Effect.flip(manual)).message, "server update");
+            assert.deepEqual((yield* service.list()).tasks[0], task);
+            assert.equal(yield* Queue.size(launches), 0);
+
+            yield* admission.resume;
+            release = yield* Deferred.make<void>();
+            const run = yield* Effect.forkChild(
+              trigger === "scheduled" ? tick : Effect.asVoid(manual),
+            );
+            yield* Queue.take(launches);
+            assert.isFalse(yield* admission.pause);
+            yield* Deferred.succeed(release, undefined);
+            yield* Fiber.join(run);
+            assert.isTrue(yield* admission.pause);
+            assert.equal((yield* service.list()).tasks[0]?.runCount, 1);
+          }),
+        { workers, gateForTask: () => release },
+      ).pipe(Effect.provideService(RestartAdmission, admission));
+    }),
+);
+
+it.effect("restart admission refuses direct and relay requests without consuming retries", () =>
+  Effect.gen(function* () {
+    const admission = makeRestartAdmission();
+    yield* withService(({ service, sql, launches }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          yield* webhookTaskInput({
+            schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
+          }),
+        );
+        const request = requestFor(task, { relayDeliveryId: "retry-on-restart" });
+        assert.isTrue(yield* admission.pause);
+        assert.equal((yield* service.triggerWebhook(request))._tag, "restarting");
+        assert.equal((yield* service.triggerWebhook(requestFor(task)))._tag, "restarting");
+        assert.isEmpty(yield* sql`SELECT 1 FROM scheduled_task_webhook_relay_deliveries`);
+        assert.isEmpty(yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys`);
+        assert.isEmpty(yield* sql`SELECT 1 FROM scheduled_task_webhook_deliveries`);
+
+        yield* admission.resume;
+        const accepted = yield* service.triggerWebhook(request);
+        assert.equal(accepted._tag === "accepted" && accepted.outcome, "accepted");
+        assert.include((yield* Queue.take(launches)).commandId, "retry-on-restart");
+        const retry = yield* service.triggerWebhook(request);
+        assert.equal(retry._tag === "accepted" && retry.outcome, "duplicate");
+        assert.equal(yield* Queue.size(launches), 0);
+      }),
+    ).pipe(Effect.provideService(RestartAdmission, admission));
+  }),
+);
+
+it.effect("restart admission covers the relay claim through immediate background dispatch", () =>
+  Effect.gen(function* () {
+    const admission = makeRestartAdmission();
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const firstLaunch = yield* Deferred.make<void>();
+    const secondLaunch = yield* Deferred.make<void>();
+    const lastWorker = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+    yield* withService(
+      ({ service, launches }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(yield* webhookTaskInput());
+          const request = requestFor(task, { relayDeliveryId: "in-flight" });
+          const duringClaim = yield* Effect.gen(function* () {
+            yield* Deferred.await(started);
+            const paused = yield* admission.pause;
+            yield* Deferred.succeed(release, undefined);
+            return paused;
+          }).pipe(Effect.forkChild);
+          const accepted = yield* service.triggerWebhook(request);
+          assert.equal(accepted._tag === "accepted" && accepted.outcome, "accepted");
+          assert.isFalse(yield* admission.pause);
+          assert.isFalse(yield* Fiber.join(duringClaim));
+          assert.include((yield* Queue.take(launches)).commandId, "in-flight");
+          const queued = yield* service.triggerWebhook(
+            requestFor(task, { relayDeliveryId: "queued" }),
+          );
+          assert.equal(queued._tag === "accepted" && queued.outcome, "accepted");
+          assert.equal(yield* Queue.size(launches), 0);
+          assert.isFalse(yield* admission.pause);
+          yield* Deferred.succeed(firstLaunch, undefined);
+          assert.include((yield* Queue.take(launches)).commandId, "queued");
+          assert.isFalse(yield* admission.pause);
+          yield* Deferred.succeed(secondLaunch, undefined);
+          const worker = yield* Deferred.await(lastWorker);
+          assert.isTrue(Exit.isSuccess(yield* Fiber.await(worker)));
+          assert.isTrue(yield* admission.pause);
+          assert.equal((yield* service.list()).tasks[0]?.runCount, 2);
+        }),
+      {
+        frameGate: { started, release },
+        gateForTask: ({ commandId }) => {
+          if (commandId.endsWith("in-flight")) return firstLaunch;
+          Deferred.doneUnsafe(lastWorker, Effect.succeed(Fiber.getCurrent()!));
+          return secondLaunch;
+        },
+      },
+    ).pipe(Effect.provideService(RestartAdmission, admission));
+  }),
+);
+
+it.effect("a closing webhook worker scope refuses the delivery and allows a relay retry", () =>
+  Effect.gen(function* () {
+    const admission = makeRestartAdmission();
+    const sql = yield* SqlClient.SqlClient;
+    const requestScope = yield* Effect.scope;
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const { request, response } = yield* withService(
+      ({ service }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({
+              schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
+            }),
+          );
+          const request = requestFor(task, { relayDeliveryId: "scope-closed" });
+          const response = yield* Effect.forkIn(service.triggerWebhook(request), requestScope);
+          yield* Deferred.await(started);
+          return { request, response };
+        }),
+      { sql, frameGate: { started, release } },
+    ).pipe(Effect.provideService(RestartAdmission, admission));
+
+    yield* Deferred.succeed(release, undefined);
+    assert.equal((yield* Fiber.join(response))._tag, "restarting");
+    assert.isTrue(yield* admission.pause);
+    yield* admission.resume;
+    yield* withService(
+      ({ service, launches }) =>
+        Effect.gen(function* () {
+          const retried = yield* service.triggerWebhook(request);
+          assert.equal(retried._tag === "accepted" && retried.outcome, "accepted");
+          assert.include((yield* Queue.take(launches)).commandId, "scope-closed");
+        }),
+      { sql },
+    ).pipe(Effect.provideService(RestartAdmission, admission));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+);
+
+it.effect("restart admission leaves a due webhook window recoverable and protects its worker", () =>
+  Effect.gen(function* () {
+    const admission = makeRestartAdmission();
+    const workers = new Map<string, Effect.Effect<void>>();
+    let release: Deferred.Deferred<void> | undefined;
+    yield* withService(
+      ({ service, sql, launches }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({
+              schedule: {
+                type: "webhook",
+                dedupe: { coalesceKey: "{{body}}", coalesceWindowSeconds: 10 },
+              },
+            }),
+          );
+          const request = requestFor(task, { relayDeliveryId: "due-window" });
+          assert.equal((yield* service.triggerWebhook(request))._tag, "accepted");
+          assert.isTrue(yield* admission.pause);
+          yield* TestClock.adjust("10 seconds");
+          yield* drainPendingDispatch(workers);
+          assert.equal(yield* Queue.size(launches), 0);
+          assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`, 1);
+          assert.equal((yield* service.list()).tasks[0]?.lastRunStatus, "never");
+
+          yield* admission.resume;
+          release = yield* Deferred.make<void>();
+          const dispatch = yield* Effect.forkChild(drainPendingDispatch(workers));
+          assert.include((yield* Queue.take(launches)).commandId, "due-window");
+          assert.isFalse(yield* admission.pause);
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(dispatch);
+          assert.isTrue(yield* admission.pause);
+          assert.isEmpty(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`);
+          assert.equal((yield* service.list()).tasks[0]?.runCount, 1);
+        }),
+      { workers, gateForTask: () => release },
+    ).pipe(Effect.provideService(RestartAdmission, admission));
+  }),
+);
 
 it.effect("dispatches exactly the rendered prompt and logs the delivery", () =>
   withService(({ service, launches }) =>

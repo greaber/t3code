@@ -1,3 +1,4 @@
+import { makeRestartAdmission, RestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -691,6 +692,24 @@ it.layer(
         assert.equal(ptyAdapter.spawnInputs.length, 1);
         assert.isTrue(yield* fs.exists(cwd));
       }),
+  );
+
+  it.effect("declines new shells on open and attach during a restart reservation", () =>
+    Effect.gen(function* () {
+      const gate = makeRestartAdmission();
+      const { manager, ptyAdapter } = yield* createManager().pipe(
+        Effect.provideService(RestartAdmission, gate),
+      );
+      assert.isTrue(yield* gate.pause);
+      const direct = yield* Effect.flip(manager.open(openInput()));
+      const attached = yield* Effect.flip(manager.attachStream(openInput(), () => Effect.void));
+      assert.equal(direct._tag, "TerminalNotRunningError");
+      assert.equal(attached._tag, "TerminalNotRunningError");
+      expect(ptyAdapter.spawnInputs).toHaveLength(0);
+      yield* gate.resume;
+      yield* manager.open(openInput());
+      expect(ptyAdapter.spawnInputs).toHaveLength(1);
+    }),
   );
 
   it.effect("spawns lazily and reuses running terminal per thread", () =>

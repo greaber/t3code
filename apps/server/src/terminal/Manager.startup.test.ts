@@ -200,7 +200,7 @@ it.layer(services, { excludeTestServices: true })("terminal startup retention", 
         const writing = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
         const processes: PtyProcess[] = [];
-        let pauseNextWrite = false;
+        let pauseNextRename = false;
         const manager = yield* makeWithOptions({
           logsDir: path.join(cwd, "logs"),
           shellResolver: () => "local-shell",
@@ -225,14 +225,15 @@ it.layer(services, { excludeTestServices: true })("terminal startup retention", 
           Effect.provideService(SpawnExecutableResolution, (command) => command),
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
-            writeFileString: (file, data, options) =>
+            // Reopening clears history with an atomic replacement, never an append.
+            rename: (from, to) =>
               Effect.gen(function* () {
-                if (pauseNextWrite) {
-                  pauseNextWrite = false;
+                if (pauseNextRename) {
+                  pauseNextRename = false;
                   yield* Deferred.succeed(writing, undefined);
                   yield* Deferred.await(release);
                 }
-                yield* fs.writeFileString(file, data, options);
+                yield* fs.rename(from, to);
               }),
           }),
         );
@@ -250,7 +251,7 @@ it.layer(services, { excludeTestServices: true })("terminal startup retention", 
           yield* Deferred.await(exited);
         }
 
-        pauseNextWrite = true;
+        pauseNextRename = true;
         const reopening = yield* manager
           .open(launch === "replace" ? { ...input, env: { TERMINAL_TEST: "changed" } } : input)
           .pipe(Effect.forkChild({ startImmediately: true }));

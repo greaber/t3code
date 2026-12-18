@@ -177,70 +177,130 @@ it("accepts only local interface addresses for a server bound to a specific IP",
   expect((await call(previous, list)).status).toBe(401);
 });
 
-it("rebinds a parked session once on the new port and sends each pending call once", async () => {
-  const calls: Array<[string | undefined, string | string[] | undefined, string]> = [];
-  using old = await fixture((request, response) => {
-    if (request.headers["mcp-session-id"]) response.writeHead(202).end();
-    else negotiate(response, "old-session");
-  });
-  using fresh = await fixture(async (request, response) => {
+it("resumes a held tool call on its original session when the controller cancels", async () => {
+  const calls: Array<[string | string[] | undefined, string]> = [];
+  using target = await fixture(async (request, response) => {
     const body = await NodeStreamConsumers.text(request);
-    calls.push([request.headers.authorization, request.headers["mcp-session-id"], body]);
-    if (body === restore) {
-      response
-        .writeHead(200, { ...session("new-session"), "content-type": "application/json" })
-        .end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: VERSION } }));
-      return;
-    }
-    if (body === initialized) response.writeHead(202).end();
-    else if (request.method === "DELETE") response.writeHead(204).end();
-    else response.writeHead(200, session("new-session")).end("fresh result");
+    calls.push([request.headers["mcp-session-id"], body]);
+    if (body === initialize) return negotiate(response, "original");
+    response.writeHead(204).end();
   });
+  using relay = await setup();
+  const input = { threadId: "a", endpoint: target.endpoint, authorizationHeader: "Bearer a" };
+  const client = relay.register(input);
+  const headers = await open(client);
+  const deadline = new AbortController();
+  using _timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  expect(relay.reserveRestart()).toBe(true);
+  const pending = send(client, mutation, { ...headers, expect: "100-continue" });
+  await pending.admitted;
+  deadline.abort();
+  expect(() => relay.register({ ...input, threadId: "b" })).toThrow();
+  expect(() => relay.register({ ...input, authorizationHeader: "Bearer rotated" })).toThrow();
+  expect(relay.register(input)).toEqual(client);
+  relay.cancelRestart();
+  const response = await pending.result;
+  response.resume();
+  expect(response.statusCode).toBe(204);
+  expect(calls).toEqual([
+    [undefined, initialize],
+    ["original", mutation],
+  ]);
+});
+
+it("keeps a call held across back-to-back controller commands until it is revoked", async () => {
+  using target = await fixture((_request, response) => response.writeHead(204).end());
   using relay = await setup();
   const client = relay.register({
     threadId: "a",
-    endpoint: old.endpoint,
-    authorizationHeader: "Bearer old",
+    endpoint: target.endpoint,
+    authorizationHeader: "Bearer a",
   });
-  const headers = await open(client);
-  expect((await call(client, initialized, headers)).status).toBe(202);
-  expect(relay.park()).toBe(true);
-  const queued = [list, mutation].map((body) =>
-    send(client, body, { ...headers, expect: "100-continue" }),
-  );
-  await Promise.all(queued.map((request) => request.admitted));
-  expect(relay.park()).toBe(false);
-  // The committed server can hold /mcp until all other threads finish adoption.
-  const timeout = AbortSignal.timeout;
-  using _adoption = vi
-    .spyOn(AbortSignal, "timeout")
-    .mockImplementation((ms) => (ms <= 25_000 ? AbortSignal.abort() : timeout(ms - 25_000)));
-  expect(
-    relay.register({
-      threadId: "a",
-      endpoint: fresh.endpoint,
-      authorizationHeader: "Bearer fresh",
-    }),
-  ).toEqual(client);
-  for (const pending of queued) {
-    const reply = await pending.result;
-    expect(reply.headers["mcp-session-id"]).toBe(headers["mcp-session-id"]);
-    expect(await NodeStreamConsumers.text(reply)).toBe("fresh result");
+  expect(relay.reserveRestart()).toBe(true);
+  const pending = send(client, mutation, { expect: "100-continue" });
+  await pending.admitted;
+  // Multiple control frames can arrive in a single socket read.
+  relay.cancelRestart();
+  expect(relay.reserveRestart()).toBe(true);
+  const next = send(client, list, { expect: "100-continue" });
+  await next.admitted;
+  relay.unregister("a");
+  for (const request of [pending, next]) {
+    const reply = await request.result;
+    reply.resume();
+    expect(reply.statusCode).toBe(503);
   }
-  expect(calls.slice(0, 2)).toEqual([
-    ["Bearer fresh", undefined, restore],
-    ["Bearer fresh", "new-session", initialized],
-  ]);
-  expect(calls.slice(2)).toHaveLength(2);
-  expect(calls.slice(2)).toEqual(
-    expect.arrayContaining([
-      ["Bearer fresh", "new-session", list],
-      ["Bearer fresh", "new-session", mutation],
-    ]),
-  );
-  expect((await call(client, "", headers, "DELETE")).status).toBe(204);
-  expect((await call(client, list, headers)).status).toBe(404);
 });
+
+it.each([true, false])(
+  "rebinds a parked session once on the new port and sends each pending call once (reserved: %s)",
+  async (reserved) => {
+    const calls: Array<[string | undefined, string | string[] | undefined, string]> = [];
+    using old = await fixture((request, response) => {
+      if (request.headers["mcp-session-id"]) response.writeHead(202).end();
+      else negotiate(response, "old-session");
+    });
+    using fresh = await fixture(async (request, response) => {
+      const body = await NodeStreamConsumers.text(request);
+      calls.push([request.headers.authorization, request.headers["mcp-session-id"], body]);
+      if (body === restore) {
+        response
+          .writeHead(200, { ...session("new-session"), "content-type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: VERSION } }));
+        return;
+      }
+      if (body === initialized) response.writeHead(202).end();
+      else if (request.method === "DELETE") response.writeHead(204).end();
+      else response.writeHead(200, session("new-session")).end("fresh result");
+    });
+    using relay = await setup();
+    const client = relay.register({
+      threadId: "a",
+      endpoint: old.endpoint,
+      authorizationHeader: "Bearer old",
+    });
+    const headers = await open(client);
+    expect((await call(client, initialized, headers)).status).toBe(202);
+    const enqueue = (body: string) => send(client, body, { ...headers, expect: "100-continue" });
+    if (reserved) expect(relay.reserveRestart()).toBe(true);
+    const held = reserved ? enqueue(mutation) : undefined;
+    if (held) await held.admitted;
+    expect(relay.park()).toBe(true);
+    const queued = [enqueue(list), held ?? enqueue(mutation)];
+    await Promise.all(queued.map((request) => request.admitted));
+    expect(relay.park()).toBe(false);
+    // The committed server can hold /mcp until all other threads finish adoption.
+    const timeout = AbortSignal.timeout;
+    using _adoption = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms) => (ms <= 25_000 ? AbortSignal.abort() : timeout(ms - 25_000)));
+    expect(
+      relay.register({
+        threadId: "a",
+        endpoint: fresh.endpoint,
+        authorizationHeader: "Bearer fresh",
+      }),
+    ).toEqual(client);
+    for (const pending of queued) {
+      const reply = await pending.result;
+      expect(reply.headers["mcp-session-id"]).toBe(headers["mcp-session-id"]);
+      expect(await NodeStreamConsumers.text(reply)).toBe("fresh result");
+    }
+    expect(calls.slice(0, 2)).toEqual([
+      ["Bearer fresh", undefined, restore],
+      ["Bearer fresh", "new-session", initialized],
+    ]);
+    expect(calls.slice(2)).toHaveLength(2);
+    expect(calls.slice(2)).toEqual(
+      expect.arrayContaining([
+        ["Bearer fresh", "new-session", list],
+        ["Bearer fresh", "new-session", mutation],
+      ]),
+    );
+    expect((await call(client, "", headers, "DELETE")).status).toBe(204);
+    expect((await call(client, list, headers)).status).toBe(404);
+  },
+);
 
 it("refuses an incompatible session and withholds the mutation if renegotiation fails", async () => {
   const bodies: string[] = [];
@@ -266,6 +326,7 @@ it("refuses an incompatible session and withholds the mutation if renegotiation 
   expect((await call(client, mutation, headers)).status).toBe(502);
   expect(bodies).toEqual([initialize, restore]);
   await open(client);
+  expect(relay.reserveRestart()).toBe(false);
   expect(relay.park()).toBe(false);
 });
 

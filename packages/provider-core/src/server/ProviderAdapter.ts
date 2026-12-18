@@ -791,11 +791,21 @@ export interface RunningProviderTurn {
   readonly providerTurn: OrchestrationV2ProviderTurn;
 }
 
+export interface ReservableProviderTurn extends RunningProviderTurn {
+  readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
+  readonly modelSelection: ModelSelection;
+}
+
 export interface RejoiningProviderTurn extends RunningProviderTurn {
   readonly completedItems: ReadonlySet<string>;
 }
 
 export interface ProviderAdapterV2SessionRuntime {
+  readonly restartReservation?: {
+    readonly reserve: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
+    readonly confirm: (turns: readonly ReservableProviderTurn[]) => Effect.Effect<boolean>;
+    readonly cancel: Effect.Effect<void>;
+  };
   readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
   readonly rejoinTurn?: (
     input: ProviderAdapterV2TurnInput,

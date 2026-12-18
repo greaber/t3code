@@ -105,7 +105,7 @@ export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
   const next = upsertServiceEnv(current.contents, entries);
   if (next === current.contents) return;
   yield* fs.makeDirectory(baseDir, { recursive: true });
-  yield* fs.writeFileString(current.path, next);
+  yield* fs.writeFileString(current.path, next, { mode: 0o600 });
 });
 
 export const reconcileService = Effect.fn("cli.service.reconcile")(function* (options?: {

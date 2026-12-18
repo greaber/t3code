@@ -5,6 +5,8 @@ import * as NodeNet from "node:net";
 import * as NodeStreamConsumers from "node:stream/consumers";
 import * as NodeTimers from "node:timers";
 
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+
 import {
   hostPaths,
   lockHost,
@@ -31,7 +33,8 @@ async function prepareHost(paths: ReturnType<typeof hostPaths>) {
 
 function spawnCodex(config: HostBootstrap, path: string) {
   const args = [...config.args, "--listen", `unix://${path}`];
-  const options = { env: config.env, stdio: "ignore" as const };
+  // Launchers need not forward signals to their listener. Own a separate session for both.
+  const options = { env: config.env, stdio: "ignore" as const, detached: true };
   const setpriv = "/usr/bin/setpriv";
   if (!NodeFS.existsSync(setpriv)) return NodeChildProcess.spawn(config.binaryPath, args, options);
   // Check the parent after setting the death signal to cover a crash between fork and prctl.
@@ -51,7 +54,10 @@ function spawnCodex(config: HostBootstrap, path: string) {
   );
 }
 
-export async function runCodexHost(parkMs = 120_000) {
+export async function runCodexHost(
+  parkMs = 120_000,
+  readCgroup = (path: string) => NodeFS.readFileSync(path, "utf8"),
+) {
   const config = JSON.parse(await NodeStreamConsumers.text(process.stdin)) as HostBootstrap;
   const paths = hostPaths(config.key);
   const { lock, relay } = await prepareHost(paths);
@@ -73,6 +79,15 @@ export async function runCodexHost(parkMs = 120_000) {
     readFrames(socket, (frame) => handle(socket, frame as HostRequest));
   });
 
+  function signalChild(signal: NodeJS.Signals) {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      signalProcessGroup(child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  }
+
   function stop() {
     if (stopping) return;
     stopping = true;
@@ -80,7 +95,7 @@ export async function runCodexHost(parkMs = 120_000) {
     relay.close();
     const finish = () => {
       server.close();
-      void removeHostDirectory(paths)
+      void removeHostDirectory(paths, nativeInode)
         .finally(() => lock.close())
         .then(
           () => controller?.end(retiring ? "true\n" : "false\n"),
@@ -89,12 +104,36 @@ export async function runCodexHost(parkMs = 120_000) {
     };
     if (!child) return finish();
     child.once("close", finish);
-    child.kill("SIGTERM");
-    NodeTimers.setTimeout(() => child?.kill("SIGKILL"), 2_000).unref();
+    signalChild("SIGTERM");
+    NodeTimers.setTimeout(() => signalChild("SIGKILL"), 2_000).unref();
   }
 
   const ownsNativeSocket = () =>
     nativeInode !== undefined && ownedSocket(paths.native)?.ino === nativeInode;
+
+  function reserveRestart(controllerPid: number) {
+    if (!Number.isSafeInteger(controllerPid) || controllerPid <= 0) return false;
+    try {
+      const group = (pid: number | "self") =>
+        /^0::((?:\/[\w@:-][\w.@:-]*)+)\n?$/.exec(readCgroup(`/proc/${pid}/cgroup`))?.[1];
+      const service = group(controllerPid);
+      const host = group("self");
+      // AgentScope sweeps per-server slices on boot. Only the durable scope survives.
+      if (
+        !service?.endsWith(".service") ||
+        !host ||
+        host.startsWith(service + "/") ||
+        !/\/app-t3code-agents\.slice\/t3code-codex-[0-9a-f]{8}\.scope$/.test(host)
+      )
+        return false;
+      return ownsNativeSocket() && relay.reserveRestart();
+    } catch {
+      return false;
+    }
+  }
+
+  const handshake = (metadata: unknown) =>
+    JSON.stringify({ metadata, restartReservation: true }) + "\n";
 
   function ready(socket: NodeNet.Socket) {
     if (stopping || socket.destroyed || nativeInode !== undefined) return;
@@ -110,7 +149,7 @@ export async function runCodexHost(parkMs = 120_000) {
       if (stopping) return;
       nativeInode = native.ino;
       NodeTimers.clearTimeout(deadline);
-      socket.write('{"metadata":null}\n');
+      socket.write(handshake(null));
     });
   }
 
@@ -139,7 +178,7 @@ export async function runCodexHost(parkMs = 120_000) {
       controller = socket.setTimeout(0);
       if (command.identity !== config.identity || !ownsNativeSocket()) return stop();
       NodeTimers.clearTimeout(deadline);
-      socket.write(JSON.stringify(parked) + "\n");
+      socket.write(handshake(parked.metadata));
       parked = undefined;
       return;
     }
@@ -149,8 +188,14 @@ export async function runCodexHost(parkMs = 120_000) {
       controller = undefined;
       return socket.end("true\n");
     }
+    if (command.type === "cancelRestart") {
+      relay.cancelRestart();
+      return socket.write("true\n");
+    }
     if (parked) return socket.write("false\n");
     switch (command.type) {
+      case "reserveRestart":
+        return socket.write(JSON.stringify(reserveRestart(command.controllerPid)) + "\n");
       case "register":
         try {
           return socket.write(JSON.stringify(relay.register(command.input)) + "\n");
@@ -173,7 +218,7 @@ export async function runCodexHost(parkMs = 120_000) {
   }
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stop);
-  process.on("exit", () => child?.kill("SIGKILL"));
+  process.on("exit", () => signalChild("SIGKILL"));
   server.on("error", stop);
   server.listen(paths.control, () => process.stdout.write("1"));
 }

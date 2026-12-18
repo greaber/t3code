@@ -29,6 +29,8 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
+import packageJson from "../package.json" with { type: "json" };
+import { listenForRestart } from "./cloud/restartReadiness.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
@@ -707,6 +709,41 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       },
     }),
   );
+
+  const reserve = providerRuntimeRecovery.reserveRestart;
+  const restart = launcher.restartStaged;
+  if (launcher.managed && reserve && restart) {
+    const run = Effect.runPromiseWith(yield* Effect.context<never>());
+    yield* Effect.forkScoped(
+      commandGate.awaitCommandReady.pipe(
+        Effect.andThen(
+          Effect.acquireUseRelease(
+            Effect.tryPromise({
+              try: () =>
+                listenForRestart(
+                  {
+                    baseDir: serverConfig.baseDir,
+                    stateDir: serverConfig.stateDir,
+                    version: packageJson.version,
+                    reserve,
+                    restart,
+                  },
+                  run,
+                ),
+              catch: (cause) => (cause instanceof Error ? cause.message : "Unavailable"),
+            }),
+            () => Effect.never,
+            (close) => Effect.sync(close),
+          ),
+        ),
+        Effect.catch((reason) =>
+          Effect.logWarning("Guarded restart unavailable. Waiting for ordinary idle activation.", {
+            reason,
+          }),
+        ),
+      ),
+    );
+  }
 
   yield* Effect.forkScoped(
     Effect.exit(startup).pipe(

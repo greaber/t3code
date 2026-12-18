@@ -116,6 +116,7 @@ export class ServiceLauncherClient extends Context.Service<
     /** The supervising launcher's protocol. A remote update never replaces the launcher,
         so it can be older than this runtime's own. */
     readonly protocol: SupportedLauncherProtocol | undefined;
+    readonly restartStaged?: (targetVersion: string, expiresAtMs: number) => void;
     readonly requestUpdate: (input: {
       readonly targetVersion: string;
       readonly dbPath: string;
@@ -446,6 +447,14 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
   return ServiceLauncherClient.of({
     managed,
     protocol: context?.protocol,
+    ...(context?.stagedRestart
+      ? {
+          restartStaged(targetVersion: string, expiresAtMs: number) {
+            if (!host.connected) throw new Error("Service launcher disconnected.");
+            host.send({ type: "restart-staged", targetVersion, expiresAtMs }, () => {});
+          },
+        }
+      : {}),
     requestUpdate,
     prepareTrial,
   });

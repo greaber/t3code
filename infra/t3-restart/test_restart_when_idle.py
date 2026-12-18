@@ -1,0 +1,424 @@
+"""Linux watcher tests. Only temporary files and in-process Unix sockets are used."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+loader = SourceFileLoader("watcher", str(Path(__file__).with_name("t3-restart-when-idle")))
+watcher = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(watcher)
+
+# Only the columns read by the watcher. A named Codex instance can serve
+# multiple app threads in one session.
+SCHEMA = """
+CREATE TABLE orchestration_v2_projection_threads (thread_id, payload_json, deleted_at, archived_at);
+CREATE TABLE orchestration_v2_projection_runs
+    (thread_id, run_id, provider_instance_id, provider_thread_id, status, requested_at, completed_at, payload_json);
+CREATE TABLE orchestration_v2_projection_run_attempts
+    (thread_id, run_id, attempt_id, root_node_id, provider_instance_id, provider_thread_id, status, payload_json);
+CREATE TABLE orchestration_v2_projection_provider_threads
+    (thread_id, provider_thread_id, provider_instance_id, driver, provider_session_id, status, payload_json);
+CREATE TABLE orchestration_v2_projection_provider_sessions
+    (provider_session_id, provider_instance_id, driver, status);
+CREATE TABLE orchestration_v2_projection_provider_turns
+    (thread_id, provider_thread_id, provider_turn_id, run_attempt_id, node_id, status, started_at, completed_at, payload_json);
+CREATE TABLE orchestration_v2_projection_subagents
+    (thread_id, run_id, child_thread_id, status, completion_delivery_state, updated_at);
+CREATE TABLE orchestration_v2_projection_runtime_requests
+    (runtime_request_id, thread_id, provider_turn_id, kind, status, resolved_at, payload_json);
+CREATE TABLE orchestration_v2_projection_turn_items
+    (thread_id, run_id, type, status, updated_at, provider_thread_id, provider_turn_id, payload_json);
+CREATE TABLE orchestration_v2_effect_outbox (effect_id, thread_id, effect_type, status, payload_json);
+CREATE TABLE orchestration_v2_thread_launch_workflows (status);
+CREATE TABLE workflow_runs (status);
+CREATE TABLE scheduled_task_webhook_pending (delivery_id);
+CREATE TABLE scheduled_tasks (enabled, next_run_at);
+INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('session','custom','codex','running');
+"""
+
+TURN = """
+INSERT INTO orchestration_v2_projection_threads VALUES ('t@','{}',NULL,NULL);
+INSERT INTO orchestration_v2_projection_runs VALUES
+    ('t@','r@','custom','p@','running','2025-01-01',NULL,'{"activeAttemptId":"a@","rootNodeId":"n@"}');
+INSERT INTO orchestration_v2_projection_run_attempts VALUES
+    ('t@','r@','a@','n@','custom','p@','running','{"nativeThreadId":"thread-@"}');
+INSERT INTO orchestration_v2_projection_provider_threads VALUES
+    ('t@','p@','custom','codex','session','active','{"nativeThreadRef":{"driver":"codex","nativeId":"thread-@"}}');
+INSERT INTO orchestration_v2_projection_provider_turns VALUES
+    ('t@','p@','turn@','a@','n@','running','2025-01-01',NULL,'{"nativeTurnRef":{"driver":"codex","nativeId":"turn-@"}}');
+"""
+EXTRAS = """
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+    ('q','t1','turn1','user_input','pending',NULL,
+    '{"responseCapability":{"type":"live","providerSessionId":"session"},"nativeRequestRef":{"driver":"codex","nativeId":"q"}}');
+"""
+
+
+RUNNING = TURN.replace("@", "2") + TURN.replace("@", "1") + EXTRAS
+
+
+class WatcherTest(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = self.base / "userdata"
+        data.mkdir(mode=0o700)
+        self.db = sqlite3.connect(data / "statev2.sqlite", check_same_thread=False)
+        self.addCleanup(self.db.close)
+        self.db.executescript(SCHEMA)
+        self.identity = ("a" * 32, str(os.getpid()), "1.0.0-grant.1", "1.0.0-grant.2")
+        self.marker = self.base / ".restart-pending"
+        self.marker.write_text(self.identity[3])
+        self.command = self.base / "versions" / self.identity[3] / "t3"
+        self.command.parent.mkdir(parents=True)
+        self.command.touch()
+        self.address = data / f"restart-{os.getpid()}.sock"
+        self.enterContext(patch.multiple(watcher, DATA=data, RT=self.base, STATE=self.base / "state",
+                                         MARKER=self.marker, BASE=self.base))
+        self.snapshot = self.enterContext(patch.object(watcher, "snapshot", return_value=(self.identity, None, 1)))
+        self.activity = self.enterContext(patch.object(watcher, "local_activity", return_value={}))
+        self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.key = watcher.generation()
+        self.now = 0
+        self.activated = []
+        self.verified = []
+        self.preflight = self.enterContext(patch.object(watcher, "output", return_value=json.dumps({
+            "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 1,
+        })))
+
+    def turns(self):
+        self.db.executescript(RUNNING)
+        self.listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.listener.bind(str(self.address))
+        self.listener.listen()
+        self.listener.settimeout(3)
+
+    def follow(self, until, step=lambda: None):
+        def pause(seconds):
+            self.now += seconds
+            step()
+            if self.now > until:
+                self.marker.unlink(missing_ok=True)
+
+        def activate(identity):
+            self.assertEqual(self.identity, identity)
+            self.assertEqual("attempted", watcher.disposition(watcher.generation()))
+            self.activated.append(self.now)
+
+        watcher.follow(activate=activate, verify=lambda identity: self.verified.append(self.now), pause=pause, clock=lambda: self.now)
+
+    def exchange(self, *, ready=b"ready\n", accepted=b"requested\n", before_ready=lambda: None,
+                 before_ack=lambda: None):
+        conn, _ = self.listener.accept()
+        conn.settimeout(3)
+        with conn, conn.makefile("rb") as reader:
+            line = reader.readline()
+            if not line:
+                return None
+            self.assertEqual({"pid": os.getpid(), "targetVersion": self.identity[3],
+                              "runIds": ["r1", "r2"]}, json.loads(line))
+            self.assertIsNone(watcher.disposition(self.key))
+            before_ready()
+            conn.sendall(ready)
+            commit = reader.readline()
+            if commit:
+                self.assertEqual(b"commit\n", commit)
+                self.assertEqual("attempted", watcher.disposition(self.key))
+                self.assertFalse(self.activated)
+                before_ack()
+                conn.sendall(accepted)
+            return commit
+
+    def guarded(self, until=300, step=lambda: None, **options):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.exchange, **options)
+            self.follow(until, step)
+            return result.result()
+
+    def test_idle_without_socket_still_rechecks_and_claims_once(self):
+        self.follow(2 * watcher.WINDOW)
+        self.assertEqual([300], self.activated)
+        self.preflight.assert_not_called()
+
+    def test_cli_can_cancel_and_resume_but_cannot_rearm_an_attempt(self):
+        self.preflight.return_value = "active"
+        with patch("sys.argv", ["watcher", "--cancel"]):
+            watcher.main()
+            self.assertEqual("skipped", watcher.disposition(self.key))
+        with patch("sys.argv", ["watcher", "--arm"]):
+            watcher.main()
+            self.assertIsNone(watcher.disposition(self.key))
+            watcher.record(self.key, "attempted")
+            with self.assertRaises(watcher.Cancel):
+                watcher.main()
+
+    def test_idle_requires_fresh_window_after_final_race_and_probe_gap(self):
+        samples_at_boundary = iter(({}, {"terminal": 1}))
+
+        def probe(_):
+            return next(samples_at_boundary) if self.now == 300 else {}
+
+        def pause(seconds):
+            self.now += 3 * seconds if self.now == 420 else seconds
+            self.assertLess(self.now, 900)
+
+        watcher.watch(self.identity, probe=probe, activate=lambda _: self.activated.append(self.now),
+                      clock=lambda: self.now, pause=pause)
+        self.assertEqual([810], self.activated)
+
+    def test_handoff_resets_on_changed_native_turn_and_other_activity(self):
+        self.turns()
+
+        def step():
+            if self.now == 120:
+                self.activity.return_value = {"agent child processes": 1}
+            else:
+                self.activity.return_value = {}
+            if self.now == 360:
+                self.db.execute("""UPDATE orchestration_v2_projection_provider_turns
+                    SET payload_json=json_set(payload_json,'$.nativeTurnRef.nativeId','replacement')
+                    WHERE thread_id='t2'""")
+                self.db.commit()
+
+        self.assertEqual(b"commit\n", self.guarded(1000, step))
+        self.assertEqual([660], self.verified)
+        self.assertFalse(self.activated)
+        self.preflight.assert_called_once_with(self.command, "__service-preflight", "--database-path",
+                                               watcher.DATA / "statev2.sqlite", "--launcher-protocol", "4")
+
+    def test_busy_retries_only_after_another_window(self):
+        self.turns()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.exchange, ready=b"busy\n")
+            second = pool.submit(self.exchange)
+            self.follow(630)
+            self.assertEqual(b"", first.result())
+            self.assertEqual(b"commit\n", second.result())
+        self.assertEqual([630], self.verified)
+        self.assertFalse(self.activated)
+
+    def test_missing_private_endpoint_does_not_count_toward_idle(self):
+        self.turns()
+        watcher.DATA.chmod(0o755)
+        self.assertIsNone(watcher.guard_socket(self.identity[1]))
+        watcher.DATA.chmod(0o700)
+        self.address.unlink()
+        self.address.touch()
+        self.assertIsNone(watcher.guard_socket(self.identity[1]))
+        self.address.unlink()
+
+        def step():
+            if self.now == 360:
+                for table in ("runs", "provider_turns", "provider_threads", "runtime_requests"):
+                    self.db.execute("DELETE FROM orchestration_v2_projection_" + table)
+                self.db.execute("DELETE FROM orchestration_v2_effect_outbox")
+                self.db.commit()
+
+        self.follow(660, step)
+        self.assertEqual([660], self.activated)
+        self.preflight.assert_not_called()
+
+    def test_staged_preflight_must_explicitly_support_handoff(self):
+        self.turns()
+        valid = json.loads(self.preflight.return_value)
+        for change in ({"version": "other"}, {"launcherProtocol": 3}, {"status": "blocked"},
+                       {"codexHandoff": True}, {"codexHandoff": 2}, {}):
+            with self.subTest(change=change):
+                result = valid | change
+                if not change:
+                    del result["codexHandoff"]
+                self.preflight.return_value = json.dumps(result)
+                self.now = 0
+                self.marker.write_text(self.identity[3])
+                with patch.object(socket.socket, "connect", side_effect=AssertionError):
+                    self.follow(300)
+                self.assertFalse(self.activated)
+                self.assertFalse((watcher.STATE / "last").exists())
+
+    def test_downgrade_only_uses_idle_path(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "1.0.0-grant.10", self.identity[3])
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.follow(330)
+        self.assertFalse(self.activated)
+        self.preflight.assert_not_called()
+
+    def test_peer_must_match_both_pid_and_uid_before_sending(self):
+        self.turns()
+        for pid, uid in ((os.getpid() + 1, os.getuid()), (os.getpid(), os.getuid() + 1)):
+            with self.subTest(pid=pid, uid=uid):
+                self.now = 0
+                self.marker.write_text(self.identity[3])
+                creds = struct.pack("iII", pid, uid, os.getgid())
+                with patch.object(socket.socket, "getsockopt", return_value=creds):
+                    self.assertIsNone(self.guarded())
+                self.assertFalse(self.activated)
+
+    def test_ready_rechecks_db_os_target_identity_marker_and_cancellation(self):
+        self.turns()
+
+        def new_work():
+            self.db.execute("INSERT INTO workflow_runs VALUES ('running')")
+            self.db.commit()
+
+        def restage():
+            new = self.marker.with_suffix(".new")
+            new.write_text(self.identity[3])
+            new.replace(self.marker)
+
+        for change in (new_work, lambda: setattr(self.activity, "return_value", {"terminal": 1}),
+                       lambda: self.command.write_text("changed"),
+                       lambda: setattr(self.snapshot, "return_value", (("b" * 32, *self.identity[1:]), None, 1)),
+                       restage, lambda: watcher.record(self.key, "skipped")):
+            with self.subTest(change=change):
+                self.now = 0
+                self.marker.write_text(self.identity[3])
+                self.key = watcher.generation()
+                self.db.execute("DELETE FROM workflow_runs")
+                self.db.commit()
+                self.activity.return_value = {}
+                self.snapshot.return_value = (self.identity, None, 1)
+                self.assertEqual(b"", self.guarded(before_ready=change))
+                self.assertFalse(self.activated)
+                self.assertNotEqual("attempted", watcher.disposition(self.key))
+
+    def test_deadline_includes_reservation(self):
+        self.turns()
+        self.assertEqual(b"", self.guarded(before_ready=lambda: setattr(self, "now", 309)))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.activated)
+
+    def test_slow_final_check_abandons_reservation_before_claim(self):
+        self.turns()
+
+        def delayed(*_):
+            self.now += 6
+            return {}
+
+        self.assertEqual(b"", self.guarded(before_ready=lambda: setattr(self.activity, "side_effect", delayed)))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.activated)
+
+    def test_explicit_refusal_permits_a_later_attempt(self):
+        self.turns()
+        self.assertEqual(b"commit\n", self.guarded(accepted=b"declined\n"))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+        self.assertFalse(self.activated)
+
+    def test_lost_commit_ack_never_retries_this_staging(self):
+        self.turns()
+        self.assertEqual(b"commit\n", self.guarded(1000, accepted=b""))
+        self.assertEqual("attempted", watcher.disposition(self.key))
+        self.assertFalse(self.activated)
+        self.preflight.assert_called_once()
+
+    def test_stale_ack_does_not_restart(self):
+        self.turns()
+        self.assertEqual(b"commit\n", self.guarded(before_ack=lambda: setattr(self, "now", 331)))
+        self.assertFalse(self.activated)
+
+    def test_refused_connection_and_preflight_timeout_do_not_claim(self):
+        self.turns()
+        self.listener.close()
+        self.preflight.side_effect = [subprocess.TimeoutExpired("preflight", 8), self.preflight.return_value]
+        self.follow(630)
+        self.assertEqual(2, self.preflight.call_count)
+        self.assertFalse(self.activated)
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_socket_read_timeout_never_claims_before_ready(self):
+        self.turns()
+        with patch.object(socket.socket, "recv", side_effect=TimeoutError) as receive:
+            self.follow(300)
+        receive.assert_called_once()
+        self.assertFalse(self.activated)
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_older_helper_requires_its_exact_private_entrypoint_and_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            scope = proc / "app-t3code-agents.slice" / "t3code-codex-deadbeef.scope"
+            exe = watcher.RT / "versions" / "0.1.13-grant.17" / "t3"
+            cmdline = proc / "cmdline"
+            cmdline.write_bytes(b"t3\0__codex-host\0")
+            self.assertTrue(watcher.continuing_host(proc, exe, scope))
+            self.assertTrue(watcher.continuing_host(proc, exe.with_name("t3 (deleted)"), scope))
+            self.assertFalse(watcher.continuing_host(proc, exe.with_name("other (deleted)"), scope))
+            self.assertFalse(watcher.continuing_host(proc, exe, proc))
+            self.assertFalse(watcher.continuing_host(proc, proc / "t3", scope))
+            cmdline.write_bytes(b"t3\0serve\0")
+            self.assertFalse(watcher.continuing_host(proc, exe, scope))
+
+    def test_only_stable_accepted_turns_can_handoff(self):
+        self.turns()
+        self.assertTrue(watcher.check(self.identity))
+        for kind in ("user_input", "command", "file-change", "permission"):
+            self.db.execute("UPDATE orchestration_v2_projection_runtime_requests SET kind=?", (kind,))
+            self.db.commit()
+            self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
+            ('t1','r1','approval_request','waiting',NULL,'p1','turn1','{"requestId":"q"}')""")
+        self.db.commit()
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        self.db.execute("DELETE FROM orchestration_v2_projection_turn_items")
+        self.db.execute("DELETE FROM orchestration_v2_projection_runtime_requests")
+        self.db.execute("DELETE FROM orchestration_v2_effect_outbox")
+        self.db.commit()
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+
+    def test_unmatched_and_unrelated_work_blocks_handoff(self):
+        for sql in (
+            "UPDATE orchestration_v2_projection_runs SET status='starting' WHERE run_id='r2'",
+            "UPDATE orchestration_v2_projection_runs SET payload_json='{}' WHERE run_id='r2'",
+            "UPDATE orchestration_v2_projection_runs SET requested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+            "UPDATE orchestration_v2_projection_run_attempts SET status='superseded'",
+            "UPDATE orchestration_v2_projection_provider_turns SET payload_json='{}'",
+            "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(payload_json,'$.promptDropped',1)",
+            "UPDATE orchestration_v2_projection_provider_turns SET run_attempt_id='a1' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_provider_threads SET driver='claude' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json=json_set(payload_json,'$.pendingBackgroundTasks',json('[1]'))",
+            "UPDATE orchestration_v2_projection_provider_sessions SET status='stopped'",
+            "INSERT INTO orchestration_v2_projection_provider_turns SELECT * FROM orchestration_v2_projection_provider_turns LIMIT 1",
+            "INSERT INTO orchestration_v2_projection_provider_threads (status,payload_json) VALUES ('active','{}')",
+            "UPDATE orchestration_v2_projection_runtime_requests SET kind='dynamic_tool_call'",
+            "UPDATE orchestration_v2_projection_runtime_requests SET provider_turn_id='turn2'",
+            "UPDATE orchestration_v2_projection_runtime_requests SET payload_json=json_set(payload_json,'$.responseCapability.type','message')",
+            "UPDATE orchestration_v2_projection_runtime_requests SET payload_json=json_set(payload_json,'$.responseCapability.providerSessionId','other')",
+            "INSERT INTO orchestration_v2_effect_outbox VALUES ('start','t1','provider-turn.start','running','{}')",
+            "INSERT INTO orchestration_v2_effect_outbox VALUES ('steer','t2','provider-turn.steer','pending','{}')",
+            "INSERT INTO orchestration_v2_projection_subagents (status) VALUES ('running')",
+            "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('dynamic_tool','pending')",
+            "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('command_execution','waiting')",
+            "UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_threads SET deleted_at='now' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('snoozedUntil','later')",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('settledAt','now')",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('creationSource','provider','lineage',json_object('relationshipToParent','subagent'))",
+            "INSERT INTO orchestration_v2_projection_turn_items (thread_id, run_id, type, status) VALUES ('t2','r2','run_interrupt_request','completed')",
+            "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('compaction','running')",
+            "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('web_search','running')",
+            "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('approval_request','waiting')",
+            "INSERT INTO orchestration_v2_thread_launch_workflows VALUES ('running')",
+            "INSERT INTO workflow_runs VALUES ('running')",
+            "INSERT INTO scheduled_task_webhook_pending VALUES ('event')",
+            "INSERT INTO scheduled_tasks VALUES (1, datetime('now','+1 minute'))",
+        ):
+            with self.subTest(sql=sql):
+                with closing(sqlite3.connect(":memory:")) as db:
+                    db.executescript(SCHEMA + RUNNING + sql)
+                    self.assertIsNone(watcher.handoff(db, watcher.work(db)))
+
+
+if __name__ == "__main__":
+    unittest.main()

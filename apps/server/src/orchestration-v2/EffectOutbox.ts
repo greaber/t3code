@@ -31,6 +31,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { RestartAdmission, type makeRestartAdmission } from "./RestartAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
@@ -236,6 +237,8 @@ export class EffectOutboxError extends Schema.TaggedError<EffectOutboxError>()(
 const isEffectOutboxError = Schema.is(EffectOutboxError);
 
 export interface EffectOutboxV2Shape {
+  readonly restartAdmission?: ReturnType<typeof makeRestartAdmission>;
+  readonly restartIdle?: Effect.Effect<boolean, EffectOutboxError>;
   readonly awaitAvailable: Effect.Effect<void>;
   readonly hasPendingProviderControl?: (
     threadId: ThreadId,
@@ -436,7 +439,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) => new EffectOutboxError({ operation, cause })),
       );
 
+    const restartAdmission = yield* RestartAdmission;
     const service: EffectOutboxV2Shape = {
+      ...(restartAdmission ? { restartAdmission } : {}),
+      restartIdle: sql`SELECT 1 FROM orchestration_v2_effect_outbox
+        WHERE status IN ('pending','running') LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length === 0),
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
+        ),
+      ),
       enqueue: Effect.fn("EffectOutbox.enqueue")(
         function* (effects) {
           const now = yield* DateTime.now;
@@ -668,6 +680,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             });
           }
         },
+        (claim) => restartAdmission?.track(claim, Effect.succeedNone) ?? claim,
         Effect.mapError((cause) =>
           isEffectOutboxError(cause) ? cause : new EffectOutboxError({ operation: "claim", cause }),
         ),

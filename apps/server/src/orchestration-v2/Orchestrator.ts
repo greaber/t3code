@@ -413,7 +413,17 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
   }
 }
 
+export class OrchestratorRestartPendingError extends Schema.TaggedError<OrchestratorRestartPendingError>()(
+  "OrchestratorRestartPendingError",
+  { commandId: CommandId },
+) {
+  override get message(): string {
+    return "A server update is starting. Retry the command after reconnecting.";
+  }
+}
+
 export const OrchestratorV2Error = Schema.Union([
+  OrchestratorRestartPendingError,
   OrchestratorDispatchError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
@@ -17500,7 +17510,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // An accepted Stop must invalidate waiting retries before releasing the thread lock.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
-    const dispatch = dispatchCommandWithReceipt(...args);
+    const work = dispatchCommandWithReceipt(...args);
+    const dispatch =
+      effectOutbox.restartAdmission?.track(
+        work,
+        Effect.failSync(
+          () => new OrchestratorRestartPendingError({ commandId: command.commandId }),
+        ),
+      ) ?? work;
     if (command.type !== "thread.stop") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) =>

@@ -10,8 +10,13 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
 }).pipe(
   Command.unlisted,
   Command.withHandler(({ databasePath, launcherProtocol }) =>
-    Console.log(JSON.stringify(runServicePreflight({ databasePath, launcherProtocol }))).pipe(
-      Effect.asVoid,
-    ),
+    Console.log(
+      JSON.stringify({
+        ...runServicePreflight({ databasePath, launcherProtocol }),
+        // Bump when a parked host, Codex launch identity or turn snapshot from
+        // earlier releases can no longer be adopted without restarting the turn.
+        codexHandoff: 1,
+      }),
+    ).pipe(Effect.asVoid),
   ),
 );
