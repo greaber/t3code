@@ -4,7 +4,6 @@ import {
   type ModelSelection,
   OrchestrationV2ShellSnapshotJson,
   OrchestrationV2ThreadProjectionJson,
-  type OrchestratorMcpImportedMessage,
   type ProjectId,
   type ProviderInteractionMode,
   type RuntimeMode,
@@ -31,6 +30,7 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
+import { conversationForImport } from "./handoff/conversationForImport.ts";
 import * as HandoffGit from "./handoff/HandoffGit.ts";
 
 const HUB_TIMEOUT = Duration.seconds(20);
@@ -309,28 +309,7 @@ const make = Effect.gen(function* () {
       );
     });
 
-    // Extract user/assistant conversation messages (4 MiB / 2000 message cap, matching ThreadHandoff).
-    const messages: Array<OrchestratorMcpImportedMessage> = [];
-    let bytes = 0;
-    for (const message of projection.messages.toReversed()) {
-      if (
-        message.streaming ||
-        message.notification !== undefined ||
-        message.delegatedCompletion !== undefined ||
-        message.text.trim() === ""
-      ) {
-        continue;
-      }
-      const imported: OrchestratorMcpImportedMessage = {
-        role: message.role === "user" ? "user" : "assistant",
-        text: message.text.slice(0, 200_000),
-        createdAt: DateTime.formatIso(message.createdAt),
-      };
-      bytes += Buffer.byteLength(imported.text) + 64;
-      if (bytes > 4 * 1024 * 1024) break;
-      messages.push(imported);
-    }
-    messages.reverse();
+    const messages = conversationForImport(projection.messages, projection.turnItems);
 
     const handoffId = `mirror-resume:${DateTime.formatIso(projection.updatedAt)}`;
     let bundleApplied = false;

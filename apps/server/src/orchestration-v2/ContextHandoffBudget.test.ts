@@ -197,6 +197,24 @@ describe("handoff budget", () => {
     assert.deepEqual(selected.messages, messages);
   });
 
+  it("keeps the agent's question ahead of tool output when handing off a short answer", () => {
+    const question = {
+      ...message("which", "assistant", "Which branch?"),
+      kind: "user_input_request" as const,
+    };
+    const command = {
+      ...message("tool", "assistant", "x".repeat(900)),
+      kind: "command_execution" as const,
+    };
+    const reply = message("reply", "user", "Stable");
+    const selected = selectHistory({
+      messages: [question, command, reply],
+      coverage: "runs 1-2",
+      budget: 2_100,
+    });
+    assert.deepEqual(selected.messages, [question, reply]);
+  });
+
   it("points history recovery at the omitted items instead of a read from the thread's start", () => {
     const omitted = message("item:omitted", "assistant", "o".repeat(4_000));
     const selected = selectHistory({
