@@ -19,7 +19,6 @@ import {
   type GitPreparePullRequestThreadResult,
   type GitPullRequestRefInput,
   type VcsPullResult,
-  type VcsRemoveWorktreeInput,
   type GitResolvePullRequestResult,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
@@ -131,9 +130,7 @@ export class GitWorkflowService extends Context.Service<
       cwd: string,
       remoteName: string,
     ) => Effect.Effect<string | null, GitCommandError>;
-    readonly removeWorktree: (
-      input: VcsRemoveWorktreeInput,
-    ) => Effect.Effect<void, GitCommandError>;
+    readonly removeWorktree: GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"];
     readonly pruneWorktrees: (input: {
       readonly cwd: string;
     }) => Effect.Effect<void, GitCommandError>;
@@ -520,9 +517,9 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
-    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function (input) {
+    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function (input, beforeRemove) {
       return ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
-        Effect.andThen(git.removeWorktree(input)),
+        Effect.andThen(git.removeWorktree(input, beforeRemove)),
       );
     }),
     pruneWorktrees: Effect.fn("GitWorkflowService.pruneWorktrees")(function (input) {

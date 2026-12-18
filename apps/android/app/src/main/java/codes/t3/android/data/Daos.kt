@@ -15,6 +15,7 @@ data class ShellCursorRow(
     val historyCursor: String?,
     val archivedAt: Long?,
     val isSubagent: Boolean,
+    val hasPendingRequest: Boolean,
 )
 
 data class ThreadCursorRow(
@@ -22,6 +23,8 @@ data class ThreadCursorRow(
     val lastSyncedSequence: Long?,
     val updatedAt: Long,
 )
+
+data class RequestObservation(val requestId: String, val status: String, val observedSequence: Long)
 
 data class EnvironmentSummary(
     val id: String,
@@ -299,8 +302,14 @@ interface ThreadDao {
     @Query("UPDATE threads SET historyCursor = :cursor WHERE environmentId = :envId AND threadId = :threadId")
     suspend fun updateHistoryCursor(envId: String, threadId: String, cursor: String)
 
-    @Query("SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent FROM threads WHERE environmentId = :envId")
+    @Query("SELECT threadId, lastSyncedSequence, historyCursor, archivedAt, isSubagent, hasPendingRequest FROM threads WHERE environmentId = :envId")
     suspend fun getShellCursors(envId: String): List<ShellCursorRow>
+
+    @Query("""
+        SELECT threadId FROM threads WHERE environmentId = :envId AND hasPendingRequest = 1
+        UNION SELECT threadId FROM pending_requests WHERE environmentId = :envId AND status IN ('pending', 'unverified')
+    """)
+    suspend fun getBadgedThreadIds(envId: String): List<String>
 
     @Query("DELETE FROM threads WHERE environmentId = :envId AND threadId IN (:ids)")
     suspend fun removeShellRows(envId: String, ids: List<String>)
@@ -396,7 +405,7 @@ interface PendingRequestDao {
         """
         SELECT * FROM pending_requests
         WHERE environmentId = :envId AND threadId = :threadId AND status = 'pending'
-        ORDER BY createdAt, requestId LIMIT 1
+        ORDER BY kind = 'user_input', createdAt DESC, requestId DESC LIMIT 1
         """,
     )
     suspend fun firstPending(envId: String, threadId: String): PendingRequestEntity?
@@ -428,18 +437,33 @@ interface PendingRequestDao {
     """)
     suspend fun unverifiedThreads(envId: String, threadIds: List<String>): List<String>
 
-    // A window includes all pending requests, but completed ones can age out.
     @Query("""
-        UPDATE pending_requests SET status = 'absent'
-        WHERE environmentId = :envId AND threadId = :threadId AND status IN ('pending', 'unverified')
+        SELECT * FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId
+        AND status IN ('pending', 'unverified') ORDER BY requestId
     """)
-    suspend fun closePending(envId: String, threadId: String)
+    suspend fun openRequests(envId: String, threadId: String): List<PendingRequestEntity>
+
+    @Query("""
+        SELECT requestId, status, observedSequence FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND observedSequence > :cursor
+        AND status <> 'pending' ORDER BY requestId
+    """)
+    suspend fun decisionsAheadOfReplay(envId: String, threadId: String, cursor: Long): List<RequestObservation>
 
     @Query("""
         DELETE FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId
-        AND status != 'pending' AND requestId NOT IN (
+        AND requestId = :id AND kind = 'user_only' AND status <> 'pending'
+    """)
+    suspend fun forgetRestoredCard(envId: String, threadId: String, id: String)
+
+    // Drop older form contents, but retain the IDs and decisions to reject delayed replays.
+    @Query("""
+        UPDATE pending_requests SET title = '', prompt = NULL, reason = NULL, payloadJson = '{}'
+        WHERE environmentId = :envId AND threadId = :threadId
+        AND (title <> '' OR prompt IS NOT NULL OR reason IS NOT NULL OR payloadJson <> '{}')
+        AND status NOT IN ('pending', 'unverified') AND requestId NOT IN (
             SELECT requestId FROM pending_requests WHERE environmentId = :envId AND threadId = :threadId
-            AND status != 'pending' ORDER BY createdAt DESC, requestId DESC LIMIT 32
+            AND status NOT IN ('pending', 'unverified') ORDER BY observedSequence DESC, createdAt DESC, requestId DESC LIMIT 32
         )
     """)
     suspend fun trimClosed(envId: String, threadId: String)

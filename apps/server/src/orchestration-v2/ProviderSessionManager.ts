@@ -99,6 +99,31 @@ const NO_NATIVE_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = Number.POSITIVE_INFINITY;
 const IDLE_DEFERRAL_LOG_INTERVAL_MS = 60 * 60 * 1000;
 
+// Several starts can fail before the adapter learns which retry owns the load.
+export const retryRestartLoad = Effect.fn("ProviderSessionManager.retryRestartLoad")(function* <E>(
+  session: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  providerThread: OrchestrationV2ProviderThread,
+  run: OrchestrationV2Run,
+  readRun: (id: RunId) => Effect.Effect<OrchestrationV2Run | undefined, E>,
+) {
+  if (session.retryRestartLoad === undefined || run.restartContinuationOfRunId === undefined)
+    return;
+  let sourceId = run.restartContinuationOfRunId;
+  const seen = new Set([run.id]);
+  while (!seen.has(sourceId)) {
+    seen.add(sourceId);
+    yield* session.retryRestartLoad({ providerThread, runId: sourceId, retryRunId: run.id });
+    const source = yield* readRun(sourceId);
+    if (
+      source?.status !== "failed" ||
+      source.providerThreadId !== providerThread.id ||
+      source.restartContinuationOfRunId === undefined
+    )
+      break;
+    sourceId = source.restartContinuationOfRunId;
+  }
+});
+
 /** An invalid value falls back to the default instead of failing server startup. */
 export const resolveIdleTimeoutMs = Effect.fn("ProviderSessionManager.resolveIdleTimeoutMs")(
   function* () {

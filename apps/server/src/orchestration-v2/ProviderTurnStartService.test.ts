@@ -499,6 +499,10 @@ function makeLocalCommandHarness(input: {
   readonly ensureThreadFailure?: unknown;
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeFailure?: ProviderAdapter.ProviderAdapterV2Error;
+  readonly restartLoad?: Pick<
+    ProviderAdapter.ProviderAdapterV2SessionRuntime,
+    "retryRestartLoad" | "endRestartLoad"
+  >;
   readonly interruptOpen?: boolean;
   readonly interruptRunBeforeOpenFailure?: boolean;
   readonly writeFailure?: unknown;
@@ -1158,6 +1162,7 @@ function makeLocalCommandHarness(input: {
     lastError: null,
   };
   const resumeFallbackSession = {
+    ...input.restartLoad,
     driver: providerThread.driver,
     providerSession,
     resumeThread: () =>
@@ -1409,6 +1414,12 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
+          getHandoffItems: (id, runIds) =>
+            getThreadRecords(
+              id,
+              ["turnItems"],
+              runIds === undefined ? undefined : { turnItemRunIds: runIds },
+            ).pipe(Effect.map((records) => records.turnItems)),
           getThreadRecords,
           getTurnStartContext,
           getTurnItem: () => Effect.succeed(null),
@@ -1426,6 +1437,7 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
+          forgetLoadedProviderThread: () => Effect.void,
           get: () =>
             Effect.succeed(
               input.previousTurn?.liveSession === false
@@ -3399,6 +3411,59 @@ effectIt.effect("fails rather than retries a provider thread request with an unk
   }),
 );
 
+effectIt.effect(
+  "abandons a restart load from an earlier failed start before opening a fresh session",
+  () =>
+    Effect.gen(function* () {
+      const first = RunId.make("first-load");
+      const retry = RunId.make("failed-before-load");
+      let owner: RunId | undefined = first;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        historyReadFailureAfterFallback: "No history available on the replacement",
+        restartLoad: {
+          retryRestartLoad: ({ runId, retryRunId }) =>
+            Effect.sync(() => {
+              if (owner === runId) owner = retryRunId;
+            }),
+          endRestartLoad: ({ runId, providerThread }) =>
+            Effect.sync(() => {
+              if (
+                owner === runId &&
+                providerThread.nativeThreadRef?.nativeId === "native-resume-thread"
+              )
+                owner = undefined;
+            }),
+        },
+      });
+      const projection = harness.projection();
+      const run = projection.runs[0]!;
+      harness.setProjection({
+        ...projection,
+        runs: [
+          { ...run, id: first, ordinal: 1, status: "failed", activeAttemptId: null },
+          {
+            ...run,
+            id: retry,
+            ordinal: 2,
+            status: "failed",
+            activeAttemptId: null,
+            restartContinuationOfRunId: first,
+          },
+          { ...run, ordinal: 3, restartContinuationOfRunId: retry },
+        ],
+      });
+      let stillLoaded: RunId | undefined = first;
+      harness.fallbackEnsureThread.mockImplementation(() => {
+        stillLoaded = owner;
+        return Effect.succeed({ ...projection.providerThreads.at(-1)!, nativeThreadRef: null });
+      });
+      const failure = yield* Effect.flip(harness.start);
+      expect(failure.cause).toMatchObject({ _tag: "ProjectionStoreReadError" });
+      expect(stillLoaded).toBeUndefined();
+    }),
+);
+
 effectIt.effect("fails rather than starts a fresh thread when a resume outcome is unknown", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({
@@ -3557,6 +3622,20 @@ effectIt.effect("does not mistake a failed state read for a superseded run", () 
     const finalizeCheck = yield* Effect.flip(controls.shouldFinalizeRun!());
     expect(startCheck._tag).toBe("ProjectionStoreReadError");
     expect(finalizeCheck._tag).toBe("ProjectionStoreReadError");
+    const child = {
+      threadId: ThreadId.make("child"),
+      providerThreadId: ProviderThreadId.make("child"),
+    };
+    harness.getThreadRecords.mockImplementationOnce(() =>
+      Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: child.threadId })),
+    );
+    expect(yield* controls.readLatestProviderTurnOrdinal!(child)).toBeNull();
+    harness.getThreadRecords.mockImplementationOnce(() =>
+      Effect.fail(
+        new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId: child.threadId }),
+      ),
+    );
+    expect(yield* controls.readLatestProviderTurnOrdinal!(child)).toBe(0);
   }),
 );
 

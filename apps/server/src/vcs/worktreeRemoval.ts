@@ -62,6 +62,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   readonly cwd: string;
   readonly worktreePath: string;
   readonly force: boolean;
+  readonly beforeRemove?: Parameters<GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"]>[1];
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly run: (args: ReadonlyArray<string>, cwd: string) => Effect.Effect<A, E, R>;
 }) {
@@ -113,6 +114,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     Effect.orElseSucceed(() => false),
   );
   if (!linked) {
+    if (input.beforeRemove) yield* input.beforeRemove(worktreePath);
     return yield* input.run(
       [
         ...statusConfig,
@@ -236,9 +238,10 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     .readFileString(gitFile)
     .pipe(Effect.mapError(() => notAWorktree));
   const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
-  for (const name of yield* fileSystem
-    .readDirectory(worktreePath)
-    .pipe(Effect.mapError(failedToDelete))) {
+  const names = yield* fileSystem.readDirectory(worktreePath).pipe(Effect.mapError(failedToDelete));
+  // Git inspection can take long enough for another thread to attach to this checkout.
+  if (input.beforeRemove) yield* input.beforeRemove(worktreePath);
+  for (const name of names) {
     if (name === ".git") continue;
     yield* fileSystem
       .remove(path.join(worktreePath, name), { recursive: true })
