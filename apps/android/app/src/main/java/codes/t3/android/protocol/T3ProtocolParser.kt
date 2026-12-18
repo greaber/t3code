@@ -1066,8 +1066,10 @@ object T3ProtocolParser {
                 else -> "approval"
             }
         val rawStatus = obj["status"]?.jsonPrimitive?.contentOrNull ?: "pending"
-        val status = if (!isTurn) rawStatus else when (rawStatus) {
-            "waiting", "running", "pending" -> "pending"
+        val status = when {
+            rawStatus == "waiting" -> "pending"
+            !isTurn -> rawStatus
+            rawStatus == "running" || rawStatus == "pending" -> "pending"
             else -> "resolved"
         }
         val createdAt = parseIsoToEpochMs(

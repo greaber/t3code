@@ -400,12 +400,13 @@ class EnvironmentSyncSession(
     internal suspend fun applyShellItem(obj: JsonObject) {
         val kind = obj.getValue("kind").jsonPrimitive.content
         if (kind == "snapshot") {
-            applyShellSnapshot(obj.getValue("snapshot").jsonObject, archiveOnly = false)
+            applyShellSnapshot(obj.getValue("snapshot").jsonObject, archiveOnly = false, fallback = obj.isFallback())
             batchSyncTrigger.trySend(Unit)
             return
         }
 
         val sequence = requireNotNull(obj.getValue("sequence").jsonPrimitive.longOrNull)
+        var deleted: String? = null
         val change = db.withTransaction {
             var notification: Pair<ShellCursorRow?, ParsedThreadShell>? = null
             when (kind) {
@@ -420,7 +421,10 @@ class EnvironmentSyncSession(
                         forcedArchived = obj["location"]?.jsonPrimitive?.contentOrNull == "archive",
                     ))
                     if (parsed.deletedAt != null) {
-                        removeThread(parsed.threadId)
+                        if (obj.isLiveReceipt()) {
+                            db.removeThread(envId, parsed.threadId)
+                            deleted = parsed.threadId
+                        }
                     } else {
                         val previous = db.threads().getShellCursor(envId, parsed.threadId)
                         db.threads().upsert(parsed.toEntity(envId, previous))
@@ -432,17 +436,22 @@ class EnvironmentSyncSession(
                     val id = obj.getValue("threadId").jsonPrimitive.content
                     val archived = obj["location"]?.jsonPrimitive?.contentOrNull == "archive"
                     val cached = db.threads().getById(envId, id)
-                    if (cached != null && (cached.archivedAt != null) == archived) removeThread(id)
+                    if (cached != null && (cached.archivedAt != null) == archived) {
+                        if (db.threads().getRequestBadges(envId, id).isEmpty()) db.removeThread(envId, id)
+                        else refreshBadges(id)
+                    }
                 }
                 else -> error("Unsupported thread list update")
             }
             db.environments().updateShellSequence(envId, sequence)
             notification
         }
+        deleted?.let { notifier.cancelThreadRequests(envId, it) }
         if (change != null) {
             val (previous, next) = change
             maybeNotifyShellChange(previous, next)
             if (previous?.pendingRequestId != next.pendingRequestId ||
+                previous?.pendingRequestKind != next.pendingRequestKind ||
                 (previous?.hasPendingRequest == true) != next.hasPendingRequest
             ) refreshBadges(next.threadId)
             if (next.threadId != focus.value?.id && next.archivedAt == null) {
@@ -451,13 +460,7 @@ class EnvironmentSyncSession(
         }
     }
 
-    private suspend fun removeThread(threadId: String) {
-        db.threads().delete(envId, threadId)
-        db.threadItems().deleteByThread(envId, threadId)
-        db.pendingRequests().deleteByThread(envId, threadId)
-    }
-
-    private suspend fun applyShellSnapshot(snapshot: JsonObject, archiveOnly: Boolean) {
+    internal suspend fun applyShellSnapshot(snapshot: JsonObject, archiveOnly: Boolean, fallback: Boolean = false) {
         val sequence = requireNotNull(snapshot.getValue("snapshotSequence").jsonPrimitive.longOrNull)
         val projects = snapshot.getValue("projects").jsonArray.map {
             requireNotNull(T3ProtocolParser.parseProject(it.jsonObject)).toEntity(envId)
@@ -471,8 +474,9 @@ class EnvironmentSyncSession(
         val received = threads.mapTo(HashSet()) { it.threadId }
         db.withTransaction {
             db.projects().upsertAll(projects)
-            // An offline mirror can emit a synchronized but empty list after project enrichment.
-            if (threads.isEmpty()) return@withTransaction
+            // A live empty list still advances the cursor. removeShellRows protects
+            // both sources of pending requests, even for an unmarked mirror response.
+            if (threads.isEmpty() && (fallback || !snapshot.isLiveReceipt("snapshotSequence"))) return@withTransaction
             val cached = db.threads().getShellCursors(envId).associateBy { it.threadId }
             db.threads().upsertAll(threads.map {
                 it.toEntity(envId, cached[it.threadId])
@@ -498,7 +502,7 @@ class EnvironmentSyncSession(
 
         // 1. New pending approval or user question
         if (next.hasPendingRequest && next.pendingRequestId != null) {
-            val key = "$envId:${next.threadId}:${next.pendingRequestId}"
+            val key = requestTag(envId, next.threadId, next.pendingRequestId)
             if (notifiedRequests.add(key)) {
                 notifier.notifyPendingRequest(
                     envId = envId,
@@ -526,10 +530,12 @@ class EnvironmentSyncSession(
         }
     }
 
+    internal fun takeBadgeChecks() = badgeChecks.getAndUpdate { emptySet() }
+
     private suspend fun runBadgeChecks(socket: EffectRpcSocket) {
         while (true) {
             badgeChecks.first { it.isNotEmpty() }
-            val checks = badgeChecks.getAndUpdate { emptySet() }
+            val checks = takeBadgeChecks()
             val ids = if (null in checks) db.threads().getBadgedThreadIds(envId) else checks.filterNotNull()
             for (id in ids) {
                 try {
@@ -545,6 +551,8 @@ class EnvironmentSyncSession(
                                 socket.call(T3RpcMethods.GET_THREAD_FAMILY, buildJsonObject { put("threadId", id) })
                                     .jsonObject
                             },
+                            loadArchive = { socket.call(T3RpcMethods.GET_ARCHIVED_SHELL_SNAPSHOT).jsonObject },
+                            onDeleted = { notifier.cancelThreadRequests(envId, id) },
                         )
                     }
                     closed?.forEach { notifier.cancelPendingRequest(envId, id, it) }
@@ -638,13 +646,14 @@ class EnvironmentSyncSession(
                 }
                 "thread.event" -> {
                     val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
-                    val seq = obj["sequence"]?.jsonPrimitive?.longOrNull ?: return@collect
-                    val ev = obj["event"] as? JsonObject ?: return@collect
-                    applyThreadDomainEvent(tid, seq, ev)
+                    applyThreadDomainEvent(tid, obj)
                 }
                 "thread.missing" -> {
                     val tid = obj["threadId"]?.jsonPrimitive?.contentOrNull ?: return@collect
-                    db.withTransaction { removeThread(tid) }
+                    if (!obj.isFallback()) {
+                        db.withTransaction { db.removeThread(envId, tid) }
+                        notifier.cancelThreadRequests(envId, tid)
+                    }
                 }
                 "batch.complete" -> Unit
             }
@@ -747,9 +756,7 @@ class EnvironmentSyncSession(
                 false
             }
             "event" -> {
-                val seq = obj["sequence"]?.jsonPrimitive?.longOrNull ?: return false
-                val ev = obj["event"] as? JsonObject ?: return false
-                applyThreadDomainEvent(threadId, seq, ev)
+                applyThreadDomainEvent(threadId, obj)
                 false
             }
             "unknown-event" -> {
@@ -767,14 +774,25 @@ class EnvironmentSyncSession(
         val cursor = snapshot["historyCursor"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val itemEntities = projection.items.map { it.toEntity(envId, projection.threadId) }
         val pending = projection.requests.filter { it.status == "pending" }.map { it.toEntity(envId, projection.threadId) }
+        val bounded = snapshot.isBoundedSnapshot()
+        var verify = false
         db.withTransaction {
             db.threadItems().replaceThreadItems(envId, projection.threadId, itemEntities)
-            // Ordinary snapshots can be cached or race another stream. Only a badge check
-            // can retire a request just because it is absent from the returned list.
-            if (snapshot.isBoundedSnapshot()) {
-                db.pendingRequests().upsertAll(pending)
+            // Preserve explicit resolutions, but accept a different late request.
+            val open = pending.filter {
+                val status = db.pendingRequests().getStatus(envId, projection.threadId, it.requestId)
+                if (status == null) verify = true
+                status !in terminalStatuses
+            }
+            if (bounded) {
+                val ids = open.mapTo(mutableSetOf()) { it.requestId }
+                verify = verify || db.threads().getRequestBadges(envId, projection.threadId).any {
+                    (it.hasPendingRequest && it.pendingRequestId !in ids) ||
+                        (it.detailId != null && it.detailId !in ids)
+                }
+                db.pendingRequests().upsertAll(open)
             } else {
-                db.pendingRequests().insertMissing(pending)
+                db.pendingRequests().insertMissing(open)
             }
             db.threads().updateHistoryCursor(envId, projection.threadId, cursor)
             db.threads().updateSyncedSequence(envId, projection.threadId, projection.snapshotSequence)
@@ -786,18 +804,36 @@ class EnvironmentSyncSession(
                 title = projection.title,
             )
         }
+        // A late snapshot can restore an omitted ID or omit a newer pending ID.
+        // Confirm both cases with a fresh pair of reads, including during batch catch-up.
+        if (verify) refreshBadges(projection.threadId)
     }
 
     // Keep the request read and write together with its turn so a concurrent answer
     // cannot be overwritten by an older pending event.
-    private suspend fun applyThreadDomainEvent(threadId: String, sequence: Long, event: JsonObject) {
-        if (event["threadId"]?.jsonPrimitive?.contentOrNull?.let { it != threadId } == true) return
-        val closed = persistThreadDomainEvent(threadId, sequence, event) ?: return
+    private suspend fun applyThreadDomainEvent(threadId: String, envelope: JsonObject) {
+        val event = envelope["event"] as? JsonObject ?: return
+        val sequence = envelope["sequence"]?.jsonPrimitive?.longOrNull ?: return
+        if (envelope["threadId"]?.jsonPrimitive?.contentOrNull?.let { it != threadId } == true ||
+            event["threadId"]?.jsonPrimitive?.contentOrNull?.let { it != threadId } == true
+        ) return
+        val live = envelope.isLiveReceipt() && !event.isFallback() &&
+            (event["payload"] as? JsonObject)?.isFallback() != true
+        if (event["type"]?.jsonPrimitive?.contentOrNull == "thread.deleted") {
+            if (live) {
+                db.withTransaction { db.removeThread(envId, threadId) }
+                notifier.cancelThreadRequests(envId, threadId)
+            }
+            return
+        }
+        val closed = persistThreadDomainEvent(threadId, sequence, event, live) ?: return
         notifier.cancelPendingRequest(envId, threadId, closed)
         refreshBadges(threadId)
     }
 
-    private suspend fun persistThreadDomainEvent(threadId: String, sequence: Long, event: JsonObject) = db.withTransaction {
+    private suspend fun persistThreadDomainEvent(
+        threadId: String, sequence: Long, event: JsonObject, live: Boolean,
+    ) = db.withTransaction {
         var closed: String? = null
         val type = event["type"]?.jsonPrimitive?.contentOrNull
         val payload = event["payload"] as? JsonObject
@@ -806,7 +842,7 @@ class EnvironmentSyncSession(
                 if (payload != null) {
                     val itemType = payload["type"]?.jsonPrimitive?.contentOrNull
                     if (itemType == "approval_request" || itemType == "user_input_request") {
-                        closed = applyRequestUpdate(threadId, payload, isTurn = true, sequence)
+                        closed = applyRequestUpdate(threadId, payload, isTurn = true, live)
                     }
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
@@ -836,7 +872,7 @@ class EnvironmentSyncSession(
                 }
             }
             "runtime-request.updated" -> {
-                if (payload != null) closed = applyRequestUpdate(threadId, payload, isTurn = false, sequence)
+                if (payload != null) closed = applyRequestUpdate(threadId, payload, isTurn = false, live)
             }
             "run.created", "run.updated" -> {
                 if (payload != null) {
@@ -852,20 +888,16 @@ class EnvironmentSyncSession(
                     )
                 }
             }
-            "thread.deleted" -> {
-                removeThread(threadId)
-                return@withTransaction null
-            }
         }
-        db.threads().updateSyncedSequence(envId, threadId, sequence)
+        if (live) db.threads().updateSyncedSequence(envId, threadId, sequence)
         closed
     }
 
-    private suspend fun applyRequestUpdate(threadId: String, payload: JsonObject, isTurn: Boolean, sequence: Long): String? {
+    private suspend fun applyRequestUpdate(threadId: String, payload: JsonObject, isTurn: Boolean, live: Boolean): String? {
         val parsed = T3ProtocolParser.parseRuntimeRequest(payload, linkedItem = payload.takeIf { isTurn }) ?: return null
         val next = parsed.toEntity(envId, threadId)
         val closed = next.requestId.takeIf { next.status != "pending" }
-        if (closed != null && (sequence <= 0 ||
+        if (closed != null && (!live ||
             payload["status"]?.jsonPrimitive?.contentOrNull !in setOf("resolved", "cancelled", "expired", "completed")
         )) return null
         val existing = db.pendingRequests().getById(envId, threadId, parsed.requestId)

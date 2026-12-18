@@ -20,6 +20,9 @@ data class ShellCursorRow(
 )
 
 data class RequestBadgeRow(
+    val archivedAt: Long?,
+    val hasPendingRequest: Boolean,
+    val pendingRequestKind: String?,
     val pendingRequestId: String?,
     val detailId: String?,
 )
@@ -203,7 +206,8 @@ interface ThreadDao {
 
     @Query(
         """
-        SELECT t.pendingRequestId, r.requestId AS detailId
+        SELECT t.archivedAt, t.hasPendingRequest, t.pendingRequestKind, t.pendingRequestId,
+               r.requestId AS detailId
         FROM threads t LEFT JOIN pending_requests r
           ON r.environmentId = t.environmentId AND r.threadId = t.threadId AND r.status = 'pending'
         WHERE t.environmentId = :envId AND t.threadId = :threadId
@@ -215,11 +219,14 @@ interface ThreadDao {
 
     @Query(
         """
-        UPDATE threads SET hasPendingRequest = :pending, pendingRequestKind = :kind, pendingRequestId = :id
+        UPDATE threads SET hasPendingRequest = :pending, pendingRequestKind = :kind,
+                           pendingRequestId = :id, archivedAt = :archivedAt
         WHERE environmentId = :envId AND threadId = :threadId
         """,
     )
-    suspend fun updateRequestSummary(envId: String, threadId: String, pending: Boolean, kind: String?, id: String?)
+    suspend fun updateRequestSummary(
+        envId: String, threadId: String, pending: Boolean, kind: String?, id: String?, archivedAt: Long?,
+    )
 
     @Query("SELECT * FROM threads WHERE environmentId = :envId AND threadId = :threadId")
     fun observeById(envId: String, threadId: String): Flow<ThreadEntity?>
@@ -397,6 +404,14 @@ interface PendingRequestDao {
         """,
     )
     suspend fun getById(envId: String, threadId: String, requestId: String): PendingRequestEntity?
+
+    @Query(
+        """
+        SELECT status FROM pending_requests
+        WHERE environmentId = :envId AND threadId = :threadId AND requestId = :requestId
+        """,
+    )
+    suspend fun getStatus(envId: String, threadId: String, requestId: String): String?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(requests: List<PendingRequestEntity>)

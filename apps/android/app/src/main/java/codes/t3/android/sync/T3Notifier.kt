@@ -15,6 +15,12 @@ import androidx.core.content.ContextCompat
 import codes.t3.android.MainActivity
 import codes.t3.android.R
 
+private fun requestTagPrefix(envId: String, threadId: String) =
+    "req:${envId.length}:$envId:${threadId.length}:$threadId:"
+
+internal fun requestTag(envId: String, threadId: String, requestId: String) =
+    requestTagPrefix(envId, threadId) + requestId
+
 class T3Notifier(private val context: Context) {
     companion object {
         const val CHANNEL_SYNC = "t3_sync_service"
@@ -146,8 +152,13 @@ class T3Notifier(private val context: Context) {
         }
     }
 
-    private fun requestTag(envId: String, threadId: String, requestId: String) =
-        "req:$envId:$threadId:$requestId"
+    fun cancelThreadRequests(envId: String, threadId: String) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val prefix = requestTagPrefix(envId, threadId)
+        for (alert in manager.activeNotifications) {
+            if (alert.tag?.startsWith(prefix) == true) manager.cancel(alert.tag, alert.id)
+        }
+    }
 
     fun cancelPendingRequest(envId: String, threadId: String, requestId: String) {
         val tag = requestTag(envId, threadId, requestId)
