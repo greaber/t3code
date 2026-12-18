@@ -75,11 +75,11 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
   );
   let held = false;
   return yield* Effect.gen(function* () {
-    const candidates = yield* inspect;
+    const candidates = yield* Effect.interruptible(inspect);
     if (!candidates?.length) return;
     for (const item of candidates) {
       attempted.push(item);
-      if (!(yield* item.reserve)) return;
+      if (!(yield* Effect.interruptible(item.reserve))) return;
     }
     const confirm = Effect.gen(function* () {
       if (!(yield* recheck)) return false;
@@ -88,7 +88,7 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
       }
       return true;
     }).pipe(Effect.catchCause(() => Effect.succeed(false)));
-    if (!(yield* confirm)) return;
+    if (!(yield* Effect.interruptible(confirm))) return;
     held = true;
     return { confirm, cancel } satisfies RestartHold;
   }).pipe(

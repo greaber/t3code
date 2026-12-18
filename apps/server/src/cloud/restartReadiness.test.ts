@@ -5,14 +5,20 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
+import {
+  makeRestartAdmission,
+  reserveAll,
+  type RestartHold,
+} from "../orchestration-v2/RestartAdmission.ts";
 import { listenForRestart } from "./restartReadiness.ts";
 
 const version = "0.1.13-grant.17";
 const targetVersion = "0.1.13-grant.18";
 const query = { pid: process.pid, targetVersion, runIds: ["run"] };
-async function setup() {
+async function setup(reserve?: Effect.Effect<RestartHold | undefined>) {
   const baseDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-hold-"));
   const runtime = NodePath.join(baseDir, "runtime");
   await NodeFSP.mkdir(runtime);
@@ -38,6 +44,7 @@ async function setup() {
         calls.push("requested");
       },
       reserve: (ids) =>
+        reserve ??
         Effect.sync(() => {
           calls.push(...ids);
           return {
@@ -142,3 +149,59 @@ it
     operation === "accept" ? ["run", "requested", "cancelled"] : ["run", "cancelled"],
   );
 });
+
+for (const stage of ["inspection", "reserve", "policy", "commit"] as const) {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    `reopens admission when the watcher disconnects during ${stage}`,
+    () =>
+      Effect.gen(function* () {
+        const gate = makeRestartAdmission();
+        const entered = yield* Deferred.make<void>();
+        const released = yield* Deferred.make<void>();
+        const stall = Effect.andThen(Deferred.succeed(entered, undefined), Effect.never);
+        const events: string[] = [];
+        let checks = 0;
+        const participant = {
+          reserve: Effect.andThen(
+            Effect.sync(() => {
+              events.push("paused");
+            }),
+            stage === "reserve" ? stall : Effect.succeed(true),
+          ),
+          confirm: Effect.suspend(() =>
+            stage === "policy" || (stage === "commit" && ++checks === 2)
+              ? stall
+              : Effect.succeed(true),
+          ),
+          cancel: Effect.sync(() => {
+            events.push("resumed");
+          }),
+        };
+        const reservation = reserveAll(
+          {
+            ...gate,
+            resume: Effect.andThen(gate.resume, Deferred.succeed(released, undefined)).pipe(
+              Effect.asVoid,
+            ),
+          },
+          stage === "inspection" ? stall : Effect.succeed([participant]),
+          Effect.succeed(true),
+        );
+        const fixture = yield* Effect.acquireDisposable(Effect.promise(() => setup(reservation)));
+        const channel = fixture.connect();
+        if (stage === "commit") {
+          assert.equal(yield* Effect.promise(channel.read), "ready\n");
+          channel.socket.write("commit\n");
+        }
+        yield* Deferred.await(entered);
+        const admitted = gate.track(Effect.succeed(true), Effect.succeed(false));
+        assert.isFalse(yield* admitted);
+        channel.socket.end();
+        yield* Deferred.await(released);
+        assert.isTrue(yield* admitted);
+        assert.isTrue(yield* gate.pause);
+        assert.deepEqual(events, stage === "inspection" ? [] : ["paused", "resumed"]);
+        assert.deepEqual(fixture.calls, []);
+      }),
+  );
+}

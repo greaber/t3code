@@ -45,7 +45,7 @@ function decode(line: string, version: string) {
 
 export async function listenForRestart(
   options: Options,
-  run: <A>(task: Effect.Effect<A>) => Promise<A>,
+  run: <A>(task: Effect.Effect<A>, options?: Effect.RunOptions) => Promise<A>,
   leaseMs = 30_000,
 ) {
   const dir = await NodeFSP.lstat(options.stateDir);
@@ -98,7 +98,12 @@ export async function listenForRestart(
   let current: NodeNet.Socket | undefined;
   let closing = false;
   let committed: { timer: NodeJS.Timeout; release: () => void } | undefined;
-  async function handle(socket: NodeNet.Socket) {
+  async function handle(socket: NodeNet.Socket, signal: AbortSignal) {
+    const checkSelection = (version: string) =>
+      run(
+        Effect.promise(() => selected(version)),
+        { signal },
+      );
     let release: (() => void) | undefined;
     let hold: RestartHold | undefined;
     try {
@@ -119,9 +124,12 @@ export async function listenForRestart(
               throw new Error("Installation in progress");
             },
           });
-          if (closing || socket.destroyed || !(await selected(target))) return;
-          hold = await run(options.reserve(request.runIds));
-          if (!hold || closing || socket.destroyed) return;
+          if (closing || socket.destroyed || !(await checkSelection(target)) || signal.aborted)
+            return;
+          // Interrupt the probes inside reserveAll, never the transfer of a successful
+          // reservation to this handler. Its finally block owns cancellation from then on.
+          hold = await run(options.reserve(request.runIds), { signal, uninterruptible: true });
+          if (!hold || closing || socket.destroyed || signal.aborted) return;
           text = "";
           socket.write("ready\n");
           continue;
@@ -131,7 +139,7 @@ export async function listenForRestart(
         // attempted its outcome may be unknown, so keep it outside this catch.
         let confirmed = false;
         try {
-          confirmed = (await run(hold.confirm)) && (await selected(target));
+          confirmed = (await run(hold.confirm, { signal })) && (await checkSelection(target));
         } catch {
           confirmed = false;
         }
@@ -139,7 +147,7 @@ export async function listenForRestart(
           socket.end("declined\n");
           return;
         }
-        if (closing || socket.destroyed) return;
+        if (closing || socket.destroyed || signal.aborted) return;
         const reservation = hold;
         const unlock = release;
         // Only this server's supervising launcher can stop it. Give the launcher
@@ -174,8 +182,15 @@ export async function listenForRestart(
     socket.on("error", () => socket.destroy());
     if (closing || committed || current) return socket.destroy();
     current = socket;
-    const timeout = NodeTimers.setTimeout(() => socket.destroy(), 10_000);
-    void handle(socket)
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    socket.once("end", abort);
+    socket.once("close", abort);
+    const timeout = NodeTimers.setTimeout(() => {
+      abort();
+      socket.destroy();
+    }, 10_000);
+    void handle(socket, controller.signal)
       .catch(() => socket.destroy())
       .finally(() => {
         NodeTimers.clearTimeout(timeout);
