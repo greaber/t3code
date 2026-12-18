@@ -69,6 +69,7 @@ import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdo
 import { parseSemver } from "@t3tools/shared/semver";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { TERMINAL_OUTPUT_TAIL_CHARS } from "@t3tools/shared/terminalOutput";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import type {
@@ -6229,6 +6230,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         interface RestoringItems {
           started: Set<string>;
           liveOutput: Set<string>;
+          unseeded: Map<string, { chunks: string[]; size: number }>;
           liveItems: Set<string>;
           liveStarts: Map<string, number>;
           pending?: Array<Effect.Effect<void>>;
@@ -6241,12 +6243,41 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           turnId: string,
           itemId: string,
           chunk: string,
+          seed = false,
         ) {
           // Background commands emit deltas after settlement.
           const context =
             (yield* Ref.get(activeTurns)).get(turnId) ?? (yield* Ref.get(settledTurns)).get(turnId);
-          if (!context || !chunk) return;
-          restoringItems.get(turnId)?.liveOutput.add(itemId);
+          if (!context) return;
+          const restoring = restoringItems.get(turnId);
+          if (seed && restoring?.liveOutput.has(itemId)) return;
+          const early = restoring?.unseeded.get(itemId);
+          let output = chunk;
+          if (early && restoring) {
+            // Resume can omit output. Until the item's page arrives, hold at most one
+            // tail of live chunks. Flush a flood directly instead of stalling the reader.
+            if (
+              !seed &&
+              early.size + chunk.length <= TERMINAL_OUTPUT_TAIL_CHARS &&
+              early.chunks.length < 512
+            ) {
+              early.chunks.push(chunk);
+              early.size += chunk.length;
+              return;
+            }
+            restoring.unseeded.delete(itemId);
+            const live = early.chunks.join("");
+            if (seed) {
+              // The page can already include a prefix of the notifications. Match
+              // only whole chunks, never part of a line from a different event.
+              let overlap = live.length;
+              while (overlap > 0 && !chunk.endsWith(live.slice(0, overlap)))
+                overlap -= early.chunks.pop()!.length;
+              output = chunk + live.slice(overlap);
+            } else output = live + chunk;
+          }
+          if (!output) return;
+          restoring?.liveOutput.add(itemId);
           yield* emitProviderEvent({
             type: "command_output.delta",
             driver: CODEX_PROVIDER,
@@ -6255,7 +6286,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               driver: CODEX_PROVIDER,
               nativeItemId: itemId,
             }),
-            chunk,
+            chunk: output,
           });
         });
         // A live item can arrive before an earlier history page. The socket reader
@@ -6288,8 +6319,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 restoring.liveStarts.set(item.id, restoring.pending.length);
               if (item.type === "commandExecution" && item.status === "inProgress") {
                 restoring.observeCommand(item.id, item.processId);
-                if (item.aggregatedOutput && !restoring.liveOutput.has(item.id))
-                  return emitCommandOutput(payload.turnId, item.id, item.aggregatedOutput);
+                if (item.aggregatedOutput)
+                  return emitCommandOutput(payload.turnId, item.id, item.aggregatedOutput, true);
               }
             }
             return Effect.void;
@@ -6891,13 +6922,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 payload.item.status === "inProgress"
               ) {
                 restoring.observeCommand(payload.item.id, payload.item.processId);
-                // The first live delta supersedes the projected snapshot. Seed the hub's
-                // bounded tail exactly once, even when both resume and history supply it.
-                if (payload.item.aggregatedOutput && !restoring.liveOutput.has(payload.item.id))
+                if (payload.item.aggregatedOutput)
                   yield* emitCommandOutput(
                     payload.turnId,
                     payload.item.id,
                     payload.item.aggregatedOutput,
+                    true,
                   );
               }
               if (restoring.started.has(payload.item.id)) return;
@@ -10277,6 +10307,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               finished,
               started: new Set(),
               liveOutput: new Set(),
+              unseeded: new Map(Array.from(unseen, (id) => [id, { chunks: [], size: 0 }])),
               liveItems: new Set(),
               liveStarts: new Map(),
               pending,
@@ -10323,6 +10354,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               for (const entry of items.data) {
                 if (entry.turnId !== nativeTurnId)
                   return yield* toProtocolError("Unexpected turn in Codex history");
+                if (entry.item.type === "commandExecution" && restoring.unseeded.has(entry.item.id))
+                  yield* emitCommandOutput(
+                    nativeTurnId,
+                    entry.item.id,
+                    entry.item.aggregatedOutput ?? "",
+                    true,
+                  );
                 if (!finished.has(entry.item.id) && entry.item.type !== "userMessage")
                   missing.push(entry);
               }
@@ -10334,6 +10372,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
             } while (cursor !== null);
             const now = DateTime.toEpochMillis(yield* DateTime.now);
+            for (const id of restoring.unseeded.keys())
+              yield* emitCommandOutput(nativeTurnId, id, "", true);
             let delivered = 0;
             for (const { item, startedAtMs, completedAtMs } of missing.reverse()) {
               // Dispatch through a matching live start in wire order. Otherwise the

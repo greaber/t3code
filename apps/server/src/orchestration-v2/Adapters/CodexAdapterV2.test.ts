@@ -1826,6 +1826,10 @@ describe("CodexAdapterV2 session initialize", () => {
     "normal",
     "saved handle",
     "richer replay",
+    "early output",
+    "overlapping output",
+    "partly overlapping output",
+    "flood output",
     "missing",
     "conflict",
     "live retry",
@@ -2004,14 +2008,19 @@ describe("CodexAdapterV2 session initialize", () => {
         ]),
       );
       assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
+      const early = scenario.endsWith(" output");
+      const overlap = scenario === "overlapping output" || scenario === "partly overlapping output";
       const history =
         scenario === "saved handle"
           ? { ...command, processId: null }
           : scenario === "conflict"
             ? { ...command, processId: "19" }
-            : { ...command, aggregatedOutput: "before restart\n" };
+            : {
+                ...command,
+                aggregatedOutput: overlap ? "before restart\nnew output\n" : "before restart\n",
+              };
       const replay: CodexReplay.CodexAppServerReplayEntry[] = [];
-      if (scenario === "richer replay")
+      if (scenario === "richer replay" || early)
         replay.push({
           type: "emit_inbound",
           frame: {
@@ -2020,23 +2029,34 @@ describe("CodexAdapterV2 session initialize", () => {
               threadId: nativeThreadId,
               turnId: "retry",
               startedAtMs: 1782622441000,
-              item: { ...command, processId: null, aggregatedOutput: "before restart\n" },
+              item: {
+                ...command,
+                processId: null,
+                aggregatedOutput: early ? null : "before restart\n",
+              },
             },
           },
         });
-      if (scenario === "richer replay")
-        replay.push({
-          type: "emit_inbound",
-          frame: {
-            method: "item/commandExecution/outputDelta",
-            params: {
-              threadId: nativeThreadId,
-              turnId: "retry",
-              itemId: command.id,
-              delta: "new output\n",
+      const deltas =
+        scenario === "flood output"
+          ? ["new output\n", "a".repeat(65536), "end\n"]
+          : scenario === "partly overlapping output"
+            ? ["new output\n", "later output\n"]
+            : ["new output\n"];
+      if (scenario === "richer replay" || early)
+        for (const delta of deltas)
+          replay.push({
+            type: "emit_inbound",
+            frame: {
+              method: "item/commandExecution/outputDelta",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "retry",
+                itemId: command.id,
+                delta,
+              },
             },
-          },
-        });
+          });
       if (scenario === "live retry")
         replay.push(
           {
@@ -2181,7 +2201,7 @@ describe("CodexAdapterV2 session initialize", () => {
         }
         return;
       }
-      if (scenario === "richer replay" || scenario === "normal") {
+      if (scenario === "richer replay" || scenario === "normal" || early) {
         const chunks: string[] = [];
         yield* resumed.events.pipe(
           Stream.runForEachWhile((event) =>
@@ -2194,12 +2214,18 @@ describe("CodexAdapterV2 session initialize", () => {
             }),
           ),
         );
-        assert.deepEqual(
-          chunks,
-          scenario === "richer replay"
-            ? ["before restart\n", "new output\n"]
-            : ["before restart\n"],
-        );
+        if (early)
+          assert.equal(
+            chunks.join(""),
+            (scenario === "flood output" ? "" : "before restart\n") + deltas.join(""),
+          );
+        else
+          assert.deepEqual(
+            chunks,
+            scenario === "richer replay"
+              ? ["before restart\n", "new output\n"]
+              : ["before restart\n"],
+          );
       }
       if (scenario === "live retry") {
         assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
