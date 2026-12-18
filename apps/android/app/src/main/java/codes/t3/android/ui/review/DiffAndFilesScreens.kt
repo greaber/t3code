@@ -1,5 +1,6 @@
 package codes.t3.android.ui.review
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,6 +33,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,9 +44,35 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import codes.t3.android.sync.ProjectFileEntry
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.sync.WorkspaceQueries
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.ensureActive
+
+// A minified file can be a single line wider than Compose can measure in a horizontal scroller.
+private fun String.codeRows() = buildList {
+    for (line in lineSequence()) {
+        var start = 0
+        while (line.length - start > 1024) {
+            var end = start + 1024
+            if (line[end].isLowSurrogate()) end--
+            add(line.substring(start, end))
+            start = end
+        }
+        add(line.substring(start))
+    }
+}
+
+@Composable
+internal fun <T> reviewResult(vararg keys: Any?, load: suspend () -> T): Result<T>? {
+    var result by remember(*keys) { mutableStateOf<Result<T>?>(null) }
+    LaunchedEffect(*keys) {
+        val response = runCatching { load() }
+        ensureActive()
+        result = response
+    }
+    return result
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,20 +82,10 @@ fun DiffScreen(
     syncManager: T3SyncManager,
     onBack: () -> Unit,
 ) {
-    var loading by remember { mutableStateOf(true) }
-    var diffText by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(envId, threadId) {
-        loading = true
-        error = null
-        runCatching { syncManager.fetchFullThreadDiff(envId, threadId) }
-            .onSuccess { diffText = it }
-            .onFailure { error = it.message ?: "Failed to load diff" }
-        loading = false
+    val result = reviewResult(envId, threadId) {
+        syncManager.workspace(envId).fullThreadDiff(threadId)
     }
-
-    val lines = remember(diffText) { diffText.lines() }
+    val diffText = result?.getOrNull()
 
     Scaffold(
         containerColor = T3Colors.Background,
@@ -91,13 +110,18 @@ fun DiffScreen(
                 .padding(innerPadding),
         ) {
             when {
-                loading -> CircularProgressIndicator(
+                result == null -> CircularProgressIndicator(
                     color = T3Colors.Accent,
                     modifier = Modifier.align(Alignment.Center),
                 )
-                error != null -> Text(
-                    text = error.orEmpty(),
+                result.isFailure -> Text(
+                    text = result.exceptionOrNull()?.message ?: "Failed to load diff",
                     color = T3Colors.Destructive,
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                )
+                diffText == null -> Text(
+                    text = "No completed turn has a checkpoint yet.",
+                    color = T3Colors.Muted,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
                 )
                 diffText.isBlank() -> Text(
@@ -106,6 +130,7 @@ fun DiffScreen(
                     modifier = Modifier.align(Alignment.Center),
                 )
                 else -> {
+                    val lines = remember(diffText) { diffText.codeRows() }
                     val hScroll = rememberScrollState()
                     LazyColumn(
                         modifier = Modifier
@@ -141,7 +166,6 @@ fun DiffScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilesScreen(
     envId: String,
@@ -150,30 +174,28 @@ fun FilesScreen(
     syncManager: T3SyncManager,
     onBack: () -> Unit,
 ) {
-    var loading by remember { mutableStateOf(true) }
-    var entries by remember { mutableStateOf<List<ProjectFileEntry>>(emptyList()) }
+    key(envId, cwd) {
+        FileBrowser(cwd, title, syncManager.workspace(envId), onBack)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun FileBrowser(cwd: String, title: String, queries: WorkspaceQueries, onBack: () -> Unit) {
+    val listing = reviewResult(cwd) {
+        val files = queries.listProjectFiles(cwd)
+        files.copy(entries = files.entries.sortedWith(compareBy({ it.kind != "directory" }, { it.path })))
+    }
+    val listState = rememberLazyListState()
     var selectedFile by remember { mutableStateOf<String?>(null) }
-    var fileContents by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(envId, cwd) {
-        loading = true
-        error = null
-        runCatching { syncManager.listProjectFiles(envId, cwd) }
-            .onSuccess { entries = it.sortedWith(compareBy({ it.kind != "directory" }, { it.path })) }
-            .onFailure { error = it.message ?: "Failed to list files" }
-        loading = false
+    val preview = selectedFile?.let { path ->
+        reviewResult(cwd, path) { queries.readProjectFile(cwd, path) }
     }
-
-    LaunchedEffect(selectedFile) {
-        val rel = selectedFile ?: return@LaunchedEffect
-        loading = true
-        error = null
-        runCatching { syncManager.readProjectFile(envId, cwd, rel) }
-            .onSuccess { fileContents = it }
-            .onFailure { error = it.message ?: "Failed to read file" }
-        loading = false
-    }
+    val active = if (selectedFile == null) listing else preview
+    val file = preview?.getOrNull()
+    val directory = listing?.getOrNull()
+    val back = { if (selectedFile == null) onBack() else selectedFile = null }
+    BackHandler(enabled = selectedFile != null, onBack = back)
 
     Scaffold(
         containerColor = T3Colors.Background,
@@ -184,14 +206,7 @@ fun FilesScreen(
                     titleContentColor = T3Colors.Foreground,
                 ),
                 navigationIcon = {
-                    IconButton(onClick = {
-                        if (selectedFile != null) {
-                            selectedFile = null
-                            fileContents = null
-                        } else {
-                            onBack()
-                        }
-                    }) {
+                    IconButton(onClick = back) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -211,24 +226,23 @@ fun FilesScreen(
                 .padding(innerPadding),
         ) {
             when {
-                loading -> CircularProgressIndicator(
+                active == null -> CircularProgressIndicator(
                     color = T3Colors.Accent,
                     modifier = Modifier.align(Alignment.Center),
                 )
-                error != null -> Text(
-                    text = error.orEmpty(),
+                active.isFailure -> Text(
+                    text = active.exceptionOrNull()?.message ?: "Couldn’t load files.",
                     color = T3Colors.Destructive,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
                 )
-                selectedFile != null && fileContents != null -> {
-                    val hScroll = rememberScrollState()
+                file != null -> Column {
+                    if (file.truncated) PartialResults("Preview truncated. Only the beginning of this file is shown.")
+                    val lines = remember(file) { file.contents.codeRows() }
                     LazyColumn(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .horizontalScroll(hScroll),
+                        modifier = Modifier.fillMaxSize().horizontalScroll(rememberScrollState()),
                         contentPadding = PaddingValues(12.dp),
                     ) {
-                        items(fileContents.orEmpty().lines()) { line ->
+                        items(lines) { line ->
                             Text(
                                 text = line.ifEmpty { " " },
                                 fontFamily = FontFamily.Monospace,
@@ -239,13 +253,15 @@ fun FilesScreen(
                         }
                     }
                 }
-                else -> {
+                directory != null -> Column {
+                    if (directory.truncated) PartialResults("File list truncated. Some paths are missing.")
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        items(entries, key = { it.path }) { entry ->
+                        items(directory.entries, key = { it.path }) { entry ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -276,4 +292,14 @@ fun FilesScreen(
             }
         }
     }
+}
+
+@Composable
+private fun PartialResults(text: String) {
+    Text(
+        text = text,
+        color = T3Colors.Warning,
+        style = MaterialTheme.typography.bodySmall,
+        modifier = Modifier.fillMaxWidth().background(T3Colors.WarningSurface).padding(12.dp),
+    )
 }

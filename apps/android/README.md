@@ -26,7 +26,13 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
   ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-## Audio prompts and updates
+## Drafts, delivery and updates
+
+Each conversation keeps its unsent text, cursor position, dispatch mode and unfinished answers while you switch threads or servers. Drafts stay in memory and can be lost when Android closes the app. After you tap **Send**, the app saves text messages on the phone and retries interrupted sends. **Discard** is available until delivery starts. If the app is waiting for confirmation, check the message status before sending it again.
+
+During a run, **Steer** sends instructions to that run. **Queue** saves a follow-up. If steering is unavailable, the composer switches to **Queue**. **Stop run** interrupts the displayed run. A queued follow-up can start next. If another client paused the queue, choose **Resume queue** to continue or **Cancel message** to drop a follow-up. Sending another message also resumes the queue.
+
+Open **Attention** to find questions and approvals, including those from child agents. Tap a notification to review the available choices in the conversation. Complete secret and machine link requests on the web or desktop.
 
 Choose an audio-capable Codex model, then tap **Record audio** in a new or existing thread. Stop and play back the clip or discard it before sending. Sent audio stays attached to the conversation. Unsent audio stays in memory while you visit Files or Diff. Leaving the thread, dismissing the new-thread sheet or closing the app can discard it.
 

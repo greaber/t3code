@@ -55,6 +55,7 @@ import codes.t3.android.protocol.FilesystemBrowseEntry
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 object AddProjectPathHelper {
@@ -155,6 +156,7 @@ fun AddProjectDialog(
     LaunchedEffect(envId, pathInput, refreshNonce) {
         val query = pathInput.trim()
         if (query.isEmpty()) {
+            browsing = false
             entries = emptyList()
             browseError = null
             return@LaunchedEffect
@@ -175,6 +177,7 @@ fun AddProjectDialog(
             entries = result.entries
             browseError = null
         }.onFailure { err ->
+            ensureActive()
             entries = emptyList()
             browseError = err.message ?: "Could not browse directory"
         }
@@ -213,6 +216,7 @@ fun AddProjectDialog(
                 submitting = false
                 onProjectCreated(created)
             }.onFailure { err ->
+                ensureActive()
                 submitting = false
                 submitError = err.message ?: "Failed to add project"
             }

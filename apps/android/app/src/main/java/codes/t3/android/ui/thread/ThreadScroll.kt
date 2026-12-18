@@ -49,11 +49,15 @@ internal class ThreadScrollState(index: Int, private val position: ReadingPositi
     private val workExpansion = mutableStateMapOf<String, Boolean>().apply {
         if (position != null) putAll(position.workExpansion)
     }
+    private var reviewingRequest = position?.key?.startsWith("req:") == true
     var following by mutableStateOf(position == null)
         private set
 
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-        if (consumed.y > 0f) following = false
+        if (consumed.y > 0f) {
+            reviewingRequest = false
+            following = false
+        }
         if (consumed.y < 0f && !list.canScrollForward) following = true
         return Offset.Zero
     }
@@ -77,12 +81,19 @@ internal class ThreadScrollState(index: Int, private val position: ReadingPositi
     }
 
     suspend fun showRequest(index: Int) {
+        reviewingRequest = true
         following = false
         list.scrollToItem(index)
         following = !list.canScrollForward
     }
 
+    fun finishReview() {
+        // Removing a tall card can leave its old index in the middle of a new reply.
+        if (reviewingRequest) jumpToBottom()
+    }
+
     fun jumpToBottom() {
+        reviewingRequest = false
         following = true
         list.requestScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
     }
@@ -125,6 +136,9 @@ internal fun rememberThreadScroll(
     DisposableEffect(scroll) {
         positions.enter(key, scroll)
         onDispose { positions.leave(key, scroll) }
+    }
+    LaunchedEffect(scroll, timeline.pendingRequests.isEmpty()) {
+        if (timeline.pendingRequests.isEmpty()) scroll.finishReview()
     }
     LaunchedEffect(scroll) { scroll.followBottom() }
     return scroll

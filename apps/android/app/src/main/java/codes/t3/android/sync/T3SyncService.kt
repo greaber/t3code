@@ -131,39 +131,14 @@ class BootReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val prefs = app.syncManager.preferences.current()
-                if (prefs.alwaysOnSyncEnabled && app.syncManager.db.environments().getEnabledIds().isNotEmpty()) {
+                val ids = app.syncManager.db.environments().getEnabledIds()
+                if (prefs.alwaysOnSyncEnabled && activeEnvironmentIds(ids, prefs.t3LinkConfigJson.isNotBlank()).isNotEmpty()) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                         SyncWorker.schedule(context)
                     } else {
                         T3SyncService.start(context)
                     }
                 }
-            } finally {
-                pendingResult.finish()
-            }
-        }
-    }
-}
-
-class NotificationActionReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val envId = intent.getStringExtra(T3Notifier.EXTRA_ENV_ID) ?: return
-        val threadId = intent.getStringExtra(T3Notifier.EXTRA_THREAD_ID) ?: return
-        val requestId = intent.getStringExtra(T3Notifier.EXTRA_REQUEST_ID) ?: return
-        val decision = intent.getStringExtra(T3Notifier.EXTRA_DECISION) ?: return
-        val notifId = intent.getIntExtra(T3Notifier.EXTRA_NOTIFICATION_ID, 0)
-
-        val app = context.applicationContext as? T3Application ?: return
-        val pendingResult = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                app.syncManager.start()
-                app.syncManager.respondApproval(envId, threadId, requestId, decision)
-                if (notifId != 0) {
-                    app.syncManager.notifier.cancelNotification(notifId)
-                }
-            } catch (_: Throwable) {
-                // User can still tap into the thread if offline.
             } finally {
                 pendingResult.finish()
             }

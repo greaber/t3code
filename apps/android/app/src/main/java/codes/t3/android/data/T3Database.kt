@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {
@@ -97,6 +97,20 @@ abstract class T3Database : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Older builds treated a mesh queue receipt as a confirmed answer or dismissal.
+                // Keep the offline copy closed until the server supplies the actual request state.
+                db.execSQL(
+                    """
+                    UPDATE pending_requests SET status = 'unverified'
+                    WHERE status = 'resolved' AND kind = 'user_input'
+                      AND environmentId IN (SELECT id FROM environments WHERE baseUrl LIKE 't3link://%')
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun get(context: Context): T3Database =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -105,7 +119,9 @@ abstract class T3Database : RoomDatabase() {
                     "t3_local_mirror.sqlite",
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(
+                        MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8,
+                    )
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

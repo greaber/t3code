@@ -12,6 +12,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+internal data class WorktreeBase(val ref: String, val startFromOrigin: Boolean)
+
 internal data class ThreadLaunchDraft(
     val envId: String,
     val projectId: String,
@@ -19,7 +21,7 @@ internal data class ThreadLaunchDraft(
     val model: String,
     val effort: ProviderOptionSelection?,
     val runtimeMode: String,
-    val useWorktree: Boolean,
+    val worktreeBase: WorktreeBase?,
     val prompt: String,
     val audio: JsonObject? = null,
 )
@@ -38,7 +40,7 @@ internal class ThreadLaunchAttempt {
             model = draft.model,
             effort = draft.effort,
             runtimeMode = draft.runtimeMode,
-            useWorktree = draft.useWorktree,
+            worktreeBase = draft.worktreeBase,
             initialPrompt = draft.prompt.ifEmpty { null },
             audio = draft.audio,
         )
@@ -118,17 +120,17 @@ object T3Commands {
         put("reason", "Stopped from T3 Android")
     }
 
-    fun threadStop(threadId: String): JsonObject = buildJsonObject {
-        put("type", "thread.stop")
+    fun queuedRun(threadId: String, runId: String, start: Boolean): JsonObject = buildJsonObject {
+        put("type", if (start) "queue.resume" else "queued-run.cancel")
         put("commandId", newCommandId())
         put("threadId", threadId)
-        put("reason", "Stopped from T3 Android")
+        if (!start) put("runId", runId)
     }
 
     fun respondApproval(
         threadId: String,
         requestId: String,
-        decision: String, // "accept" | "acceptForSession" | "decline" | "cancel"
+        decision: String,
         feedback: String? = null,
     ): JsonObject = buildJsonObject {
         put("type", "runtime-request.respond")
@@ -260,7 +262,7 @@ object T3Commands {
         }
     }
 
-    fun launchThread(
+    internal fun launchThread(
         projectId: String,
         title: String,
         instanceId: String,
@@ -268,8 +270,7 @@ object T3Commands {
         effort: ProviderOptionSelection? = null,
         runtimeMode: String = "full-access",
         interactionMode: String = "default",
-        useWorktree: Boolean = false,
-        baseRef: String? = null,
+        worktreeBase: WorktreeBase? = null,
         initialPrompt: String? = null,
         audio: JsonObject? = null,
     ): JsonObject = buildJsonObject {
@@ -285,13 +286,11 @@ object T3Commands {
         put("interactionMode", interactionMode)
         put(
             "workspaceStrategy",
-            if (useWorktree) {
+            if (worktreeBase != null) {
                 buildJsonObject {
                     put("type", "worktree")
-                    if (!baseRef.isNullOrBlank()) {
-                        put("baseRef", baseRef)
-                    }
-                    put("startFromOrigin", true)
+                    put("baseRef", worktreeBase.ref)
+                    put("startFromOrigin", worktreeBase.startFromOrigin)
                 }
             } else {
                 buildJsonObject { put("type", "root") }

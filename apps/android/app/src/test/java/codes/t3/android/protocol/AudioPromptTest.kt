@@ -203,7 +203,7 @@ class AudioPromptTest {
         }
 
         val draft = ThreadLaunchDraft(
-            "env", "project", model.instanceId, model.model, null, "full-access", false, "", file,
+            "env", "project", model.instanceId, model.model, null, "full-access", null, "", file,
         )
         val attempt = ThreadLaunchAttempt()
         val launch = attempt.prepare(draft)

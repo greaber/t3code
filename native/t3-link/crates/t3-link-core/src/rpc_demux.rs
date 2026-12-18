@@ -3,19 +3,21 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::Value;
+use serde_json::{Value, json};
 use t3_link_proto::frame::{FrameError, MAX_FRAME_BYTES, read_frame, write_frame, write_json_frame};
 use t3_link_proto::priority::{StreamPriority, classify_rpc_tag};
 use t3_link_proto::rpc::{
-    DEFAULT_FRAME_PART_BYTES, FramePartJoiner, PONG_JSON, RpcEnvelope, parse_envelopes,
-    rewrite_envelope_id, split_frame_parts, synthetic_failure_exit, synthetic_queued_command_exit,
+    DEFAULT_FRAME_PART_BYTES, FramePartJoiner, PONG_JSON, RpcEnvelope, is_streaming_rpc_tag,
+    parse_envelopes, rewrite_envelope_id, split_frame_parts, synthetic_failure_exit,
+    synthetic_queued_command_exit,
 };
 use t3_link_proto::wire::StreamOpen;
-use t3_link_store::ClusterStore;
+use t3_link_store::{ClusterStore, store::SnapshotWriter};
 use t3_link_transport::mux::{MuxRecvStream, MuxSendStream, MuxSession};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::local_t3::LocalT3Bridge;
+use crate::mirror::{cache_shell_chunk, extract_shell_snapshot, extract_thread_projection};
 
 /// Spoke/hub-side handler for a single independent `StreamOpen::RpcStream`.
 /// Reads the initial Effect RPC `Request` frame, runs it against local `t3 serve`,
@@ -60,6 +62,7 @@ pub async fn handle_inbound_rpc_stream(
         return;
     };
 
+    let cache = store.map(ClusterStore::snapshot_writer);
     let mut sub = match bridge.start_request(&req_val, ws_query).await {
         Ok(s) => s,
         Err(err) => {
@@ -81,8 +84,8 @@ pub async fn handle_inbound_rpc_stream(
             maybe_resp = sub.rx.recv() => {
                 let Some(resp) = maybe_resp else { break; };
                 let restored = rewrite_envelope_id(&resp, &orig_id);
-                if let Some(st) = store {
-                    maybe_cache_rpc_response(st, node_id, rpc_tag, thread_id_for_cache.as_deref(), &restored);
+                if let Some(st) = cache {
+                    cache_incoming_response(st, node_id, rpc_tag, thread_id_for_cache.as_deref(), &restored);
                 }
                 let is_exit = restored.get("_tag").and_then(Value::as_str) == Some("Exit")
                     || restored.get("_tag").and_then(Value::as_str) == Some("Defect");
@@ -124,8 +127,14 @@ pub async fn handle_inbound_rpc_stream(
     // If caller half-closed after sending a unary request, finish draining remaining response frames.
     while let Some(resp) = sub.rx.recv().await {
         let restored = rewrite_envelope_id(&resp, &orig_id);
-        if let Some(st) = store {
-            maybe_cache_rpc_response(st, node_id, rpc_tag, thread_id_for_cache.as_deref(), &restored);
+        if let Some(st) = cache {
+            cache_incoming_response(
+                st,
+                node_id,
+                rpc_tag,
+                thread_id_for_cache.as_deref(),
+                &restored,
+            );
         }
         let is_exit = restored.get("_tag").and_then(Value::as_str) == Some("Exit")
             || restored.get("_tag").and_then(Value::as_str) == Some("Defect");
@@ -291,6 +300,7 @@ async fn run_single_client_rpc(
     mut ctrl_rx: mpsc::Receiver<Value>,
     out_tx: &mpsc::Sender<String>,
 ) {
+    let cache = store.map(ClusterStore::snapshot_writer);
     let thread_id_for_cache = extract_thread_id(rpc_tag, raw_request.get("payload"));
 
     match target {
@@ -305,7 +315,6 @@ async fn run_single_client_rpc(
                         rpc_tag,
                         command_id,
                         &raw_request,
-                        thread_id_for_cache.as_deref(),
                         &format!("local backend unavailable: {err}"),
                         out_tx,
                     )
@@ -316,12 +325,15 @@ async fn run_single_client_rpc(
             loop {
                 tokio::select! {
                     maybe_resp = sub.rx.recv() => {
-                        let Some(resp) = maybe_resp else { break; };
+                        let Some(resp) = maybe_resp else {
+                            send_subscription_loss(rpc_tag, req_id, out_tx).await;
+                            break;
+                        };
                         let restored = rewrite_envelope_id(&resp, req_id);
-                        if let Some(st) = store {
-                            maybe_cache_rpc_response(st, node_label, rpc_tag, thread_id_for_cache.as_deref(), &restored);
+                        if let Some(st) = cache {
+                            cache_incoming_response(st, node_label, rpc_tag, thread_id_for_cache.as_deref(), &restored);
                         }
-                        let is_exit = restored.get("_tag").and_then(Value::as_str) == Some("Exit");
+                        let is_exit = matches!(restored["_tag"].as_str(), Some("Exit" | "Defect"));
                         if let Ok(text) = serde_json::to_string(&restored)
                             && out_tx.send(text).await.is_err()
                         {
@@ -354,7 +366,6 @@ async fn run_single_client_rpc(
                 rpc_tag,
                 command_id,
                 &raw_request,
-                thread_id_for_cache.as_deref(),
                 &format!("hub temporarily unreachable for node '{target_node}'"),
                 out_tx,
             )
@@ -375,7 +386,6 @@ async fn run_single_client_rpc(
                         rpc_tag,
                         command_id,
                         &raw_request,
-                        thread_id_for_cache.as_deref(),
                         &format!("failed to open stream to '{target_node}': {err}"),
                         out_tx,
                     )
@@ -404,7 +414,6 @@ async fn run_single_client_rpc(
                     rpc_tag,
                     command_id,
                     &raw_request,
-                    thread_id_for_cache.as_deref(),
                     &format!("stream write failed targeting '{target_node}'"),
                     out_tx,
                 )
@@ -412,48 +421,121 @@ async fn run_single_client_rpc(
                 return;
             }
 
-            let forward_ctrl = tokio::spawn(async move {
-                while let Some(ctrl) = ctrl_rx.recv().await {
-                    let is_interrupt =
-                        ctrl.get("_tag").and_then(Value::as_str) == Some("Interrupt");
-                    if let Ok(bytes) = serde_json::to_vec(&ctrl)
-                        && write_frame(&mut send, &bytes, false).await.is_err()
-                    {
-                        break;
-                    }
-                    if is_interrupt {
-                        break;
-                    }
-                }
+            let forward_ctrl = async {
+                forward_controls(&mut send, &mut ctrl_rx).await;
                 let _ = send.finish_stream().await;
-            });
+            };
 
-            while let Ok(bytes) = read_frame(&mut recv).await {
-                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(st) = store {
-                        maybe_cache_rpc_response(
-                            st,
-                            &target_node,
-                            rpc_tag,
-                            thread_id_for_cache.as_deref(),
-                            &val,
-                        );
-                    }
-                    let is_exit = val.get("_tag").and_then(Value::as_str) == Some("Exit")
-                        || val.get("_tag").and_then(Value::as_str) == Some("Defect");
-                    if let Ok(text) = String::from_utf8(bytes)
-                        && out_tx.send(text).await.is_err()
-                    {
-                        break;
-                    }
-                    if is_exit {
-                        break;
-                    }
-                }
+            tokio::select! {
+                biased;
+                _ = forward_ctrl => {}
+                _ = forward_remote_responses(
+                    &mut recv, cache, &target_node, rpc_tag,
+                    thread_id_for_cache.as_deref(), req_id, out_tx,
+                ) => {}
             }
-            forward_ctrl.abort();
         }
     }
+}
+
+async fn forward_controls(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ctrl_rx: &mut mpsc::Receiver<Value>,
+) {
+    // The peer may finish reading immediately after writing its last chunk and
+    // Exit. A late Ack can fail while valid replies are still buffered.
+    let mut writable = true;
+    while let Some(ctrl) = ctrl_rx.recv().await {
+        if writable {
+            writable = write_json_frame(send, &ctrl, false).await.is_ok();
+        }
+        if ctrl["_tag"] == "Interrupt" {
+            break;
+        }
+    }
+}
+
+async fn send_subscription_loss(rpc_tag: &str, req_id: &str, out_tx: &mpsc::Sender<String>) {
+    if is_streaming_rpc_tag(rpc_tag)
+        || matches!(
+            rpc_tag,
+            "orchestration.syncThreads" | "subscribeServerConfig"
+        )
+    {
+        let exit = synthetic_failure_exit(
+            req_id,
+            "UpstreamDisconnected",
+            "Upstream subscription disconnected",
+        );
+        let _ = out_tx.send(exit.to_string()).await;
+    }
+}
+
+// Older hubs fused their offline snapshot and completion marker. The server emits
+// completion on a separate pull, after the initial snapshot has been acknowledged.
+fn mark_legacy_cached_chunk(rpc_tag: &str, envelope: &mut Value) -> bool {
+    if envelope["_tag"] != "Chunk" {
+        return false;
+    }
+    let Some(items) = envelope["values"].as_array_mut() else {
+        return false;
+    };
+    let [snapshot, marker] = items.as_slice() else {
+        return false;
+    };
+    if snapshot["kind"] != "snapshot" || marker["kind"] != "synchronized" {
+        return false;
+    }
+    let legacy = match rpc_tag {
+        "orchestration.subscribeShell" => {
+            snapshot["snapshot"].is_object()
+                && snapshot.get("resolvedRepositoryIdentityRoots").is_none()
+        }
+        "orchestration.subscribeThread" => {
+            snapshot["projection"].is_object()
+                && snapshot.get("historyCursor").is_none()
+                && snapshot.get("hasMoreHistory").is_none()
+        }
+        _ => false,
+    };
+    if !legacy {
+        return false;
+    }
+    items[0]["cached"] = json!(true);
+    items.pop();
+    true
+}
+
+async fn forward_remote_responses(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    cache: Option<SnapshotWriter<'_>>,
+    target_node: &str,
+    rpc_tag: &str,
+    thread_id: Option<&str>,
+    req_id: &str,
+    out_tx: &mpsc::Sender<String>,
+) {
+    while let Ok(bytes) = read_frame(recv).await {
+        let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+            break;
+        };
+        let text = if mark_legacy_cached_chunk(rpc_tag, &mut val) {
+            val.to_string()
+        } else {
+            if let Some(st) = cache {
+                cache_incoming_response(st, target_node, rpc_tag, thread_id, &val);
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                break;
+            };
+            text
+        };
+        let terminal = matches!(val["_tag"].as_str(), Some("Exit" | "Defect"));
+        if out_tx.send(text).await.is_err() || terminal {
+            return;
+        }
+    }
+    send_subscription_loss(rpc_tag, req_id, out_tx).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,7 +546,6 @@ async fn send_offline_or_error(
     rpc_tag: &str,
     command_id: Option<&str>,
     raw_request: &Value,
-    thread_id: Option<&str>,
     reason: &str,
     out_tx: &mpsc::Sender<String>,
 ) {
@@ -479,18 +560,34 @@ async fn send_offline_or_error(
         return;
     }
 
-    if let Some(st) = store
-        && let Some(cached) = try_cached_rpc_response(st, target_node, rpc_tag, thread_id, req_id)
-        && let Ok(text) = serde_json::to_string(&cached)
+    for response in offline_read_responses(store, target_node, req_id, rpc_tag, raw_request, reason)
     {
-        let _ = out_tx.send(text).await;
-        return;
+        if out_tx.send(response.to_string()).await.is_err() {
+            break;
+        }
     }
+}
 
-    let exit = synthetic_failure_exit(req_id, "NodeAsleep", reason);
-    if let Ok(text) = serde_json::to_string(&exit) {
-        let _ = out_tx.send(text).await;
-    }
+pub(crate) fn offline_read_responses(
+    store: Option<&ClusterStore>,
+    target_node: &str,
+    req_id: &str,
+    rpc_tag: &str,
+    request: &Value,
+    reason: &str,
+) -> impl Iterator<Item = Value> {
+    // A resume already has local rows, possibly with earlier history pages loaded.
+    let cached = store
+        .filter(|_| request["payload"].get("afterSequence").is_none())
+        .and_then(|store| {
+            let tid = extract_thread_id(rpc_tag, request.get("payload"));
+            try_cached_rpc_response(store, target_node, rpc_tag, tid.as_deref(), req_id)
+        });
+    let failure = cached
+        .as_ref()
+        .is_none_or(|reply| reply["_tag"] != "Exit")
+        .then(|| synthetic_failure_exit(req_id, "NodeAsleep", reason));
+    cached.into_iter().chain(failure)
 }
 
 pub fn extract_thread_id(rpc_tag: &str, payload: Option<&Value>) -> Option<String> {
@@ -511,50 +608,52 @@ pub fn maybe_cache_rpc_response(
     thread_id: Option<&str>,
     envelope: &Value,
 ) {
-    let tag = envelope.get("_tag").and_then(Value::as_str);
-    if rpc_tag == "orchestration.subscribeShell" && tag == Some("Chunk") {
-        // Only cache full shell snapshots — never overwrite the snapshot with a single delta chunk.
-        let has_snapshot = envelope
-            .get("values")
-            .and_then(Value::as_array)
-            .is_some_and(|vals| {
-                vals.iter()
-                    .any(|item| item.get("kind").and_then(Value::as_str) == Some("snapshot"))
-            });
-        if has_snapshot && let Ok(json) = serde_json::to_string(envelope) {
-            let _ = store.save_shell_snapshot(node_id, &json);
-        }
-    } else if rpc_tag == "orchestration.getThreadProjection" && tag == Some("Exit") {
-        let is_ok = envelope
-            .get("exit")
-            .and_then(|e| e.get("_tag"))
-            .and_then(Value::as_str)
-            == Some("Success");
-        if is_ok
+    cache_incoming_response(store.into(), node_id, rpc_tag, thread_id, envelope);
+}
+
+fn cache_incoming_response(
+    store: SnapshotWriter<'_>,
+    node_id: &str,
+    rpc_tag: &str,
+    thread_id: Option<&str>,
+    envelope: &Value,
+) {
+    if rpc_tag == "orchestration.getThreadProjection" && envelope["_tag"] == "Exit" {
+        if envelope["exit"]["_tag"] == "Success"
+            && envelope["exit"]["value"]["cached"] != true
             && let Some(tid) = thread_id
-            && let Ok(json) = serde_json::to_string(envelope)
         {
-            let _ = store.save_thread_snapshot(node_id, tid, &json);
+            let _ = store.save_thread_snapshot(node_id, tid, &envelope.to_string());
         }
-    } else if rpc_tag == "orchestration.subscribeThread" && tag == Some("Chunk") {
-        if let Some(tid) = thread_id
-            && let Some(values) = envelope.get("values").and_then(Value::as_array)
-        {
+        return;
+    }
+    if envelope["_tag"] != "Chunk" {
+        return;
+    }
+    let Some(values) = envelope["values"].as_array() else {
+        return;
+    };
+    match rpc_tag {
+        "orchestration.subscribeShell" => cache_shell_chunk(store, node_id, values),
+        "orchestration.subscribeThread" | "orchestration.syncThreads" => {
             for item in values {
-                if item.get("kind").and_then(Value::as_str) == Some("snapshot")
-                    && let Some(proj) = item.get("projection")
-                {
-                    let wrapped = serde_json::json!({
-                        "_tag": "Exit",
-                        "requestId": "0",
-                        "exit": { "_tag": "Success", "value": proj }
-                    });
-                    if let Ok(json) = serde_json::to_string(&wrapped) {
-                        let _ = store.save_thread_snapshot(node_id, tid, &json);
+                let tid = match (rpc_tag, item["kind"].as_str()) {
+                    ("orchestration.subscribeThread", Some("snapshot")) => thread_id,
+                    ("orchestration.syncThreads", Some("thread.snapshot")) => {
+                        item["threadId"].as_str()
                     }
+                    _ => None,
+                };
+                if let Some(tid) = tid
+                    && item["cached"] != true
+                    && item["projection"].is_object()
+                    && item["snapshotSequence"].is_u64()
+                {
+                    let _ = store.save_thread_snapshot(node_id, tid, &item.to_string());
                 }
             }
         }
+        _ => {}
     }
 }
 
@@ -565,46 +664,38 @@ pub fn try_cached_rpc_response(
     thread_id: Option<&str>,
     req_id: &str,
 ) -> Option<Value> {
-    if rpc_tag == "orchestration.subscribeShell" {
-        let cached_json = store.get_shell_snapshot(node_id).ok().flatten()?.0;
-        let parsed: Value = serde_json::from_str(&cached_json).ok()?;
-        return Some(rewrite_envelope_id(&parsed, req_id));
-    }
-    if rpc_tag == "orchestration.getThreadProjection" {
-        let tid = thread_id?;
-        let cached_json = store.get_thread_snapshot(node_id, tid).ok().flatten()?.0;
-        let parsed: Value = serde_json::from_str(&cached_json).ok()?;
-        return Some(rewrite_envelope_id(&parsed, req_id));
-    }
-    if rpc_tag == "orchestration.subscribeThread" {
-        let tid = thread_id?;
-        let cached_json = store.get_thread_snapshot(node_id, tid).ok().flatten()?.0;
-        let parsed: Value = serde_json::from_str(&cached_json).ok()?;
-        let projection = parsed
-            .get("exit")
-            .and_then(|e| e.get("value"))
-            .cloned()
-            .unwrap_or(parsed);
-        let seq = projection
-            .get("snapshotSequence")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        return Some(serde_json::json!({
-            "_tag": "Chunk",
-            "requestId": req_id,
-            "values": [
-                {
-                    "kind": "snapshot",
-                    "snapshotSequence": seq,
-                    "projection": projection,
-                },
-                {
-                    "kind": "synchronized"
-                }
-            ]
-        }));
-    }
-    None
+    let mut item = match rpc_tag {
+        "orchestration.subscribeShell" => {
+            let stored = store.get_shell_snapshot(node_id).ok()??.0;
+            let snapshot = extract_shell_snapshot(&stored)?;
+            json!({"kind": "snapshot", "snapshot": snapshot})
+        }
+        "orchestration.subscribeThread" => {
+            let stored = store.get_thread_snapshot(node_id, thread_id?).ok()??.0;
+            let mut item: Value = serde_json::from_str(&stored).ok()?;
+            // A plain projection (including older Exit rows) has no reliable resume cursor.
+            if !item["snapshotSequence"].is_u64() || !item["projection"].is_object() {
+                return None;
+            }
+            item.as_object_mut()?.remove("threadId");
+            item["kind"] = json!("snapshot");
+            item
+        }
+        "orchestration.getThreadProjection" => {
+            let stored = store.get_thread_snapshot(node_id, thread_id?).ok()??.0;
+            let mut projection = extract_thread_projection(&stored)?;
+            projection
+                .as_object_mut()?
+                .insert("cached".to_owned(), json!(true));
+            return Some(json!({
+                "_tag": "Exit", "requestId": req_id,
+                "exit": {"_tag": "Success", "value": projection}
+            }));
+        }
+        _ => return None,
+    };
+    item["cached"] = json!(true);
+    Some(json!({"_tag": "Chunk", "requestId": req_id, "values": [item]}))
 }
 
 /// Replays one persisted outbox command envelope over `session` targeting `target_node`.
@@ -638,5 +729,259 @@ pub async fn replay_outbox_over_mux(
         Ok(())
     } else {
         anyhow::bail!("remote rejected replayed command '{command_id}': {resp}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHELL: &str = "orchestration.subscribeShell";
+    const THREAD: &str = "orchestration.subscribeThread";
+
+    #[test]
+    fn shell_cache_never_replays_metadata_as_a_full_snapshot_or_claims_sync() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let snapshot = json!({
+            "schemaVersion": 1, "snapshotSequence": 40,
+            "projects": [{"id": "p", "workspaceRoot": "/repo", "repositoryIdentity": null}],
+            "threads": [{"id": "t"}], "archivedThreads": [{"id": "archived"}]
+        });
+        let metadata = json!({
+            "kind": "snapshot", "resolvedRepositoryIdentityRoots": ["/repo"],
+            "snapshot": {
+                "schemaVersion": 1, "snapshotSequence": 40,
+                "projects": [{"id": "p", "workspaceRoot": "/repo", "repositoryIdentity": {"canonicalKey": "key"}}],
+                "threads": [], "archivedThreads": []
+            }
+        });
+        let marked = json!({"_tag": "Chunk", "values": [metadata]});
+        store
+            .save_shell_snapshot("node", &marked.to_string())
+            .unwrap();
+        assert!(try_cached_rpc_response(&store, "node", SHELL, None, "1").is_none());
+        let initial = json!({
+            "_tag": "Chunk", "requestId": "9",
+            "values": [{"kind": "snapshot", "snapshot": snapshot}, {"kind": "synchronized"}]
+        });
+        maybe_cache_rpc_response(&store, "node", SHELL, None, &initial);
+        maybe_cache_rpc_response(&store, "node", SHELL, None, &marked);
+        let mut delayed = initial.clone();
+        delayed["values"][0]["snapshot"]["snapshotSequence"] = json!(35);
+        delayed["values"][0]["snapshot"]["threads"] = json!([]);
+        maybe_cache_rpc_response(&store, "node", SHELL, None, &delayed);
+        let cached = try_cached_rpc_response(&store, "node", SHELL, None, "2").unwrap();
+        let mut expected = snapshot;
+        expected["projects"][0]["repositoryIdentity"] = json!({"canonicalKey": "key"});
+        assert_eq!(
+            cached,
+            json!({
+                "_tag": "Chunk", "requestId": "2",
+                "values": [{"kind": "snapshot", "cached": true, "snapshot": expected}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_subscription_returns_a_bounded_window_only_for_a_cold_read_then_fails() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let snapshot = json!({
+            "kind": "snapshot", "snapshotSequence": 40, "projection": {"thread": {"id": "t"}},
+            "historyCursor": "opaque:c", "hasMoreHistory": true, "latestLocalTurnOrdinal": 18
+        });
+        let chunk = json!({"_tag": "Chunk", "values": [snapshot, {"kind": "synchronized"}]});
+        maybe_cache_rpc_response(&store, "node", THREAD, Some("t"), &chunk);
+        let mut stale = chunk.clone();
+        stale["values"][0]["cached"] = json!(true);
+        stale["values"][0]["snapshotSequence"] = json!(12);
+        maybe_cache_rpc_response(&store, "node", THREAD, Some("t"), &stale);
+
+        for resume in [None, Some(40), Some(55)] {
+            let (out, mut replies) = mpsc::channel(4);
+            let mut request = json!({"payload": {"threadId": "t", "acceptBoundedSnapshot": true}});
+            if let Some(seq) = resume {
+                request["payload"]["afterSequence"] = json!(seq);
+            }
+            send_offline_or_error(
+                Some(&store),
+                "node",
+                "r",
+                THREAD,
+                None,
+                &request,
+                "offline",
+                &out,
+            )
+            .await;
+            let mut next = || serde_json::from_str::<Value>(&replies.try_recv().unwrap()).unwrap();
+            if resume.is_none() {
+                let mut expected = snapshot.clone();
+                expected["cached"] = json!(true);
+                assert_eq!(
+                    next(),
+                    json!({"_tag": "Chunk", "requestId": "r", "values": [expected]})
+                );
+            }
+            assert_eq!(next(), synthetic_failure_exit("r", "NodeAsleep", "offline"));
+            assert!(replies.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_ack_on_a_closed_request_half_does_not_drop_the_buffered_reply() {
+        let (mut send, closed) = tokio::io::duplex(128);
+        drop(closed);
+        let (ctrl, mut controls) = mpsc::channel(2);
+        ctrl.send(json!({"_tag":"Ack", "requestId":"2"}))
+            .await
+            .unwrap();
+        let (out, mut replies) = mpsc::channel(4);
+        let mut wire = vec![];
+        let chunk = json!({"_tag":"Chunk","requestId":"2","values":[{"kind":"thread.snapshot"}]});
+        let exit = json!({"_tag":"Exit","requestId":"2","exit":{"_tag":"Success"}});
+        write_json_frame(&mut wire, &chunk, false).await.unwrap();
+        write_json_frame(&mut wire, &exit, false).await.unwrap();
+        let mut recv = wire.as_slice();
+        let tag = "orchestration.syncThreads";
+        tokio::select! {
+            biased;
+            _ = forward_controls(&mut send, &mut controls) => panic!("a failed Ack cancelled the response"),
+            _ = forward_remote_responses(&mut recv, None, "n", tag, None, "2", &out) => {}
+        }
+        let mut next = || serde_json::from_str::<Value>(&replies.try_recv().unwrap()).unwrap();
+        assert_eq!(next(), chunk);
+        assert_eq!(next(), exit);
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn abrupt_end_fails_the_subscription_once_and_a_new_stream_can_complete() {
+        let (out, mut replies) = mpsc::channel(8);
+        let live = json!({"_tag": "Chunk", "requestId": "1", "values": [{"kind": "synchronized"}]});
+        let mut wire = vec![];
+        write_json_frame(&mut wire, &live, false).await.unwrap();
+        forward_remote_responses(
+            &mut wire.as_slice(),
+            None,
+            "n",
+            THREAD,
+            Some("t"),
+            "1",
+            &out,
+        )
+        .await;
+        out.send(PONG_JSON.to_owned()).await.unwrap();
+        let mut next = || serde_json::from_str::<Value>(&replies.try_recv().unwrap()).unwrap();
+        assert_eq!(next(), live);
+        let failure = next();
+        assert_eq!(failure["requestId"], "1");
+        assert_eq!(failure["exit"]["_tag"], "Failure");
+        assert_eq!(
+            failure["exit"]["cause"][0]["error"]["_tag"],
+            "UpstreamDisconnected"
+        );
+        assert_eq!(next()["_tag"], "Pong");
+        for tag in ["subscribeServerConfig", "orchestration.syncThreads"] {
+            send_subscription_loss(tag, "config", &out).await;
+            assert_eq!(next()["exit"]["_tag"], "Failure");
+        }
+
+        for terminal in [
+            json!({"_tag": "Exit", "requestId": "2", "exit": {"_tag": "Success"}}),
+            json!({"_tag": "Defect", "defect": "error"}),
+        ] {
+            wire.clear();
+            write_json_frame(&mut wire, &terminal, false).await.unwrap();
+            forward_remote_responses(&mut wire.as_slice(), None, "n", SHELL, None, "2", &out).await;
+            assert_eq!(next(), terminal);
+        }
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn bounded_thread_and_enrichment_frames_are_not_legacy_hub_replies() {
+        for (tag, snapshot) in [
+            (
+                SHELL,
+                json!({"kind": "snapshot", "resolvedRepositoryIdentityRoots": [], "snapshot": {}}),
+            ),
+            (
+                THREAD,
+                json!({"kind": "snapshot", "snapshotSequence": 1, "projection": {},
+                "historyCursor": null, "hasMoreHistory": false}),
+            ),
+        ] {
+            let frame = json!({"_tag": "Chunk", "values": [snapshot, {"kind": "synchronized"}]});
+            let mut forwarded = frame.clone();
+            assert!(!mark_legacy_cached_chunk(tag, &mut forwarded));
+            assert_eq!(forwarded, frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_hub_combined_chunk_is_offline_and_cannot_warm_the_live_cache() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        for (tag, snapshot) in [
+            (
+                SHELL,
+                json!({"kind": "snapshot", "snapshot": {
+                    "schemaVersion": 1, "snapshotSequence": 40, "projects": [], "threads": [], "archivedThreads": []
+                }}),
+            ),
+            (
+                THREAD,
+                json!({"kind": "snapshot", "snapshotSequence": 0, "projection": {"thread": {"id": "t"}}}),
+            ),
+        ] {
+            let legacy = json!({"_tag": "Chunk", "requestId": "r", "values": [snapshot, {"kind": "synchronized"}]});
+            let mut wire = vec![];
+            write_json_frame(&mut wire, &legacy, true).await.unwrap();
+            let (out, mut replies) = mpsc::channel(4);
+            forward_remote_responses(
+                &mut wire.as_slice(),
+                Some(store.snapshot_writer()),
+                "n",
+                tag,
+                Some("t"),
+                "r",
+                &out,
+            )
+            .await;
+            let mut next = || serde_json::from_str::<Value>(&replies.try_recv().unwrap()).unwrap();
+            let mut expected = snapshot;
+            expected["cached"] = json!(true);
+            assert_eq!(next()["values"], json!([expected]));
+            assert_eq!(next()["exit"]["_tag"], "Failure");
+            assert!(store.get_shell_snapshot("n").unwrap().is_none());
+            assert!(store.get_thread_snapshot("n", "t").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_unary_projections_have_no_subscription_cursor() {
+        let store = ClusterStore::open_in_memory().unwrap();
+        let unary = "orchestration.getThreadProjection";
+        let projection = json!({"thread": {"id": "t"}});
+        let reply = json!({"_tag": "Exit", "requestId": "1", "exit": {"_tag": "Success", "value": projection}});
+        maybe_cache_rpc_response(&store, "node", unary, Some("t"), &reply);
+        assert!(try_cached_rpc_response(&store, "node", THREAD, Some("t"), "2").is_none());
+        let cached = try_cached_rpc_response(&store, "node", unary, Some("t"), "3").unwrap();
+        assert_eq!(cached["requestId"], "3");
+        assert_eq!(cached["exit"]["value"]["thread"], projection["thread"]);
+        assert_eq!(cached["exit"]["value"]["cached"], true);
+
+        let stream = json!({"_tag": "Chunk", "values": [{
+            "kind": "snapshot", "projection": projection, "snapshotSequence": 40,
+            "historyCursor": "older", "hasMoreHistory": true
+        }]});
+        maybe_cache_rpc_response(&store, "node", THREAD, Some("t"), &stream);
+        let mut delayed = stream.clone();
+        delayed["values"][0]["snapshotSequence"] = json!(35);
+        delayed["values"][0]["historyCursor"] = json!("stale");
+        maybe_cache_rpc_response(&store, "node", THREAD, Some("t"), &delayed);
+        maybe_cache_rpc_response(&store, "node", unary, Some("t"), &reply);
+        let cached = try_cached_rpc_response(&store, "node", THREAD, Some("t"), "4").unwrap();
+        assert_eq!(cached["values"][0]["historyCursor"], "older");
+        assert_eq!(cached["values"][0]["snapshotSequence"], 40);
     }
 }

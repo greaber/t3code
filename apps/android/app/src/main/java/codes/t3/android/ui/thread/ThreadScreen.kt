@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -67,15 +68,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -105,6 +107,7 @@ import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadEntity
 import codes.t3.android.data.ThreadItemEntity
+import codes.t3.android.data.isQueuedPrompt
 import codes.t3.android.protocol.AudioModel
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.ProviderOptionSelection
@@ -114,8 +117,12 @@ import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.protocol.UserQuestion
+import codes.t3.android.protocol.ThreadRuntime
+import codes.t3.android.protocol.steerTarget
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.protocol.audioModel
+import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.components.AudioPreview
 import codes.t3.android.ui.components.ComposerAudio
@@ -141,7 +148,6 @@ import kotlinx.serialization.json.JsonObject
 
 // A files or diff screen removes the composer from composition while its navigation entry stays alive.
 private class ThreadComposerDraft(envId: String, threadId: String) : ViewModel() {
-    val value = mutableStateOf(TextFieldValue(""))
     val audio = ComposerAudio(viewModelScope, envId, threadId)
     val sendingAudio = mutableStateOf(false)
 
@@ -157,6 +163,7 @@ internal fun ThreadScreen(
     threadId: String,
     syncManager: T3SyncManager,
     scrollPositions: ThreadScrollPositions,
+    actions: ThreadActions = threadActions(),
     onBack: () -> Unit,
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
@@ -165,10 +172,13 @@ internal fun ThreadScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    DisposableEffect(envId, threadId) {
+    val key = remember(envId, threadId) { ThreadKey(envId, threadId) }
+    val activeEnvironments by syncManager.activeEnvironmentIds.collectAsStateWithLifecycle()
+    val canSendHere = envId in activeEnvironments
+    LifecycleResumeEffect(syncManager, envId, threadId) {
         syncManager.setFocusedThread(envId, threadId)
-        onDispose {
-            syncManager.setFocusedThread(null, null)
+        onPauseOrDispose {
+            syncManager.clearFocusedThread(envId, threadId)
         }
     }
 
@@ -193,8 +203,17 @@ internal fun ThreadScreen(
     val pendingRequests = timeline.pendingRequests
 
     val env = allEnvironments.firstOrNull { it.id == envId }
-    val otherOnlineEnvs = remember(allEnvironments, envId) {
-        allEnvironments.filter { it.id != envId && it.connectionState == "connected" }
+    val currentThread by syncManager.currentThread.collectAsStateWithLifecycle()
+    val synced = currentThread?.takeIf { it.environmentId == envId && it.threadId == threadId }
+    val syncStatus = when {
+        env != null && env.connectionState != "connected" -> "Offline"
+        synced == null -> "Syncing…"
+        else -> null
+    }
+    val routes by syncManager.mirrorRoutes.collectAsStateWithLifecycle(initialValue = MirrorRoutes())
+    val sourceIdentifier = env?.let { routes.sourceId(it.id) }
+    val otherOnlineEnvs = remember(allEnvironments, sourceIdentifier, routes) {
+        sourceIdentifier?.let { routes.resumeTargets(allEnvironments, it) }.orEmpty()
     }
 
     val project = remember(allProjects, envId, thread?.projectId) {
@@ -215,7 +234,7 @@ internal fun ThreadScreen(
     val draft = viewModel<ThreadComposerDraft>(key = "${envId.length}:$envId:$threadId") {
         ThreadComposerDraft(envId, threadId)
     }
-    var composerValue by draft.value
+    val composerValue = actions.value(key)
     val audioModel = providers.audioModel(thread?.providerInstanceId, thread?.model)
     val audio = draft.audio
     BindComposerAudio(audio, audioModel)
@@ -229,7 +248,7 @@ internal fun ThreadScreen(
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showPrSheet by remember { mutableStateOf(false) }
-    var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
+    val preferSteer = actions.prefersSteer(key)
 
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
     val headerSize = if (historyCursor != null) 1 else 0
@@ -265,6 +284,7 @@ internal fun ThreadScreen(
 
     val firstRequestIndex = displayEntries.size + headerSize
     val request = pendingRequests.firstOrNull()
+    val userOnly = thread?.hasPendingRequest == true && thread?.pendingRequestKind == "user_only"
 
     // Observe the scroll edge, not the cursor. A short page of folded work can
     // leave the reader inside the threshold after the cursor advances.
@@ -284,7 +304,18 @@ internal fun ThreadScreen(
         }
     }
 
-    val isLive = thread?.status in setOf("running", "starting", "preparing", "waiting", "queued")
+    val runtime = ThreadRuntime(thread?.status ?: "idle", thread?.activeRunId)
+    val isLive = runtime.isLive
+    val stopping = runtime.activeRunId in timeline.stopping
+    val availableTarget = runtime.steerTarget(
+        synced = syncStatus == null && canSendHere,
+        stopping = stopping,
+        waiting = pendingRequests.isNotEmpty() || thread?.hasPendingRequest == true,
+        compacting = runtime.activeRunId in timeline.compacting,
+        policy = synced?.steering?.takeIf { it.instanceId == thread?.providerInstanceId },
+    )
+    val steerTargetRunId = availableTarget?.takeIf { preferSteer }
+    val activeDispatchMode = if (steerTargetRunId == null) "queue_after_active" else "steer_active"
     val workspaceCwd = thread?.worktreePath ?: project?.workspaceRoot
     val activeProvider = remember(providers, thread?.providerInstanceId, thread?.model) {
         ComposerCompletionLogic.resolveProvider(providers, thread?.providerInstanceId, thread?.model)
@@ -340,7 +371,7 @@ internal fun ThreadScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            if (isLive) {
+                            if (isLive && syncStatus == null) {
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
@@ -348,17 +379,13 @@ internal fun ThreadScreen(
                                         .background(T3Colors.Accent),
                                 )
                             }
-                            val subtitle = buildList {
-                                project?.title?.let { add(it) }
-                                thread?.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                if (env?.connectionState != "connected" && env != null) {
-                                    add("Offline")
-                                }
-                            }.joinToString(" · ")
+                            val subtitle = listOfNotNull(
+                                syncStatus, project?.title, thread?.branch?.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
                             Text(
                                 text = subtitle.ifEmpty { threadId },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (env?.connectionState == "connected") T3Colors.Muted else T3Colors.Warning,
+                                color = if (syncStatus == null) T3Colors.Muted else T3Colors.Warning,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -366,9 +393,9 @@ internal fun ThreadScreen(
                     }
                 },
                 actions = {
-                    if (request != null) {
+                    if (request != null || userOnly) {
                         TextButton(onClick = { scope.launch { scroll.showRequest(firstRequestIndex) } }) {
-                            Text(if (request.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
+                            Text(if (request?.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
                         }
                     } else if (thread?.hasPendingRequest == true) {
                         TextButton(onClick = { syncManager.reloadThread(envId, threadId) }) {
@@ -454,12 +481,8 @@ internal fun ThreadScreen(
                                 leadingIcon = { Icon(Icons.Outlined.PushPin, null, Modifier.size(18.dp)) },
                                 onClick = {
                                     headerMenuExpanded = false
-                                    scope.launch {
-                                        runCatching {
-                                            syncManager.togglePin(envId, threadId, thread?.pinnedAt == null)
-                                        }.onFailure {
-                                            Toast.makeText(context, it.message ?: "Failed", Toast.LENGTH_SHORT).show()
-                                        }
+                                    actions.perform("Could not confirm the pin change.") {
+                                        syncManager.togglePin(envId, threadId, thread?.pinnedAt == null)
                                     }
                                 },
                             )
@@ -468,14 +491,12 @@ internal fun ThreadScreen(
                                 leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
                                 onClick = {
                                     headerMenuExpanded = false
-                                    scope.launch {
-                                        runCatching {
-                                            syncManager.toggleSettle(
-                                                envId,
-                                                threadId,
-                                                thread?.settledOverride != "settled",
-                                            )
-                                        }
+                                    actions.perform("Could not confirm the settled state.") {
+                                        syncManager.toggleSettle(
+                                            envId,
+                                            threadId,
+                                            thread?.settledOverride != "settled",
+                                        )
                                     }
                                 },
                             )
@@ -490,10 +511,8 @@ internal fun ThreadScreen(
                                 },
                                 onClick = {
                                     headerMenuExpanded = false
-                                    scope.launch {
-                                        runCatching {
-                                            syncManager.toggleArchive(envId, threadId, thread?.archivedAt == null)
-                                        }
+                                    actions.perform("Could not confirm the archive state.") {
+                                        syncManager.toggleArchive(envId, threadId, thread?.archivedAt == null)
                                     }
                                 },
                             )
@@ -524,31 +543,26 @@ internal fun ThreadScreen(
                 audioModel = audioModel,
                 sendingAudio = sendingAudio,
                 value = composerValue,
-                onValueChange = { composerValue = it },
+                onValueChange = { actions.edit(key, it) },
+                sendingText = actions.isSending(key),
+                canSendHere = canSendHere,
                 skills = mergedCatalog.skills,
                 slashCommands = mergedCatalog.slashCommands,
                 catalogLoading = catalogLoading || mergedCatalog.slashCommandsPending,
                 activeDispatchMode = activeDispatchMode,
-                onToggleDispatchMode = {
-                    activeDispatchMode = if (activeDispatchMode == "steer_active") {
-                        "queue_after_active"
-                    } else {
-                        "steer_active"
-                    }
-                },
+                canSteer = availableTarget != null,
+                onToggleDispatchMode = { actions.toggleDispatch(key) },
                 onOpenModelPicker = { showModelSheet = true },
                 onOpenModePicker = { showModeSheet = true },
+                canStop = canSendHere && syncStatus == null && !stopping && runtime.interruptTargetRunId != null,
                 onStop = {
-                    scope.launch {
-                        runCatching {
-                            syncManager.stopThread(envId, threadId, thread?.activeRunId)
-                        }.onFailure {
-                            Toast.makeText(context, it.message ?: "Could not stop", Toast.LENGTH_SHORT).show()
-                        }
+                    val runId = runtime.interruptTargetRunId ?: return@ThreadComposerBar
+                    actions.perform("Could not confirm Stop. Check the current run.") {
+                        syncManager.stopRun(envId, threadId, runId)
                     }
                 },
                 onSend = {
-                    if (sendingAudio || !audio.canSubmit(audioModel)) return@ThreadComposerBar
+                    if (!canSendHere || actions.isSending(key) || sendingAudio || !audio.canSubmit(audioModel)) return@ThreadComposerBar
                     val textToSend = composerValue.text.trim()
                     val recording = audio.prompt
                     if (recording != null) {
@@ -560,7 +574,7 @@ internal fun ThreadScreen(
                             try {
                                 val queuedOffline = syncManager.sendAudio(envId, threadId, textToSend, options, recording)
                                 if (queuedOffline) Toast.makeText(appContext, R.string.audio_queued, Toast.LENGTH_LONG).show()
-                                composerValue = TextFieldValue("")
+                                if (actions.value(key).text == composerValue.text) actions.edit(key, TextFieldValue())
                                 audio.discard()
                             } catch (err: Exception) {
                                 ensureActive()
@@ -574,15 +588,15 @@ internal fun ThreadScreen(
                         return@ThreadComposerBar
                     }
                     if (textToSend.isEmpty()) return@ThreadComposerBar
-                    composerValue = TextFieldValue("")
                     val mode = if (isLive) activeDispatchMode else "start_immediately"
-                    scope.launch {
+                    val target = steerTargetRunId
+                    actions.send(key) { text ->
                         syncManager.sendMessage(
                             envId = envId,
                             threadId = threadId,
-                            text = textToSend,
+                            text = text,
                             dispatchMode = mode,
-                            targetRunId = thread?.activeRunId,
+                            targetRunId = target,
                         )
                     }
                 },
@@ -613,7 +627,7 @@ internal fun ThreadScreen(
                     }
                 }
             }
-            if (displayEntries.isEmpty() && pendingRequests.isEmpty() && outbox.isEmpty()) {
+            if (displayEntries.isEmpty() && pendingRequests.isEmpty() && !userOnly && outbox.isEmpty()) {
                 item(key = "empty") {
                     Box(
                         modifier = Modifier
@@ -632,46 +646,62 @@ internal fun ThreadScreen(
 
             items(items = displayEntries, key = { it.key }) { entry ->
                 when (entry) {
-                    is TimelineDisplayEntry.Single -> TimelineItemRow(entry.item, scroll)
-                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry, scroll)
+                    is TimelineDisplayEntry.Single -> {
+                        val row = entry.item
+                        TimelineItemRow(row, scroll, syncManager::commandOutput)
+                        val runId = row.detailJson
+                        if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
+                            val actionKey = "queue:$runId"
+                            QueuedPromptActions(
+                                firstHeld = timeline.firstHeldRunId == runId,
+                                running = runtime.interruptTargetRunId != null,
+                                enabled = syncStatus == null && canSendHere && !actions.isResponding(key, actionKey),
+                                onChange = { start ->
+                                    actions.respond(key, actionKey, "Could not confirm the change to the queue.") {
+                                        syncManager.updateQueuedRun(envId, threadId, runId, start)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry, scroll, syncManager::commandOutput)
+                }
+            }
+
+            if (userOnly) {
+                item(key = "user-only") {
+                    Text(
+                        "Open this thread in T3 Code on the web or desktop to respond to the secret or machine link request.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = T3Colors.Warning,
+                    )
                 }
             }
 
             items(items = pendingRequests, key = { "req:${it.requestId}" }) { req ->
-                var submitting by remember(req.requestId) { mutableStateOf(false) }
-                fun submitQuestion(action: suspend () -> Unit) {
-                    if (submitting) return
-                    submitting = true
-                    scope.launch {
+                fun submit(action: suspend () -> Unit) {
+                    actions.respond(key, req.requestId) {
                         try {
                             action()
                         } catch (error: Exception) {
-                            ensureActive()
-                            Toast.makeText(context, error.message ?: "Failed", Toast.LENGTH_SHORT).show()
                             syncManager.reloadThread(envId, threadId)
-                        } finally {
-                            submitting = false
+                            throw error
                         }
                     }
                 }
                 PendingRequestCard(
                     request = req,
-                    submitting = submitting,
+                    submitting = actions.isResponding(key, req.requestId),
+                    questionDraft = { actions.questionDraft(key, req.requestId, it) },
                     onDismissQuestion = {
-                        submitQuestion { syncManager.dismissUserInput(envId, threadId, req.requestId) }
+                        submit { syncManager.dismissUserInput(envId, threadId, req.requestId) }
                     },
                     onReload = { syncManager.reloadThread(envId, threadId) },
                     onApprove = { decision ->
-                        scope.launch {
-                            runCatching {
-                                syncManager.respondApproval(envId, threadId, req.requestId, decision)
-                            }.onFailure {
-                                Toast.makeText(context, it.message ?: "Failed", Toast.LENGTH_SHORT).show()
-                            }
-                        }
+                        submit { syncManager.respondApproval(envId, threadId, req.requestId, decision) }
                     },
                     onAnswerQuestions = { answers ->
-                        submitQuestion { syncManager.respondUserInput(envId, threadId, req.requestId, answers) }
+                        submit { syncManager.respondUserInput(envId, threadId, req.requestId, answers) }
                     },
                 )
             }
@@ -679,11 +709,14 @@ internal fun ThreadScreen(
             items(items = outbox, key = { "outbox:${it.commandId}" }) { entry ->
                 OutboxMessageCard(
                     entry = entry,
-                    onRetry = {
-                        scope.launch { syncManager.retryOutboxMessage(entry.commandId, envId) }
+                    runningRunId = availableTarget,
+                    onRetry = { asFollowUp ->
+                        actions.perform("Could not retry the message.") {
+                            syncManager.retryOutboxMessage(entry, asFollowUp)
+                        }
                     },
                     onCancel = {
-                        scope.launch { syncManager.cancelOutboxMessage(entry.commandId) }
+                        actions.perform("Could not remove the message.") { syncManager.cancelOutboxMessage(entry) }
                     },
                 )
             }
@@ -692,19 +725,14 @@ internal fun ThreadScreen(
         }
     }
 
-    if (showResumeMirrorDialog) {
+    if (showResumeMirrorDialog && sourceIdentifier != null) {
         ResumeFromMirrorDialog(
+            syncManager = syncManager,
             sourceLabel = env?.label ?: envId.removePrefix("t3link:"),
+            sourceIdentifier = sourceIdentifier,
+            sourceThreadId = threadId,
             candidates = otherOnlineEnvs,
             allProjects = allProjects,
-            onResume = { targetEnv, projectId ->
-                syncManager.resumeThreadFromMirror(
-                    targetEnvId = targetEnv.id,
-                    sourceEnvId = envId,
-                    sourceThreadId = threadId,
-                    projectId = projectId,
-                )
-            },
             onSuccess = { targetEnv, result ->
                 showResumeMirrorDialog = false
                 val detail = if (result.bundleApplied) " (git work restored)" else ""
@@ -737,8 +765,8 @@ internal fun ThreadScreen(
                 TextButton(
                     onClick = {
                         showRenameDialog = false
-                        scope.launch {
-                            runCatching { syncManager.renameThread(envId, threadId, draftTitle) }
+                        actions.perform("Could not confirm the new title.") {
+                            syncManager.renameThread(envId, threadId, draftTitle)
                         }
                     },
                 ) {
@@ -760,12 +788,8 @@ internal fun ThreadScreen(
             currentModel = thread?.model.orEmpty(),
             onSelect = { instanceId, model, effort ->
                 showModelSheet = false
-                scope.launch {
-                    runCatching {
-                        syncManager.setModelSelection(envId, threadId, instanceId, model, effort)
-                    }.onFailure {
-                        Toast.makeText(context, it.message ?: "Failed to update model", Toast.LENGTH_SHORT).show()
-                    }
+                actions.perform("Could not confirm the model change.") {
+                    syncManager.setModelSelection(envId, threadId, instanceId, model, effort)
                 }
             },
             onDismiss = { showModelSheet = false },
@@ -777,7 +801,7 @@ internal fun ThreadScreen(
             envId = envId,
             prUrl = thread!!.linkedPrUrl!!,
             prNumber = thread?.linkedPrNumber,
-            cwd = workspaceCwd,
+            threadId = threadId,
             syncManager = syncManager,
             onDismiss = { showPrSheet = false },
         )
@@ -788,13 +812,13 @@ internal fun ThreadScreen(
             currentRuntimeMode = thread?.runtimeMode ?: "auto",
             currentInteractionMode = thread?.interactionMode ?: "default",
             onSelectRuntimeMode = { mode ->
-                scope.launch {
-                    runCatching { syncManager.setRuntimeMode(envId, threadId, mode) }
+                actions.perform("Could not confirm the runtime mode.") {
+                    syncManager.setRuntimeMode(envId, threadId, mode)
                 }
             },
             onSelectInteractionMode = { mode ->
-                scope.launch {
-                    runCatching { syncManager.setInteractionMode(envId, threadId, mode) }
+                actions.perform("Could not confirm the interaction mode.") {
+                    syncManager.setInteractionMode(envId, threadId, mode)
                 }
             },
             onDismiss = { showModeSheet = false },
@@ -841,6 +865,9 @@ internal data class ThreadTimeline(
     val entries: List<TimelineDisplayEntry> = emptyList(),
     val userMessageIds: Set<String> = emptySet(),
     val pendingRequests: List<PendingRequestEntity> = emptyList(),
+    val firstHeldRunId: String? = null,
+    val stopping: Set<String> = emptySet(),
+    val compacting: Set<String> = emptySet(),
 ) {
     // The server can echo an accepted message before the command reply removes its outbox card.
     fun unconfirmed(queued: List<OutboxEntity>) = queued.filterNot { it.messageId in userMessageIds }
@@ -858,12 +885,15 @@ internal fun groupTimelineItems(
     items: List<ThreadItemEntity>,
     pendingRequests: List<PendingRequestEntity> = emptyList(),
 ): ThreadTimeline {
-    val activeQuestions = pendingRequests.mapNotNullTo(mutableSetOf()) {
-        if (it.kind == "user_input") T3ProtocolParser.questionItemId(it.payloadJson) else null
+    val activeItems = pendingRequests.mapNotNullTo(mutableSetOf()) {
+        T3ProtocolParser.requestItemId(it.payloadJson)
     }
     val result = mutableListOf<TimelineDisplayEntry>()
     val userEntries = mutableMapOf<String, Int>()
+    val queued = mutableListOf<ThreadItemEntity>()
     val workBuf = mutableListOf<ThreadItemEntity>()
+    val stopping = mutableSetOf<String>()
+    val compacting = mutableSetOf<String>()
 
     fun flushWork() {
         if (workBuf.isEmpty()) return
@@ -876,8 +906,17 @@ internal fun groupTimelineItems(
     }
 
     for (item in items) {
+        if (item.type == "run_interrupt_request") {
+            if (item.status != "cancelled") item.detailJson?.let(stopping::add)
+            continue
+        }
+        if (item.type == "compaction" && item.status == "running") item.detailJson?.let(compacting::add)
+        if (item.isQueuedPrompt) {
+            if (item.text.isNotBlank() || item.title != null) queued.add(item)
+            continue
+        }
         if (item.type == "assistant_message" && item.status == "cancelled" && item.text.isEmpty()) continue
-        if (item.type == "user_input_request" && item.itemId in activeQuestions) continue
+        if (item.itemId in activeItems && (item.type == "user_input_request" || item.type == "approval_request")) continue
         if (item.type in WORK_GROUP_TYPES) {
             workBuf.add(item)
             // Expanded groups compose every step at once. Keep long runs scrollable in chunks.
@@ -896,11 +935,27 @@ internal fun groupTimelineItems(
         }
     }
     flushWork()
-    return ThreadTimeline(result, userEntries.keys, pendingRequests)
+    // Queued ordinals are delivery positions, independent of the conversation's turn ordinals.
+    var firstHeldRunId: String? = null
+    for (item in queued) {
+        val messageId = item.userMessageId() ?: continue
+        if (messageId in userEntries) continue
+        if (firstHeldRunId == null && item.status == "held") firstHeldRunId = item.detailJson
+        userEntries[messageId] = result.size
+        result.add(TimelineDisplayEntry.Single(item))
+    }
+    return ThreadTimeline(
+        result, userEntries.keys, pendingRequests, firstHeldRunId,
+        stopping, compacting,
+    )
 }
 
 @Composable
-private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadScrollState) {
+internal fun WorkGroupCard(
+    group: TimelineDisplayEntry.WorkGroup,
+    scroll: ThreadScrollState,
+    loadOutput: suspend (ThreadItemEntity) -> String?,
+) {
     val steps = group.items
     val expanded = scroll.isExpanded(group.key) ?: steps.any { scroll.isExpanded(it.itemId) == true }
     val anyStreaming = steps.any { it.streaming }
@@ -954,7 +1009,7 @@ private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadS
         if (expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (step in steps) {
-                    CollapsibleWorkCard(step, scroll, group.key)
+                    CollapsibleWorkCard(step, scroll, loadOutput, group.key)
                 }
             }
         }
@@ -962,7 +1017,28 @@ private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadS
 }
 
 @Composable
-private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
+private fun QueuedPromptActions(
+    firstHeld: Boolean, running: Boolean, enabled: Boolean, onChange: (start: Boolean) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        if (firstHeld) {
+            Text("Sending a new message also resumes the queue.", style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+        }
+        Row {
+            TextButton(onClick = { onChange(false) }, enabled = enabled) { Text("Cancel message") }
+            if (firstHeld && !running) {
+                TextButton(onClick = { onChange(true) }, enabled = enabled) { Text("Resume queue") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineItemRow(
+    item: ThreadItemEntity,
+    scroll: ThreadScrollState,
+    loadOutput: suspend (ThreadItemEntity) -> String?,
+) {
     val context = LocalContext.current
     when (item.type) {
         "user_message" -> {
@@ -979,6 +1055,10 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
                         .border(1.dp, T3Colors.Border, RoundedCornerShape(14.dp))
                         .padding(horizontal = 13.dp, vertical = 10.dp),
                 ) {
+                    if (item.isQueuedPrompt) {
+                        val label = if (item.status == "held") R.string.thread_paused else R.string.thread_queued
+                        Text(stringResource(label), style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent)
+                    }
                     item.title?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = T3Colors.Accent) }
                     if (item.text.isNotBlank()) {
                         SelectionContainer {
@@ -1050,14 +1130,14 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
         }
 
         "notification" -> if (item.text.isNotBlank()) {
-            CollapsibleWorkCard(item, scroll)
+            CollapsibleWorkCard(item, scroll, loadOutput)
         } else {
             Text(item.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
         }
 
         "reasoning", "command_execution", "file_change", "file_search", "web_search",
         "dynamic_tool", "subagent", "todo_list", "checkpoint" -> {
-            CollapsibleWorkCard(item, scroll)
+            CollapsibleWorkCard(item, scroll, loadOutput)
         }
 
         "error" -> {
@@ -1124,11 +1204,17 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
 }
 
 @Composable
-private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState, groupKey: String? = null) {
+private fun CollapsibleWorkCard(
+    item: ThreadItemEntity,
+    scroll: ThreadScrollState,
+    loadOutput: suspend (ThreadItemEntity) -> String?,
+    groupKey: String? = null,
+) {
     val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
     val report = item.type == "subagent" || item.type == "notification"
+    val command = item.type == "command_execution"
     val toggle = Modifier.clickable {
-        scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
+        scroll.setExpanded(item.itemId, !expanded, hasContent = command || item.text.isNotBlank(), groupKey = groupKey)
     }
     Column(
         modifier = Modifier
@@ -1136,12 +1222,12 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .then(if (report) Modifier else toggle),
+            .then(if (report || command) Modifier else toggle),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (report) toggle else Modifier)
+                .then(if (report || command) toggle else Modifier)
                 .padding(horizontal = 11.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1162,13 +1248,13 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
                 Text(
                     text = item.title ?: item.type.replace('_', ' '),
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = if (item.type == "command_execution" || item.type == "file_change") {
+                    fontFamily = if (command || item.type == "file_change") {
                         FontFamily.Monospace
                     } else {
                         FontFamily.SansSerif
                     },
                     color = T3Colors.Muted,
-                    maxLines = if (report) Int.MAX_VALUE else 1,
+                    maxLines = if (report || (command && expanded)) Int.MAX_VALUE else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1179,8 +1265,16 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
                 modifier = Modifier.size(16.dp),
             )
         }
-        if (expanded && item.text.isNotBlank()) {
+        if (expanded && (command || item.text.isNotBlank())) {
             val body = Modifier.padding(start = 11.dp, end = 11.dp, bottom = 8.dp)
+            if (command) {
+                // Refresh on completion without fetching on every streamed update.
+                val revision = item.updatedAt.takeUnless { item.streaming }
+                key(item.environmentId, item.threadId, item.itemId, item.detailJson, revision) {
+                    CommandOutput(item, body, loadOutput)
+                }
+                return@Column
+            }
             if (report) {
                 MarkdownText(markdown = item.text, modifier = body)
                 return@Column
@@ -1189,13 +1283,58 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
                 text = item.text.take(4000),
                 modifier = body,
                 style = MaterialTheme.typography.bodySmall,
-                fontFamily = if (item.type == "command_execution" || item.type == "file_change") {
+                fontFamily = if (item.type == "file_change") {
                     FontFamily.Monospace
                 } else {
                     FontFamily.SansSerif
                 },
                 color = T3Colors.Foreground.copy(alpha = 0.85f),
             )
+        }
+    }
+}
+
+@Composable
+private fun CommandOutput(
+    item: ThreadItemEntity,
+    modifier: Modifier,
+    loadOutput: suspend (ThreadItemEntity) -> String?,
+) {
+    val unavailable = stringResource(R.string.thread_output_unavailable)
+    var fetched by remember { mutableStateOf<String?>(null) }
+    if (item.detailJson != null && item.text.isBlank()) {
+        LaunchedEffect(Unit) { fetched = loadOutput(item) ?: unavailable }
+    }
+    val output = when {
+        item.text.isNotBlank() || item.detailJson == null -> item.text
+        else -> fetched ?: stringResource(R.string.thread_output_loading)
+    }
+    val pageSize = 4000
+    var offset by remember(output) { mutableIntStateOf(0) }
+    fun boundary(index: Int) = when {
+        index >= output.length -> output.length
+        index > 0 && output[index].isLowSurrogate() -> index - 1
+        else -> index
+    }
+    Column(modifier = modifier) {
+        SelectionContainer {
+            Text(
+                text = if (output.isBlank()) stringResource(R.string.thread_no_output)
+                    else output.substring(boundary(offset), boundary(offset + pageSize)),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = T3Colors.Foreground.copy(alpha = 0.85f),
+            )
+        }
+        if (output.length > pageSize) {
+            Row {
+                TextButton(enabled = offset > 0, onClick = { offset -= pageSize }) {
+                    Text(stringResource(R.string.thread_output_previous))
+                }
+                TextButton(enabled = offset + pageSize < output.length, onClick = { offset += pageSize }) {
+                    Text(stringResource(R.string.thread_output_next))
+                }
+            }
         }
     }
 }
@@ -1208,6 +1347,7 @@ internal fun PendingRequestCard(
     onReload: () -> Unit,
     onApprove: (decision: String) -> Unit,
     onAnswerQuestions: (JsonObject) -> Unit,
+    questionDraft: (List<UserQuestion>) -> QuestionDraft = ::QuestionDraft,
 ) {
     Column(
         modifier = Modifier
@@ -1263,10 +1403,9 @@ internal fun PendingRequestCard(
                 TextButton(onClick = onReload) { Text("Reload question") }
                 return@Column
             }
-            var choices by rememberSaveable(request.requestId) { mutableStateOf(mapOf<String, List<String>>()) }
-            var custom by rememberSaveable(request.requestId) {
-                mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
-            }
+            val draft = remember(request.environmentId, request.threadId, request.requestId) { questionDraft(questions) }
+            var choices by draft.choices
+            var custom by draft.custom
             val answers = T3Commands.userInputAnswers(questions, choices, custom)
             for (q in questions) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1298,7 +1437,7 @@ internal fun PendingRequestCard(
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(opt.label, fontWeight = FontWeight.Medium)
-                                if (opt.description.isNotBlank()) {
+                                if (opt.description.isNotBlank() && opt.description.trim() != opt.label.trim()) {
                                     Text(opt.description, style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
                                 }
                             }
@@ -1330,21 +1469,28 @@ internal fun PendingRequestCard(
                 Text("Submit Answer")
             }
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { onApprove("accept") },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = T3Colors.Accent,
-                        contentColor = Color(0xFF042016),
-                    ),
+            val options = remember(request.payloadJson) { T3ProtocolParser.approvalOptions(request.payloadJson) }
+            if (options.isEmpty()) {
+                Text("Approval details are unavailable. Reload or review this request on the web or desktop.")
+                TextButton(onClick = onReload) { Text("Reload approval") }
+            }
+            for (option in options) {
+                if (option.warning != null) {
+                    Text(option.warning, color = T3Colors.Warning, style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedButton(
+                    onClick = { onApprove(option.decision) },
+                    enabled = !submitting,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Approve")
-                }
-                OutlinedButton(onClick = { onApprove("acceptForSession") }) {
-                    Text("Always", color = T3Colors.Foreground)
-                }
-                OutlinedButton(onClick = { onApprove("decline") }) {
-                    Text("Deny", color = T3Colors.Destructive)
+                    Text(
+                        option.label,
+                        color = when (option.decision) {
+                            "accept" -> T3Colors.Accent
+                            "decline" -> T3Colors.Destructive
+                            else -> T3Colors.Foreground
+                        },
+                    )
                 }
             }
         }
@@ -1354,10 +1500,15 @@ internal fun PendingRequestCard(
 @Composable
 private fun OutboxMessageCard(
     entry: OutboxEntity,
-    onRetry: () -> Unit,
+    runningRunId: String?,
+    onRetry: (asFollowUp: Boolean) -> Unit,
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current
+    val refused = entry.status == "rejected" || entry.status == "refused"
+    val canRetry = refused || entry.status == "failed"
+    val asFollowUp = refused && entry.dispatchMode == "steer_active" &&
+        (runningRunId == null || entry.targetRunId != runningRunId)
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(
             modifier = Modifier
@@ -1366,7 +1517,7 @@ private fun OutboxMessageCard(
                 .background(T3Colors.SurfaceElevated.copy(alpha = 0.7f))
                 .border(
                     1.dp,
-                    if (entry.status == "failed") T3Colors.Destructive else T3Colors.Accent.copy(alpha = 0.4f),
+                    if (canRetry) T3Colors.Destructive else T3Colors.Accent.copy(alpha = 0.4f),
                     RoundedCornerShape(14.dp),
                 )
                 .padding(horizontal = 13.dp, vertical = 10.dp),
@@ -1383,12 +1534,15 @@ private fun OutboxMessageCard(
                 SelectionContainer(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when (entry.status) {
-                            "sending" -> "Sending…"
-                            "failed" -> entry.error ?: "Failed to send"
-                            else -> "Queued · will send on connect"
+                            "sending" -> "Waiting for delivery confirmation…"
+                            "queued" -> "Queued offline. Waiting for the server to confirm delivery."
+                            "confirming" -> "Delivery unconfirmed. Retrying automatically."
+                            "failed" -> "Delivery unconfirmed. ${entry.error.orEmpty()}"
+                            "rejected", "refused" -> entry.error ?: "The server rejected this message."
+                            else -> "Waiting to send"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (entry.status == "failed") T3Colors.Destructive else T3Colors.Muted,
+                        color = if (canRetry) T3Colors.Destructive else T3Colors.Muted,
                     )
                 }
                 if (entry.text.isNotBlank()) {
@@ -1404,13 +1558,18 @@ private fun OutboxMessageCard(
                         )
                     }
                 }
-                if (entry.status == "failed") {
-                    IconButton(onClick = onRetry, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Outlined.Refresh, "Retry", tint = T3Colors.Accent, modifier = Modifier.size(16.dp))
+                if (refused || (entry.status == "pending" && entry.error == null)) {
+                    IconButton(onClick = onCancel) {
+                        Icon(Icons.Outlined.Delete, "Discard", tint = T3Colors.Muted, modifier = Modifier.size(18.dp))
                     }
                 }
-                IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Outlined.Delete, "Discard", tint = T3Colors.Muted, modifier = Modifier.size(16.dp))
+            }
+            if (canRetry) {
+                TextButton(onClick = { onRetry(asFollowUp) }) {
+                    Text(if (asFollowUp) "Send as follow-up" else "Retry")
+                }
+                if (entry.status == "failed") {
+                    TextButton(onClick = onCancel) { Text("Remove local copy only") }
                 }
             }
         }
@@ -1424,15 +1583,19 @@ private fun ThreadComposerBar(
     audio: ComposerAudio,
     audioModel: AudioModel?,
     sendingAudio: Boolean,
+    sendingText: Boolean,
+    canSendHere: Boolean,
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     skills: List<ProviderSkillOption>,
     slashCommands: List<ProviderSlashCommandOption>,
     catalogLoading: Boolean,
     activeDispatchMode: String,
+    canSteer: Boolean,
     onToggleDispatchMode: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onOpenModePicker: () -> Unit,
+    canStop: Boolean,
     onStop: () -> Unit,
     onSend: () -> Unit,
 ) {
@@ -1476,15 +1639,15 @@ private fun ThreadComposerBar(
                 PillButton(
                     text = if (audio.hasAudio) stringResource(R.string.audio_queue)
                         else if (activeDispatchMode == "steer_active") "Steer" else "Queue",
-                    enabled = !audio.hasAudio,
+                    enabled = !audio.hasAudio && canSteer,
                     accent = true,
                     onClick = onToggleDispatchMode,
                 )
-                IconButton(onClick = onStop, modifier = Modifier.size(30.dp)) {
+                IconButton(onClick = onStop, enabled = canStop, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Outlined.StopCircle,
                         contentDescription = "Stop run",
-                        tint = T3Colors.Destructive,
+                        tint = if (canStop) T3Colors.Destructive else T3Colors.Muted,
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -1518,7 +1681,9 @@ private fun ThreadComposerBar(
                 } else null,
                 placeholder = {
                     Text(
-                        if (audio.hasAudio) {
+                        if (!canSendHere) {
+                            "Server unavailable"
+                        } else if (audio.hasAudio) {
                             stringResource(R.string.audio_optional_text)
                         } else if (isLive) {
                             if (activeDispatchMode == "steer_active") "Steer running agent…" else "Queue follow-up…"
@@ -1537,7 +1702,7 @@ private fun ThreadComposerBar(
                     unfocusedContainerColor = T3Colors.Background,
                 ),
             )
-            val canSend = !sendingAudio && audio.canSubmit(audioModel) &&
+            val canSend = canSendHere && !sendingText && !sendingAudio && audio.canSubmit(audioModel) &&
                 (value.text.isNotBlank() || audio.prompt != null)
             IconButton(
                 onClick = onSend,
@@ -1742,21 +1907,23 @@ private fun ModePickerSheet(
 }
 
 @Composable
-private fun ResumeFromMirrorDialog(
+internal fun ResumeFromMirrorDialog(
+    syncManager: T3SyncManager,
     sourceLabel: String,
+    sourceIdentifier: String,
+    sourceThreadId: String,
     candidates: List<EnvironmentSummary>,
     allProjects: List<ProjectEntity>,
-    onResume: suspend (targetEnv: EnvironmentSummary, projectId: String?) -> codes.t3.android.sync.MirrorResumeResult,
     onSuccess: (targetEnv: EnvironmentSummary, result: codes.t3.android.sync.MirrorResumeResult) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var selectedEnvId by remember(candidates) { mutableStateOf(candidates.firstOrNull()?.id) }
+    var selectedEnvId by remember { mutableStateOf(candidates.firstOrNull()?.id) }
     var selectedProjectId by remember(selectedEnvId) { mutableStateOf<String?>(null) }
     var isResuming by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    val selectedEnv = candidates.firstOrNull { it.id == selectedEnvId } ?: candidates.firstOrNull()
+    val selectedEnv = candidates.firstOrNull { it.id == selectedEnvId }
     val targetProjects = remember(allProjects, selectedEnv?.id) {
         if (selectedEnv == null) emptyList()
         else allProjects.filter { it.environmentId == selectedEnv.id }
@@ -1767,12 +1934,15 @@ private fun ResumeFromMirrorDialog(
         containerColor = T3Colors.SurfaceElevated,
         title = { Text("Resume from cluster mirror") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "Resume this thread from $sourceLabel with its conversation and latest mirrored git work, even while $sourceLabel is asleep.",
                     style = MaterialTheme.typography.bodySmall,
                     color = T3Colors.Muted,
                 )
+                if (candidates.isEmpty()) {
+                    Text("Connect a server to resume this conversation.", style = MaterialTheme.typography.bodySmall)
+                }
                 for (candidate in candidates) {
                     val isSelected = candidate.id == selectedEnv?.id
                     Row(
@@ -1841,12 +2011,20 @@ private fun ResumeFromMirrorDialog(
                     isResuming = true
                     errorText = null
                     scope.launch {
-                        runCatching { onResume(envTarget, selectedProjectId) }
+                        runCatching {
+                            syncManager.resumeThreadFromMirror(
+                                targetEnvId = envTarget.id,
+                                sourceIdentifier = sourceIdentifier,
+                                sourceThreadId = sourceThreadId,
+                                projectId = selectedProjectId,
+                            )
+                        }
                             .onSuccess { res ->
                                 isResuming = false
                                 onSuccess(envTarget, res)
                             }
                             .onFailure { err ->
+                                ensureActive()
                                 isResuming = false
                                 errorText = err.message ?: "Failed to resume from mirror"
                             }

@@ -127,6 +127,29 @@ class ProtocolTests {
         assertEquals("7ZGSLT4HFEUX", fromOfficialPairingUrl.credential)
         assertEquals("hetz", fromOfficialPairingUrl.suggestedLabel)
 
+        val hosted = "https://app.t3.codes/pair?host=https%3A%2F%2Fdesktop.tailnet.ts.net%3A44342%2F#token=pairing-token"
+        val desktop = ParsedServerInput("https://desktop.tailnet.ts.net:44342", "pairing-token", "desktop")
+        assertEquals(desktop, T3AuthClient.parseServerInput(hosted))
+        assertEquals(desktop, T3AuthClient.parseServerInput(hosted, "separate-token"))
+        assertEquals(desktop, T3AuthClient.parseServerInput(
+            "t3code://pair?pairingUrl=" + java.net.URLEncoder.encode(hosted, "UTF-8"),
+        ))
+        assertEquals(desktop, T3AuthClient.parseServerInput(
+            "https://app.t3.codes/pair?host=wss://desktop.tailnet.ts.net:44342/path&token=old#token=pairing-token",
+        ))
+        assertEquals(desktop, T3AuthClient.parseServerInput(
+            "https://app.t3.codes/pair?host=//desktop.tailnet.ts.net:44342&token=pairing-token",
+        ))
+        assertTrue(runCatching {
+            T3AuthClient.parseServerInput("https://app.t3.codes/pair?host=desktop", "separate-token")
+        }.isFailure)
+        for (host in listOf("", "ftp://desktop", "https://", "https://desk:99999")) {
+            val failure = runCatching {
+                T3AuthClient.parseServerInput("https://app.t3.codes/pair?host=$host#token=pairing-token")
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException && "pairing-token" !in failure.message.orEmpty())
+        }
+
         val fromTailscaleIp = T3AuthClient.parseServerInput("100.64.0.5:3773", "tok_xyz")
         assertEquals("http://100.64.0.5:3773", fromTailscaleIp.baseUrl)
         assertEquals("tok_xyz", fromTailscaleIp.credential)
@@ -153,6 +176,39 @@ class ProtocolTests {
                 val failure = runCatching { socket.connect(timeoutMs = 0) }.exceptionOrNull()
                 assertTrue(failure is java.net.SocketTimeoutException)
             } finally {
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun missedReplyInterruptsOnlyThatRequestAndLeavesTheConnectionUsable() = runBlocking {
+        MockWebServer().use { server ->
+            val interrupted = kotlinx.coroutines.CompletableDeferred<String>()
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val obj = json.parseToJsonElement(text).jsonObject
+                    when (obj["_tag"]?.jsonPrimitive?.contentOrNull) {
+                        "Interrupt" -> interrupted.complete(obj.getValue("requestId").jsonPrimitive.content)
+                        "Request" -> if (obj.getValue("tag").jsonPrimitive.content == "probe") {
+                            val id = obj.getValue("id").jsonPrimitive.content
+                            webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":42}}""")
+                            webSocket.close(1000, "done")
+                        }
+                    }
+                }
+            }))
+            val client = OkHttpClient()
+            val socket = EffectRpcSocket(client, server.url("/ws").toString().replaceFirst("http:", "ws:"), this)
+            try {
+                socket.connect()
+                val error = runCatching { socket.call("blocked", timeoutMs = 0) }.exceptionOrNull()
+                assertTrue(error is java.net.SocketTimeoutException)
+                assertEquals("1", kotlinx.coroutines.withTimeout(5_000) { interrupted.await() })
+                assertEquals("42", socket.call("probe", timeoutMs = 5_000).jsonPrimitive.content)
+                org.junit.Assert.assertNull(kotlinx.coroutines.withTimeout(5_000) { socket.awaitClosed() })
+            } finally {
+                socket.close()
                 client.dispatcher.executorService.shutdown()
             }
         }
@@ -225,7 +281,7 @@ class ProtocolTests {
 
     @Test
     fun anInterruptedThreadLaunchRetriesTheSameCommandOnlyForTheSameDraft() {
-        val draft = ThreadLaunchDraft("one", "project", "replay", "test", null, "full-access", false, "Go")
+        val draft = ThreadLaunchDraft("one", "project", "replay", "test", null, "full-access", null, "Go")
         val attempt = ThreadLaunchAttempt()
         val sent = attempt.prepare(draft)
         val retry = attempt.prepare(draft.copy())
@@ -236,6 +292,20 @@ class ProtocolTests {
         val otherServer = attempt.prepare(draft.copy(prompt = "Go again", envId = "two"))
         assertTrue(edited["commandId"] != otherServer["commandId"])
         assertTrue(sent["commandId"] != ThreadLaunchAttempt().prepare(draft)["commandId"])
+        assertEquals(json.parseToJsonElement("""{"type":"root"}"""), sent["workspaceStrategy"])
+        val worktree = draft.copy(worktreeBase = WorktreeBase("origin/grant/main", startFromOrigin = true))
+        val launched = attempt.prepare(worktree)
+        assertEquals(
+            json.parseToJsonElement("""{"type":"worktree","baseRef":"origin/grant/main","startFromOrigin":true}"""),
+            launched["workspaceStrategy"],
+        )
+        assertEquals(launched, attempt.prepare(worktree.copy()))
+        val local = attempt.prepare(worktree.copy(worktreeBase = WorktreeBase("release", startFromOrigin = false)))
+        assertTrue(local["commandId"] != launched["commandId"])
+        assertEquals(
+            json.parseToJsonElement("""{"type":"worktree","baseRef":"release","startFromOrigin":false}"""),
+            local["workspaceStrategy"],
+        )
     }
 
     @Test
@@ -432,7 +502,7 @@ class ProtocolTests {
         assertEquals(true, T3ProtocolParser.canDismissQuestion(linked.payloadJson))
         assertEquals(linked.payloadJson, T3ProtocolParser.questionPayload(turn, asyncRequest))
         assertEquals(linked.payloadJson, T3ProtocolParser.questionPayload(turn, json.parseToJsonElement(linked.payloadJson).jsonObject))
-        assertEquals("turn:question", T3ProtocolParser.questionItemId(linked.payloadJson))
+        assertEquals("turn:question", T3ProtocolParser.requestItemId(linked.payloadJson))
         val command = T3Commands.dismissUserInput("thread", linked.requestId)
         assertEquals("thread.user-input.dismiss", command["type"]?.jsonPrimitive?.content)
         assertEquals("req:abc", command["requestId"]?.jsonPrimitive?.content)

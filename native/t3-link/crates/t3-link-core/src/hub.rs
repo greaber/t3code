@@ -46,8 +46,8 @@ use crate::mirror::{
     spawn_node_mirror,
 };
 use crate::rpc_demux::{
-    RpcTarget, extract_thread_id, handle_inbound_rpc_stream, replay_outbox_over_mux,
-    serve_client_ws_demux, try_cached_rpc_response,
+    RpcTarget, handle_inbound_rpc_stream, offline_read_responses, replay_outbox_over_mux,
+    serve_client_ws_demux,
 };
 
 const MAX_PENDING_PAIR_INVITES: usize = 16;
@@ -1093,7 +1093,11 @@ async fn handle_control_stream(
                 state.broadcast_catalog().await;
             }
             ControlMessage::CacheShellSnapshot { payload_json, .. } if is_spoke => {
-                let _ = state.store.save_shell_snapshot(peer_id, &payload_json);
+                if let Some(snapshot) = extract_shell_snapshot(&payload_json) {
+                    let _ = state
+                        .store
+                        .save_shell_snapshot(peer_id, &snapshot.to_string());
+                }
             }
             ControlMessage::CacheThreadSnapshot {
                 thread_id,
@@ -1200,21 +1204,19 @@ async fn route_rpc_stream(
             return;
         }
 
-        let tid = extract_thread_id(rpc_tag, req_val.get("payload"));
-        if let Some(cached) =
-            try_cached_rpc_response(&state.store, &target, rpc_tag, tid.as_deref(), &req_id)
-        {
-            let _ = write_json_frame(&mut send, &cached, true).await;
-            let _ = send.finish_stream().await;
-            return;
-        }
-
-        let exit = synthetic_failure_exit(
+        let reason = format!("node '{target}' is currently asleep");
+        for response in offline_read_responses(
+            Some(&state.store),
+            &target,
             &req_id,
-            "NodeAsleep",
-            &format!("node '{target}' is currently asleep"),
-        );
-        let _ = write_json_frame(&mut send, &exit, false).await;
+            rpc_tag,
+            &req_val,
+            &reason,
+        ) {
+            if write_json_frame(&mut send, &response, true).await.is_err() {
+                break;
+            }
+        }
         let _ = send.finish_stream().await;
         return;
     };

@@ -81,6 +81,7 @@ import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.sync.T3SyncManager
+import codes.t3.android.ui.thread.ThreadActions
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.formatRelativeTime
 import codes.t3.android.ui.palette.CommandPaletteSheet
@@ -99,9 +100,19 @@ enum class ThreadFilter(val label: String) {
     Archived("Archived"),
 }
 
+internal fun ThreadListRow.needsAttention(): Boolean {
+    if (archivedAt != null) return false
+    if (!isSubagent) return hasPendingRequest || hasActionablePlan
+    // A coordinator can answer ordinary child questions without involving the user.
+    return hasPendingRequest && pendingRequestKind in setOf(
+        "command", "file-read", "file-change", "permission", "mcp-elicitation", "approval", "user_only",
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(
+internal fun HomeScreen(
+    actions: ThreadActions,
     syncManager: T3SyncManager,
     onOpenThread: (envId: String, threadId: String) -> Unit,
     onOpenSettings: () -> Unit,
@@ -164,17 +175,17 @@ fun HomeScreen(
     }
 
     val attentionCount = remember(threads) {
-        threads.count { !it.isSubagent && it.archivedAt == null && (it.hasPendingRequest || it.hasActionablePlan) }
+        threads.count { it.needsAttention() }
     }
 
     val filteredThreads = remember(threads, selectedFilter, searchQuery) {
         val q = searchQuery.trim().lowercase()
         threads.filter { t ->
-            if (t.isSubagent && q.isEmpty()) return@filter false
+            if (t.isSubagent && q.isEmpty() && selectedFilter != ThreadFilter.Attention) return@filter false
             val matchesFilter = when (selectedFilter) {
                 ThreadFilter.Active -> t.archivedAt == null && t.settledOverride != "settled"
                 ThreadFilter.Settled -> t.archivedAt == null && t.settledOverride == "settled"
-                ThreadFilter.Attention -> t.archivedAt == null && (t.hasPendingRequest || t.hasActionablePlan)
+                ThreadFilter.Attention -> t.needsAttention()
                 ThreadFilter.Pinned -> t.archivedAt == null && t.pinnedAt != null
                 ThreadFilter.All -> t.archivedAt == null
                 ThreadFilter.Archived -> t.archivedAt != null
@@ -207,8 +218,9 @@ fun HomeScreen(
     LaunchedEffect(currentLists, failedIds, archiveFailure) {
         if (!archiveFailure) failedIds = failedIds - currentLists
     }
-    val failedServers = failedIds.mapNotNull { envById[it]?.label }
-    val hasAuthError = environments.any { it.connectionState == "auth_error" }
+    val activeIds by syncManager.activeEnvironmentIds.collectAsStateWithLifecycle()
+    val failedServers = failedIds.filter { it in activeIds }.mapNotNull { envById[it]?.label }
+    val hasAuthError = environments.any { it.id in activeIds && it.connectionState == "auth_error" }
 
     Scaffold(
         containerColor = T3Colors.Background,
@@ -272,7 +284,7 @@ fun HomeScreen(
             )
         },
         floatingActionButton = {
-            if (environments.isNotEmpty()) {
+            if (activeIds.isNotEmpty()) {
                 FloatingActionButton(
                     onClick = onOpenNewThread,
                     containerColor = T3Colors.Accent,
@@ -443,32 +455,26 @@ fun HomeScreen(
                                     onClick = { onOpenThread(thread.environmentId, thread.threadId) },
                                     onCopyId = { copyToClipboard(context, "thread ID", thread.threadId) },
                                     onTogglePin = {
-                                        scope.launch {
-                                            runCatching {
-                                                syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
-                                            }
+                                        actions.perform("Could not confirm the pin change.") {
+                                            syncManager.togglePin(thread.environmentId, thread.threadId, thread.pinnedAt == null)
                                         }
                                     },
                                     onToggleSettle = {
-                                        scope.launch {
-                                            runCatching {
-                                                syncManager.toggleSettle(
-                                                    thread.environmentId,
-                                                    thread.threadId,
-                                                    thread.settledOverride != "settled",
-                                                )
-                                            }
+                                        actions.perform("Could not confirm the settled state change.") {
+                                            syncManager.toggleSettle(
+                                                thread.environmentId,
+                                                thread.threadId,
+                                                thread.settledOverride != "settled",
+                                            )
                                         }
                                     },
                                     onToggleArchive = {
-                                        scope.launch {
-                                            runCatching {
-                                                syncManager.toggleArchive(
-                                                    thread.environmentId,
-                                                    thread.threadId,
-                                                    thread.archivedAt == null,
-                                                )
-                                            }
+                                        actions.perform("Could not confirm the archive state change.") {
+                                            syncManager.toggleArchive(
+                                                thread.environmentId,
+                                                thread.threadId,
+                                                thread.archivedAt == null,
+                                            )
                                         }
                                     },
                                 )
@@ -648,7 +654,11 @@ private fun ThreadRowCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (thread.hasPendingRequest) {
-                        val badge = if (thread.pendingRequestKind == "user_input") "Needs answer" else "Approval needed"
+                        val badge = when (thread.pendingRequestKind) {
+                            "user_input" -> "Needs answer"
+                            "user_only" -> "Action needed"
+                            else -> "Approval needed"
+                        }
                         Text(
                             text = badge,
                             style = MaterialTheme.typography.labelSmall,

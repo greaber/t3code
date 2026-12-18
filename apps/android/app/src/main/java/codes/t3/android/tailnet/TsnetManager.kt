@@ -18,9 +18,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +44,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+internal fun Flow<List<TailnetEntity>>.reconciliationChanges() =
+    map { rows -> rows.filter { it.enabled } }
+        .distinctUntilChangedBy { enabled -> enabled.associate { it.id to it.hostname } }
 
 @Serializable
 data class TailnetRuntimeState(
@@ -106,7 +113,7 @@ class TsnetManager(
         if (started) return
         started = true
         scope.launch {
-            db.tailnets().observeAll().collect { entities ->
+            db.tailnets().observeAll().reconciliationChanges().collect { entities ->
                 reconcileTailnets(entities)
             }
         }
@@ -229,8 +236,7 @@ class TsnetManager(
         return resolveTailnetForHost(host, explicitTailnetId, _runtimeStates.value.values)
     }
 
-    private suspend fun reconcileTailnets(entities: List<TailnetEntity>) {
-        val enabled = entities.filter { it.enabled }
+    private suspend fun reconcileTailnets(enabled: List<TailnetEntity>) {
         val enabledIds = enabled.map { it.id }.toSet()
 
         if (enabled.isEmpty()) {
@@ -296,7 +302,7 @@ class TsnetManager(
             if (!isProcessAlive()) {
                 startedIds.clear()
                 proxyClients.clear()
-                reconcileTailnets(entities)
+                reconcileTailnets(enabled)
             } else {
                 refreshStatesNow()
             }

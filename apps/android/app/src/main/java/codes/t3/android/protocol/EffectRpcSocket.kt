@@ -2,7 +2,6 @@ package codes.t3.android.protocol
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +15,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -125,16 +123,12 @@ class EffectRpcSocket(
         }
 
         return try {
-            withTimeout(timeoutMs) {
-                deferred.await()
-            }
-        } catch (e: CancellationException) {
-            unaryWaiters.remove(id)
-            sendInterrupt(id)
-            throw e
-        } catch (e: Throwable) {
-            unaryWaiters.remove(id)
-            throw e
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+                ?: throw java.net.SocketTimeoutException("The server did not reply in time.")
+        } finally {
+            // Normal exits already removed their waiter. A deadline or caller cancellation
+            // only interrupts this request and must leave the other streams running.
+            if (unaryWaiters.remove(id) != null) sendInterrupt(id)
         }
     }
 
