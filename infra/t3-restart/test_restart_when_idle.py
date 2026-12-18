@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import hashlib
 import io
 import json
 import os
@@ -86,8 +87,11 @@ class WatcherTest(unittest.TestCase):
         self.enterContext(patch.multiple(watcher, DATA=data, RT=self.base, STATE=self.base / "state",
                                          MARKER=self.marker, BASE=self.base))
         self.snapshot = self.enterContext(patch.object(watcher, "snapshot", return_value=(self.identity, None, 1)))
+        self.lookup = watcher.session_host
+        self.host = self.enterContext(patch.object(
+            watcher, "session_host", return_value=watcher.Host(self.base / "scope", 42, "100")))
         self.activity = self.enterContext(patch.object(watcher, "local_activity", return_value={}))
-        self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.log = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
         self.key = watcher.generation()
         self.now = 0
         self.activated = []
@@ -360,6 +364,125 @@ class WatcherTest(unittest.TestCase):
             cmdline.write_bytes(b"t3\0serve\0")
             self.assertFalse(watcher.continuing_host(proc, exe, scope))
 
+    def test_frequent_commands_wait_for_a_gap_without_resetting_a_stable_turn(self):
+        self.turns()
+        self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
+            ('t1','r1','command_execution','running',NULL,'p1','turn1','{}')""")
+        self.db.commit()
+
+        def step():
+            if self.now < 360:
+                self.assertFalse(self.verified)
+                self.preflight.assert_not_called()
+            self.db.execute("UPDATE orchestration_v2_projection_turn_items SET status=?",
+                            ("running" if self.now <= 330 and self.now != 90 else "completed",))
+            self.db.commit()
+
+        self.assertEqual(b"commit\n", self.guarded(750, step))
+        self.assertEqual([360], self.verified)
+        self.assertFalse(self.activated)
+        self.assertEqual(1, self.log.getvalue().count("Waiting for a gap between commands."))
+
+    def test_unsupported_host_logs_once_and_recovery_requires_a_fresh_window(self):
+        self.turns()
+        self.host.side_effect = watcher.Cancel("Codex host is outside its durable scope.")
+
+        def step():
+            if self.now == 360:
+                self.host.side_effect = None
+
+        self.assertEqual(b"commit\n", self.guarded(660, step))
+        self.assertEqual([660], self.verified)
+        log = self.log.getvalue()
+        self.assertEqual(1, log.count("Codex host is outside its durable scope."))
+        self.assertEqual(1, log.count(f"Watching {self.identity[2]} ->"))
+
+    def test_distinct_sessions_need_distinct_host_scopes(self):
+        self.turns()
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('session2','custom','codex','running');
+            UPDATE orchestration_v2_projection_provider_threads SET provider_session_id='session2' WHERE thread_id='t2';
+        """)
+        with self.assertRaisesRegex(watcher.Cancel, "Shared Codex host scope"):
+            watcher.check(self.identity, allow_handoff=True)
+        hosts = (self.host.return_value, watcher.Host(self.base / "scope2", 73, "200"))
+        self.host.side_effect = hosts
+        self.assertEqual(hosts, watcher.check(self.identity, allow_handoff=True).hosts)
+
+    def test_command_during_reservation_blocks_commit(self):
+        self.turns()
+
+        def command():
+            self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('t1','r1','command_execution','running',NULL,'p1','turn1','{}')""")
+            self.db.commit()
+
+        self.assertEqual(b"", self.guarded(before_ready=command))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+
+    def test_only_verified_durable_scope_can_carry_terminal_workers(self):
+        service = self.base / "t3code.service"
+        root = self.base / "app-t3code.slice" / "app-t3code-agents.slice"
+        scope = root / "t3code-codex-deadbeef.scope"
+        scope.mkdir(parents=True)
+        members = scope / "cgroup.procs"
+        members.write_text(f"{os.getpid()}\n")
+        # Use our test process as a busy member, with its actual executable and stat.
+        self.assertEqual(1, watcher.agent_children(service, self.identity[2]))
+        host = watcher.Host(scope, os.getpid(), "123")
+        self.assertEqual(0, watcher.agent_children(service, self.identity[2], (host,)))
+        for parent in (root, root / "app-t3code-agents-abc123.slice"):
+            other = parent / "t3code-codex-01234567.scope"
+            other.mkdir(parents=True)
+            (other / "cgroup.procs").write_text(f"{os.getpid()}\n")
+            self.assertEqual(1, watcher.agent_children(service, self.identity[2], (host,)))
+            (other / "cgroup.procs").unlink()
+        members.write_text("")
+        with self.assertRaises(watcher.Cancel):
+            watcher.agent_children(service, self.identity[2], (host,))
+
+    def test_session_lock_owner_must_be_the_durable_host(self):
+        service = Path("/sys/fs/cgroup/app.slice/t3code.service")
+        scope = service.parent / "app-t3code.slice/app-t3code-agents.slice/t3code-codex-deadbeef.scope"
+        session = "provider-session:custom:shared"
+        key = hashlib.sha256(f'["{watcher.DATA.resolve()}","{session}"]'.encode()).hexdigest()
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(f"\0/tmp/t3-codex-{os.getuid()}-{key[:40]}")
+        listener.listen(8)
+        proc = self.base / str(os.getpid())
+        proc.mkdir()
+        (proc / "stat").write_text(f"{os.getpid()} (host) S " + "0 " * 18 + "12345")
+        (proc / "exe").symlink_to(watcher.RT / "versions" / self.identity[2] / "t3")
+        (proc / "cmdline").write_bytes(b"t3\0__codex-host\0")
+        (proc / "cgroup").write_text("0::/" + str(scope.relative_to("/sys/fs/cgroup")))
+        self.assertEqual(self.lookup(service, session, self.base), watcher.Host(scope, os.getpid(), "12345"))
+        with self.assertRaises(OSError):
+            self.lookup(service, session + "-other", self.base)
+        (proc / "cmdline").write_bytes(b"t3\0serve\0")
+        with self.assertRaises(watcher.Cancel):
+            self.lookup(service, session, self.base)
+        (proc / "cmdline").write_bytes(b"t3\0__codex-host\0")
+        (proc / "cgroup").write_text("0::/app.slice/app-t3code.slice/app-t3code-agents.slice/"
+                                      "app-t3code-agents-abc123.slice/t3code-codex-deadbeef.scope")
+        with self.assertRaises(watcher.Cancel):
+            self.lookup(service, session, self.base)
+
+    def test_replaced_host_resets_window_and_cancels_final_check(self):
+        self.turns()
+
+        def change():
+            self.host.return_value = self.host.return_value._replace(start=str(self.now))
+
+        def step():
+            if self.now == 270:
+                change()
+
+        self.assertEqual(b"", self.guarded(570, step, before_ready=change))
+        self.assertEqual(570, self.now - watcher.SAMPLE)
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+
     def test_only_stable_accepted_turns_can_handoff(self):
         self.turns()
         self.assertTrue(watcher.check(self.identity))
@@ -400,6 +523,8 @@ class WatcherTest(unittest.TestCase):
             "INSERT INTO orchestration_v2_projection_subagents (status) VALUES ('running')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('dynamic_tool','pending')",
             "INSERT INTO orchestration_v2_projection_turn_items (type,status) VALUES ('command_execution','waiting')",
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('t1','r2','command_execution','running',NULL,'p1','turn1','{}')",
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('t1','r1','dynamic_tool','running',NULL,'p1','turn2','{}')",
             "UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='t2'",
             "UPDATE orchestration_v2_projection_threads SET deleted_at='now' WHERE thread_id='t2'",
             "UPDATE orchestration_v2_projection_threads SET payload_json=json_object('snoozedUntil','later')",
