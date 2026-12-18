@@ -46,6 +46,10 @@ describe("T3 device instructions", () => {
       T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
       "Never reuse or close another session without explicit user permission",
     );
+    assert.include(
+      T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+      "Never bypass disabled agent access or a held session",
+    );
     assert.include(T3_CODE_DEVICE_TOOL_INSTRUCTIONS, "continue independent checks");
   });
 

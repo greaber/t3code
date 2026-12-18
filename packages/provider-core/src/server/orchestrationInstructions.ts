@@ -22,8 +22,8 @@ Use personal and repository guidance for workflow, reviews and approval. Automat
 - T3 tools may load late. Try the name once before you call it absent.`,
   `### Visuals and preview
 
-- For inline visuals use \`html_preview\` then \`html_render\`. No server needed. For an image to use elsewhere, give the PNG path. Write to pages only on request.
-- Use \`preview_*\` for requested browser work. For local verification, use tests or a fresh background tab for your isolated app (\`preview_open\` with \`open=false,reuseExistingTab=false\`). Leave user tabs alone unless asked. Close only your own unused tabs.`,
+- Use charts when they clarify trends or comparisons. For inline visuals use \`html_preview\` then \`html_render\`. No server needed. For an image to use elsewhere, give the PNG path. Write to pages only on request.
+- Use \`preview_*\` for requested browser work. Use fetch or search for public pages by default. For local verification, prefer tests. When project guidance calls for a real client, use a fresh background tab for your isolated app (\`preview_open\` with \`open=false,reuseExistingTab=false\`). Leave user tabs alone unless asked. Close your unused tabs before replying.`,
 ];
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
@@ -47,7 +47,7 @@ When a task needs an iOS Simulator or Android Emulator, on this machine or on an
 2. Call \`device_open\` with both. It returns an \`agent-device\` command bound to that device; if you lose it, call \`device_open\` again. Run that command for every app launch or relaunch, deep link, tap, text entry, alert, setting, screenshot and recording; its snapshots, screenshots and input need \`open <app>\` first, and \`help <command>\` lists the options.
 3. Call \`device_screenshot\` to look at the screen.
 
-Use ssh, simctl or adb for builds, installation, logs, project test runners and operations the device tools lack. Never reuse or close another session without explicit user permission, even if a tool suggests it. On failure, retry transient errors or use another suitable free device. Report any gaps and continue independent checks. Pass the \`hostId\` and \`deviceId\` to delegates for \`device_open\`.`;
+Use ssh, simctl or adb for builds, installation, logs and project test runners. Keep UI control with the returned command unless the user requests another route. Never bypass disabled agent access or a held session. If access is off, report how to enable it and skip device interaction. Never reuse or close another session without explicit user permission, even if a tool suggests it. For transient failures, retry or use another suitable free device. Report any gaps and continue independent checks. Pass the \`hostId\` and \`deviceId\` to delegates for \`device_open\`.`;
 
 /** Device guidance for sessions holding the `device` capability, from top-level threads to delegated children. */
 export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS = deviceToolInstructions("");

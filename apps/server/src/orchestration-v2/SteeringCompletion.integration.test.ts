@@ -59,7 +59,7 @@ const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
 const automatedUpdate =
-  "[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\n";
+  "[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\n";
 
 it.effect.each(
   (

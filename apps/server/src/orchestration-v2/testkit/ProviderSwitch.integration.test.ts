@@ -5645,7 +5645,7 @@ describe("orchestration v2 provider switching", () => {
   );
 
   const delegatedWakePrefix = (taskId: string) =>
-    `[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\nDelegated task ${taskId}`;
+    `[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\nDelegated task ${taskId}`;
 
   // regression: #44614 a delegated task's completion woke the scheduled fresh run's session
   it.live("wakes the thread's own session for a delegated task after a scheduled fresh run", () =>

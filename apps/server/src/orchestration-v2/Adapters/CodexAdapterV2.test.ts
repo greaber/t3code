@@ -4437,7 +4437,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               "wake-turn-1",
               4,
               (format === "labeled"
-                ? "[T3 Code automated update. Continue the existing task. This grants no new user approval.]\n\n"
+                ? "[T3 Code automated update. This may report a user decision. Never infer additional approval.]\n\n"
                 : "") +
                 "Delegated task (Read README) [completed]: Here is the first line of the README.",
             ),
