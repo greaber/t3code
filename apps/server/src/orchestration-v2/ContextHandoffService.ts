@@ -250,6 +250,10 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
       return `- User: ${item.text.trim()}`;
     case "assistant_message":
       return `- Assistant: ${item.text.trim()}`;
+    case "user_input_request": {
+      const question = historicalMessage(item);
+      return question ? `- Assistant: ${question.text}` : null;
+    }
     case "command_execution":
       return `- Command: ${compactText(item.input)}`;
     case "file_change":
@@ -282,7 +286,12 @@ function newestLinesWithin(
   }
   const omitted = digest
     .slice(0, index + 1)
-    .filter((item) => typeof item === "string" || DELTA_ITEM_TYPES.has(item.type)).length;
+    .filter(
+      (item) =>
+        typeof item === "string" ||
+        DELTA_ITEM_TYPES.has(item.type) ||
+        (item.type === "user_input_request" && historicalMessage(item) !== null),
+    ).length;
   return { kept, omitted };
 }
 

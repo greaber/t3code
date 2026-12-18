@@ -24,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 
+import { AsyncAnswerHistory, asyncAnswerPrefix } from "../orchestration-v2/asyncAnswer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 
 const MIRROR_TIMEOUT = Duration.seconds(5);
@@ -249,8 +250,18 @@ function buildThreadReadResult(
   );
   const newestFirst = input.beforePosition !== undefined || input.afterPosition === undefined;
 
+  const answers = new AsyncAnswerHistory();
+  for (const { item } of projection.visibleTurnItems) answers.add(item);
+  const messagesById = new Map(projection.messages.map((m) => [String(m.id), answers.message(m)]));
   const filteredRows = projection.visibleTurnItems
-    .filter((row) => view === "activity" || isMessageTimelineItem(row.item))
+    .filter(
+      ({ item }) =>
+        view === "activity" ||
+        isMessageTimelineItem(item) ||
+        (item.type === "user_input_request" &&
+          item.questionAnswer &&
+          messagesById.has(asyncAnswerPrefix + item.requestId)),
+    )
     .toSorted((a, b) => a.position - b.position);
 
   const selectedRows =
@@ -268,7 +279,6 @@ function buildThreadReadResult(
             )
             .slice(0, limit);
 
-  const messagesById = new Map(projection.messages.map((m) => [m.id, m]));
   const items: Array<OrchestratorMcpThreadTimelineItem> = selectedRows.map((row) => {
     const messageId =
       row.item.type === "user_message" || row.item.type === "assistant_message"
@@ -280,7 +290,7 @@ function buildThreadReadResult(
       (row.item.textOmitted === true || row.item.text.length === 0) &&
       message !== undefined
         ? message.text
-        : turnItemText(row.item);
+        : turnItemText(answers.turnItem(row.item));
     const offset = input.itemId !== undefined ? Math.max(0, input.textOffset ?? 0) : 0;
     const end = rawText === null ? 0 : Math.min(rawText.length, offset + maxChars);
     const textTruncated = rawText !== null && rawText.length > end;

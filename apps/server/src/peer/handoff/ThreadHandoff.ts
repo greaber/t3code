@@ -1,5 +1,6 @@
 import {
   CommandId,
+  RuntimeRequestId,
   type EnvironmentId,
   isMovedThreadId,
   linkOriginIsFenced,
@@ -7,7 +8,6 @@ import {
   ThreadHandoffError,
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadHandoff,
-  type OrchestratorMcpImportedMessage,
   type ProjectId,
   type RuntimeMode,
   type ThreadHandoffOption,
@@ -33,6 +33,7 @@ import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
+import { asyncAnswerPrefix } from "../../orchestration-v2/asyncAnswer.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
@@ -41,6 +42,7 @@ import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityRes
 import { forkParked } from "../../serverActivation.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
 import * as PeerLinks from "../PeerLinks.ts";
+import { conversationForImport } from "./conversationForImport.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
 /** What the thread there starts with, unless the move names its own. */
@@ -268,28 +270,24 @@ const make = Effect.gen(function* () {
         recentMessageLimit: 2_000,
       })
       .pipe(
-        Effect.map((records) => {
-          const messages: Array<OrchestratorMcpImportedMessage> = [];
-          let bytes = 0;
-          for (const message of records.messages.toReversed()) {
-            if (
-              message.streaming ||
-              message.notification !== undefined ||
-              message.delegatedCompletion !== undefined ||
-              message.text.trim() === ""
-            )
-              continue;
-            const imported = {
-              role: message.role === "user" ? ("user" as const) : ("assistant" as const),
-              text: message.text.slice(0, 200_000),
-              createdAt: DateTime.formatIso(message.createdAt),
-            };
-            bytes += Buffer.byteLength(JSON.stringify(imported)) + 1;
-            if (bytes > 4 * 1024 * 1024) break;
-            messages.push(imported);
-          }
-          return messages.reverse();
-        }),
+        Effect.flatMap(
+          Effect.fnUntraced(function* (records) {
+            const ids = records.messages.flatMap((message) =>
+              message.role === "user" &&
+              message.id.startsWith(asyncAnswerPrefix) &&
+              message.id.length > asyncAnswerPrefix.length
+                ? [RuntimeRequestId.make(message.id.slice(asyncAnswerPrefix.length))]
+                : [],
+            );
+            const questions = ids.length
+              ? (yield* threads.getThreadRecords(threadId, ["turnItems"], {
+                  turnItemTypes: ["user_input_request"],
+                  turnItemRequestIds: ids,
+                })).turnItems
+              : [];
+            return conversationForImport(records.messages, questions);
+          }),
+        ),
         Effect.mapError(
           () =>
             new ThreadHandoffError({
