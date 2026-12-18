@@ -49,7 +49,7 @@ internal class ThreadScrollState(index: Int, private val position: ReadingPositi
     private val workExpansion = mutableStateMapOf<String, Boolean>().apply {
         if (position != null) putAll(position.workExpansion)
     }
-    private var reviewingRequest = position?.key?.startsWith("req:") == true
+    private var reviewingRequest = position?.key?.let { it.startsWith("req:") || it.startsWith("card:") } == true
     var following by mutableStateOf(position == null)
         private set
 
@@ -120,14 +120,16 @@ internal fun rememberThreadScroll(
     timeline: ThreadTimeline,
     outbox: List<OutboxEntity>,
     headerSize: Int,
+    userCardId: String? = null,
 ): ThreadScrollState {
     val key = remember(envId, threadId) { envId to threadId }
-    val count = timeline.entries.size + timeline.pendingRequests.size + outbox.size
+    val cardCount = if (userCardId == null) 0 else 1
+    val count = timeline.entries.size + timeline.pendingRequests.size + outbox.size + cardCount
     // Wait for Room's first rows before choosing the initial position. Header and
     // message counts can change on subsequent syncs without starting a new visit.
     val scroll = remember(key, count > 0) {
         val saved = if (count > 0) positions.restore(key) else null
-        val index = saved?.let { timeline.indexOfPosition(it.key, outbox) } ?: -1
+        val index = saved?.let { timeline.indexOfPosition(it.key, outbox, userCardId) } ?: -1
         if (index >= 0) ThreadScrollState(index + headerSize, saved)
         else ThreadScrollState(count + headerSize, null)
     }
@@ -137,18 +139,20 @@ internal fun rememberThreadScroll(
         positions.enter(key, scroll)
         onDispose { positions.leave(key, scroll) }
     }
-    LaunchedEffect(scroll, timeline.pendingRequests.isEmpty()) {
-        if (timeline.pendingRequests.isEmpty()) scroll.finishReview()
+    LaunchedEffect(scroll, timeline.pendingRequests.isEmpty(), userCardId) {
+        if (timeline.pendingRequests.isEmpty() && userCardId == null) scroll.finishReview()
     }
     LaunchedEffect(scroll) { scroll.followBottom() }
     return scroll
 }
 
-private fun ThreadTimeline.indexOfPosition(key: String, outbox: List<OutboxEntity>): Int {
+private fun ThreadTimeline.indexOfPosition(key: String, outbox: List<OutboxEntity>, cardId: String?): Int {
     val entry = entries.indexOfHistoryAnchor(key)
     if (entry >= 0) return entry
+    if (cardId != null && key == "card:$cardId") return entries.size
+    val afterCards = entries.size + if (cardId == null) 0 else 1
     val request = pendingRequests.indexOfFirst { "req:${it.requestId}" == key }
-    if (request >= 0) return entries.size + request
+    if (request >= 0) return afterCards + request
     val queued = outbox.indexOfFirst { "outbox:${it.commandId}" == key }
-    return if (queued >= 0) entries.size + pendingRequests.size + queued else -1
+    return if (queued >= 0) afterCards + pendingRequests.size + queued else -1
 }

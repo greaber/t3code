@@ -287,8 +287,8 @@ class EffectRpcSocket(
             "Defect" -> {
                 val err = RpcFailureException(
                     tag = "defect",
-                    message = obj["defect"]?.toString() ?: "Server RPC defect",
-                    rawCause = obj["defect"],
+                    // Socket errors reach the saved connection status. A defect can include RPC input.
+                    message = "Server RPC defect",
                 )
                 markClosed(err)
             }

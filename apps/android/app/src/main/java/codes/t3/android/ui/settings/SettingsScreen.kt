@@ -634,7 +634,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text("Agent notifications", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "Notify when a run completes or needs approval / answers.",
+                                "Notify when a thread needs your input or has finished working.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = T3Colors.Muted,
                             )

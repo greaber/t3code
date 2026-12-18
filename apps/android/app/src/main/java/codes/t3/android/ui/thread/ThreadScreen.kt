@@ -198,7 +198,13 @@ internal fun ThreadScreen(
             timeline to timeline.unconfirmed(queued)
         }.flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = ThreadTimeline() to emptyList())
-    val (timeline, outbox) = rows
+    val (history, outbox) = rows
+    val userCardId = thread?.takeIf { it.hasPendingRequest && it.pendingRequestKind == "user_only" }?.pendingRequestId
+    val timeline = remember(history, userCardId) {
+        if (userCardId == null) history else history.copy(entries = history.entries.filterNot {
+            it is TimelineDisplayEntry.Single && it.item.itemId == userCardId
+        })
+    }
     val displayEntries = timeline.entries
     val pendingRequests = timeline.pendingRequests
 
@@ -252,7 +258,7 @@ internal fun ThreadScreen(
 
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
     val headerSize = if (historyCursor != null) 1 else 0
-    val scroll = rememberThreadScroll(scrollPositions, envId, threadId, timeline, outbox, headerSize)
+    val scroll = rememberThreadScroll(scrollPositions, envId, threadId, timeline, outbox, headerSize, userCardId)
     val listState = scroll.list
     var historyPage by remember(envId, threadId, historyCursor) { mutableStateOf(HistoryPage.Ready) }
     fun loadHistory() {
@@ -284,7 +290,7 @@ internal fun ThreadScreen(
 
     val firstRequestIndex = displayEntries.size + headerSize
     val request = pendingRequests.firstOrNull()
-    val userOnly = thread?.hasPendingRequest == true && thread?.pendingRequestKind == "user_only"
+    val currentLists by syncManager.currentLists.collectAsStateWithLifecycle()
 
     // Observe the scroll edge, not the cursor. A short page of folded work can
     // leave the reader inside the threshold after the cursor advances.
@@ -393,7 +399,7 @@ internal fun ThreadScreen(
                     }
                 },
                 actions = {
-                    if (request != null || userOnly) {
+                    if (request != null || userCardId != null) {
                         TextButton(onClick = { scope.launch { scroll.showRequest(firstRequestIndex) } }) {
                             Text(if (request?.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
                         }
@@ -627,7 +633,7 @@ internal fun ThreadScreen(
                     }
                 }
             }
-            if (displayEntries.isEmpty() && pendingRequests.isEmpty() && !userOnly && outbox.isEmpty()) {
+            if (displayEntries.isEmpty() && pendingRequests.isEmpty() && userCardId == null && outbox.isEmpty()) {
                 item(key = "empty") {
                     Box(
                         modifier = Modifier
@@ -668,12 +674,11 @@ internal fun ThreadScreen(
                 }
             }
 
-            if (userOnly) {
-                item(key = "user-only") {
-                    Text(
-                        "Open this thread in T3 Code on the web or desktop to respond to the secret or machine link request.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = T3Colors.Warning,
+            if (userCardId != null) {
+                item(key = "card:$userCardId") {
+                    UserRequestCard(
+                        key, userCardId, env?.label ?: envId,
+                        canSendHere && syncStatus == null && envId in currentLists, syncManager, actions,
                     )
                 }
             }

@@ -47,6 +47,7 @@ import { toastManager } from "./ui/toast";
 interface NotificationState extends ThreadNotificationObservation {
   readonly raw: OrchestrationV2ThreadShell;
   readonly subagentRequest: PendingSubagentRequest | null;
+  readonly remoteWorking: boolean;
   readonly thread: EnvironmentThreadShell;
   readonly status: SidebarThreadStatus;
 }
@@ -170,7 +171,9 @@ export function startThreadNotifications(
             .find((child) =>
               state.subagentRequest === "approval"
                 ? child.hasPendingApprovals
-                : child.lineage.sideChat === true,
+                : child.hasPendingUserInput &&
+                  (child.lineage.sideChat === true ||
+                    child.source.pendingRuntimeRequest?.userOnly === true),
             ) ?? null)
         : null;
     const body = requester
@@ -261,6 +264,7 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
+    const remoteWork = registry.get(environmentThreadShells.remoteWorkAtom);
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
       if (
@@ -273,10 +277,12 @@ export function startThreadNotifications(
         continue;
       }
       const prior = previous.get(rawThread.id);
+      const remoteWorking = remoteWork.has(threadKey({ environmentId, threadId: rawThread.id }));
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;
       if (
         !entry.reconnecting &&
         prior?.raw === rawThread &&
+        prior.remoteWorking === remoteWorking &&
         prior.subagentRequest === subagentRequest
       ) {
         next.set(rawThread.id, prior);
@@ -289,18 +295,24 @@ export function startThreadNotifications(
         status,
         rawThread.latestRunUsageLimitContinuation,
       );
-      const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
+      const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
+      const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+      // Give a failed run the same chance to retry. An undated runtime error still needs attention.
+      const failedStop = (status === "failed" || status === "limited") && completedAt !== null;
+      const immediate = needsAttention && !failedStop;
+      const requestId = immediate ? resolveBackgroundThreadRequest(thread).requestId : null;
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.
-      const attention = !needsAttention
+      const attention = !immediate
         ? null
         : requestId !== null
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
-      const runCompleted = thread.latestRun?.status === "completed";
-      const settled = status === "ready" && runCompleted && !monitorHoldsWakeCompletion(rawThread);
-      const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
-      const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+      const settled =
+        ((status === "ready" && thread.latestRun?.status === "completed") ||
+          (failedStop && needsAttention)) &&
+        !remoteWorking &&
+        !monitorHoldsWakeCompletion(rawThread);
       const state = {
         raw: rawThread,
         subagentRequest,
@@ -308,10 +320,8 @@ export function startThreadNotifications(
         status,
         attention,
         requestId,
-        settled,
+        remoteWorking,
         completedAt: settled ? completedAt : null,
-        backgroundWake: rawThread.latestRunBackgroundWake === true,
-        heldCompletedAt: runCompleted && !settled ? completedAt : null,
       };
       next.set(thread.id, state);
       changed.push([prior, state]);
@@ -321,9 +331,15 @@ export function startThreadNotifications(
     entry.gate.retain(new Set(next.keys()));
     const now = Date.now();
     for (const [prior, state] of changed) {
+      // Auto-settlement on merge uses the last activity time. It does not mean the result was read.
+      const acknowledged =
+        state.completedAt !== null &&
+        (Date.parse(state.thread.lastVisitedAt ?? "") >= state.completedAt ||
+          (state.thread.settledOverride === "settled" &&
+            Date.parse(state.thread.settledAt ?? "") !== state.completedAt));
       entry.gate.observe(state.thread.id, prior, state, {
         archived: state.thread.archivedAt !== null,
-        quiet: state.raw.latestRunStopRequested === true,
+        quiet: state.raw.latestRunStopRequested === true || acknowledged,
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });
     }
@@ -336,7 +352,9 @@ export function startThreadNotifications(
       unsubscribe: () => {},
       gate: createThreadNotificationGate<ThreadId>((threadId, kind) => {
         const state = entry.previous.get(threadId);
-        if (state) present(environmentId, state, kind);
+        if (!state) return;
+        const failure = state.status === "failed" || state.status === "limited";
+        present(environmentId, state, failure ? "input" : kind);
       }),
     };
     let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;
@@ -363,6 +381,7 @@ export function startThreadNotifications(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
       reobserve,
     );
+    const unsubscribeWork = registry.subscribe(environmentThreadShells.remoteWorkAtom, reobserve);
     const unsubscribeDelegated = registry.subscribe(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
@@ -370,6 +389,7 @@ export function startThreadNotifications(
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
+      unsubscribeWork();
       unsubscribeDelegated();
       entry.gate.clear();
     };

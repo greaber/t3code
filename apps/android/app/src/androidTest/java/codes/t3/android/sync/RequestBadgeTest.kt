@@ -7,6 +7,7 @@ import codes.t3.android.data.T3Database
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.ui.home.needsAttention
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -574,6 +575,17 @@ class RequestBadgeTest {
          "projection":{"thread":{"id":"thread"},"runtimeRequests":[],
             "visibleTurnItems":[${items.joinToString(",") { """{"item":$it}""" }}]}}
     """)
+
+    @Test
+    fun aFinishedDelegatesLinkIsStillOpenButNoLongerCallsForAttention() = runBlocking {
+        session.applyShellItem(json("""
+            {"kind":"thread.updated","sequence":12,"thread":{"id":"thread","status":"completed",
+             "activityRunStatus":null,"delegatedFrom":{"environmentId":"other","threadId":"parent"},
+             "pendingRuntimeRequest":${cardSummary("link")}}}
+        """))
+        assertTrue(home().hasPendingRequest)
+        assertFalse(home().needsAttention())
+    }
 
     @Test
     fun aCompletedCardRetiresOnlyItsOwnAlertAndSurvivesShellReplay() = runBlocking {

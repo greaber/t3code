@@ -1,0 +1,156 @@
+package codes.t3.android.ui.home
+
+import codes.t3.android.data.SidebarInfo
+import codes.t3.android.data.ThreadListRow
+import codes.t3.android.protocol.T3ProtocolParser
+import codes.t3.android.sync.MirrorRoutes
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ThreadStopsTest {
+    private val routes = MirrorRoutes(setOf("here", "there"))
+    private val order = SidebarOrder()
+    private val alerts = ThreadStops()
+    private val delivered = mutableListOf<String>()
+    private val running = ThreadListRow(
+        "here", "root", "p", "Title", "running", null, null, false, null, false, null,
+        null, null, null, false, updatedAt = 900, sidebar = SidebarInfo(sidebarStatus = "running"),
+    )
+    private fun done(at: Long) = running.copy(status = "completed", sidebar = SidebarInfo(sidebarStatus = "completed", completedAt = at))
+
+    private fun see(now: Long, vararg threads: ThreadListRow, connected: Set<String> = routes.activeIds): Long? =
+        alerts.observe(order.arrange(threads.toList(), routes, connected, now), now) { delivered.add(it.threadId) }
+
+    @Test fun upgradedCacheWithoutShellMetadataDoesNotReplayOldFinishes() {
+        see(0, done(1).copy(sidebar = SidebarInfo()))
+        see(10, done(1))
+        see(6_000, done(1))
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test fun aCachedActiveRunCompletingDuringReplayAlertsOnlyAfterTheListIsCurrent() {
+        see(0, running, connected = emptySet())
+        see(100, done(100), connected = emptySet())
+        see(6_000, done(100), connected = emptySet())
+        assertTrue(delivered.isEmpty())
+        assertEquals(12_000L, see(7_000, done(100)))
+        see(12_000, done(100))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun disconnectAndBackgroundWaitDoNotReleaseTheChildsHold() {
+        val child = running.copy(environmentId = "there", threadId = "child",
+            sidebar = SidebarInfo(parentEnvironmentId = "here", parentThreadId = "root", sidebarStatus = "running"))
+        val parent = done(200)
+        see(0, running, child)
+        see(200, parent, child)
+        see(1_000, parent, child, connected = setOf("here"))
+        see(7_000, parent, child, connected = setOf("here"))
+        val parked = child.copy(status = "completed", sidebar = child.sidebar.copy(sidebarStatus = "idle"))
+        see(8_000, parent, parked)
+        see(14_000, parent, parked)
+        assertTrue(delivered.isEmpty())
+        val finished = parked.copy(sidebar = parked.sidebar.copy(sidebarStatus = "completed"))
+        see(15_000, parent, finished)
+        see(20_000, parent, finished)
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aReadResultDoesNotAlertDuringReplayButAnUnseenAutomaticSettlementDoes() {
+        see(0, done(1), connected = emptySet())
+        see(10, done(1))
+        val readElsewhere = done(2).copy(lastVisitedAt = 3)
+        see(20, readElsewhere)
+        see(6_000, readElsewhere)
+        assertTrue(delivered.isEmpty())
+        see(7_000, running)
+        see(8_000, done(8_000))
+        val autoSettled = done(8_000).copy(settledOverride = "settled", settledAt = 8_000)
+        see(8_100, autoSettled)
+        see(13_000, autoSettled)
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun onlyNotifiesAfterAnUninterruptedStopAndOnlyOnce() {
+        see(0, done(1))
+        see(6_000, done(1))
+        see(6_100, running)
+        assertEquals(12_000L, see(7_000, done(7_000)))
+        see(11_999, running)
+        see(14_000, running)
+        see(16_000, done(16_000))
+        assertEquals(23_000L, see(18_000, done(18_000)))
+        see(22_999, done(18_000).copy(title = "Renamed"))
+        assertTrue(delivered.isEmpty())
+        see(23_000, done(18_000))
+        see(31_000, done(18_000))
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aDelegateListedOnItsOwnReportsItsOwnStop() {
+        val lineage = SidebarInfo(parentEnvironmentId = "there", parentThreadId = "missing")
+        val task = running.copy(sidebar = lineage.copy(sidebarStatus = "running"))
+        val finished = done(500).copy(sidebar = lineage.copy(sidebarStatus = "completed", completedAt = 500))
+        see(0, task)
+        see(500, finished)
+        see(5_500, finished)
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aCancelledFollowUpDoesNotReleaseTheOlderActivityRun() {
+        val parsed = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""
+            {"id":"child","status":"cancelled","activityRunStatus":"running","latestRunId":"follow-up",
+             "delegatedFrom":{"environmentId":"here","threadId":"root"}}
+        """).jsonObject)!!
+        val child = running.copy(environmentId = "there", threadId = parsed.threadId,
+            status = parsed.status, sidebar = parsed.sidebar)
+        assertEquals("running", child.runtime)
+        see(0, running, child)
+        see(500, done(500), child)
+        see(6_000, done(500), child)
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test fun remoteWorkAndReconnectHoldTheParentAndOnlyItsFinalResultAlerts() {
+        val child = running.copy(environmentId = "there", threadId = "child",
+            sidebar = SidebarInfo(parentEnvironmentId = "here", parentThreadId = "root", childRunLive = true))
+        val parent = done(200)
+        see(0, running, child)
+        see(200, parent)
+        see(1_000, parent, child)
+        see(7_000, parent, child)
+        val returned = child.copy(status = "completed", sidebar = child.sidebar.copy(childRunLive = false, completedAt = 8_000))
+        see(8_000, parent, returned)
+        see(9_000, parent, returned, connected = setOf("there"))
+        see(15_000, parent, returned)
+        see(19_999, parent, returned)
+        assertTrue(delivered.isEmpty())
+        see(20_000, parent, returned)
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun skipsStopsWithOutstandingInputHeldWorkOrDeliberateQuiet() {
+        fun parsed(fields: String) = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""
+            {"id":"root","status":"completed","latestRunCompletedAt":"2026-01-02T03:04:05Z",$fields}
+        """).jsonObject)!!.sidebar
+        val stop = done(100)
+        val muted = listOf(
+            stop.copy(hasPendingRequest = true, pendingRequestKind = "user_only"),
+            stop.copy(archivedAt = 50),
+            stop.copy(settledOverride = "settled"),
+            stop.copy(settledOverride = "settled", settledAt = 101),
+            stop.copy(sidebar = stop.sidebar.copy(snoozedAt = 50, snoozedUntil = 500)),
+            stop.copy(sidebar = parsed(""""latestRunStopRequested":true""")),
+            stop.copy(sidebar = parsed(""""pendingBackgroundTasks":[{"kind":"background_task"}]""")),
+            stop.copy(sidebar = parsed(""""pendingBackgroundTasks":[{"kind":"command","awaited":true}]""")),
+            stop.copy(sidebar = parsed(""""latestRunBackgroundWake":true,"pendingBackgroundTasks":[{"kind":"monitor"}]""")),
+        ).mapIndexed { i, t -> t.copy(threadId = i.toString()) }
+        see(0, *muted.map { running.copy(threadId = it.threadId) }.toTypedArray())
+        see(100, *muted.toTypedArray())
+        see(20_000, *muted.toTypedArray())
+        assertTrue(delivered.isEmpty())
+    }
+}

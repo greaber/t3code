@@ -455,6 +455,41 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("keeps the parent busy through a child disconnect and a background wait", () => {
+    const { registry, threads, snapshotAtom, connectionPhaseAtom } = makeHarness([
+      environmentId,
+      remoteEnvironmentId,
+    ]);
+    const parent = { environmentId, threadId: v2ThreadShell.id };
+    const child = {
+      ...v2ThreadShell,
+      id: ThreadId.make("task"),
+      latestRunId: RunId.make("child-run"),
+      status: "running" as const,
+      delegatedFrom: { ...parent, title: v2ThreadShell.title },
+    };
+    const update = (thread: OrchestrationV2ThreadShell) =>
+      registry.set(snapshotAtom(remoteEnvironmentId), { ...v2ShellSnapshot, threads: [thread] });
+    const dispose = registry.mount(threads.remoteWorkAtom);
+    const working = () => registry.get(threads.remoteWorkAtom).has(threadKey(parent));
+    update(child);
+    expect(working()).toBe(true);
+    registry.set(connectionPhaseAtom(remoteEnvironmentId), "offline");
+    expect(working()).toBe(true);
+    registry.set(connectionPhaseAtom(remoteEnvironmentId), "connected");
+    const ended = { ...child, status: "completed" as const, activityRunStatus: null };
+    update({
+      ...ended,
+      pendingBackgroundTasks: [
+        { taskId: "review", kind: "subagent", childThreadId: ThreadId.make("nested") },
+      ],
+    });
+    expect(working()).toBe(true);
+    update(ended);
+    expect(working()).toBe(false);
+    dispose();
+  });
+
   it("lists a task a linked environment runs for a listed thread under that thread", () => {
     const { registry, threads, snapshotAtom, catalogValueAtom } = makeHarness([
       environmentId,
@@ -536,6 +571,8 @@ describe("v2 thread shell lists", () => {
     expect(registry.get(threads.threadShellAtom(parentRef))?.pendingSubagentRequest).toBe(
       "user_input",
     );
+
+    expect(registry.get(inputs)[0]?.source.pendingRuntimeRequest?.userOnly).toBe(true);
 
     // A task whose parent is gone there is listed on its own, as is one whose
     // parent's environment is switched off.

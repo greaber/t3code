@@ -7,6 +7,8 @@ import codes.t3.android.sync.SyncWorker
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.sync.T3SyncService
 import codes.t3.android.sync.activeEnvironmentIds
+import codes.t3.android.ui.home.HomeThreads
+import codes.t3.android.ui.home.watchThreadStops
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +21,8 @@ class T3Application : Application() {
     lateinit var syncManager: T3SyncManager
         private set
 
+    internal val home by lazy { HomeThreads(syncManager, appScope) }
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
@@ -26,6 +30,7 @@ class T3Application : Application() {
         // Start local-first Room + sync engine immediately, before the first Activity frame.
         syncManager = T3SyncManager(this)
         syncManager.start()
+        appScope.launch { watchThreadStops(syncManager, home.sidebar) }
 
         val foreground = ProcessLifecycleOwner.get().lifecycle.currentStateFlow
             .map { it.isAtLeast(Lifecycle.State.STARTED) }

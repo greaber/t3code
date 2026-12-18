@@ -1,10 +1,12 @@
 package codes.t3.android.protocol
 
+import codes.t3.android.data.SidebarInfo
 import java.time.Instant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -25,6 +27,7 @@ object T3RpcMethods {
     const val SUBSCRIBE_THREAD = "orchestration.subscribeThread"
     const val SYNC_THREADS = "orchestration.syncThreads"
     const val GET_TURN_ITEM = "orchestration.getTurnItem"
+    const val ANSWER_SECRET = "secrets.answerRequest"
     const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
     const val LAUNCH_THREAD = "orchestration.launchThread"
     const val CREATE_UPLOAD_URL = "attachments.createUploadUrl"
@@ -195,6 +198,7 @@ data class ParsedThreadShell(
     val createdAt: Long,
     val lastVisitedAt: Long?,
     val deletedAt: Long?,
+    val sidebar: SidebarInfo,
 )
 
 data class ParsedTurnItem(
@@ -568,6 +572,61 @@ object T3ProtocolParser {
             createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull),
             lastVisitedAt = parseIsoToEpochMsOrNull(obj["lastVisitedAt"]?.jsonPrimitive?.contentOrNull),
             deletedAt = parseIsoToEpochMsOrNull(obj["deletedAt"]?.jsonPrimitive?.contentOrNull),
+            sidebar = parseSidebar(obj, status, updatedAt, isSubagent),
+        )
+    }
+
+    private fun parseSidebar(obj: JsonObject, status: String, updatedAt: Long, child: Boolean): SidebarInfo {
+        fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
+        fun time(key: String) = parseIsoToEpochMsOrNull(obj.string(key))
+        val requested = time("latestRunRequestedAt")
+        val completed = if ("latestRunCompletedAt" in obj) time("latestRunCompletedAt")
+            else updatedAt.takeIf { status !in ThreadRuntime.activeStatuses && status != "queued" }
+        val lineage = obj["lineage"] as? JsonObject
+        val parent = obj["delegatedFrom"] as? JsonObject
+        val moved = (obj["handoff"] as? JsonObject)?.takeIf { it.string("state") == "departed" }
+        val pending = obj["pendingRuntimeRequest"] as? JsonObject
+        val tasks = (obj["pendingBackgroundTasks"] as? JsonArray).orEmpty()
+        val background = tasks.any { row ->
+            row is JsonObject && (row["awaited"] == JsonPrimitive(true) ||
+                row.string("kind") in setOf("subagent", "background_task"))
+        }
+        val runtime = when {
+            background && status != "failed" -> "idle"
+            "status" !in obj -> null
+            obj["latestRunId"] == JsonNull || status == "idle" && "latestRunId" !in obj -> "ready"
+            else -> status
+        }
+        return SidebarInfo(
+            pinOrderKey = obj.string("pinOrderKey"),
+            unsettledAt = time("unsettledAt"),
+            requestedAt = requested,
+            completedAt = completed,
+            sentAt = if ("latestUserAuthoredMessageAt" in obj) time("latestUserAuthoredMessageAt") else requested,
+            activityAt = listOfNotNull(time("latestUserMessageAt"), requested, time("latestRunStartedAt"), completed).maxOrNull(),
+            snoozedAt = time("snoozedAt"),
+            snoozedUntil = time("snoozedUntil"),
+            questionAt = parseIsoToEpochMsOrNull(pending?.string("createdAt")),
+            parentEnvironmentId = parent?.string("environmentId"),
+            parentThreadId = if (child) lineage?.string("parentThreadId") else parent?.string("threadId"),
+            continuedEnvironmentId = moved?.string("environmentId"),
+            continuedThreadId = moved?.string("threadId"),
+            sidebarStatus = runtime,
+            childRunLive = when {
+                child && obj.string("creationSource") == "provider" -> false
+                "activityRunStatus" in obj -> obj.string("activityRunStatus") != null
+                else -> status in ThreadRuntime.activeStatuses
+            },
+            sideChat = lineage?.get("sideChat") == JsonPrimitive(true),
+            hasGuestRequest = ((obj["pendingGuestMessageCount"] as? JsonPrimitive)?.intOrNull ?: 0) > 0,
+            blockedOnThreadWait = obj["blockedOnThreadWait"] == JsonPrimitive(true),
+            hasError = obj.string("lastError") != null,
+            quietStop = obj["latestRunStopRequested"] == JsonPrimitive(true) ||
+                obj["latestRunUsageLimitContinuation"] == JsonPrimitive(true) && obj.string("lastErrorClass") == "usage_limit" ||
+                obj["latestRunBackgroundWake"] == JsonPrimitive(true) && tasks.any { task ->
+                    task is JsonObject && task.string("kind") == "monitor" &&
+                        task.string("taskId")?.startsWith("pull-request-watch:") != true
+                },
         )
     }
 
@@ -1066,6 +1125,20 @@ object T3ProtocolParser {
                     status = status,
                     createdAt = createdAt,
                     updatedAt = updatedAt,
+                )
+            }
+            "secret_request", "link_request" -> {
+                val secret = type == "secret_request"
+                val outcome = obj[if (secret) "secretStatus" else "linkStatus"]?.jsonPrimitive?.contentOrNull
+                val label = if (secret) obj["label"]?.jsonPrimitive?.contentOrNull ?: "Secret request" else "Machine link"
+                ParsedTurnItem(
+                    itemId = id, ordinal = ordinal, type = type, role = "system",
+                    title = when (outcome) {
+                        "saved", "declined", "cancelled", "linked", "failed" -> "$label · $outcome"
+                        else -> label
+                    },
+                    text = "", detailJson = null, streaming = false, status = status,
+                    createdAt = createdAt, updatedAt = updatedAt,
                 )
             }
             else -> ParsedTurnItem(

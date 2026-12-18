@@ -24,17 +24,11 @@ export interface ThreadNotificationObservation {
   readonly attention: string | null;
   /** The pending request's id, when it has one; null whenever attention is. */
   readonly requestId: string | null;
-  /** The thread is idle and its latest run completed. */
-  readonly settled: boolean;
-  /** When the latest run completed, if it did. */
+  /** Present only after the latest run and work it was waiting on have ended. */
   readonly completedAt: number | null;
-  /** The latest run answers a background-work progress wake, like a Monitor line. */
-  readonly backgroundWake: boolean;
-  /** When the latest run completed, while background work such as a delegated task holds it. */
-  readonly heldCompletedAt: number | null;
 }
 
-/** Matches the push relay's completion confirmation: a wake can start right after held work ends. */
+// A continuation can start shortly after a run ends, even without a background wake.
 export const RELEASED_COMPLETION_GRACE_MS = 5_000;
 
 /**
@@ -57,7 +51,7 @@ export function createThreadNotificationGate<Key>(
 ) {
   // The newest completion already notified, or deliberately skipped.
   const handled = new Map<Key, number>();
-  // Wake completions waiting out the grace, by completion time; no timer while paused.
+  // Completion timers pause while the connection is stale.
   const releases = new Map<
     Key,
     { readonly at: number; readonly timer: ReturnType<typeof setTimeout> | undefined }
@@ -102,7 +96,7 @@ export function createThreadNotificationGate<Key>(
       next: ThreadNotificationObservation,
       options: { readonly archived: boolean; readonly quiet: boolean; readonly snoozed: boolean },
     ): void {
-      // The grace survives updates that keep the wake's completion; anything else cancels it.
+      // Unrelated updates must leave the original deadline intact.
       const pending = releases.get(key);
       const silenced = options.archived || options.quiet || options.snoozed;
       if (pending?.at === next.completedAt && !silenced) {
@@ -119,14 +113,7 @@ export function createThreadNotificationGate<Key>(
         return;
       }
       const at = next.completedAt;
-      if (!next.settled || at === null || at <= (handled.get(key) ?? -Infinity)) return;
-      // Held work that ends wakes the agent, and its result commits before that wake run exists.
-      if (next.backgroundWake || prior.heldCompletedAt === at) {
-        release(key, at);
-        return;
-      }
-      handled.set(key, at);
-      notify(key, "completion");
+      if (at !== null && at > (handled.get(key) ?? -Infinity)) release(key, at);
     },
     /** Stops grace timers while the snapshot is stale; the next observation restarts or drops them. */
     pause(): void {

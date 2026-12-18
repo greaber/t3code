@@ -1,11 +1,20 @@
 package codes.t3.android.data
 
 import android.content.Context
+import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.AutoMigrationSpec
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+
+class RefreshSidebar : AutoMigrationSpec {
+    override fun onPostMigrate(db: SupportSQLiteDatabase) {
+        // Replay alone would leave unchanged threads without ordering or parent information.
+        db.execSQL("UPDATE environments SET lastShellSequence = NULL")
+    }
+}
 
 @Database(
     entities = [
@@ -17,7 +26,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 9,
+    version = 10,
+    autoMigrations = [AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class)],
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {

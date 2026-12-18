@@ -1,6 +1,7 @@
 package codes.t3.android.data
 
 import androidx.room.ColumnInfo
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -94,7 +95,35 @@ data class ThreadEntity(
     val updatedAt: Long,
     val createdAt: Long,
     val lastVisitedAt: Long?,
+    @Embedded val sidebar: SidebarInfo = SidebarInfo(),
 )
+
+data class SidebarInfo(
+    val pinOrderKey: String? = null,
+    val unsettledAt: Long? = null,
+    val requestedAt: Long? = null,
+    val completedAt: Long? = null,
+    val sentAt: Long? = null,
+    val activityAt: Long? = null,
+    val snoozedAt: Long? = null,
+    val snoozedUntil: Long? = null,
+    val questionAt: Long? = null,
+    val parentEnvironmentId: String? = null,
+    val parentThreadId: String? = null,
+    val continuedEnvironmentId: String? = null,
+    val continuedThreadId: String? = null,
+    val sidebarStatus: String? = null,
+    val childRunLive: Boolean? = null,
+    val sideChat: Boolean? = null,
+    val hasGuestRequest: Boolean? = null,
+    val blockedOnThreadWait: Boolean? = null,
+    val hasError: Boolean? = null,
+    val quietStop: Boolean? = null,
+) {
+    // A delegate's link may still be answerable after it has returned its result.
+    fun finishedDelegateCard(kind: String?) =
+        kind == "user_only" && parentThreadId != null && sideChat != true && childRunLive == false
+}
 
 @Entity(
     tableName = "thread_items",

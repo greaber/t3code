@@ -1,6 +1,7 @@
 package codes.t3.android.data
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -65,6 +66,11 @@ data class ThreadListRow(
     val linkedPrNumber: Int?,
     val isSubagent: Boolean,
     val updatedAt: Long,
+    val createdAt: Long = 0,
+    val settledAt: Long? = null,
+    val lastVisitedAt: Long? = null,
+    val interactionMode: String = "default",
+    @Embedded val sidebar: SidebarInfo = SidebarInfo(),
 )
 
 @Dao
@@ -217,8 +223,12 @@ interface ThreadDao {
         """
         SELECT environmentId, threadId, projectId, title, status, branch, latestVisibleMessageText,
                hasPendingRequest, pendingRequestKind, hasActionablePlan, pinnedAt, archivedAt,
-               settledOverride, linkedPrNumber, isSubagent, updatedAt
-        FROM threads ORDER BY pinnedAt DESC, updatedAt DESC
+               settledOverride, linkedPrNumber, isSubagent, updatedAt, createdAt, settledAt, lastVisitedAt,
+               interactionMode, pinOrderKey, unsettledAt, requestedAt, completedAt, sentAt, activityAt,
+               snoozedAt, snoozedUntil, questionAt, parentEnvironmentId, parentThreadId,
+               continuedEnvironmentId, continuedThreadId, sidebarStatus, childRunLive, sideChat,
+               hasGuestRequest, blockedOnThreadWait, hasError, quietStop
+        FROM threads
         """,
     )
     fun observeList(): Flow<List<ThreadListRow>>

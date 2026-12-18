@@ -52,6 +52,9 @@ vi.mock(import("../state/threads"), async (original) => {
       ...actual.environmentThreadShells,
       pendingSubagentRequestsAtom: (() => requestsAtom) as never,
       childThreadInputsAtom: (() => childInputsAtom) as never,
+      get remoteWorkAtom() {
+        return remoteWorkAtom as never;
+      },
       get delegatedUnderParentAtom() {
         return noDelegatedAtom as never;
       },
@@ -83,6 +86,7 @@ const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
 const requestsAtom = Atom.make<ReadonlyMap<string, string>>(new Map());
 const childInputsAtom = Atom.make<ReadonlyArray<unknown>>([]);
+const remoteWorkAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 state.shells = { set: (id, value) => registry.set(shellAtom(id), value) };
 
@@ -297,8 +301,110 @@ it("names a subagent asking for approval through its parent and opens it", async
   });
 });
 
-it("presents completion notifications and sound as soon as the shell completes", async () => {
+it("opens the child that needs a private answer, skipping questions for its coordinator", async () => {
   await using app = setup();
+  app.start();
+  registry.set(
+    childInputsAtom,
+    [false, true].map((userOnly) => ({
+      environmentId: "two",
+      id: userOnly ? "secret" : "internal",
+      title: userOnly ? "Sign in" : "Internal question",
+      hasPendingUserInput: true,
+      source: { pendingRuntimeRequest: { userOnly } },
+      lineage: { sideChat: false },
+    })),
+  );
+  registry.set(requestsAtom, new Map([["thread", "user_input"]]));
+  expect(TestNotification.sent[0]?.options.body).toBe("Sign in (in Test thread)");
+  TestNotification.sent[0]!.dispatchEvent(new Event("click"));
+  expect(state.navigate).toHaveBeenCalledWith({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: "two", threadId: "secret" },
+  });
+});
+
+it("keeps a completed parent quiet while a remote child works and cancels the alert on continuation", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.start();
+  const stopped = shell({
+    latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:00:01.000Z" },
+  });
+  state.shells.set("one", stopped);
+  registry.set(remoteWorkAtom, new Set(["one\u0000thread"]));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  registry.set(remoteWorkAtom, new Set());
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS - 1);
+  state.shells.set("one", shell());
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  state.shells.set("one", shell({ hasPendingUserInput: true }));
+  expect(TestNotification.sent.map((sent) => sent.title)).toEqual(["Input needed"]);
+});
+
+it.each(["auto", "manual", "read"])(
+  "only alerts for an unseen result after %s during the grace",
+  async (action) => {
+    await using app = setup();
+    using _timers = fakeTimers();
+    app.start();
+    const stopped = {
+      ...thread,
+      latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:00:01.000Z" },
+    };
+    state.shells.set("one", shell(stopped));
+    const later = DateTime.makeUnsafe("2026-09-13T07:00:02.000Z");
+    const result = toV2ThreadShell(stopped);
+    state.shells.set("one", {
+      status: "live",
+      snapshot: Option.some({
+        threads: [
+          {
+            ...result,
+            ...(action === "read"
+              ? { lastVisitedAt: later }
+              : {
+                  settledOverride: "settled",
+                  settledAt: action === "auto" ? result.latestRunCompletedAt : later,
+                }),
+          },
+        ],
+      }),
+    });
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(TestNotification.sent).toHaveLength(action === "auto" ? 1 : 0);
+  },
+);
+
+it("skips a failure followed by a retry and announces a failure that persists", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.start();
+  state.shells.set(
+    "one",
+    shell({
+      latestTurn: { turnId: "attempt", state: "error", completedAt: "2026-09-13T07:00:01.000Z" },
+    }),
+  );
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS - 1);
+  state.shells.set("one", shell());
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  state.shells.set(
+    "one",
+    shell({
+      latestTurn: { turnId: "retry", state: "error", completedAt: "2026-09-13T07:00:10.000Z" },
+    }),
+  );
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread failed"]);
+});
+
+it("presents a completion and sound only after the thread stays idle", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
   state.mode = "notifications-and-sound";
   app.start();
   state.shells.set(
@@ -307,7 +413,12 @@ it("presents completion notifications and sound as soon as the shell completes",
       latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:00:01.000Z" },
     }),
   );
-  expect(TestNotification.sent.map((sent) => sent.title)).toEqual(["Thread completed"]);
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.sound).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent.map((sent) => [sent.title, sent.options.body])).toEqual([
+    ["Thread completed", "Test thread"],
+  ]);
   expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
 });
 
@@ -358,6 +469,7 @@ it.each([false, true])(
       "one",
       watching("turn", "completed", "2026-09-13T07:00:01.000Z", false, monitor),
     );
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(titles()).toEqual(["Thread completed"]);
 
     state.shells.set("one", watching("wake", "running", null, true, monitor));
@@ -382,6 +494,7 @@ it.each([false, true])(
     state.shells.set("one", watching("final", "running", null, false, []));
     vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     state.shells.set("one", watching("final", "completed", "2026-09-13T07:00:11.000Z", false, []));
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(titles()).toEqual(["Thread completed", "Thread completed"]);
     expect(state.sound).toHaveBeenCalledTimes(2);
   },
@@ -391,6 +504,7 @@ it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
   "notifies for offline completion and %s once across reconnects",
   async (flag) => {
     await using app = setup();
+    using _timers = fakeTimers();
     const asking = { id: "asking", hasPendingApprovals: true };
     const offline = { id: "offline", [flag]: true };
     const done = {
@@ -418,18 +532,20 @@ it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
       status: "synchronizing",
     });
     state.shells.set("one", shell(completed, asking, offline, done));
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
 
     expect(TestNotification.sent.map(({ title }) => title)).toEqual([
       "Approval needed",
-      "Thread completed",
       flag === "hasPendingApprovals" ? "Approval needed" : "Input needed",
+      "Thread completed",
     ]);
     state.shells.set("one", { ...shell(completed, asking, offline, done), status: "cached" });
     state.shells.set("one", shell(completed, asking, offline, done));
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(TestNotification.sent.map(({ title }) => title)).toEqual([
       "Approval needed",
-      "Thread completed",
       flag === "hasPendingApprovals" ? "Approval needed" : "Input needed",
+      "Thread completed",
     ]);
   },
 );
@@ -442,16 +558,20 @@ it.each([false, true])(
     const completed = shell({
       latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:05:00.000Z" },
     });
+    using _timers = fakeTimers();
     state.shells.set("one", completed);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     state.shells.set("one", { ...completed, status: "cached" });
     expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread completed"]);
     state.shells.set("one", continued ? shell() : completed);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread completed"]);
   },
 );
 
 it("opening a thread or removing its environment closes only its in-app toasts, and disabling notifications closes the rest", async () => {
   await using app = setup();
+  using _timers = fakeTimers();
   state.inApp = true;
   focused = true;
   state.toast
@@ -465,12 +585,14 @@ it("opening a thread or removing its environment closes only its in-app toasts, 
     latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:01:00Z" },
   };
   state.shells.set("one", shell(completed, { id: "other" }));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
   state.shells.set("one", shell({ ...completed, hasPendingApprovals: true }, { id: "other" }));
   state.shells.set(
     "one",
     shell({ ...completed, hasPendingApprovals: true }, { ...completed, id: "other" }),
   );
   state.shells.set("two", shell(completed));
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
   expect(state.toast).toHaveBeenCalledTimes(4);
 
   app.openThread("one", "thread");
