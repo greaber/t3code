@@ -326,6 +326,10 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           const shadowRoot = yield* makeTempDir("t3code-codex-shadow-root-");
           const shadowHome = path.join(shadowRoot, "shadow");
 
+          const sharedControl = path.join(sharedHome, "app-server-control");
+          const shadowControl = path.join(shadowHome, "app-server-control");
+          const sharedLock = path.join(sharedControl, "app-server-startup.lock");
+          yield* writeTextFile(sharedLock, "shared");
           yield* fileSystem.makeDirectory(path.join(sharedHome, "log"));
           yield* fileSystem.makeDirectory(path.join(sharedHome, "memories"));
           yield* fileSystem.makeDirectory(path.join(sharedHome, "tmp"));
@@ -334,6 +338,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           yield* fileSystem.makeDirectory(path.join(shadowHome, "log"), { recursive: true });
           yield* fileSystem.makeDirectory(path.join(shadowHome, "memories"), { recursive: true });
           yield* fileSystem.makeDirectory(path.join(shadowHome, "tmp"), { recursive: true });
+          yield* fileSystem.symlink(sharedControl, shadowControl);
 
           const layout = yield* resolveCodexHomeLayout(
             decodeCodexSettings({
@@ -343,6 +348,15 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           );
 
           yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.exists(shadowControl)).toBe(false);
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.exists(shadowControl)).toBe(false);
+
+          const localLock = path.join(shadowControl, "app-server-startup.lock");
+          yield* writeTextFile(localLock, "local");
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.readFileString(localLock)).toBe("local");
+          expect(yield* fileSystem.readFileString(sharedLock)).toBe("shared");
 
           const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));
           const logLinkResult = yield* fileSystem
