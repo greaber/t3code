@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -36,6 +37,7 @@ import codes.t3.android.ui.review.FilesScreen
 import codes.t3.android.ui.settings.SettingsScreen
 import codes.t3.android.ui.theme.T3Theme
 import codes.t3.android.ui.thread.ThreadScreen
+import codes.t3.android.ui.thread.ThreadScrollPositions
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
@@ -158,6 +160,7 @@ private fun T3NavApp(
     pendingThreadTarget: MutableStateFlow<Pair<String, String>?>,
 ) {
     val navController = rememberNavController()
+    val scrollPositions = remember { ThreadScrollPositions() }
     var showNewThread by remember { mutableStateOf(false) }
 
     fun openThread(envId: String, threadId: String) {
@@ -192,21 +195,24 @@ private fun T3NavApp(
         ) { backStack ->
             val envId = NavArgCodec.decode(backStack.arguments?.getString("envId").orEmpty())
             val threadId = NavArgCodec.decode(backStack.arguments?.getString("threadId").orEmpty())
-            ThreadScreen(
-                envId = envId,
-                threadId = threadId,
-                syncManager = syncManager,
-                onBack = { navController.popBackStack() },
-                onOpenDiff = { e, t ->
-                    navController.navigate("diff/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
-                },
-                onOpenFiles = { e, cwd, title ->
-                    navController.navigate(
-                        "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
-                    )
-                },
-                onOpenThread = ::openThread,
-            )
+            key(envId, threadId) {
+                ThreadScreen(
+                    envId = envId,
+                    threadId = threadId,
+                    syncManager = syncManager,
+                    scrollPositions = scrollPositions,
+                    onBack = { navController.popBackStack() },
+                    onOpenDiff = { e, t ->
+                        navController.navigate("diff/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
+                    },
+                    onOpenFiles = { e, cwd, title ->
+                        navController.navigate(
+                            "files/${NavArgCodec.encode(e)}/${NavArgCodec.encode(cwd)}/${NavArgCodec.encode(title.ifBlank { "Files" })}",
+                        )
+                    },
+                    onOpenThread = ::openThread,
+                )
+            }
         }
 
         composable(

@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -51,6 +51,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FabPosition
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,6 +83,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -149,10 +152,11 @@ private class ThreadComposerDraft(envId: String, threadId: String) : ViewModel()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ThreadScreen(
+internal fun ThreadScreen(
     envId: String,
     threadId: String,
     syncManager: T3SyncManager,
+    scrollPositions: ThreadScrollPositions,
     onBack: () -> Unit,
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
@@ -175,18 +179,18 @@ fun ThreadScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
-    val timeline by remember(db, envId, threadId) {
+    val rows by remember(db, envId, threadId) {
         combine(
             db.threadItems().observeByThread(envId, threadId).distinctUntilChanged(),
             db.pendingRequests().observePendingForThread(envId, threadId).distinctUntilChanged(),
             ::groupTimelineItems,
-        ).flowOn(Dispatchers.Default)
-    }.collectAsStateWithLifecycle(initialValue = ThreadTimeline())
+        ).combine(db.outbox().observeForThread(envId, threadId)) { timeline, queued ->
+            timeline to timeline.unconfirmed(queued)
+        }.flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = ThreadTimeline() to emptyList())
+    val (timeline, outbox) = rows
     val displayEntries = timeline.entries
     val pendingRequests = timeline.pendingRequests
-    val queued by remember(db, envId, threadId) { db.outbox().observeForThread(envId, threadId) }
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    val outbox = timeline.unconfirmed(queued)
 
     val env = allEnvironments.firstOrNull { it.id == envId }
     val otherOnlineEnvs = remember(allEnvironments, envId) {
@@ -227,8 +231,10 @@ fun ThreadScreen(
     var showPrSheet by remember { mutableStateOf(false) }
     var activeDispatchMode by remember { mutableStateOf("steer_active") } // "steer_active" | "queue_after_active"
 
-    val listState = rememberLazyListState()
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
+    val headerSize = if (historyCursor != null) 1 else 0
+    val scroll = rememberThreadScroll(scrollPositions, envId, threadId, timeline, outbox, headerSize)
+    val listState = scroll.list
     var historyPage by remember(envId, threadId, historyCursor) { mutableStateOf(HistoryPage.Ready) }
     fun loadHistory() {
         val cursor = historyCursor ?: return
@@ -253,34 +259,20 @@ fun ThreadScreen(
         val anchor = visible.getOrNull(1) ?: return@SideEffect
         val newIndex = displayEntries.indexOfHistoryAnchor(anchor.key)
         if (newIndex > 0) {
-            val headerSize = if (historyCursor != null) 1 else 0
             listState.requestScrollToItem(newIndex + headerSize, -anchor.offset)
         }
     }
 
-    val firstRequestIndex = displayEntries.size + if (historyCursor != null) 1 else 0
+    val firstRequestIndex = displayEntries.size + headerSize
     val request = pendingRequests.firstOrNull()
-    val tail = outbox.lastOrNull()?.commandId ?: pendingRequests.lastOrNull()?.requestId
-        ?: displayEntries.lastOrNull()?.key
-    var initialScroll by remember(envId, threadId) { mutableStateOf(true) }
-
-    // Only a new tail can move the viewport. Prepending history and reading a tall
-    // last card must never yank the reader back to the bottom.
-    LaunchedEffect(envId, threadId, tail) {
-        if (tail != null && !listState.isScrollInProgress && (initialScroll || !listState.canScrollForward)) {
-            val target = firstRequestIndex + pendingRequests.size + outbox.size - 1
-            listState.scrollToItem(target.coerceAtLeast(0))
-        }
-        if (displayEntries.isNotEmpty()) initialScroll = false
-    }
 
     // Observe the scroll edge, not the cursor. A short page of folded work can
     // leave the reader inside the threshold after the cursor advances.
     val prefetchHistory by rememberUpdatedState {
         if (historyPage == HistoryPage.Ready) loadHistory()
     }
-    if (!initialScroll && historyCursor != null) {
-        LaunchedEffect(envId, threadId) {
+    if (displayEntries.isNotEmpty() && historyCursor != null) {
+        LaunchedEffect(listState) {
             snapshotFlow {
                 val visible = listState.layoutInfo.visibleItemsInfo.size
                 visible > 0 && (
@@ -375,7 +367,7 @@ fun ThreadScreen(
                 },
                 actions = {
                     if (request != null) {
-                        TextButton(onClick = { scope.launch { listState.scrollToItem(firstRequestIndex) } }) {
+                        TextButton(onClick = { scope.launch { scroll.showRequest(firstRequestIndex) } }) {
                             Text(if (request.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
                         }
                     } else if (thread?.hasPendingRequest == true) {
@@ -510,6 +502,20 @@ fun ThreadScreen(
                 },
             )
         },
+        floatingActionButtonPosition = FabPosition.Center,
+        floatingActionButton = {
+            if (!scroll.following && listState.canScrollForward) {
+                FloatingActionButton(
+                    onClick = scroll::jumpToBottom,
+                    modifier = Modifier.size(48.dp).border(1.dp, T3Colors.Border, CircleShape),
+                    shape = CircleShape,
+                    containerColor = T3Colors.SurfaceElevated,
+                    contentColor = T3Colors.Accent,
+                ) {
+                    Icon(Icons.Outlined.ArrowDownward, stringResource(R.string.thread_jump_to_bottom))
+                }
+            }
+        },
         bottomBar = {
             ThreadComposerBar(
                 thread = thread,
@@ -587,8 +593,9 @@ fun ThreadScreen(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
+                .nestedScroll(scroll)
                 .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (historyCursor != null) {
@@ -625,8 +632,8 @@ fun ThreadScreen(
 
             items(items = displayEntries, key = { it.key }) { entry ->
                 when (entry) {
-                    is TimelineDisplayEntry.Single -> TimelineItemRow(item = entry.item)
-                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(steps = entry.items)
+                    is TimelineDisplayEntry.Single -> TimelineItemRow(entry.item, scroll)
+                    is TimelineDisplayEntry.WorkGroup -> WorkGroupCard(entry, scroll)
                 }
             }
 
@@ -666,6 +673,8 @@ fun ThreadScreen(
                     },
                 )
             }
+            // Target the space after the final row, even when that row is taller than the screen.
+            item { Spacer(Modifier) }
         }
     }
 
@@ -877,8 +886,9 @@ internal fun groupTimelineItems(
 }
 
 @Composable
-private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
-    var expanded by remember(steps.first().itemId) { mutableStateOf(false) }
+private fun WorkGroupCard(group: TimelineDisplayEntry.WorkGroup, scroll: ThreadScrollState) {
+    val steps = group.items
+    val expanded = scroll.isExpanded(group.key) ?: steps.any { scroll.isExpanded(it.itemId) == true }
     val anyStreaming = steps.any { it.streaming }
     val summary = remember(steps) {
         val last = steps.lastOrNull { !it.title.isNullOrBlank() }?.title
@@ -892,7 +902,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable { expanded = !expanded }
+            .clickable { scroll.setExpanded(group.key, !expanded) }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -930,7 +940,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
         if (expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (step in steps) {
-                    CollapsibleWorkCard(item = step)
+                    CollapsibleWorkCard(step, scroll, group.key)
                 }
             }
         }
@@ -938,7 +948,7 @@ private fun WorkGroupCard(steps: List<ThreadItemEntity>) {
 }
 
 @Composable
-private fun TimelineItemRow(item: ThreadItemEntity) {
+private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
     val context = LocalContext.current
     when (item.type) {
         "user_message" -> {
@@ -1021,7 +1031,7 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
 
         "reasoning", "command_execution", "file_change", "file_search", "web_search",
         "dynamic_tool", "subagent", "todo_list", "checkpoint" -> {
-            CollapsibleWorkCard(item = item)
+            CollapsibleWorkCard(item, scroll)
         }
 
         "error" -> {
@@ -1088,15 +1098,17 @@ private fun TimelineItemRow(item: ThreadItemEntity) {
 }
 
 @Composable
-private fun CollapsibleWorkCard(item: ThreadItemEntity) {
-    var expanded by remember(item.itemId) { mutableStateOf(item.type == "todo_list") }
+private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState, groupKey: String? = null) {
+    val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable { expanded = !expanded }
+            .clickable {
+                scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
+            }
             .padding(horizontal = 11.dp, vertical = 8.dp),
     ) {
         Row(
