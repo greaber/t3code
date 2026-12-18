@@ -344,6 +344,30 @@ it("keeps a completed parent quiet while a remote child works and cancels the al
   expect(TestNotification.sent.map((sent) => sent.title)).toEqual(["Input needed"]);
 });
 
+it("skips a failure followed by a retry and announces a failure that persists", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.start();
+  state.shells.set(
+    "one",
+    shell({
+      latestTurn: { turnId: "attempt", state: "error", completedAt: "2026-09-13T07:00:01.000Z" },
+    }),
+  );
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS - 1);
+  state.shells.set("one", shell());
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  state.shells.set(
+    "one",
+    shell({
+      latestTurn: { turnId: "retry", state: "error", completedAt: "2026-09-13T07:00:10.000Z" },
+    }),
+  );
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread failed"]);
+});
+
 it("presents a completion and sound only after the thread stays idle", async () => {
   await using app = setup();
   using _timers = fakeTimers();

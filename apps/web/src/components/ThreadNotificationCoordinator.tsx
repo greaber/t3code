@@ -295,22 +295,24 @@ export function startThreadNotifications(
         status,
         rawThread.latestRunUsageLimitContinuation,
       );
-      const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
+      const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
+      const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+      // Give a failed run the same chance to retry. An undated runtime error still needs attention.
+      const failedStop = (status === "failed" || status === "limited") && completedAt !== null;
+      const immediate = needsAttention && !failedStop;
+      const requestId = immediate ? resolveBackgroundThreadRequest(thread).requestId : null;
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.
-      const attention = !needsAttention
+      const attention = !immediate
         ? null
         : requestId !== null
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
-      const runCompleted = thread.latestRun?.status === "completed";
       const settled =
-        status === "ready" &&
-        runCompleted &&
+        ((status === "ready" && thread.latestRun?.status === "completed") ||
+          (failedStop && needsAttention)) &&
         !remoteWorking &&
         !monitorHoldsWakeCompletion(rawThread);
-      const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
-      const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
       const state = {
         raw: rawThread,
         subagentRequest,
@@ -345,7 +347,9 @@ export function startThreadNotifications(
       unsubscribe: () => {},
       gate: createThreadNotificationGate<ThreadId>((threadId, kind) => {
         const state = entry.previous.get(threadId);
-        if (state) present(environmentId, state, kind);
+        if (!state) return;
+        const failure = state.status === "failed" || state.status === "limited";
+        present(environmentId, state, failure ? "input" : kind);
       }),
     };
     let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;

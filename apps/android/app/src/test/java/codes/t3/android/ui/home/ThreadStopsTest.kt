@@ -75,6 +75,30 @@ class ThreadStopsTest {
         assertEquals(listOf("root"), delivered)
     }
 
+    @Test fun aDelegateListedOnItsOwnReportsItsOwnStop() {
+        val lineage = SidebarInfo(parentEnvironmentId = "there", parentThreadId = "missing")
+        val task = running.copy(sidebar = lineage.copy(sidebarStatus = "running"))
+        val finished = done(500).copy(sidebar = lineage.copy(sidebarStatus = "completed", completedAt = 500))
+        see(0, task)
+        see(500, finished)
+        see(5_500, finished)
+        assertEquals(listOf("root"), delivered)
+    }
+
+    @Test fun aCancelledFollowUpDoesNotReleaseTheOlderActivityRun() {
+        val parsed = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""
+            {"id":"child","status":"cancelled","activityRunStatus":"running","latestRunId":"follow-up",
+             "delegatedFrom":{"environmentId":"here","threadId":"root"}}
+        """).jsonObject)!!
+        val child = running.copy(environmentId = "there", threadId = parsed.threadId,
+            status = parsed.status, sidebar = parsed.sidebar)
+        assertEquals("running", child.runtime)
+        see(0, running, child)
+        see(500, done(500), child)
+        see(6_000, done(500), child)
+        assertTrue(delivered.isEmpty())
+    }
+
     @Test fun remoteWorkAndReconnectHoldTheParentAndOnlyItsFinalResultAlerts() {
         val child = running.copy(environmentId = "there", threadId = "child",
             sidebar = SidebarInfo(parentEnvironmentId = "here", parentThreadId = "root", childRunLive = true))

@@ -39,8 +39,7 @@ internal class ThreadStops {
             val snoozed = row.shelf == Shelf.Snoozed || info.snoozedUntil != null &&
                 end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
             val silent = row.nested || row.shelf == Shelf.Archived || t.settledOverride == "settled" ||
-                t.isSubagent || info.parentEnvironmentId != null || snoozed ||
-                t.hasPendingRequest || row.childRequest || info.hasGuestRequest == true
+                snoozed || t.hasPendingRequest || row.childRequest || info.hasGuestRequest == true
             val held = row.remoteWorking || info.quietStop == true ||
                 t.runtime != "completed" && t.runtime != "failed"
             if (previous == null || silent || end <= previous.handled || held) {
