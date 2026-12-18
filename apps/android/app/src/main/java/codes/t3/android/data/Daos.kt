@@ -282,9 +282,9 @@ interface ThreadItemDao {
     suspend fun getById(envId: String, threadId: String, itemId: String): ThreadItemEntity?
 
     @Transaction
-    suspend fun saveUserMessage(item: ThreadItemEntity, isFallback: Boolean) {
+    suspend fun saveMessage(item: ThreadItemEntity, isFallback: Boolean) {
         val existing = getById(item.environmentId, item.threadId, item.itemId)
-        val merged = item.mergeUserMessage(existing, isFallback)
+        val merged = item.mergeMessage(existing, isFallback)
         if (existing != merged) upsert(merged)
     }
 

@@ -745,8 +745,11 @@ class EnvironmentSyncSession(
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
                         val row = parsed.toEntity(envId, threadId)
-                        if (row.type == "user_message") db.threadItems().saveUserMessage(row, isFallback = false)
-                        else db.threadItems().upsert(row)
+                        if (row.type == "user_message" || row.type == "assistant_message") {
+                            db.threadItems().saveMessage(row, isFallback = false)
+                        } else {
+                            db.threadItems().upsert(row)
+                        }
                     }
                     val itemType = payload["type"]?.jsonPrimitive?.contentOrNull
                     if (itemType == "approval_request" || itemType == "user_input_request") {
@@ -758,7 +761,9 @@ class EnvironmentSyncSession(
                                     title = parsedReq.title,
                                     prompt = parsedReq.prompt ?: existing.prompt,
                                     reason = parsedReq.reason ?: existing.reason,
-                                    payloadJson = parsedReq.payloadJson,
+                                    payloadJson = if (parsedReq.kind == "user_input") {
+                                        T3ProtocolParser.questionPayload(payload, json.parseToJsonElement(existing.payloadJson).jsonObject)
+                                    } else parsedReq.payloadJson,
                                 )
                             } else {
                                 parsedReq.toEntity(envId, threadId)
@@ -774,9 +779,7 @@ class EnvironmentSyncSession(
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseMessageAsTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
                         if (parsed.text.isNotEmpty() || parsed.title != null) {
-                            val row = parsed.toEntity(envId, threadId)
-                            if (row.type == "user_message") db.threadItems().saveUserMessage(row, isFallback = true)
-                            else db.threadItems().upsert(row)
+                            db.threadItems().saveMessage(parsed.toEntity(envId, threadId), isFallback = true)
                         }
                     }
                 }
@@ -788,6 +791,7 @@ class EnvironmentSyncSession(
                         val entity = parsed.toEntity(envId, threadId)
                         val merged = if (existing != null) {
                             entity.copy(
+                                status = if (existing.status == "pending") entity.status else existing.status,
                                 title = if (entity.title == "Approval Required" && existing.title != "Approval Required") {
                                     existing.title
                                 } else {
@@ -795,11 +799,9 @@ class EnvironmentSyncSession(
                                 },
                                 prompt = entity.prompt ?: existing.prompt,
                                 reason = entity.reason ?: existing.reason,
-                                payloadJson = if (existing.payloadJson.contains("\"questions\"") && !entity.payloadJson.contains("\"questions\"")) {
-                                    existing.payloadJson
-                                } else {
-                                    entity.payloadJson
-                                },
+                                payloadJson = if (entity.kind == "user_input") {
+                                    T3ProtocolParser.questionPayload(payload, json.parseToJsonElement(existing.payloadJson).jsonObject)
+                                } else entity.payloadJson,
                             )
                         } else {
                             entity
