@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -12,13 +13,21 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../config.ts";
+import { retireParkedCodexHost } from "../process/codexHostClient.ts";
+import { handoffTurn, type HandoffTurn } from "./ProviderHandoff.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -83,6 +92,8 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
     readonly reconcile: (
       trigger: "startup" | "shutdown",
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
+    readonly activateHandoffs: Effect.Effect<void, ProviderRuntimeRecoveryError>;
+    readonly parkForUpdate?: Effect.Effect<void>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
   }
@@ -174,11 +185,96 @@ const cancelledItem = (
       };
 
 export const make = Effect.gen(function* () {
+  const linux = (yield* HostProcess.Platform) === "linux";
+  const config = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
+  const durable = linux && (yield* HostProcess.Environment).T3CODE_DURABLE_CODEX === "1";
+  const manager = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
+  );
+  const starter = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderTurnStartService.ProviderTurnStartServiceV2),
+  );
   const settings = yield* ServerSettings.ServerSettingsService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const preserved = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
+  const kept = new Set<ThreadId>();
+  const closeParkedHost = (id: HandoffTurn["sessionId"]) => {
+    if (!linux || !config) return Effect.void;
+    const stop = Effect.tryPromise({
+      try: () => retireParkedCodexHost(config.stateDir, id),
+      catch: (cause) =>
+        new ProviderSessionManager.ProviderSessionCloseError({ providerSessionId: id, cause }),
+    });
+    return (manager?.retireHost?.(id, stop) ?? stop).pipe(
+      Effect.mapError(
+        (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+      ),
+    );
+  };
+  const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
+    function* (phase: "startup" | "shutdown") {
+      if (
+        !durable ||
+        !manager?.hasParkedSession ||
+        !starter?.rejoin ||
+        !outbox.hasPendingProviderControl
+      )
+        return;
+      const enabled = yield* settings.getSettings;
+      const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
+      const blocked = new Set<HandoffTurn["sessionId"]>();
+      for (const id of yield* projections.getRecoveryThreadIds("restart-continuations")) {
+        const projection = yield* projections.getRuntimeRecoveryProjection(id);
+        const turn = handoffTurn(projection);
+        if (
+          !turn ||
+          !resolveProjectSettings(enabled, projection.thread.projectId).settings
+            .continueThreadsAfterServerUpdate ||
+          (yield* outbox.hasPendingProviderControl(id)) ||
+          (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run))
+        ) {
+          if (
+            projection.runs.some(
+              (run) =>
+                run.status === "running" ||
+                run.status === "starting" ||
+                run.status === "waiting" ||
+                run.status === "preparing",
+            )
+          ) {
+            for (const session of projection.providerSessions) blocked.add(session.id);
+          }
+          continue;
+        }
+        const group = groups.get(turn.sessionId) ?? [];
+        group.push(turn);
+        groups.set(turn.sessionId, group);
+      }
+      for (const [id, turns] of groups) {
+        const first = turns[0];
+        if (!first || blocked.has(id) || preserved.has(id)) continue;
+        let ok = false;
+        if (phase === "startup") {
+          ok = yield* manager.hasParkedSession(first.providerThread.providerInstanceId, id);
+        } else {
+          const session = yield* manager.get(id).pipe(Effect.orElseSucceed(() => Option.none()));
+          if (Option.isSome(session) && session.value.parkForRestart)
+            ok = yield* session.value.parkForRestart(turns);
+        }
+        if (!ok) continue;
+        preserved.set(id, turns);
+        for (const turn of turns) kept.add(turn.threadId);
+        yield* Effect.logInfo("Reserved running provider turns for restart", {
+          phase,
+          count: turns.length,
+        });
+      }
+    },
+    Effect.catchCause(() => Effect.logWarning("Could not reserve all running provider sessions")),
+  );
   type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
   /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
   const sessionsLiveAtStart = (
@@ -1111,21 +1207,26 @@ export const make = Effect.gen(function* () {
 
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
+    failedHandoff?: readonly HandoffTurn[],
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    const threadIds = yield* projections
-      .getRecoveryThreadIds("runtime")
-      .pipe(
-        Effect.mapError(
-          (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
-        ),
-      );
+    const threadIds = failedHandoff
+      ? failedHandoff.map((turn) => turn.threadId)
+      : yield* projections
+          .getRecoveryThreadIds("runtime")
+          .pipe(
+            Effect.mapError(
+              (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
+            ),
+          );
     let terminalizedRuns = 0;
     let stoppedSessions = 0;
     let closedRequests = 0;
     let retiredEffects = 0;
     const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
-    const stoppedThisPass = new Map<string, RecoverySession>();
+    const stoppedThisPass = new Map<string, RecoverySession>(
+      failedHandoff?.map((turn) => [turn.sessionId, turn.session] as const),
+    );
     const grouped = trigger === "shutdown" && threadIds.length > 1;
     const groupSize = grouped ? 32 : 1;
     for (let offset = 0; offset < threadIds.length; offset += groupSize) {
@@ -1133,6 +1234,7 @@ export const make = Effect.gen(function* () {
       // Read and decide on the writer so shared sessions see earlier updates in this group.
       const reconcileGroup = Effect.gen(function* () {
         for (const threadId of threadIds.slice(offset, offset + groupSize)) {
+          if (kept.has(threadId)) continue;
           const projection = yield* projections.getRuntimeRecoveryProjection(threadId).pipe(
             Effect.mapError(
               (cause) =>
@@ -1144,10 +1246,23 @@ export const make = Effect.gen(function* () {
             ),
           );
           const enabled =
+            !failedHandoff?.some(
+              (turn) => turn.threadId === threadId && turn.requests.length > 0,
+            ) &&
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate;
-          const result = yield* reconcileProjection(projection, trigger, enabled, stoppedThisPass);
+          const result = yield* reconcileProjection(
+            {
+              ...projection,
+              providerSessions: projection.providerSessions.filter(
+                (session) => !preserved.has(session.id),
+              ),
+            },
+            trigger,
+            enabled,
+            stoppedThisPass,
+          );
           for (const session of projection.providerSessions) {
             if (session.status !== "stopped" && session.status !== "error") {
               stoppedThisPass.set(session.id, session);
@@ -1171,11 +1286,14 @@ export const make = Effect.gen(function* () {
       // Eventless outbox cancellations also wait for the group's durable commit.
       if (cancelledEffectIds.length > 0) yield* outbox.signalCancellations(cancelledEffectIds);
     }
-    const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
-      Effect.mapError(
-        (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
-      ),
-    );
+    // Activation can fail for one host after the global drain. Never drain a reattached sibling.
+    const outboxReconciliation = failedHandoff
+      ? { requeued: 0, cancelled: 0 }
+      : yield* outbox.reconcileAfterProcessLoss.pipe(
+          Effect.mapError(
+            (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
+          ),
+        );
     // After the drain, which cancels every unsettled provider start. A crash before this write
     // leaves the run unstarted, so the next recovery sends it again.
     if (resends.length > 0) {
@@ -1216,6 +1334,7 @@ export const make = Effect.gen(function* () {
       threadIds,
       (threadId) =>
         Effect.gen(function* () {
+          if (kept.has(threadId)) return;
           const projection = yield* projections.getRuntimeRecoveryProjection(threadId);
           if (
             !resolveProjectSettings(enabled, projection.thread.projectId).settings
@@ -1259,11 +1378,69 @@ export const make = Effect.gen(function* () {
     Effect.mapError((cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause })),
   );
 
+  // Until launcher commit, the old host must remain claimable by a rolled-back server.
+  const activateHandoffs = Effect.gen(function* () {
+    // A replacement may have opted out or changed policy. Retire the last owner before
+    // opening the worker gate, even if this server will only run ordinary continuations.
+    if (linux && config) {
+      const sessionIds = yield* projections
+        .getCodexSessionIds()
+        .pipe(
+          Effect.mapError(
+            (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
+          ),
+        );
+      yield* Effect.forEach(
+        sessionIds.filter((id) => !preserved.has(id)),
+        closeParkedHost,
+        { concurrency: 4, discard: true },
+      );
+    }
+    const rejoin = starter?.rejoin;
+    if (!manager || !rejoin) return;
+    const deadline = (yield* Clock.currentTimeMillis) + 25_000;
+    for (const [id, turns] of preserved) {
+      const activation = yield* Deferred.make<boolean>();
+      const ok = yield* Effect.gen(function* () {
+        for (const turn of turns) {
+          const remaining = deadline - (yield* Clock.currentTimeMillis);
+          if (
+            remaining <= 0 ||
+            !(yield* rejoin(turn, Deferred.await(activation)).pipe(
+              Effect.timeoutOrElse({ duration: remaining, orElse: () => Effect.succeed(false) }),
+            ))
+          )
+            return false;
+        }
+        return true;
+      }).pipe(
+        Effect.onExit((exit) => Deferred.succeed(activation, Exit.isSuccess(exit) && exit.value)),
+      );
+      for (const turn of turns) kept.delete(turn.threadId);
+      preserved.delete(id);
+      if (!ok) {
+        // Preserve live questions for reconciliation as answerable messages.
+        yield* manager
+          .release({ providerSessionId: id, reason: "server_shutdown" })
+          .pipe(Effect.ignore);
+        yield* closeParkedHost(id);
+        // The worker withholds automatic continuation while this host may still be running.
+        yield* reconcile("startup", turns);
+      }
+    }
+  }).pipe(Effect.withSpan("ProviderRuntimeRecoveryService.activateHandoffs"));
   const recover = Effect.gen(function* () {
+    yield* collectHandoffs("startup");
     return (yield* reconcile("startup")) satisfies ProviderRuntimeRecoverySummary;
   });
 
-  return ProviderRuntimeRecoveryService.of({ reconcile, prepareForShutdown, recover });
+  return ProviderRuntimeRecoveryService.of({
+    reconcile,
+    prepareForShutdown,
+    recover,
+    activateHandoffs,
+    ...(durable ? { parkForUpdate: collectHandoffs("shutdown") } : {}),
+  });
 });
 
 export const layer = Layer.effect(ProviderRuntimeRecoveryService, make);

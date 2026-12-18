@@ -166,6 +166,9 @@ export const layerExecutor: Layer.Layer<
           case "provider-runtime.continue": {
             const sourceRunId = effect.request.sourceRunId;
             return continueRestartedRun({
+              ...(providerSessions.retirementPending
+                ? { retirementPending: providerSessions.retirementPending }
+                : {}),
               threadId: effect.threadId,
               sourceRunId,
               ...(effect.request.processLossCount === undefined

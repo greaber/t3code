@@ -42,3 +42,24 @@ backend.
 - Cap consecutive crash recoveries per unfinished turn so a crashing turn cannot loop forever.
 - Never auto-continue a turn that is archived, settled, snoozed, user-stopped, or waiting on a
   blocking user action (approval, question, or secret).
+
+### Live Codex turns on Linux
+
+With `T3CODE_DURABLE_CODEX=1`, new locally authenticated Codex sessions run under a separate
+host. Only a planned service restart or launcher update can leave that host running. A normal stop
+or unexpected loss of the server closes the host. Existing stdio sessions cannot be converted in
+place. The setting does not schedule an update or override an operator's idle checks.
+
+Treat all threads sharing one Codex process as a single handoff. The host can keep the native
+turns and MCP connections alive, but the outgoing server owns the callbacks and credentials.
+Reserve the original runs before reconciliation, wait for launcher commit before claiming the host,
+then bind fresh per-thread credentials and callbacks before opening command admission. Otherwise
+a failed trial can steal the rollback server's session or a reply can reach a missing callback.
+
+Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
+child work, managed authentication or a disabled continuation preference can prevent handoff.
+Those cases retain ordinary shutdown recovery. After a failed claim, T3 reconciles the affected
+runs and preserves eligible questions as messages even if the old host might still be running.
+If T3 cannot confirm that the host stopped, it skips automatic continuation for that session.
+The next attempt to open it must confirm shutdown before starting a replacement. A pending question
+or approval also blocks automatic continuation. An unclaimed host expires even if the server never returns.

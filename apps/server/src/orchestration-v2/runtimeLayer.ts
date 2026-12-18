@@ -401,6 +401,8 @@ const layerEffectWorkerProvided = EffectWorker.layer.pipe(
 const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerProviderTurnStartServiceProvided,
+      layerProviderSessionManagerProvided,
       layerEffectWorkerProvided,
       layerStores,
       layerEventSink,

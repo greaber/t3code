@@ -6,6 +6,7 @@ import {
   latestProviderTurnForAttempt,
   MessageId,
   type OrchestrationV2Run,
+  type ProviderSessionId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -243,6 +244,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
   function* (input: {
     readonly threadId: ThreadId;
     readonly sourceRunId: RunId;
+    readonly retirementPending?: (providerSessionId: ProviderSessionId) => boolean;
     readonly processLossCount?: number;
     readonly cause?: BackgroundWorkLossCause;
   }) {
@@ -253,7 +255,15 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
       input.threadId,
-      ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
+      [
+        "messages",
+        "runs",
+        "providerThreads",
+        "providerTurns",
+        "attempts",
+        "runtimeRequests",
+        "turnItems",
+      ],
       { messageIds: [messageId], turnItemTypes: ["secret_request"] },
     );
     if (
@@ -288,6 +298,13 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     )
       return;
     if (projection.thread.providerInstanceId !== source.providerInstanceId) return;
+    if (input.retirementPending) {
+      // Cross-instance steering can allocate a distinct session for this provider thread.
+      const sessionId = projection.providerThreads.find(
+        (thread) => thread.id === source.providerThreadId,
+      )?.providerSessionId;
+      if (sessionId != null && input.retirementPending(sessionId)) return;
+    }
     // A turn that keeps crashing the server would otherwise restart it forever.
     let chainLength = 0;
     const loopWindowStart =

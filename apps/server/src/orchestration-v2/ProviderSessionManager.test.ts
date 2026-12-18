@@ -144,6 +144,7 @@ const layerFlakyReleaseEventSink = (flaky: FlakyReleaseWrites) =>
   ).pipe(Layer.provide(layerTestEventSink));
 
 const layerPausingAttachEventSink = (pause: {
+  readonly failOnce?: boolean;
   readonly armed: Ref.Ref<boolean>;
   readonly paused: Deferred.Deferred<void>;
 }) =>
@@ -157,6 +158,10 @@ const layerPausingAttachEventSink = (pause: {
           Effect.gen(function* () {
             const attach = input.events.some((event) => event.type === "provider-session.attached");
             if (attach && (yield* Ref.getAndSet(pause.armed, false))) {
+              if (pause.failOnce)
+                return yield* new EventSink.EventSinkWriteError({
+                  eventCount: input.events.length,
+                });
               yield* Deferred.succeed(pause.paused, undefined);
               return yield* Effect.never;
             }
@@ -1231,6 +1236,48 @@ it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", ()
         }),
       ),
     );
+  }),
+);
+
+it.effect("a failed host retirement blocks only its session until a retry confirms shutdown", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const instanceId = modelSelection.instanceId;
+      const sharedId = ids.derive.providerSession({ providerInstanceId: instanceId });
+      const threadId = ThreadId.make("pending-retirement");
+      const providerSessionId = yield* ids.allocate.providerSession({
+        providerInstanceId: instanceId,
+        threadId,
+      });
+      assert.notEqual(providerSessionId, sharedId);
+      const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      let stopped = false;
+      assert.isDefined(manager.retireHost);
+      yield* manager.retireHost(
+        providerSessionId,
+        Effect.suspend(() =>
+          stopped
+            ? Effect.void
+            : Effect.fail(
+                new ProviderSessionManager.ProviderSessionCloseError({
+                  providerSessionId,
+                  cause: "still running",
+                }),
+              ),
+        ),
+      );
+      assert.isTrue(manager.retirementPending?.(providerSessionId));
+      assert.isFalse(manager.retirementPending?.(sharedId));
+      assert.instanceOf(yield* Effect.flip(open), ProviderSessionManager.ProviderSessionOpenError);
+      assert.equal((yield* Ref.get(state)).openCount, 0);
+      stopped = true;
+      yield* open;
+      assert.isFalse(manager.retirementPending?.(providerSessionId));
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
   }),
 );
 
@@ -5158,11 +5205,18 @@ it.effect("ProviderSessionManagerV2 settles a request the event pump persists du
   }),
 );
 
-it.effect.each(["manual_shutdown", "server_shutdown"] as const)(
-  "ProviderSessionManagerV2 preserves questions only for server shutdown (%s)",
+it.effect.each([
+  "manual_shutdown",
+  "server_shutdown",
+  "failed_adoption",
+  "interrupted_adoption",
+] as const)(
+  "ProviderSessionManagerV2 preserves questions during shutdown and failed adoption (%s)",
   (reason) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
+      const armed = yield* Ref.make(false);
+      const paused = yield* Deferred.make<void>();
       const effect = Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -5215,16 +5269,23 @@ it.effect.each(["manual_shutdown", "server_shutdown"] as const)(
                 : event,
           ),
         });
-        yield* manager.open({
-          threadId,
-          providerSessionId,
-          modelSelection,
-          runtimePolicy,
-        });
-        yield* manager.release({
-          providerSessionId,
-          reason,
-        });
+        const open = { threadId, providerSessionId, modelSelection, runtimePolicy };
+        if (reason === "failed_adoption" || reason === "interrupted_adoption") {
+          yield* Ref.set(armed, true);
+          const adopting = manager.open({ ...open, adopt: true });
+          if (reason === "failed_adoption") {
+            assert.isTrue(Exit.isFailure(yield* Effect.exit(adopting)));
+          } else {
+            const opening = yield* adopting.pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Deferred.await(paused);
+            yield* Fiber.interrupt(opening);
+          }
+          assert.isFalse(yield* Ref.get(armed));
+          assert.isFalse(yield* manager.isLive(providerSessionId));
+        } else {
+          yield* manager.open(open);
+          yield* manager.release({ providerSessionId, reason });
+        }
 
         const projection = yield* projectionStore.getThreadProjection(threadId);
         const request = projection.runtimeRequests.at(-1);
@@ -5233,14 +5294,22 @@ it.effect.each(["manual_shutdown", "server_shutdown"] as const)(
           (item) => item.type === "user_input_request" && item.requestId === request?.id,
         );
 
-        const preserved = reason === "server_shutdown";
+        const preserved = reason !== "manual_shutdown";
         assert.equal(request?.status, preserved ? "pending" : "cancelled");
         assert.equal(request?.responseCapability.type, preserved ? "live" : "not_resumable");
         assert.equal(requestNode?.status, preserved ? "waiting" : "cancelled");
         assert.equal(requestTurnItem?.status, preserved ? "waiting" : "cancelled");
       });
 
-      yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })));
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            pauseAttachWrite: { armed, paused, failOnce: reason === "failed_adoption" },
+          }),
+        ),
+      );
     }),
 );
 

@@ -719,6 +719,42 @@ function makeCodexTestTurnInput(input: {
   };
 }
 
+const codexReplayThreadResult = (input: {
+  readonly nativeThreadId: string;
+  readonly forkedFromId: string | null;
+}) => ({
+  thread: {
+    id: input.nativeThreadId,
+    sessionId: input.nativeThreadId,
+    forkedFromId: input.forkedFromId,
+    preview: "",
+    ephemeral: false,
+    modelProvider: "openai",
+    createdAt: 1782622440,
+    updatedAt: 1782622440,
+    status: { type: "idle" },
+    path: `/tmp/${input.nativeThreadId}.jsonl`,
+    cwd: "/workspace",
+    cliVersion: "0.144.0",
+    source: "vscode",
+    threadSource: null,
+    agentNickname: null,
+    agentRole: null,
+    gitInfo: null,
+    name: null,
+    turns: [],
+  },
+  model: "gpt-5.4",
+  modelProvider: "openai",
+  serviceTier: null,
+  cwd: "/workspace",
+  instructionSources: [],
+  approvalPolicy: "on-request",
+  approvalsReviewer: "user",
+  sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false },
+  reasoningEffort: "medium",
+});
+
 function makeCodexReplayTurn(input: {
   readonly id: string;
   readonly status: "inProgress" | "completed" | "interrupted" | "failed";
@@ -1474,10 +1510,11 @@ describe("CodexAdapterV2 session initialize", () => {
     transcript: CodexReplay.CodexAppServerReplayTranscript,
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
     compatibility?: CodexAdapterV2.CodexAdapterV2Options["compatibility"],
+    parked?: unknown[],
   ) =>
     Effect.gen(function* () {
       const driver = yield* CodexReplay.makeReplayDriver(
-        withConfigReads(transcript),
+        parked ? transcript : withConfigReads(transcript),
         beforeEmitInbound === undefined ? {} : { beforeEmitInbound },
       );
       let initializeRequests = 0;
@@ -1496,6 +1533,19 @@ describe("CodexAdapterV2 session initialize", () => {
                 (client) =>
                   ({
                     ...client,
+                    ...(parked
+                      ? {
+                          host: {
+                            socketPath: "test.sock",
+                            metadata: parked,
+                            register: () =>
+                              Promise.reject(new Error("Unexpected MCP registration")),
+                            unregister: () => Promise.resolve(),
+                            close: () => Promise.resolve(),
+                            park: () => Promise.resolve(false),
+                          },
+                        }
+                      : {}),
                     request: (method, params) =>
                       Effect.sync(() => {
                         if (method === "initialize") initializeRequests++;
@@ -1540,6 +1590,184 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
+
+  it.effect("restores unpersisted assistant text before a concurrent live terminal", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "resume-during-output";
+      const nativeTurnId = "conversation";
+      const threadId = ThreadId.make("thread-live-output");
+      const parked: unknown[] = [];
+      const terminal = makeCodexReplayTurn({ id: nativeTurnId, status: "completed" });
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "live-output",
+          entries: [
+            ...withConfigReadBeforeTurnStart(replayPreamble(nativeThreadId).slice(0, 5)),
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 4,
+                method: "thread/resume",
+                params: { threadId: nativeThreadId, excludeTurns: true },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 4,
+                result: codexReplayThreadResult({ nativeThreadId, forkedFromId: null }),
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 5,
+                method: "thread/turns/list",
+                params: {
+                  threadId: nativeThreadId,
+                  itemsView: "full",
+                  limit: 1,
+                  sortDirection: "desc",
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: { threadId: nativeThreadId, turn: terminal },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 5,
+                result: {
+                  nextCursor: null,
+                  prevCursor: null,
+                  data: [
+                    {
+                      ...terminal,
+                      itemsView: "full",
+                      items: [
+                        {
+                          type: "agentMessage",
+                          id: "saved",
+                          text: "already projected",
+                          phase: "commentary",
+                        },
+                        {
+                          type: "agentMessage",
+                          id: "streaming",
+                          text: "finished while disconnected",
+                          phase: "final_answer",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        }),
+        undefined,
+        undefined,
+        parked,
+      );
+      const providerThread = yield* session.ensureThread(threadId);
+      const now = yield* DateTime.now;
+      const turn = makeCodexTestTurnInput({
+        threadId,
+        providerThread,
+        now,
+        attemptId: RunAttemptId.make("first"),
+        text: "hello",
+      });
+      const id = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+        driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+        nativeTurnId,
+      });
+      const providerTurn = {
+        id,
+        providerThreadId: providerThread.id,
+        nodeId: turn.rootNodeId,
+        ordinal: 1,
+        startedAt: now,
+        nativeTurnRef: {
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeId: nativeTurnId,
+          strength: "strong" as const,
+        },
+        runAttemptId: turn.attemptId,
+        status: "running" as const,
+        completedAt: null,
+      };
+      parked.push({
+        threadId,
+        nativeThreadId,
+        nativeTurnId,
+        runId: turn.runId,
+        attemptId: turn.attemptId,
+        providerThreadId: providerThread.id,
+        policy: turn.runtimePolicy,
+        selection: turn.modelSelection,
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 50,
+          cachedInputTokens: 30,
+          reasoningTokens: 2,
+          hasSubagents: false,
+          observed: true,
+        },
+        positions: ["saved", "streaming"].map((item, ordinal) => ({
+          id: item,
+          ordinal: 101 + ordinal,
+          startedAt: DateTime.toEpochMillis(now),
+        })),
+      });
+      const seen: string[] = [];
+      let usage: OrchestrationV2ProviderTurn["turnTokenUsage"];
+      const reader = yield* session.events.pipe(
+        Stream.runForEachWhile((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_turn.updated" && event.providerTurn.status === "completed")
+              usage = event.providerTurn.turnTokenUsage;
+            if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+              seen.push(event.turnItem.text);
+            return event.type !== "turn.terminal";
+          }),
+        ),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      assert.isDefined(session.runtime.rejoinTurn);
+      yield* session.runtime.rejoinTurn(turn, {
+        threadId,
+        providerThread,
+        providerTurn,
+        runId: turn.runId,
+        requests: [],
+        completedItems: new Set(["saved"]),
+      });
+      yield* Fiber.join(reader);
+      assert.deepEqual(seen, ["finished while disconnected"]);
+      assert.isDefined(usage);
+      assert.equal(usage.usageStatus, "partial");
+      if (usage.usageStatus === "partial") {
+        assert.equal(usage.inputTokens, 1000);
+        assert.isUndefined(usage.cacheCreationTokens);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>
     Effect.gen(function* () {
@@ -15336,42 +15564,6 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
   );
-
-  const codexReplayThreadResult = (input: {
-    readonly nativeThreadId: string;
-    readonly forkedFromId: string | null;
-  }) => ({
-    thread: {
-      id: input.nativeThreadId,
-      sessionId: input.nativeThreadId,
-      forkedFromId: input.forkedFromId,
-      preview: "",
-      ephemeral: false,
-      modelProvider: "openai",
-      createdAt: 1782622440,
-      updatedAt: 1782622440,
-      status: { type: "idle" },
-      path: `/tmp/${input.nativeThreadId}.jsonl`,
-      cwd: "/workspace",
-      cliVersion: "0.144.0",
-      source: "vscode",
-      threadSource: null,
-      agentNickname: null,
-      agentRole: null,
-      gitInfo: null,
-      name: null,
-      turns: [],
-    },
-    model: "gpt-5.4",
-    modelProvider: "openai",
-    serviceTier: null,
-    cwd: "/workspace",
-    instructionSources: [],
-    approvalPolicy: "on-request",
-    approvalsReviewer: "user",
-    sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false },
-    reasoningEffort: "medium",
-  });
 
   const errorCauseChainText = (error: unknown): string =>
     error instanceof Error ? `${error.message} ${errorCauseChainText(error.cause)}` : String(error);

@@ -290,6 +290,68 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   return threadId;
 });
 
+it.effect("host cleanup can still find a stopped Codex session with no active thread", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_sessions
+        (provider_session_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
+      VALUES
+        ('old-codex','codex','codex','codex','stopped','2026-01-01','{}'),
+        ('unrelated','claude','claude','claude','stopped','2026-01-01','{}')
+    `;
+    assert.deepEqual(yield* store.getRecoveryThreadIds("runtime"), []);
+    assert.deepEqual(yield* store.getCodexSessionIds(), [ProviderSessionId.make("old-codex")]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a waiting asynchronous question is replayed only until its request is saved", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("async-thread");
+    const turnId = ProviderTurnId.make("async-turn");
+    const question = encodeUnknownJsonString({
+      nativeItemRef: { nativeId: "question" },
+      responseMode: "message",
+      requestId: "original",
+    });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+      VALUES ('card', ${threadId}, ${turnId}, 1, 'user_input_request', 'waiting', '2026-01-01', ${question})
+    `;
+    assert.isFalse((yield* store.getCompletedNativeItemIds(threadId, turnId)).has("question"));
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runtime_requests
+        (runtime_request_id, thread_id, node_id, provider_turn_id, kind, status, created_at, payload_json)
+      VALUES ('original', ${threadId}, 'question-node', ${turnId}, 'user_input', 'pending', '2026-01-01', '{}')
+    `;
+    assert.isTrue((yield* store.getCompletedNativeItemIds(threadId, turnId)).has("question"));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a resolved approval is not evidence that the underlying command finished", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("approval-thread");
+    const turnId = ProviderTurnId.make("approval-turn");
+    const ref = encodeUnknownJsonString({ nativeItemRef: { nativeId: "exec-shared" } });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+      VALUES
+        ('approval', ${threadId}, ${turnId}, 1, 'approval_request', 'completed', '2026-01-01', ${ref}),
+        ('command', ${threadId}, ${turnId}, 2, 'command_execution', 'running', '2026-01-01', ${ref})
+    `;
+    assert.isFalse((yield* store.getCompletedNativeItemIds(threadId, turnId)).has("exec-shared"));
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE turn_item_id='command'`;
+    assert.isTrue((yield* store.getCompletedNativeItemIds(threadId, turnId)).has("exec-shared"));
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

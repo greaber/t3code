@@ -567,6 +567,8 @@ export const ProviderAdapterV2Error = Schema.Union([
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
 export interface ProviderAdapterV2OpenSessionInput {
+  /** Claim only an existing live process. Never start a replacement for this request. */
+  readonly adopt?: true;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;
@@ -776,7 +778,24 @@ export type ProviderAdapterV2SubagentOutcome = {
   readonly result: OrchestrationV2Subagent["result"];
 };
 
+export interface RunningProviderTurn {
+  readonly requests: readonly OrchestrationV2RuntimeRequest[];
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly providerTurn: OrchestrationV2ProviderTurn;
+}
+
+export interface RejoiningProviderTurn extends RunningProviderTurn {
+  readonly completedItems: ReadonlySet<string>;
+}
+
 export interface ProviderAdapterV2SessionRuntime {
+  readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
+  readonly rejoinTurn?: (
+    input: ProviderAdapterV2TurnInput,
+    turn: RejoiningProviderTurn,
+  ) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;
@@ -927,6 +946,7 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly planSelectionTransition: (
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
+    readonly hasParkedSession?: (id: ProviderSessionId) => Effect.Effect<boolean>;
     readonly openSession: (
       input: ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;

@@ -277,7 +277,17 @@ export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error
 
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
+  readonly retireHost?: (
+    id: ProviderSessionId,
+    stop: Effect.Effect<void, ProviderSessionCloseError>,
+  ) => Effect.Effect<void>;
+  readonly retirementPending?: (providerSessionId: ProviderSessionId) => boolean;
+  readonly hasParkedSession?: (
+    instanceId: ProviderInstanceId,
+    sessionId: ProviderSessionId,
+  ) => Effect.Effect<boolean>;
   readonly open: (input: {
+    readonly adopt?: true;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
     readonly modelSelection: ModelSelection;
@@ -673,6 +683,7 @@ export const layerWithOptions = (
       });
       const layerScope = yield* Effect.scope;
       // Group signals stop providers before restart capture; drop post-signal events so recovery owns that state.
+      const parked = new WeakSet<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
       const shutdownSignal = { received: false };
       const onShutdownSignal = () => {
         shutdownSignal.received = true;
@@ -694,6 +705,10 @@ export const layerWithOptions = (
       const nextSubscriberId = yield* Ref.make(0);
       const sessionOpen = yield* KeyedLock.make<ProviderSessionId>();
       const openGenerations = yield* Ref.make(0);
+      const pendingRetirements = new Map<
+        ProviderSessionId,
+        Effect.Effect<void, ProviderSessionCloseError>
+      >();
       /** Kept until the latest open records its release, so an older release still sees it was replaced. */
       const latestOpenGeneration = new Map<string, number>();
       const threadAttachment = yield* KeyedLock.make<string>();
@@ -2727,6 +2742,7 @@ export const layerWithOptions = (
       ): ProviderAdapter.ProviderAdapterV2SessionRuntime => {
         const providerSessionId = runtime.providerSessionId;
         const subscribeEvents = makeEventSubscription(eventSubscribers);
+        const { parkForRestart, rejoinTurn } = runtime;
         const turnMetrics = (operation: string, model?: string) =>
           withMetrics({
             counter: providerTurnsTotal,
@@ -2941,6 +2957,47 @@ export const layerWithOptions = (
               ),
               Effect.map(({ loaded }) => loaded),
             ),
+          ...(parkForRestart === undefined
+            ? {}
+            : {
+                parkForRestart: (turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
+                  parkForRestart(turns).pipe(
+                    Effect.tap((ok) =>
+                      Effect.sync(() => {
+                        if (ok) parked.add(runtime);
+                      }),
+                    ),
+                  ),
+              }),
+          ...(rejoinTurn === undefined
+            ? {}
+            : {
+                rejoinTurn: (
+                  input: ProviderAdapter.ProviderAdapterV2TurnInput,
+                  turn: ProviderAdapter.RejoiningProviderTurn,
+                ) =>
+                  busyTurn(input, () =>
+                    readLinkedEnvironments.pipe(
+                      Effect.flatMap((linkedEnvironments) =>
+                        rejoinTurn(input, turn).pipe(
+                          Effect.tap(() =>
+                            markProviderThreadLoaded({
+                              providerSessionId,
+                              threadId: input.threadId,
+                              providerThreadKey: providerThreadLoadKey({
+                                runtime,
+                                providerThread: input.providerThread,
+                                modelSelection: input.modelSelection,
+                                runtimePolicy: input.runtimePolicy,
+                              }),
+                              linkedEnvironments: linkedEnvironments,
+                            }),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              }),
           startTurn: (input) =>
             busyTurn(input, () =>
               turnSettings(input.threadId).pipe(
@@ -3455,17 +3512,31 @@ export const layerWithOptions = (
         yield* Effect.forEach(
           activeSessions,
           (entry) =>
-            releaseEntry({
-              providerSessionId: entry.runtime.providerSessionId,
-              reason: "server_shutdown",
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("orchestration-v2.driver-session.shutdown-release-failed", {
+            parked.has(entry.runtime)
+              ? Effect.gen(function* () {
+                  yield* Ref.update(sessions, (current) => {
+                    const remaining = new Map(current);
+                    remaining.delete(sessionKey(entry.runtime.providerSessionId));
+                    return remaining;
+                  });
+                  yield* cancelIdleFiber(entry.idleFiber);
+                  yield* interruptSubscribers(entry);
+                  yield* closeScopeWithin(entry.scope, {
+                    providerSessionId: entry.runtime.providerSessionId,
+                    reason: "server_shutdown",
+                  });
+                })
+              : releaseEntry({
                   providerSessionId: entry.runtime.providerSessionId,
-                  cause,
-                }),
-              ),
-            ),
+                  reason: "server_shutdown",
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("orchestration-v2.driver-session.shutdown-release-failed", {
+                      providerSessionId: entry.runtime.providerSessionId,
+                      cause,
+                    }),
+                  ),
+                ),
           { concurrency: "unbounded", discard: true },
         );
       }).pipe(Effect.withSpan("ProviderSessionManager.shutdown"));
@@ -3508,7 +3579,30 @@ export const layerWithOptions = (
 
       return ProviderSessionManagerV2.of({
         shutdown,
+        retireHost: (id, stop) =>
+          stop.pipe(
+            Effect.catch((cause) => {
+              pendingRetirements.set(id, stop);
+              return Effect.logWarning("Holding provider session until its previous host stops", {
+                providerSessionId: id,
+                cause,
+              });
+            }),
+          ),
+        retirementPending: (providerSessionId) => pendingRetirements.has(providerSessionId),
+        hasParkedSession: (instanceId, providerSessionId) =>
+          lookupAdapter({ instanceId, providerSessionId }).pipe(
+            Effect.flatMap(
+              (adapter) => adapter.hasParkedSession?.(providerSessionId) ?? Effect.succeed(false),
+            ),
+            Effect.orElseSucceed(() => false),
+          ),
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
+          if (pendingRetirements.has(input.providerSessionId))
+            return yield* new ProviderSessionOpenError({
+              ...input,
+              cause: "Previous provider host may still be running.",
+            });
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
           yield* checkDriver(input, live?.runtime.driver ?? (yield* lookupAdapter(input)).driver);
         }),
@@ -3516,6 +3610,21 @@ export const layerWithOptions = (
           sessionOpen.withLock(
             input.providerSessionId,
             Effect.gen(function* () {
+              // Retry an uncertain retirement under the same lock as replacement creation.
+              const retire = pendingRetirements.get(input.providerSessionId);
+              if (retire) {
+                yield* retire.pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSessionOpenError({
+                        instanceId: input.modelSelection.instanceId,
+                        providerSessionId: input.providerSessionId,
+                        cause,
+                      }),
+                  ),
+                );
+                pendingRetirements.delete(input.providerSessionId);
+              }
               const cwd = input.runtimePolicy.cwd;
               if (cwd !== null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
@@ -3582,6 +3691,7 @@ export const layerWithOptions = (
                 .execute(
                   input.modelSelection.instanceId,
                   adapter.openSession({
+                    ...(input.adopt === true ? { adopt: true } : {}),
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
@@ -3680,21 +3790,21 @@ export const layerWithOptions = (
                 }),
               ).pipe(
                 // Release on interruption too; no event pump or idle timer exists to clean up yet.
-                Effect.onError((cause) =>
-                  releaseEntry(
-                    Cause.hasInterruptsOnly(cause)
-                      ? {
-                          providerSessionId: input.providerSessionId,
-                          reason: "manual_shutdown",
-                          detail: "The provider session start was interrupted.",
-                        }
-                      : {
-                          providerSessionId: input.providerSessionId,
-                          reason: "runtime_error",
-                          detail: "Failed to persist the provider-session attachment.",
-                        },
-                  ).pipe(logReleaseFailure(input.providerSessionId)),
-                ),
+                Effect.onError((cause) => {
+                  const interrupted = Cause.hasInterruptsOnly(cause);
+                  return releaseEntry({
+                    providerSessionId: input.providerSessionId,
+                    // Adoption failed before the pump started. Recovery still needs live questions.
+                    reason: input.adopt
+                      ? "server_shutdown"
+                      : interrupted
+                        ? "manual_shutdown"
+                        : "runtime_error",
+                    detail: interrupted
+                      ? "The provider session start was interrupted."
+                      : "Failed to persist the provider-session attachment.",
+                  }).pipe(logReleaseFailure(input.providerSessionId));
+                }),
               );
               yield* startEventPump(entry, sessionClosed);
               if (adapter.retired !== undefined) {

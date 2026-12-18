@@ -40,21 +40,30 @@ export const pendingUpdateHandoffExists = Effect.gen(function* () {
   return !stopping;
 });
 
-// Reading consumes it, so shutdown checks it first.
-export const desktopUpdateRestartPending = Effect.gen(function* () {
+// Tunnel and provider finalizers can run in either order. Consume once on disk so a
+// second server never inherits the intent, but let both owners observe it on this one.
+const restartMarkers = new WeakMap<ServerConfig.ServerConfig["Service"], number>();
+const readRestartMarker = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const fresh = (at: number, now: number) =>
+    now - at < Duration.toMillis(DESKTOP_UPDATE_RESTART_MARKER_TTL);
+  const observed = restartMarkers.get(config);
+  if (observed !== undefined) return fresh(observed, yield* Clock.currentTimeMillis);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const markerPath = path.join(config.baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
   const marker = yield* fs.stat(markerPath).pipe(Effect.option);
   if (Option.isNone(marker)) {
-    return false;
+    const concurrent = restartMarkers.get(config);
+    return concurrent !== undefined && fresh(concurrent, yield* Clock.currentTimeMillis);
   }
+  const timestamp = Option.getOrUndefined(marker.value.mtime)?.getTime();
+  if (timestamp !== undefined) restartMarkers.set(config, timestamp);
   yield* fs.remove(markerPath).pipe(Effect.ignore);
-  const now = yield* Clock.currentTimeMillis;
-  return Option.match(marker.value.mtime, {
-    onNone: () => false,
-    onSome: (writtenAt) =>
-      now - writtenAt.getTime() < Duration.toMillis(DESKTOP_UPDATE_RESTART_MARKER_TTL),
-  });
+  return timestamp !== undefined && fresh(timestamp, yield* Clock.currentTimeMillis);
+});
+
+export const desktopUpdateRestartPending = readRestartMarker;
+export const plannedRestart = Effect.gen(function* () {
+  return (yield* readRestartMarker) || (yield* pendingUpdateHandoffExists);
 });
