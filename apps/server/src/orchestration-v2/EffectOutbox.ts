@@ -237,6 +237,9 @@ const isEffectOutboxError = Schema.is(EffectOutboxError);
 
 export interface EffectOutboxV2Shape {
   readonly awaitAvailable: Effect.Effect<void>;
+  readonly hasPendingProviderControl?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   readonly notifyAvailable: (count?: number) => Effect.Effect<void>;
   /** Persist rows only. Notify workers after the surrounding transaction commits. */
   readonly enqueue: (
@@ -571,6 +574,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
         yield* signalSettled([effectId]);
       }),
+      hasPendingProviderControl: Effect.fn("EffectOutbox.hasPendingProviderControl")(
+        function* (threadId: ThreadId) {
+          const rows = yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId} AND status IN ('pending','running')
+            AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)} LIMIT 1`;
+          return rows.length > 0;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
+        ),
+      ),
       reconcileAfterProcessLoss: Effect.gen(function* () {
         const now = DateTime.formatIso(yield* DateTime.now);
         const cancelledRows = yield* sql<{ readonly effect_id: string }>`

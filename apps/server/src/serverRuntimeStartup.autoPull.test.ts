@@ -41,6 +41,7 @@ it.effect("parks automatic pull until activation without delaying command readin
   Effect.gen(function* () {
     const activation = yield* Deferred.make<void>();
     const prepared = yield* Deferred.make<void>();
+    const rejoined = yield* Deferred.make<void>();
     const commitTrial = yield* Deferred.make<void>();
     const statusCalled = yield* Deferred.make<string>();
     const statusInterrupted = yield* Deferred.make<void>();
@@ -112,6 +113,7 @@ it.effect("parks automatic pull until activation without delaying command readin
       }),
       Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
         recover: Effect.succeed(recovery),
+        activateHandoffs: Deferred.succeed(rejoined, undefined).pipe(Effect.asVoid),
         prepareForShutdown: Effect.void,
         reconcile: () => Effect.succeed(recovery),
       }),
@@ -182,8 +184,10 @@ it.effect("parks automatic pull until activation without delaying command readin
       expect(yield* Deferred.isDone(statusCalled)).toBe(false);
       expect(yield* Deferred.isDone(prepared)).toBe(true);
 
+      expect(yield* Deferred.isDone(rejoined)).toBe(false);
       yield* Deferred.succeed(commitTrial, undefined);
       yield* Deferred.await(activation);
+      expect(yield* Deferred.isDone(rejoined)).toBe(true);
       expect(yield* Deferred.await(statusCalled)).toBe(cwd);
       yield* startup.awaitCommandReady;
     }).pipe(

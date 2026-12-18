@@ -380,6 +380,7 @@ const startFailureMessage = (error: Error): string => {
 };
 
 export interface ProviderTurnStartServiceV2Shape {
+  readonly rejoin?: (target: ProviderAdapter.RunningProviderTurn) => Effect.Effect<boolean>;
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -2936,7 +2937,96 @@ export const layer: Layer.Layer<
           ),
         ),
     );
+    const rejoin = Effect.fn("ProviderTurnStartService.rejoin")(
+      function* (target: ProviderAdapter.RunningProviderTurn) {
+        const { threadId, runId, providerThread, providerTurn } = target;
+        const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
+        const run = projection.runs.find((candidate) => candidate.id === runId);
+        const attempt = projection.attempts.find(
+          (candidate) => candidate.id === run?.activeAttemptId,
+        );
+        const rootNode = projection.nodes.find((candidate) => candidate.id === run?.rootNodeId);
+        const message = projection.messages.find(
+          (candidate) => candidate.id === run?.userMessageId,
+        );
+        const checkpointScope = projection.checkpointScopes.find(
+          (candidate) => candidate.id === rootNode?.checkpointScopeId,
+        );
+        const providerSessionId = providerThread.providerSessionId;
+        if (
+          !run ||
+          run.status !== "running" ||
+          run.providerThreadId !== providerThread.id ||
+          !attempt ||
+          attempt.id !== providerTurn.runAttemptId ||
+          attempt.status !== "running" ||
+          !rootNode ||
+          !message ||
+          !checkpointScope ||
+          !providerSessionId
+        )
+          return false;
+        const policy = yield* runtimePolicy.resolve({
+          thread: projection.thread,
+          modelSelection: run.modelSelection,
+        });
+        const session = yield* providerSessions.open({
+          threadId,
+          providerSessionId,
+          expectedDriver: providerThread.driver,
+          modelSelection: run.modelSelection,
+          runtimePolicy: policy,
+          adopt: true,
+        });
+        if (!session.rejoinTurn) return false;
+        const controls = makeRunControls({
+          threadId,
+          runId,
+          attemptId: attempt.id,
+          providerThreadId: providerThread.id,
+          runOrdinal: run.ordinal,
+          worktreePath: projection.thread.worktreePath,
+          inheritedBackgroundTurnItems: [],
+        });
+        yield* runExecution.startRootRun({
+          ...controls,
+          commandId: CommandId.make(`command:rejoin:${run.id}`),
+          appThread: projection.thread,
+          providerSessionId,
+          session,
+          run,
+          rootNode,
+          checkpointScope,
+          providerThread,
+          attempt,
+          attemptId: attempt.id,
+          providerTurnOrdinal: providerTurn.ordinal,
+          rejoin: target,
+          modelSelection: run.modelSelection,
+          runtimePolicy: policy,
+          message: {
+            messageId: message.id,
+            text: message.text,
+            attachments: [],
+            createdBy: message.createdBy,
+            creationSource: message.creationSource,
+          },
+        });
+        return true;
+      },
+      (effect, target) =>
+        effect.pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not rejoin a live provider turn", {
+              threadId: target.threadId,
+              runId: target.runId,
+              reason: Cause.hasInterruptsOnly(cause) ? "interrupted" : "unavailable",
+            }).pipe(Effect.as(false)),
+          ),
+        ),
+    );
     return ProviderTurnStartServiceV2.of({
+      rejoin,
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
         function* ({ threadId, runId, attemptId, rootNodeId, message }) {

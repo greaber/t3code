@@ -113,6 +113,7 @@ it.effect.each([
       }),
       Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
         recover: Effect.succeed(recovery),
+        activateHandoffs: Effect.void,
         prepareForShutdown: Effect.void,
         reconcile: () => Effect.succeed(recovery),
       }),

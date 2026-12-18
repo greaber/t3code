@@ -40,8 +40,8 @@ export const pendingUpdateHandoffExists = Effect.gen(function* () {
   return !stopping;
 });
 
-// Reading consumes it, so shutdown checks it first.
-export const desktopUpdateRestartPending = Effect.gen(function* () {
+// The tunnel finalizer consumes this marker. Earlier shutdown steps only observe it.
+const readRestartMarker = Effect.fn("readRestartMarker")(function* (consume: boolean) {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -50,11 +50,16 @@ export const desktopUpdateRestartPending = Effect.gen(function* () {
   if (Option.isNone(marker)) {
     return false;
   }
-  yield* fs.remove(markerPath).pipe(Effect.ignore);
+  if (consume) yield* fs.remove(markerPath).pipe(Effect.ignore);
   const now = yield* Clock.currentTimeMillis;
   return Option.match(marker.value.mtime, {
     onNone: () => false,
     onSome: (writtenAt) =>
       now - writtenAt.getTime() < Duration.toMillis(DESKTOP_UPDATE_RESTART_MARKER_TTL),
   });
+});
+
+export const desktopUpdateRestartPending = readRestartMarker(true);
+export const plannedRestart = Effect.gen(function* () {
+  return (yield* readRestartMarker(false)) || (yield* pendingUpdateHandoffExists);
 });
