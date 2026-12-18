@@ -63,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -130,9 +131,9 @@ internal fun HomeScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    var selectedFilter by remember { mutableStateOf(ThreadFilter.All) }
-    var searchOpen by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by rememberSaveable { mutableStateOf(ThreadFilter.All) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var showCommandPalette by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     var failedIds by remember { mutableStateOf(emptyList<String>()) }
@@ -152,6 +153,10 @@ internal fun HomeScreen(
                 isRefreshing = false
             }
         }
+    }
+
+    LaunchedEffect(Unit) {
+        if (selectedFilter == ThreadFilter.Archived) refresh()
     }
 
     val projectByKey = remember(projects) {

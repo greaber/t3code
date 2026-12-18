@@ -48,6 +48,14 @@ class RequestResolutionTest {
          "questions":[{"id":"q","question":"Which option?"}]}
     """)
 
+    private suspend fun verifyEmptyBadge(detail: JsonObject, listSequence: Long) {
+        assertEquals(setOf("a"), session.takeBadgeChecks().keys)
+        assertEquals(true, db.threads().getById("server", "a")?.hasPendingRequest)
+        db.refreshRequestBadge("server", "a", { detail }, {
+            json("""{"snapshotSequence":$listSequence,"threads":[{"id":"a","pendingRuntimeRequest":null}]}""")
+        })
+    }
+
     @Test
     fun aColdMirrorHitWithoutAHomeRowCanShowHistoryWithoutRevivingADeletedThread() = runBlocking {
         val cached = json("""
@@ -206,10 +214,13 @@ class RequestResolutionTest {
         assertEquals("cancelled", requests.getById("server", "b", "cancelled")?.status)
         assertEquals("waiting", requests.firstPending("server", "b")?.requestId)
 
-        session.handleThreadStreamItem("a", json("""
+        val afterUpgrade = json("""
             {"kind":"snapshot","snapshotSequence":32,"historyCursor":null,"hasMoreHistory":false,
              "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
-        """))
+        """)
+        session.handleThreadStreamItem("a", afterUpgrade)
+        assertEquals("unverified", requests.getById("server", "a", "first")?.status)
+        verifyEmptyBadge(afterUpgrade, listSequence = 32)
         assertEquals("absent", requests.getById("server", "a", "first")?.status)
         assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
     }
@@ -244,6 +255,7 @@ class RequestResolutionTest {
              "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
         """)
         session.handleThreadStreamItem("a", snapshot)
+        verifyEmptyBadge(snapshot, listSequence = 9)
         assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
         home("first")
         assertFalse(requireNotNull(db.threads().getById("server", "a")).hasPendingRequest)
@@ -299,10 +311,12 @@ class RequestResolutionTest {
         session.applyShellItem(json("""
             {"kind":"thread.updated","sequence":100,"thread":{"id":"a","updatedAt":"2026-03-03T03:00:00Z"}}
         """))
-        session.handleThreadStreamItem("a", json("""
+        val window = json("""
             {"kind":"snapshot","snapshotSequence":90,"historyCursor":"older","hasMoreHistory":true,
              "projection":{"thread":{"id":"a","updatedAt":"2026-03-03T03:00:00Z"},"runtimeRequests":[]}}
-        """), cursorAtSubscribe = 1)
+        """)
+        session.handleThreadStreamItem("a", window, cursorAtSubscribe = 1)
+        verifyEmptyBadge(window, listSequence = 100)
         assertNull(db.pendingRequests().firstPending("server", "a"))
         assertNull(db.threads().getById("server", "a")?.pendingRequestId)
     }
@@ -310,10 +324,13 @@ class RequestResolutionTest {
     @Test
     fun anInferredClosureCannotHideALaterAuthoritativeQuestion() = runBlocking {
         home("new")
-        session.handleThreadStreamItem("a", json("""
+        val empty = json("""
             {"kind":"snapshot","snapshotSequence":9,"historyCursor":"older","hasMoreHistory":true,
              "projection":{"thread":{"id":"a"},"runtimeRequests":[]}}
-        """))
+        """)
+        session.handleThreadStreamItem("a", empty)
+        verifyEmptyBadge(empty, listSequence = 9)
+        assertEquals("absent", db.pendingRequests().getById("server", "a", "new")?.status)
         question("new", 10)
         assertEquals("new", db.pendingRequests().firstPending("server", "a")?.requestId)
         assertEquals("new", db.threads().getById("server", "a")?.pendingRequestId)

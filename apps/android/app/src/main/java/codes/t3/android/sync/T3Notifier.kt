@@ -12,8 +12,15 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.os.bundleOf
 import codes.t3.android.MainActivity
 import codes.t3.android.R
+
+private fun requestTagPrefix(envId: String, threadId: String) =
+    "req:${envId.length}:$envId:${threadId.length}:$threadId:"
+
+internal fun requestTag(envId: String, threadId: String, requestId: String) =
+    requestTagPrefix(envId, threadId) + requestId
 
 class T3Notifier(private val context: Context) {
     companion object {
@@ -22,6 +29,7 @@ class T3Notifier(private val context: Context) {
         const val FOREGROUND_NOTIFICATION_ID = 73001
         const val EXTRA_ENV_ID = "t3_env_id"
         const val EXTRA_THREAD_ID = "t3_thread_id"
+        private const val EXTRA_REQUEST_ID = "t3_request_id"
     }
 
     init {
@@ -96,7 +104,24 @@ class T3Notifier(private val context: Context) {
     }
 
     fun cancelPendingRequest(envId: String, threadId: String, requestId: String) {
-        NotificationManagerCompat.from(context).cancel("req:$envId:$threadId:$requestId".hashCode())
+        val tag = requestTag(envId, threadId, requestId)
+        NotificationManagerCompat.from(context).cancel(tag, tag.hashCode())
+    }
+
+    fun activeRequests(envId: String): Set<Pair<String, String>> {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return emptySet()
+        val active = try {
+            manager.activeNotifications
+        } catch (_: SecurityException) {
+            return emptySet()
+        }
+        return active.mapNotNullTo(mutableSetOf()) { entry ->
+            val extras = entry.notification.extras
+            if (extras.getString(EXTRA_ENV_ID) != envId) return@mapNotNullTo null
+            val tid = extras.getString(EXTRA_THREAD_ID) ?: return@mapNotNullTo null
+            val rid = extras.getString(EXTRA_REQUEST_ID) ?: return@mapNotNullTo null
+            if (entry.tag == requestTag(envId, tid, rid)) tid to rid else null
+        }
     }
 
     fun notifyPendingRequest(
@@ -108,8 +133,9 @@ class T3Notifier(private val context: Context) {
         prompt: String?,
     ) {
         if (!canPostNotifications()) return
-        val notificationId = ("req:$envId:$threadId:$requestId").hashCode()
-        val openPending = threadPendingIntent(envId, threadId, notificationId)
+        val tag = requestTag(envId, threadId, requestId)
+        val notificationId = tag.hashCode()
+        val openPending = threadPendingIntent(envId, threadId, notificationId, tag)
         val header = when (kind) {
             "user_input" -> "Question · $threadTitle"
             "user_only" -> "Action needed · $threadTitle"
@@ -121,25 +147,27 @@ class T3Notifier(private val context: Context) {
         val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(header)
+            .addExtras(bundleOf(EXTRA_ENV_ID to envId, EXTRA_THREAD_ID to threadId, EXTRA_REQUEST_ID to requestId))
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)
 
-        postAlert(notificationId, builder.build())
+        postAlert(notificationId, builder.build(), tag)
     }
 
-    private fun postAlert(notificationId: Int, notification: Notification) {
+    private fun postAlert(notificationId: Int, notification: Notification, tag: String? = null) {
         try {
-            NotificationManagerCompat.from(context).notify(notificationId, notification)
+            NotificationManagerCompat.from(context).notify(tag, notificationId, notification)
         } catch (_: SecurityException) {
             // Permission can be revoked after the check. Keep processing server updates.
         }
     }
 
-    private fun threadPendingIntent(envId: String, threadId: String, requestCode: Int): PendingIntent {
+    private fun threadPendingIntent(envId: String, threadId: String, requestCode: Int, tag: String? = null): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
+            identifier = tag
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_ENV_ID, envId)
             putExtra(EXTRA_THREAD_ID, threadId)
