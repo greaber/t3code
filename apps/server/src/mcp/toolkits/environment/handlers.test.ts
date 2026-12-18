@@ -674,6 +674,82 @@ it.effect("applies storage changes to the effective cleanup policy and preserves
   }).pipe(Effect.provide(withSettings())),
 );
 
+it.effect("keeps dormant deletion rules off when editing a cleanup interval", () =>
+  Effect.gen(function* () {
+    const settings = yield* Settings.ServerSettingsService;
+    const name = "worktreeCleanup";
+    yield* callSetting({
+      name: "storageCleanup",
+      value: { worktreeOnDelete: true, worktreeSettledAfterDays: 0 },
+    });
+    yield* callSetting({ name, value: { mode: "off" } });
+    yield* callSetting({ name, value: { mode: "custom", rules: { worktreeAfterDays: 14 } } });
+    expect(resolveWorktreeCleanup(yield* settings.getSettings, null)).toMatchObject({
+      worktreeAfterDays: 14,
+      worktreeOnDelete: false,
+      worktreeSettledAfterDays: null,
+    });
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("inherits disabled cleanup when clearing a project policy with null", () =>
+  Effect.gen(function* () {
+    const settings = yield* Settings.ServerSettingsService;
+    const name = "worktreeCleanup";
+    yield* callSetting({
+      name: "storageCleanup",
+      value: { worktreeOnDelete: true, worktreeSettledAfterDays: 0 },
+    });
+    yield* callSetting({ name, value: { mode: "off" } });
+    yield* callSetting({
+      name,
+      projectId,
+      value: { mode: "custom", rules: { worktreeOnMerge: true } },
+    });
+    expect(yield* callSetting({ name, projectId, value: null })).toMatchObject({ inherited: true });
+    expect(resolveWorktreeCleanup(yield* settings.getSettings, projectId)).toMatchObject({
+      worktreeOnMerge: false,
+      worktreeOnDelete: false,
+      worktreeSettledAfterDays: null,
+    });
+  }).pipe(Effect.provide(withSettings())),
+);
+
+it.effect("reports saved device support when local discovery returns a failed hub", () =>
+  Effect.gen(function* () {
+    const result = yield* callSetting({ name: "enableDeviceSupport", value: true });
+    expect(result).toMatchObject({
+      code: "orchestration_error",
+      message: expect.stringContaining("enableDeviceSupport is true"),
+    });
+    expect(JSON.stringify(result)).not.toContain("private error");
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+        Layer.provideMerge(
+          layerEnvironment({
+            getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+            settings: { ...DEFAULT_SERVER_SETTINGS, enableDeviceSupport: true },
+            configure: () =>
+              Effect.succeed({
+                hosts: [],
+                hostStatus: "failed" as const,
+                hostStatusDetail: "private error",
+                hostStatuses: {},
+                devices: [],
+                sessions: [],
+                onboardingCompleted: true,
+                agentAccessEnabled: false,
+                hubBasePath: "/hub",
+                revision: 1,
+              }),
+          }),
+        ),
+      ),
+    ),
+  ),
+);
+
 it.effect("reports saved device access even if the device service cannot start", () =>
   Effect.gen(function* () {
     const result = yield* callSetting({ name: "enableAgentDeviceAccess", value: true });

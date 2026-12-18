@@ -2405,11 +2405,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         );
         yield* Effect.all(
           [
-            service.updateProjectOverrides(projectId, "enableAgentDeviceAccess", (entry) => ({
-              ...entry,
-              enableAgentDeviceAccess: true,
-            })),
-            service.updateProjectOverrides(projectId, "defaultAutoPull", (entry) => ({
+            service.updateProjectOverrides(
+              projectId,
+              { enableAgentDeviceAccess: true },
+              (entry) => ({
+                ...entry,
+                enableAgentDeviceAccess: true,
+              }),
+            ),
+            service.updateProjectOverrides(projectId, { defaultAutoPull: false }, (entry) => ({
               ...entry,
               defaultAutoPull: false,
             })),
@@ -3466,17 +3470,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         assert.equal(projectRejected.managedSetting, "enableAgentDeviceAccess");
 
         const setProjectDeviceAccess = (enabled: boolean) =>
-          service.updateProjectOverrides(projectId, "enableAgentDeviceAccess", (entry) => ({
-            ...entry,
-            enableAgentDeviceAccess: enabled,
-          }));
+          service.updateProjectOverrides(
+            projectId,
+            { enableAgentDeviceAccess: enabled },
+            (entry) => ({
+              ...entry,
+              enableAgentDeviceAccess: enabled,
+            }),
+          );
         const repeatedOverride = yield* setProjectDeviceAccess(true).pipe(Effect.flip);
         assert.equal(repeatedOverride.operation, "write-managed-setting");
         assert.equal(repeatedOverride.managedSetting, "enableAgentDeviceAccess");
 
         // Unrelated writes, and writes that keep the locked value, go through.
         yield* setProjectDeviceAccess(false);
-        yield* service.updateProjectOverrides(projectId, "defaultAutoPull", (entry) => ({
+        yield* service.updateProjectOverrides(projectId, { defaultAutoPull: true }, (entry) => ({
           ...entry,
           defaultAutoPull: true,
         }));
@@ -3490,6 +3498,60 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         assert.isTrue(stored.projectSettingsOverrides[projectId].defaultAutoPull);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
+    it.effect("checks only submitted fields when editing a partially locked project style", () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const projectId = ProjectId.make("project-style");
+        const style = {
+          ...DEFAULT_SERVER_SETTINGS.sourceControlWritingStyle,
+          followChangeRequestTemplates: true,
+        };
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            projectSettingsOverrides: { [projectId]: { sourceControlWritingStyle: style } },
+          }),
+        );
+        const edit = (sourceControlWritingStyle: Partial<typeof style>) =>
+          service.updateProjectOverrides(projectId, { sourceControlWritingStyle }, (entry) => ({
+            ...entry,
+            sourceControlWritingStyle: {
+              ...style,
+              ...entry.sourceControlWritingStyle,
+              ...sourceControlWritingStyle,
+            },
+          }));
+        const saved = yield* edit({ customInstructions: "project" });
+        assert.deepEqual(saved.projectSettingsOverrides[projectId]?.sourceControlWritingStyle, {
+          ...style,
+          followChangeRequestTemplates: false,
+          customInstructions: "project",
+        });
+        const denied = yield* edit({ followChangeRequestTemplates: true }).pipe(Effect.flip);
+        assert.equal(denied.operation, "write-managed-setting");
+        const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(
+          stored.projectSettingsOverrides[projectId].sourceControlWritingStyle
+            .followChangeRequestTemplates,
+        );
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            settings: {
+              "sourceControlWritingStyle.followChangeRequestTemplates": {
+                value: false,
+                locked: true,
+              },
+            },
+          }),
+        ),
+      ),
+    );
+
     it.effect("accepts a project override that brings the locked value inside a new setting", () =>
       Effect.gen(function* () {
         const service = yield* ServerSettingsModule.ServerSettingsService;

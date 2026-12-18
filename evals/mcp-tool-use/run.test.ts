@@ -1828,6 +1828,48 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
   }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
 
+it.effect("keeps device preference changes local to one settings sample", () =>
+  Effect.gen(function* () {
+    const testCase = NodeFS.readFileSync(
+      new URL("./cases/settings.ndjson", import.meta.url),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .map((line) => decodeDeviceCase(line))
+      .find((c) => c.id === "device-preference-switch")!;
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 6,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const base = buildBase(template, { model: config.model, keepUserInstructions: false });
+    const settings = () => {
+      const sample = makeSample(testCase, base);
+      const name = "mcp__t3-code__t3_settings";
+      sample.tools.push({ name });
+      return (setting: string, value?: boolean) =>
+        answerToolCall(sample, config, {
+          type: "tool_use",
+          id: setting,
+          name,
+          input: { name: setting, value },
+        }).pipe(Effect.map((result) => JSON.parse(String(result.content)).value));
+    };
+    const call = settings();
+    assert.isTrue(yield* call("enableDeviceSupport"));
+    assert.isTrue(yield* call("enableAgentDeviceAccess"));
+    assert.isFalse(yield* call("enableDeviceSupport", false));
+    assert.isFalse(yield* call("enableDeviceSupport"));
+    assert.isFalse(yield* call("enableAgentDeviceAccess"));
+    const fresh = settings();
+    assert.isTrue(yield* fresh("enableDeviceSupport"));
+    assert.isTrue(yield* fresh("enableAgentDeviceAccess"));
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
 const deviceCases = () =>
   NodeFS.readFileSync(new URL("./cases/device-manager.ndjson", import.meta.url), "utf8")
     .trim()

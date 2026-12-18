@@ -235,14 +235,26 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
-type CleanupEdit = NonNullable<ServerSettingsPatch["storageCleanup"]>;
+type CleanupEdit = Pick<ServerSettingsPatch, "storageCleanup" | "worktreeCleanup">;
+type ProjectEdit = Omit<ProjectSettingsOverrides, "sourceControlWritingStyle" | "worktreeCleanup"> &
+  Pick<ServerSettingsPatch, "sourceControlWritingStyle" | "worktreeCleanup">;
 
-function editStorageCleanup(current: ServerSettings, storageCleanup: CleanupEdit) {
-  const { browserArtifactsAfterDays: _browser, logsAfterDays: _logs, ...rules } = storageCleanup;
-  if (current.worktreeCleanup === null || Object.keys(rules).length === 0)
-    return applyServerSettingsPatch(current, { storageCleanup });
+function editStorageCleanup(current: ServerSettings, patch: CleanupEdit) {
+  const {
+    browserArtifactsAfterDays: _browser,
+    logsAfterDays: _logs,
+    ...storageRules
+  } = patch.storageCleanup ?? {};
+  // Leaving "off" must not re-enable dormant deletion rules from the storage defaults.
+  const rules =
+    patch.worktreeCleanup?.mode === "custom" ? patch.worktreeCleanup.rules : storageRules;
+  if (
+    patch.worktreeCleanup?.mode !== "custom" &&
+    (current.worktreeCleanup === null || Object.keys(rules).length === 0)
+  )
+    return applyServerSettingsPatch(current, patch);
   return applyServerSettingsPatch(current, {
-    storageCleanup,
+    ...patch,
     worktreeCleanup: {
       mode: "custom",
       rules: { ...resolveWorktreeCleanup(current, null), ...rules },
@@ -357,10 +369,10 @@ export class ServerSettingsService extends Context.Service<
       patch: CleanupEdit,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
-    /** Name the submitted override so policy can check it even when its stored value is unchanged. */
+    /** Vet only the submitted fields against policy before saving the completed override. */
     readonly updateProjectOverrides: (
       projectId: ProjectId,
-      name: keyof ProjectSettingsOverrides,
+      change: ProjectEdit,
       update: (
         entry: ProjectSettingsOverrides,
         current: ServerSettings,
@@ -441,7 +453,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     updateStorageCleanup: (patch) =>
       updateTestSettings((current) => Effect.succeed(editStorageCleanup(current, patch))),
-    updateProjectOverrides: (projectId, _name, update) =>
+    updateProjectOverrides: (projectId, _change, update) =>
       updateTestSettings((current) =>
         Effect.succeed(editProjectOverrides(current, projectId, update)),
       ),
@@ -1488,7 +1500,9 @@ const make = Effect.gen(function* () {
 
   const restartAdmission = yield* RestartAdmission;
   const updateAndPersistSettings = (
-    patch: ServerSettingsPatch | ((updated: ServerSettings) => ServerSettingsPatch),
+    patch:
+      | ServerSettingsPatch
+      | { readonly projectSettingsOverrides: Readonly<Record<string, ProjectEdit>> },
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
   ): Effect.Effect<ServerSettings, ServerSettingsError> => {
     const write = writeSemaphore.withPermits(1)(
@@ -1508,11 +1522,7 @@ const make = Effect.gen(function* () {
           withEchoedSecretReferences(current, yield* update(current)),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
-        const vetted = managed.vetWrite(
-          current,
-          yield* normalizeServerSettings(updated),
-          typeof patch === "function" ? patch(updated) : patch,
-        );
+        const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
         if (vetted._tag === "Locked") {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1759,19 +1769,17 @@ const make = Effect.gen(function* () {
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),
-    updateStorageCleanup: (storageCleanup) =>
-      updateAndPersistSettings({ storageCleanup }, (current) =>
-        Effect.succeed(editStorageCleanup(current, storageCleanup)),
+    updateStorageCleanup: (patch) =>
+      updateAndPersistSettings(patch, (current) =>
+        Effect.succeed(editStorageCleanup(current, patch)),
       ),
-    updateProjectOverrides: (projectId, name, update) =>
-      updateAndPersistSettings(
-        (updated) => {
-          const value = updated.projectSettingsOverrides[projectId]?.[name];
-          return value === undefined
-            ? {}
-            : { projectSettingsOverrides: { [projectId]: { [name]: value } } };
-        },
-        (current) => Effect.succeed(editProjectOverrides(current, projectId, update)),
+    updateProjectOverrides: (projectId, change, update) =>
+      updateAndPersistSettings({ projectSettingsOverrides: { [projectId]: change } }, (current) =>
+        Effect.succeed(
+          editProjectOverrides(current, projectId, (entry) =>
+            update(entry, managed.applyLocks(current)),
+          ),
+        ),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateAndPersistSettings({}, (current) =>

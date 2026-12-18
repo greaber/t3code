@@ -160,18 +160,28 @@ export const manageSetting = Effect.fn("EnvironmentToolkit.manageSetting")(funct
       if (typeof value !== "boolean") return yield* badValue();
       const devices = yield* DeviceService.DeviceService;
       const settings = yield* Settings.ServerSettingsService;
-      const state = yield* devices.configure(deviceFields[name](value), guard).pipe(
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            if (error._tag === "OrchestratorMcpFailure") return yield* error;
-            const saved = yield* guard(settings.getSettings.pipe(Effect.mapError(settingsError)));
-            return yield* new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: `Device configuration failed. The saved setting ${name} is ${saved[name]}.`,
-            });
-          }),
-        ),
-      );
+      const configured = yield* devices
+        .configure(deviceFields[name](value), guard)
+        .pipe(Effect.result);
+      if (configured._tag === "Failure" && configured.failure._tag === "OrchestratorMcpFailure")
+        return yield* configured.failure;
+      if (
+        configured._tag === "Failure" ||
+        (value &&
+          name !== "deviceOnboardingCompleted" &&
+          configured.success.hostStatus === "failed")
+      ) {
+        const saved = yield* guard(settings.getSettings.pipe(Effect.mapError(settingsError)));
+        const reason =
+          configured._tag === "Failure"
+            ? "Device configuration failed."
+            : "The local device hub failed to start or discover devices.";
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `${reason} The saved setting ${name} is ${saved[name]}.`,
+        });
+      }
+      const state = configured.success;
       const flags = {
         enableDeviceSupport: state.hostStatus !== "disabled",
         enableAgentDeviceAccess: state.agentAccessEnabled,
@@ -209,26 +219,30 @@ const managePreference = Effect.fn("EnvironmentToolkit.managePreference")(functi
     const saved = yield* (
       value === undefined && !inherit
         ? settings.getSettings
-        : settings.updateProjectOverrides(projectId, name, (entry, current) => {
-            const { [name]: _old, ...others } = entry;
-            const { sourceControlWritingStyle, worktreeCleanup, ...rest } = change;
-            if (sourceControlWritingStyle) {
-              const base = entry.sourceControlWritingStyle ?? current.sourceControlWritingStyle;
-              return {
-                ...others,
-                sourceControlWritingStyle: { ...base, ...sourceControlWritingStyle },
-              };
-            }
-            if (worktreeCleanup?.mode === "custom") {
-              const rules = {
-                ...resolveWorktreeCleanup(current, projectId),
-                ...worktreeCleanup.rules,
-              };
-              return { ...others, worktreeCleanup: { mode: "custom", rules } };
-            }
-            if (worktreeCleanup !== undefined) return { ...others, worktreeCleanup };
-            return { ...others, ...rest };
-          })
+        : settings.updateProjectOverrides(
+            projectId,
+            change.worktreeCleanup === null ? {} : change,
+            (entry, current) => {
+              const { [name]: _old, ...others } = entry;
+              const { sourceControlWritingStyle, worktreeCleanup, ...rest } = change;
+              if (sourceControlWritingStyle) {
+                const base = entry.sourceControlWritingStyle ?? current.sourceControlWritingStyle;
+                return {
+                  ...others,
+                  sourceControlWritingStyle: { ...base, ...sourceControlWritingStyle },
+                };
+              }
+              if (worktreeCleanup?.mode === "custom") {
+                const rules = {
+                  ...resolveWorktreeCleanup(current, projectId),
+                  ...worktreeCleanup.rules,
+                };
+                return { ...others, worktreeCleanup: { mode: "custom", rules } };
+              }
+              if (worktreeCleanup) return { ...others, worktreeCleanup };
+              return { ...others, ...rest };
+            },
+          )
     ).pipe(Effect.mapError(settingsError));
     const override = forAgent(saved).projectSettingsOverrides?.[projectId]?.[name];
     return {
@@ -277,8 +291,8 @@ const managePreference = Effect.fn("EnvironmentToolkit.managePreference")(functi
   const patch = deviceHosts ? { deviceHosts } : yield* decodePreference({ [name]: value });
   if (patch[name] === undefined) return yield* badValue();
   const saved = yield* (
-    patch.storageCleanup
-      ? settings.updateStorageCleanup(patch.storageCleanup)
+    patch.storageCleanup || patch.worktreeCleanup?.mode === "custom"
+      ? settings.updateStorageCleanup(patch)
       : settings.updateSettings(patch)
   ).pipe(Effect.mapError(settingsError));
   return { ...field, ...asValue(forAgent(saved)[name]) };
