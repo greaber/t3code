@@ -2107,7 +2107,7 @@ export const ServerSettingsPatch = Schema.Struct({
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
-  usageModelFilter: Schema.optionalKey(Schema.NullOr(UsageModelFilter)),
+  usageModelFilter: Schema.optional(Schema.NullOr(UsageModelFilter)),
   /**
    * Each entry replaces one server; `null` removes it. A sensitive variable
    * sent back with `valueRedacted` and no value keeps its stored secret.
