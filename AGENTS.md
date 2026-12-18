@@ -8,7 +8,7 @@ These rules govern work on `greaber/t3code`. They take precedence over inherited
 
 ### Worktrees and branches
 
-- Keep the primary on `grant/main` for coordination. At task start and after merging, run `git fetch origin grant/main`. Fast-forward an idle, clean primary with no local commits using `git merge --ff-only --no-overwrite-ignore origin/grant/main`. Verify HEAD. Read `git show origin/grant/main:AGENTS.md` and check for stale overrides. Never edit, commit or switch branches there. Recover accidental changes in a verified separate worktree. Preserve inherited work and follow up on blockers.
+- Keep the primary on `grant/main` for coordination. As writable task coordinator at start or after merging, run `git fetch origin grant/main`. Fast-forward an idle, clean primary with no local commits using `git merge --ff-only --no-overwrite-ignore origin/grant/main`. Verify HEAD. Read `git show origin/grant/main:AGENTS.md` and check for stale overrides. Never edit, commit or switch branches there. Recover accidental changes in a verified separate worktree. Preserve inherited or mixed edits and report blockers.
 - Use one worktree per task based on fetched `origin/grant/main`. Use the T3-managed worktree if this thread already has one for the task. Otherwise create a sibling, e.g. `git worktree add --no-track ../t3code-<task> -b grant/<task> origin/grant/main`. Reuse only a worktree created for this task or named by Grant. Use an explicit `cd` per command and verify `git rev-parse --show-toplevel` before edits. Sync only a clean tree. After landing, remove the task worktree once clean.
 - When syncing upstream, check inherited instructions for conflicts with the fork's PR, review, test and release rules.
 
@@ -177,4 +177,4 @@ Read the matching doc before changing code in that area; code review enforces th
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - Follow the fork rules above when inherited guidance conflicts. Flag any remaining conflict and get sign-off before breaking a rule.
 
-<!-- guidance-synced: 7b301612 -->
+<!-- guidance-synced: d1545b21 -->
