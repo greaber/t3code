@@ -98,6 +98,13 @@ class T3Notifier(private val context: Context) {
         postAlert(notificationId, builder.build())
     }
 
+    private fun requestNotificationId(envId: String, threadId: String, requestId: String) =
+        "req:$envId:$threadId:$requestId".hashCode()
+
+    fun cancelPendingRequest(envId: String, threadId: String, requestId: String) {
+        cancelNotification(requestNotificationId(envId, threadId, requestId))
+    }
+
     fun notifyPendingRequest(
         envId: String,
         threadId: String,
@@ -107,7 +114,7 @@ class T3Notifier(private val context: Context) {
         prompt: String?,
     ) {
         if (!canPostNotifications()) return
-        val notificationId = ("req:$envId:$threadId:$requestId").hashCode()
+        val notificationId = requestNotificationId(envId, threadId, requestId)
         val openPending = threadPendingIntent(envId, threadId, notificationId)
         val header = if (kind == "user_input") "Question · $threadTitle" else "Approval · $threadTitle"
         val body = prompt?.take(180)?.ifBlank { "Agent is waiting for your input" }
@@ -147,7 +154,11 @@ class T3Notifier(private val context: Context) {
     }
 
     fun cancelNotification(notificationId: Int) {
-        NotificationManagerCompat.from(context).cancel(notificationId)
+        try {
+            NotificationManagerCompat.from(context).cancel(notificationId)
+        } catch (_: SecurityException) {
+            // A notification permission change must not interrupt sync.
+        }
     }
 
     private fun threadPendingIntent(envId: String, threadId: String, requestCode: Int): PendingIntent {

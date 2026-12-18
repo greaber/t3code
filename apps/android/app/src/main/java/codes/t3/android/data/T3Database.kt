@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {
@@ -97,6 +97,21 @@ abstract class T3Database : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE threads ADD COLUMN requestSequence INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE threads ADD COLUMN requestShellSequence INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE threads ADD COLUMN requestClearedThrough INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE threads ADD COLUMN pendingRequestUserOnly INTEGER NOT NULL DEFAULT 0")
+                // A resumed subscription can already be at the head with an unanswered badge cached.
+                db.execSQL("""
+                    UPDATE environments SET lastShellSequence = NULL
+                    WHERE id IN (SELECT environmentId FROM threads WHERE hasPendingRequest = 1
+                                 UNION SELECT environmentId FROM pending_requests WHERE status = 'pending')
+                """.trimIndent())
+            }
+        }
+
         fun get(context: Context): T3Database =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -105,7 +120,7 @@ abstract class T3Database : RoomDatabase() {
                     "t3_local_mirror.sqlite",
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

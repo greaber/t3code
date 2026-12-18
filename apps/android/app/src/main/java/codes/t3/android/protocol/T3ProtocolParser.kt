@@ -175,6 +175,7 @@ data class ParsedThreadShell(
     val hasPendingRequest: Boolean,
     val pendingRequestKind: String?,
     val pendingRequestId: String?,
+    val pendingRequestUserOnly: Boolean,
     val hasActionablePlan: Boolean,
     val pinnedAt: Long?,
     val archivedAt: Long?,
@@ -474,7 +475,16 @@ object T3ProtocolParser {
         val model = modelSelection?.get("model")?.jsonPrimitive?.contentOrNull ?: ""
         val modelOptionsJson = modelSelection?.get("options")?.toString()
         val latestMsg = obj["latestVisibleMessage"] as? JsonObject
-        val pendingReq = obj["pendingRuntimeRequest"] as? JsonObject
+        val pendingReq = (obj["pendingRuntimeRequest"] as? JsonObject)?.takeIf {
+            !it["id"]?.jsonPrimitive?.contentOrNull.isNullOrBlank() &&
+                (it["status"]?.jsonPrimitive?.contentOrNull ?: "pending") == "pending"
+        }
+        val requestId = pendingReq?.get("id")?.jsonPrimitive?.contentOrNull
+        val requestKind = pendingReq?.get("kind")?.jsonPrimitive?.contentOrNull
+        // Older servers advertised link and secret turn items without the userOnly flag.
+        val userOnly = pendingReq?.get("userOnly")?.jsonPrimitive?.booleanOrNull
+            ?: (requestKind == "user_input" && requestId != null &&
+                (requestId.startsWith("turn-item:link-request:") || requestId.startsWith("turn-item:secret-request:")))
 
         val prObj = (obj["linkedPullRequest"] as? JsonObject)
             ?: (obj["branchPullRequest"] as? JsonObject)
@@ -508,8 +518,9 @@ object T3ProtocolParser {
             latestVisibleMessageText = latestMsg?.get("text")?.jsonPrimitive?.contentOrNull,
             latestVisibleMessageRole = latestMsg?.get("role")?.jsonPrimitive?.contentOrNull,
             hasPendingRequest = pendingReq != null,
-            pendingRequestKind = pendingReq?.get("kind")?.jsonPrimitive?.contentOrNull,
-            pendingRequestId = pendingReq?.get("id")?.jsonPrimitive?.contentOrNull,
+            pendingRequestKind = requestKind,
+            pendingRequestId = requestId,
+            pendingRequestUserOnly = userOnly,
             hasActionablePlan = obj["hasActionableProposedPlan"]?.jsonPrimitive?.booleanOrNull == true,
             pinnedAt = parseIsoToEpochMsOrNull(obj["pinnedAt"]?.jsonPrimitive?.contentOrNull),
             archivedAt = archivedAtRaw ?: if (forcedArchived) (updatedAt.takeIf { it > 0L } ?: 1L) else null,
