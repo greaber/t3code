@@ -1512,6 +1512,7 @@ describe("CodexAdapterV2 session initialize", () => {
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
     compatibility?: CodexAdapterV2.CodexAdapterV2Options["compatibility"],
     parked?: unknown[],
+    watchCommandStops?: CodexAdapterV2.CodexAdapterV2Options["watchCommandStops"],
   ) =>
     Effect.gen(function* () {
       const driver = yield* CodexReplay.makeReplayDriver(
@@ -1525,6 +1526,7 @@ describe("CodexAdapterV2 session initialize", () => {
         settings: DEFAULT_CODEX_SETTINGS,
         environment: {},
         ...(compatibility === undefined ? {} : { compatibility }),
+        ...(watchCommandStops ? { watchCommandStops } : {}),
         clientFactory: {
           open: (openInput) =>
             Layer.build(CodexReplay.layerReplayWithDriver(driver)).pipe(
@@ -1820,7 +1822,16 @@ describe("CodexAdapterV2 session initialize", () => {
     },
   ];
 
-  it.effect("reserves only the current command after a recovered transport retry", () =>
+  const recoveryCases = [
+    "normal",
+    "saved handle",
+    "richer replay",
+    "missing",
+    "conflict",
+    "live retry",
+    "old preview stop",
+  ] as const;
+  it.effect.each(recoveryCases)("reserves only the current command after retry (%s)", (scenario) =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("persistent");
       const nativeThreadId = "persistent-thread";
@@ -1835,6 +1846,8 @@ describe("CodexAdapterV2 session initialize", () => {
         processId: "17",
         commandActions: [],
       };
+      let watcher: PortScanner.AgentCommandStopWatcher | undefined;
+      const previewStarted = yield* Deferred.make<void>();
       const session = yield* openReplaySession(
         makeCodexReplayTranscript({
           scenario: "recovered-host",
@@ -1846,8 +1859,25 @@ describe("CodexAdapterV2 session initialize", () => {
               ...replayContext,
             }),
             recordedPrompt(nativeThreadId, "first", "work"),
+            ...(scenario === "old preview stop"
+              ? [
+                  {
+                    type: "emit_inbound" as const,
+                    frame: {
+                      method: "item/started",
+                      params: {
+                        threadId: nativeThreadId,
+                        turnId: "first",
+                        startedAtMs: 1782622440000,
+                        item: { ...command, id: "preview", processId: "16" },
+                      },
+                    },
+                  },
+                ]
+              : []),
             {
               type: "emit_inbound",
+              label: "first-failed",
               frame: {
                 method: "turn/completed",
                 params: {
@@ -1884,7 +1914,10 @@ describe("CodexAdapterV2 session initialize", () => {
             { type: "emit_inbound", frame: { id: 4, result: { turn: retry } } },
             {
               type: "emit_inbound",
-              frame: { method: "turn/started", params: { threadId: nativeThreadId, turn: retry } },
+              frame: {
+                method: "turn/started",
+                params: { threadId: nativeThreadId, turn: retry },
+              },
             },
             {
               type: "emit_inbound",
@@ -1894,15 +1927,22 @@ describe("CodexAdapterV2 session initialize", () => {
                   threadId: nativeThreadId,
                   turnId: "retry",
                   startedAtMs: 1782622441000,
-                  item: command,
+                  item: scenario === "richer replay" ? { ...command, processId: null } : command,
                 },
               },
             },
           ]),
         }),
-        undefined,
+        (entry) =>
+          entry.label === "first-failed" && scenario === "old preview stop"
+            ? Deferred.await(previewStarted).pipe(Effect.andThen(() => watcher!.onStop("preview")))
+            : Effect.void,
         undefined,
         parked,
+        (value) =>
+          Effect.sync(() => {
+            watcher = value;
+          }),
       );
       const providerThread = yield* session.ensureThread(threadId);
       const input = makeCodexTestTurnInput({
@@ -1926,7 +1966,10 @@ describe("CodexAdapterV2 session initialize", () => {
             if (event.turnItem.type === "error" && event.turnItem.retry?.retryDelayMs != null)
               return Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs);
             if (event.turnItem.type === "command_execution")
-              return Deferred.succeed(started, undefined);
+              return Deferred.succeed(
+                event.turnItem.nativeItemRef?.nativeId === "preview" ? previewStarted : started,
+                undefined,
+              );
           }
           return Effect.void;
         }),
@@ -1947,6 +1990,11 @@ describe("CodexAdapterV2 session initialize", () => {
         runningCommandIds: ["exec-live"],
       };
       assert.isFalse(yield* reservation.reserve([{ ...turn, runningCommandIds: ["other"] }]));
+      if (scenario === "normal") {
+        yield* watcher!.onStop(command.id);
+        assert.isFalse(yield* reservation.reserve([turn]));
+        yield* watcher!.onStopAbandoned(command.id);
+      }
       assert.isTrue(yield* reservation.reserve([turn]));
       assert.isTrue(
         yield* reservation.confirm([
@@ -1954,6 +2002,65 @@ describe("CodexAdapterV2 session initialize", () => {
         ]),
       );
       assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
+      const history =
+        scenario === "saved handle"
+          ? { ...command, processId: null }
+          : scenario === "conflict"
+            ? { ...command, processId: "19" }
+            : command;
+      const replay: CodexReplay.CodexAppServerReplayEntry[] = [];
+      if (scenario === "richer replay")
+        replay.push({
+          type: "emit_inbound",
+          frame: {
+            method: "item/started",
+            params: {
+              threadId: nativeThreadId,
+              turnId: "retry",
+              startedAtMs: 1782622441000,
+              item: { ...command, processId: null },
+            },
+          },
+        });
+      if (scenario === "live retry")
+        replay.push(
+          {
+            type: "emit_inbound",
+            frame: {
+              id: 6,
+              result: { nextCursor: "older", data: [{ turnId: "retry", item: command }] },
+            },
+          },
+          {
+            type: "expect_outbound",
+            frame: {
+              id: 7,
+              method: "thread/items/list",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "retry",
+                cursor: "older",
+                limit: 64,
+                sortDirection: "desc",
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "error",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "retry",
+                willRetry: true,
+                error: {
+                  message: "Reconnecting... 2/5",
+                  codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 529 } },
+                },
+              },
+            },
+          },
+        );
       const resumed = yield* openReplaySession(
         makeCodexReplayTranscript({
           scenario: "recovered-host",
@@ -1973,11 +2080,18 @@ describe("CodexAdapterV2 session initialize", () => {
                 },
               },
             },
+            ...replay,
             {
               type: "emit_inbound",
               frame: {
-                id: 6,
-                result: { nextCursor: null, data: [{ turnId: "retry", item: command }] },
+                id: scenario === "live retry" ? 7 : 6,
+                result: {
+                  nextCursor: null,
+                  data:
+                    scenario === "missing" || scenario === "live retry"
+                      ? []
+                      : [{ turnId: "retry", item: history }],
+                },
               },
             },
           ],
@@ -1987,12 +2101,24 @@ describe("CodexAdapterV2 session initialize", () => {
         parked,
       );
       yield* resumed.ensureThread(threadId);
-      yield* resumed.runtime.rejoinTurn!(
+      const rejoin = resumed.runtime.rejoinTurn!(
         { ...input, providerTurnOrdinal: providerTurn.ordinal },
         { ...turn, completedItems: new Set() },
       );
+      if (scenario === "missing" || scenario === "conflict") {
+        assert.isTrue(yield* Effect.isFailure(rejoin));
+        return;
+      }
+      yield* rejoin;
+      if (scenario === "live retry") {
+        assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
+        return;
+      }
       assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([turn]));
       assert.isTrue(yield* resumed.runtime.parkForRestart!([turn]));
+      assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, [
+        { id: command.id, processId: "17" },
+      ]);
       assert.include(parked[0], { turnRetryAttempt: 1, recoveredProviderRetries: 1 });
       assert.deepEqual(
         parked.map((entry) => (entry as { priorNativeTurnIds: string[] }).priorNativeTurnIds),

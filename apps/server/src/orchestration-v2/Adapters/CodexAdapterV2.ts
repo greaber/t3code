@@ -1668,6 +1668,9 @@ const ParkedTurns = Schema.Array(
     policy: Schema.Unknown,
     selection: Schema.Unknown,
     priorNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
+    runningCommands: Schema.optional(
+      Schema.Array(Schema.Struct({ id: Schema.String, processId: Schema.optional(Schema.String) })),
+    ),
     turnRetryAttempt: Schema.optional(Schema.Number),
     recoveredProviderRetries: Schema.optional(Schema.Number),
     fileChanges: Schema.optional(
@@ -6827,15 +6830,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         interface RestoringItems {
           started: Set<string>;
           finished: Set<string>;
+          observeCommand: (id: string, processId: string | null | undefined) => void;
           terminal?: CodexSchema.V2TurnCompletedNotification;
         }
         const restoringItems = new Map<string, RestoringItems>();
         const onItemStarted = Effect.fnUntraced(
-          function* (payload: CodexSchema.V2ItemStartedNotification) {
+          function* (payload: CodexSchema.V2ItemStartedNotification, historical = false) {
             const restoring = restoringItems.get(payload.turnId);
             if (restoring) {
-              if (restoring.finished.has(payload.item.id) || restoring.started.has(payload.item.id))
-                return;
+              if (restoring.finished.has(payload.item.id)) return;
+              if (payload.item.type === "commandExecution" && payload.item.status === "inProgress")
+                restoring.observeCommand(payload.item.id, payload.item.processId);
+              if (restoring.started.has(payload.item.id)) return;
               restoring.started.add(payload.item.id);
             }
             const context = yield* awaitActiveTurn(payload.turnId);
@@ -6878,7 +6884,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
 
-            yield* completeProviderRetry(context, yield* DateTime.now);
+            // Neither a history page nor a reissued open item proves that a live retry recovered.
+            if (!historical && !(restoring && context.itemPositions.has(payload.item.id)))
+              yield* completeProviderRetry(context, yield* DateTime.now);
             if (payload.item.type !== "reasoning") {
               yield* resolveItemPosition(
                 context,
@@ -7005,9 +7013,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         const onItemCompleted = Effect.fnUntraced(
           function* (payload: CodexSchema.V2ItemCompletedNotification) {
-            const restored = restoringItems.get(payload.turnId)?.finished;
-            if (restored?.has(payload.item.id)) return;
-            restored?.add(payload.item.id);
+            const restoring = restoringItems.get(payload.turnId);
+            if (restoring?.finished.has(payload.item.id)) return;
+            if (restoring && payload.item.type === "commandExecution")
+              restoring.observeCommand(payload.item.id, payload.item.processId);
+            restoring?.finished.add(payload.item.id);
             if (payload.item.type === "contextCompaction")
               yield* Ref.update(threadsAwaitingContextRestore, (current) =>
                 new Set(current).add(payload.threadId),
@@ -9997,6 +10007,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
           }
           if (expected.size !== pending.size) return undefined;
+          const stopped = yield* Ref.get(userStoppedCommandItemIds);
           const snapshots: Array<(typeof ParkedTurns.Type)[number]> = [];
           for (const turn of turns) {
             const nativeTurnId = turn.providerTurn.nativeTurnRef?.nativeId;
@@ -10012,8 +10023,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (ctx.runningWebSearchItems.size ||
                   ctx.runningCompactionItemIds.size ||
                   (commands?.size ?? 0) !== expectedCommands.length ||
-                  expectedCommands.some((id) => !commands?.has(id)) ||
-                  (yield* Ref.get(userStoppedCommandItemIds)).size ||
+                  expectedCommands.some((id) => !commands?.has(id) || stopped.has(id)) ||
                   (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)) ||
               ctx.turnRetryPending ||
               ctx.promptPending ||
@@ -10045,6 +10055,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             )
               return undefined;
             snapshots.push({
+              runningCommands: Array.from(commands?.values() ?? [], ({ id, processId }) => ({
+                id,
+                processId,
+              })),
               ...(priorNativeTurnIds.length ? { priorNativeTurnIds } : {}),
               turnRetryAttempt: ctx.turnRetryAttempt,
               recoveredProviderRetries: ctx.recoveredProviderRetries,
@@ -10189,7 +10203,27 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               callbacks.push(Deferred.await(ready));
               reissued.add(request);
             }
-            const restoring: RestoringItems = { finished, started: new Set() };
+            // The projections and the parked adapter can straddle the last notification.
+            // Account for both, even if resume reissues a start without its process handle.
+            const unseen = new Set(target.runningCommandIds);
+            const handles = new Map<string, string>();
+            for (const { id, processId } of snapshot.runningCommands ?? []) {
+              unseen.add(id);
+              if (processId != null) handles.set(id, processId);
+            }
+            for (const id of unseen) if (finished.has(id)) unseen.delete(id);
+            let conflictingHandle = false;
+            const restoring: RestoringItems = {
+              finished,
+              started: new Set(),
+              observeCommand(id, processId) {
+                unseen.delete(id);
+                if (processId == null) return;
+                const known = handles.get(id);
+                if (known !== undefined && known !== processId) conflictingHandle = true;
+                else handles.set(id, processId);
+              },
+            };
             restoringItems.set(nativeTurnId, restoring);
             yield* readMcpSession(turnInput.threadId);
             const { thread } = yield* client
@@ -10244,12 +10278,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   item.type === "mcpToolCall" ||
                   item.type === "dynamicToolCall"
                 ) {
-                  yield* onItemStarted({
-                    threadId: nativeThreadId,
-                    turnId: nativeTurnId,
-                    item,
-                    startedAtMs: startedAtMs ?? now,
-                  });
+                  yield* onItemStarted(
+                    {
+                      threadId: nativeThreadId,
+                      turnId: nativeTurnId,
+                      item,
+                      startedAtMs: startedAtMs ?? now,
+                    },
+                    true,
+                  );
                 }
                 continue;
               }
@@ -10263,7 +10300,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
             }
             yield* turnTerminalizationPermit.withPermits(1)(
-              Effect.sync(() => restoringItems.delete(nativeTurnId)),
+              Effect.gen(function* () {
+                if (unseen.size || conflictingHandle)
+                  return yield* toProtocolError("Could not verify a running Codex command");
+                const running = (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId);
+                for (const item of running?.values() ?? []) {
+                  const processId = handles.get(item.id);
+                  if (item.processId === undefined && processId !== undefined)
+                    yield* trackRunningCommandItem(nativeTurnId, { ...item, processId });
+                }
+                restoringItems.delete(nativeTurnId);
+              }),
             );
             if (restoring.terminal) {
               yield* onTurnCompleted(restoring.terminal);
