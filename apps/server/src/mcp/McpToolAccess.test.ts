@@ -576,6 +576,7 @@ it.effect(
             links: () =>
               Effect.succeed({
                 environmentId: here,
+                localLabel: "Laptop",
                 notListed: "",
                 links: [
                   {

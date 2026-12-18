@@ -1115,6 +1115,23 @@ it.live(
     ),
 );
 
+it.live("the local id or label needs no link card, even when the OS hostname differs", () =>
+  withBoth((a) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      for (const input of [{ environmentId: laptop.environmentId }, { hint: "lApToP" }]) {
+        expect(errorOf(yield* a.call(input))).toMatchObject({ code: "invalid_request" });
+        expect(yield* cardOf(a)).toBeUndefined();
+      }
+
+      // An explicit target can share the local display name.
+      const asked = yield* a.call({ hint: laptop.label, environmentId: box.environmentId });
+      expect(asked.structuredContent).toMatchObject({ status: "pending" });
+      expect(yield* pendingCard(a)).toMatchObject({ environmentId: box.environmentId });
+    }),
+  ),
+);
+
 it.live("naming a machine that is already linked returns the link at once, with no card", () =>
   withBoth((a, b) =>
     Effect.gen(function* () {

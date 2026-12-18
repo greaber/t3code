@@ -210,7 +210,7 @@ const make = Effect.gen(function* () {
         });
       }
       // A machine already linked needs no card: the agent can use it now.
-      if (input.environmentId !== undefined) {
+      if (input.environmentId !== undefined && input.environmentId !== scope.environmentId) {
         const linked = yield* usableLink(input.environmentId).pipe(
           Effect.mapError(
             (error) =>
@@ -247,6 +247,24 @@ const make = Effect.gen(function* () {
       if (input.clientRequestId !== undefined) {
         const existing = yield* readCard(threadId, turnItemId).pipe(Effect.mapError(unreadable));
         if (existing !== undefined) return resultOf(existing);
+      }
+      if (input.environmentId === scope.environmentId) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "This is the current environment. Work here without environmentId.",
+        });
+      }
+      if (
+        input.environmentId === undefined &&
+        input.url === undefined &&
+        input.hint !== undefined &&
+        input.hint.toLowerCase() === (yield* peerLinks.localLabel).toLowerCase()
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "That name matches this environment. For local work, omit environmentId. For a different machine with the same name, use its environmentId or omit the hint so the user can choose.",
+        });
       }
       const parent = yield* threadManagement
         .getThreadRecords(threadId, ["runs"], { messageRoles: [] })
