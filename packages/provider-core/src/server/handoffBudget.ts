@@ -8,7 +8,7 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
-import { withMessageSenderNote } from "@t3tools/contracts";
+import { formatAsyncQuestions, withMessageSenderNote } from "@t3tools/contracts";
 
 import * as Config from "effect/Config";
 import * as Option from "effect/Option";
@@ -172,6 +172,15 @@ export function historicalMessage(
     case "user_message":
       text = withMessageSenderNote(item, item.text);
       break;
+    case "user_input_request":
+      if (
+        item.responseMode !== "message" ||
+        (item.status !== "waiting" && !item.questionAnswer) ||
+        !item.questions.length
+      )
+        return null;
+      text = formatAsyncQuestions(item.questions);
+      break;
     case "assistant_message":
       text = item.text;
       break;
@@ -254,7 +263,13 @@ export function historyCost(
 }
 
 const MAX_LISTED_OMITTED_ITEMS = 20;
-const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "proposed_plan", "error"]);
+const CONVERSATION_KINDS = new Set([
+  "user_message",
+  "assistant_message",
+  "user_input_request",
+  "proposed_plan",
+  "error",
+]);
 
 export function selectHistory(input: {
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
@@ -310,7 +325,11 @@ export function selectHistory(input: {
   const isTurn = (message: OrchestrationV2HistoricalMessage) =>
     CONVERSATION_KINDS.has(message.kind);
   tryAdd(messages.findLastIndex((message) => message.kind === "user_message"));
-  tryAdd(messages.findLastIndex((message) => message.kind === "assistant_message"));
+  tryAdd(
+    messages.findLastIndex(
+      (message) => message.kind === "assistant_message" || message.kind === "user_input_request",
+    ),
+  );
   tryAdd(messages.findIndex((message) => message.kind === "user_message"));
   tryAdd(messages.findLastIndex((message) => !isTurn(message)));
   for (let index = messages.length - 1; index >= 0; index--) {

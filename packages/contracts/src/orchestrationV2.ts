@@ -1654,6 +1654,61 @@ export const OrchestrationV2UserInputQuestion = Schema.Struct({
 });
 export type OrchestrationV2UserInputQuestion = typeof OrchestrationV2UserInputQuestion.Type;
 
+const isMessageQuestionAnswer = Schema.is(
+  Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
+);
+
+/** Keep the question on its card. A reply is user input, even if it looks like a command. */
+export function formatAsyncAnswer(
+  questions: readonly OrchestrationV2UserInputQuestion[],
+  answers: ProviderUserInputAnswers,
+  attachments: UserInputAttachments,
+) {
+  const questionIds = new Set(questions.map((question) => question.id));
+  const missing = { error: "Answer each question before sending." } as const;
+  if (
+    Object.entries(answers).some(
+      ([id, value]) => !questionIds.has(id) && !isMessageQuestionAnswer(value),
+    )
+  )
+    return missing;
+  const replies: string[] = [];
+  const legacy: string[] = [];
+  for (const [index, question] of questions.entries()) {
+    const value = answers[question.id];
+    let text: string;
+    if (
+      question.multiSelect &&
+      question.required !== true &&
+      Array.isArray(value) &&
+      value.length === 0
+    ) {
+      text = "None selected";
+    } else if (isMessageQuestionAnswer(value)) {
+      text = (typeof value === "string" ? value : value.join(", ")).trim();
+    } else if (attachments[question.id]?.length) {
+      text = "";
+    } else if (question.required === false) {
+      continue;
+    } else {
+      return missing;
+    }
+    legacy.push(text ? `${question.question}\n${text}` : question.question);
+    const reply = text || "[Attachment]";
+    replies.push(
+      questions.length > 1 || LEADING_COMMAND.test(reply) ? `${index + 1}. ${reply}` : reply,
+    );
+  }
+  if (replies.length === 0) return { error: "Enter an answer before sending." } as const;
+  return { text: replies.join("\n\n"), legacyText: legacy.join("\n\n") };
+}
+
+export function formatAsyncQuestions(questions: readonly OrchestrationV2UserInputQuestion[]) {
+  return questions
+    .map(({ question }, index) => (questions.length > 1 ? `${index + 1}. ${question}` : question))
+    .join("\n\n");
+}
+
 const OrchestrationV2PlanArtifactBaseFields = {
   id: PlanId,
   threadId: ThreadId,
