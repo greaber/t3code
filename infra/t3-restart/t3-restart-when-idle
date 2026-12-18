@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -155,9 +156,17 @@ def work(db):
             if (n := db.execute("SELECT COUNT(*) FROM " + query).fetchone()[0])}
 
 
+class Host(NamedTuple):
+    scope: Path
+    pid: int
+    start: str
+
+
 class Handoff(NamedTuple):
     turns: tuple
     requests: tuple
+    hosts: tuple = ()
+    executing: bool = False
 
 
 def handoff(db, busy):
@@ -165,7 +174,7 @@ def handoff(db, busy):
     # single attempt may span several native turns, and a session several threads.
     count = busy.get("agent runs")
     if (not count or busy.keys() - {"agent runs", "provider turns", "provider background work",
-                                    "pending requests"}
+                                    "pending requests", "unfinished tools"}
             or busy.get("provider turns") != count or busy.get("provider background work") != count):
         return None
     cursor = db.cursor()
@@ -247,7 +256,19 @@ def handoff(db, busy):
     if (len(requests) != busy.get("pending requests", 0)
             or any(req[:3] not in owners or not isinstance(req[-1], str) or not req[-1] for req in requests)):
         return None
-    return Handoff(turns, requests)
+    # A busy turn can keep the same owner for days while sampling a detached worker.
+    # Only count its own commands toward stability. Wait for a gap before reserving.
+    if busy.get("unfinished tools"):
+        running = tuple(db.execute("""
+            SELECT thread_id, run_id, provider_thread_id, provider_turn_id
+            FROM orchestration_v2_projection_turn_items
+            WHERE type IN ('command_execution','dynamic_tool') AND status='running'
+        """))
+        active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
+                  for t in turns}
+        if len(running) != busy["unfinished tools"] or not active.issuperset(running):
+            return None
+    return Handoff(turns, requests, executing=bool(busy.get("unfinished tools")))
 
 
 def continuing_host(proc, exe, scope):
@@ -264,16 +285,46 @@ def continuing_host(proc, exe, scope):
         return False
 
 
-def agent_children(group, current):
+def session_host(group, session, procfs=Path("/proc")):
+    # Match hostKey + lockHost in codexHostClient.ts. The kernel owns this abstract
+    # socket's lifetime. Connecting sends no data and never touches the control stream.
+    key = json.dumps([str(DATA.resolve(strict=True)), session], ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(key.encode()).hexdigest()[:40]
+    with socket.socket(socket.AF_UNIX) as lock:
+        lock.settimeout(1)
+        lock.connect(f"\0/tmp/t3-codex-{os.getuid()}-{digest}")
+        pid, uid, _ = struct.unpack("iII", lock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                          struct.calcsize("iII")))
+    require(uid == os.getuid() and pid > 1, "Unexpected Codex host owner.")
+    proc = procfs / str(pid)
+    fields = (proc / "stat").read_text().rsplit(") ", 1)[-1].split()
+    require(len(fields) > 19 and fields[19].isdigit(), "Missing Codex host start time.")
+    cgroup = (proc / "cgroup").read_text().strip()
+    require(cgroup.startswith("0::/"), "Missing Codex host scope.")
+    scope = Path("/sys/fs/cgroup") / cgroup[4:]
+    require(scope.parent == group.parent / "app-t3code.slice" / "app-t3code-agents.slice"
+            and continuing_host(proc, (proc / "exe").readlink(), scope),
+            "Codex host is outside its durable scope.")
+    return Host(scope, pid, fields[19])
+
+
+def agent_children(group, current, hosts=()):
     # The provider CLIs may be kept warm after a turn. A command they left
     # behind can still be killed at shutdown, even if its turn has finished.
     root = group.parent / "app-t3code.slice"
-    if not root.exists():
+    if not hosts and not root.exists():
         return 0
     runtime_t3 = RT / "versions" / current / "t3"
     count = 0
+    carrying = {host.scope: str(host.pid) for host in hosts}
     for members in root.rglob("cgroup.procs"):
-        for pid in members.read_text().split():
+        pids = members.read_text().split()
+        # The whole reserved scope survives, including PTYs and reparented tmux
+        # servers. Never exempt a sibling scope or the server's own terminals.
+        if members.parent in carrying:
+            require(carrying.pop(members.parent) in pids, "Codex host changed scopes.")
+            continue
+        for pid in pids:
             proc = Path("/proc") / pid
             try:
                 name = (proc / "comm").read_text().strip()
@@ -301,6 +352,7 @@ def agent_children(group, current):
                 ):
                     continue
             count += 1
+    require(not carrying, "Codex scope disappeared.")
     return count
 
 
@@ -316,7 +368,7 @@ def is_warm_codex_app_server(proc, exe):
     )
 
 
-def local_activity(group, port, current):
+def local_activity(group, port, current, hosts=()):
     # Verify the server is listening, but do not block on idle UI or linked-peer
     # WebSockets (clients reconnect automatically; active work is gated by DB + processes).
     selector = f"( sport = :{port} )"
@@ -355,7 +407,7 @@ def local_activity(group, port, current):
                 break
         if "terminal" in busy:
             break
-    if children := agent_children(group, current):
+    if children := agent_children(group, current, hosts):
         busy["agent child processes"] = children
     return busy
 
@@ -383,7 +435,12 @@ def check(expected, *, allow_handoff=False):
         if (allow_handoff and busy.get("agent runs") and guard_socket(identity[1])
                 and (current := grant_version(identity[2])) and current < grant_version(identity[3])):
             candidate = handoff(db, busy)
-    activity = local_activity(group, port, identity[2])
+    if candidate:
+        sessions = sorted({t["provider_session_id"] for t in candidate.turns})
+        hosts = tuple(session_host(group, session) for session in sessions)
+        require(len({h.scope for h in hosts}) == len(hosts), "Shared Codex host scope.")
+        candidate = candidate._replace(hosts=hosts)
+    activity = local_activity(group, port, identity[2], candidate.hosts if candidate else ())
     if candidate and not activity:
         return candidate
     busy.update(activity)
@@ -395,6 +452,7 @@ def describe(busy):
 
 
 def guarded_claim(identity, candidate, key, inspect, clock):
+    require(not candidate.executing, "Waiting for a gap between commands.")
     _, pid, _, target = identity
     path = guard_socket(pid)
     require(path, "No private restart socket. Waiting.")
@@ -490,7 +548,8 @@ def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, paus
         try:
             busy = probe(identity)
             now = clock()
-            turns = busy if isinstance(busy, Handoff) else None
+            # A command changes readiness, but the same turns and hosts remain under observation.
+            turns = busy._replace(executing=False) if isinstance(busy, Handoff) else None
             if previous is None or now - previous > 2 * SAMPLE or candidate != turns:
                 start = None
             candidate = turns
@@ -507,7 +566,7 @@ def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, paus
                     print("Waiting on " + describe(busy) if busy else f"Starting {WINDOW // 60}-minute quiet window.",
                           flush=True)
                 last_state = state
-            if start is not None and now - start >= WINDOW:
+            if start is not None and now - start >= WINDOW and not (candidate and busy.executing):
                 if candidate:
                     break
                 # A second snapshot edges the decision as close as possible to the CLI call.
