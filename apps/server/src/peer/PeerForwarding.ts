@@ -123,6 +123,9 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
   return yield* read(newest).pipe(Effect.catchIf(refusesBeforePosition, () => read(params)));
 });
 
+export const ENVIRONMENT_LINKS_GUIDANCE =
+  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links.";
+
 const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const links = yield* PeerLinks.PeerLinks;
@@ -424,13 +427,6 @@ const make = Effect.gen(function* () {
     );
   };
 
-  /**
-   * The next step for an agent whose machine is not linked: without it, an
-   * empty list reads as a dead end and agents go looking elsewhere.
-   */
-  const NOT_LISTED =
-    "Not listed: not linked yet. Call t3_environment_link with a hint from the user's words.";
-
   const listLinks: PeerForwarding["Service"]["links"] = Effect.fn("PeerForwarding.listLinks")(
     function* (scope) {
       yield* forwardingCaller(scope);
@@ -438,6 +434,7 @@ const make = Effect.gen(function* () {
       const listed = yield* links.list.pipe(Effect.mapError(linkStorageFailure));
       return {
         environmentId: scope.environmentId,
+        localLabel: yield* links.localLabel,
         links: listed.map((link) => ({
           environmentId: link.environmentId,
           label: link.label,
@@ -446,7 +443,7 @@ const make = Effect.gen(function* () {
           expiresAt: DateTime.formatIso(link.expiresAt),
           lastError: link.lastError,
         })),
-        notListed: NOT_LISTED,
+        notListed: ENVIRONMENT_LINKS_GUIDANCE,
       };
     },
   );

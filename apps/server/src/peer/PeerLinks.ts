@@ -102,6 +102,7 @@ export class PeerLinks extends Context.Service<
   {
     /** Whether the Linked environments beta (Settings → Labs) is on here. */
     readonly enabled: Effect.Effect<boolean>;
+    readonly localLabel: Effect.Effect<string>;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
     /**
      * Links like `link`, except that a machine whose link has not expired is
@@ -273,6 +274,10 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  // The label is fixed at startup. Reading the full descriptor also probes dynamic capabilities.
+  const localLabel = yield* Effect.cached(
+    environment.getDescriptor.pipe(Effect.map((self) => self.label)),
+  );
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const isOwnLoopback = yield* LoopbackHost;
   const reconnectSchedule = yield* ReconnectSchedule;
@@ -913,6 +918,7 @@ const make = Effect.gen(function* () {
 
   return PeerLinks.of({
     enabled,
+    localLabel,
     link,
     linkUnlessLinked,
     list,

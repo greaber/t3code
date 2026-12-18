@@ -442,6 +442,12 @@ it.effect("an agent here works on a linked environment's threads within its own 
       const linkSession = yield* Ref.make("");
       const b = yield* serveBox(seen, linkSession);
       const a = yield* makeLaptop();
+      const local = yield* a.call("thread:laptop-full", "t3_environment_links", {});
+      expect(local.structuredContent).toMatchObject({
+        environmentId: laptop.environmentId,
+        localLabel: laptop.label,
+        links: [],
+      });
       yield* linkTo(a.links, b, "auto");
       yield* Ref.set(linkSession, (yield* b.linkedSessions)[0]!.sessionId);
 
