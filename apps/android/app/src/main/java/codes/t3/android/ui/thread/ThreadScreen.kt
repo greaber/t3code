@@ -638,8 +638,28 @@ internal fun ThreadScreen(
             }
 
             items(items = pendingRequests, key = { "req:${it.requestId}" }) { req ->
+                var submitting by remember(req.requestId) { mutableStateOf(false) }
+                fun submitQuestion(action: suspend () -> Unit) {
+                    if (submitting) return
+                    submitting = true
+                    scope.launch {
+                        try {
+                            action()
+                        } catch (error: Exception) {
+                            ensureActive()
+                            Toast.makeText(context, error.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                            syncManager.reloadThread(envId, threadId)
+                        } finally {
+                            submitting = false
+                        }
+                    }
+                }
                 PendingRequestCard(
                     request = req,
+                    submitting = submitting,
+                    onDismissQuestion = {
+                        submitQuestion { syncManager.dismissUserInput(envId, threadId, req.requestId) }
+                    },
                     onReload = { syncManager.reloadThread(envId, threadId) },
                     onApprove = { decision ->
                         scope.launch {
@@ -651,13 +671,7 @@ internal fun ThreadScreen(
                         }
                     },
                     onAnswerQuestions = { answers ->
-                        scope.launch {
-                            runCatching {
-                                syncManager.respondUserInput(envId, threadId, req.requestId, answers)
-                            }.onFailure {
-                                Toast.makeText(context, it.message ?: "Failed", Toast.LENGTH_SHORT).show()
-                            }
-                        }
+                        submitQuestion { syncManager.respondUserInput(envId, threadId, req.requestId, answers) }
                     },
                 )
             }
@@ -797,7 +811,6 @@ private val WORK_GROUP_TYPES = setOf(
     "file_search",
     "web_search",
     "dynamic_tool",
-    "subagent",
     "checkpoint",
 )
 
@@ -863,6 +876,7 @@ internal fun groupTimelineItems(
     }
 
     for (item in items) {
+        if (item.type == "assistant_message" && item.status == "cancelled" && item.text.isEmpty()) continue
         if (item.type == "user_input_request" && item.itemId in activeQuestions) continue
         if (item.type in WORK_GROUP_TYPES) {
             workBuf.add(item)
@@ -999,9 +1013,15 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
                     .padding(vertical = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (item.type == "proposed_plan") {
+                val heading = when {
+                    item.type == "proposed_plan" -> "PROPOSED PLAN"
+                    item.title == "async" || item.title == "commentary" -> stringResource(R.string.thread_agent_update)
+                    item.title == "partial_answer" -> stringResource(R.string.thread_partial_answer)
+                    else -> null
+                }
+                if (heading != null) {
                     Text(
-                        text = "PROPOSED PLAN",
+                        text = heading,
                         style = MaterialTheme.typography.labelSmall,
                         color = T3Colors.Accent,
                     )
@@ -1027,6 +1047,12 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
                     }
                 }
             }
+        }
+
+        "notification" -> if (item.text.isNotBlank()) {
+            CollapsibleWorkCard(item, scroll)
+        } else {
+            Text(item.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
         }
 
         "reasoning", "command_execution", "file_change", "file_search", "web_search",
@@ -1100,19 +1126,23 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
 @Composable
 private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState, groupKey: String? = null) {
     val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
+    val report = item.type == "subagent" || item.type == "notification"
+    val toggle = Modifier.clickable {
+        scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable {
-                scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
-            }
-            .padding(horizontal = 11.dp, vertical = 8.dp),
+            .then(if (report) Modifier else toggle),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (report) toggle else Modifier)
+                .padding(horizontal = 11.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -1138,7 +1168,7 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
                         FontFamily.SansSerif
                     },
                     color = T3Colors.Muted,
-                    maxLines = 1,
+                    maxLines = if (report) Int.MAX_VALUE else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1150,9 +1180,14 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
             )
         }
         if (expanded && item.text.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
+            val body = Modifier.padding(start = 11.dp, end = 11.dp, bottom = 8.dp)
+            if (report) {
+                MarkdownText(markdown = item.text, modifier = body)
+                return@Column
+            }
             Text(
                 text = item.text.take(4000),
+                modifier = body,
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = if (item.type == "command_execution" || item.type == "file_change") {
                     FontFamily.Monospace
@@ -1168,6 +1203,8 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
 @Composable
 private fun PendingRequestCard(
     request: PendingRequestEntity,
+    submitting: Boolean,
+    onDismissQuestion: () -> Unit,
     onReload: () -> Unit,
     onApprove: (decision: String) -> Unit,
     onAnswerQuestions: (JsonObject) -> Unit,
@@ -1181,12 +1218,23 @@ private fun PendingRequestCard(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = request.title,
-            style = MaterialTheme.typography.titleSmall,
-            color = T3Colors.Warning,
-            fontWeight = FontWeight.SemiBold,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = request.title,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                color = T3Colors.Warning,
+                fontWeight = FontWeight.SemiBold,
+            )
+            val dismissible = remember(request.kind, request.payloadJson) {
+                request.kind == "user_input" && T3ProtocolParser.canDismissQuestion(request.payloadJson)
+            }
+            if (dismissible) {
+                TextButton(enabled = !submitting, onClick = onDismissQuestion) {
+                    Text(stringResource(R.string.thread_dismiss_question))
+                }
+            }
+        }
         if (!request.prompt.isNullOrBlank()) {
             SelectionContainer {
                 Text(
@@ -1270,7 +1318,7 @@ private fun PendingRequestCard(
             }
             Button(
                 onClick = { if (answers != null) onAnswerQuestions(answers) },
-                enabled = answers != null,
+                enabled = !submitting && answers != null,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,
                     contentColor = Color(0xFF042016),

@@ -258,6 +258,91 @@ class ProtocolTests {
     }
 
     @Test
+    fun liveAssistantMessagesAndTheirTurnItemsShareAnIdAcrossPhases() {
+        for (phase in listOf("commentary", "partial_answer", "final_answer")) {
+            val message = json.parseToJsonElement(
+                """{"id":"message:$phase","role":"assistant","text":"Hello"}""",
+            ).jsonObject
+            val turn = json.parseToJsonElement(
+                """{"id":"turn:$phase","type":"assistant_message","messageId":"message:$phase",
+                    "phase":"$phase","text":"Hello","ordinal":6}""",
+            ).jsonObject
+            val parsed = T3ProtocolParser.parseTurnItem(turn, 2)!!
+            assertEquals(T3ProtocolParser.parseMessageAsTurnItem(message, 1)!!.itemId, parsed.itemId)
+            assertEquals(6, parsed.ordinal)
+            assertEquals(phase, parsed.title)
+        }
+    }
+
+    @Test
+    fun sentMessagesBecomeFullRepliesOnlyForConfirmedT3ToolResults() {
+        val text = "界".repeat(4000)
+        fun parse(tool: String, status: String = "completed", output: String = """{"sentMessage":"$text"}""") =
+            T3ProtocolParser.parseTurnItem(json.parseToJsonElement(
+                """{"type":"dynamic_tool","id":"sent","toolName":"$tool","status":"$status",
+                    "input":{"message":"draft"},"output":$output,"outputOmitted":true}""",
+            ).jsonObject, 5)!!
+
+        for (tool in listOf("send_to_user", "mcp__t3-code__send_to_user", "t3_code_direct.send_to_user",
+            "mcp_t3-code_send_to_user", "mcp__t3_code_direct__send_to_user completed",
+            "T3 Code send_to_user", "t3-code-thread_1_send_to_user", "execute")) {
+            val parsed = parse(tool)
+            assertEquals(tool, "assistant_message", parsed.type)
+            assertEquals("assistant", parsed.role)
+            assertEquals("sent", parsed.itemId)
+            assertEquals(text, parsed.text)
+        }
+        for (item in listOf(
+            parse("other.send_to_user"), parse("mcp__other__send_to_user"), parse("read"),
+            parse("send_to_user", "running"), parse("send_to_user", "failed"),
+            parse("send_to_user", output = "null"),
+            parse("send_to_user", output = """{"isError":true,"sentMessage":"no"}"""),
+            parse("send_to_user", output = """{"sentMessage":" "}"""),
+            parse("send_to_user", output = """{"sentMessage":"${text}!"}"""),
+            parse("send_to_user", output = """{"sentMessage":42}"""),
+        )) {
+            assertEquals("dynamic_tool", item.type)
+        }
+    }
+
+    @Test
+    fun userRoleMessagesFromAnAgentAreAttributedOnBothStreams() {
+        fun titles(metadata: String): List<String?> {
+            val obj = json.parseToJsonElement(
+                """{"id":"turn","messageId":"m","type":"user_message","role":"user","text":"Hello",$metadata}""",
+            ).jsonObject
+            return listOf(
+                T3ProtocolParser.parseTurnItem(obj, 1)!!.title,
+                T3ProtocolParser.parseMessageAsTurnItem(obj, 1)!!.title,
+            )
+        }
+        assertEquals(listOf("Agent", "Agent"), titles(""""createdBy":"agent","senderThreadId":"another""""))
+        assertEquals(listOf("Agent · Review", "Agent · Review"), titles(""""createdBy":"agent","linkedSender":{"title":"Review"}"""))
+        assertEquals(listOf("T3 Code", "T3 Code"), titles(""""createdBy":"agent","creationSource":"server""""))
+        assertEquals(listOf(null, null), titles(""""createdBy":"user""""))
+    }
+
+    @Test
+    fun backgroundNotificationsKeepTheirDetailsWithoutEchoingTheAgentPromptAsMyMessage() {
+        val message = json.parseToJsonElement(
+            """{"id":"m","role":"user","text":"Internal wake","notification":{"summary":"Review finished"}}""",
+        ).jsonObject
+        assertEquals(null, T3ProtocolParser.parseMessageAsTurnItem(message, 1))
+        val completion = json.parseToJsonElement(
+            """{"id":"d","role":"user","text":"Internal wake","delegatedCompletion":{"parentRunId":"p","taskIds":["t"]}}""",
+        ).jsonObject
+        assertEquals(null, T3ProtocolParser.parseMessageAsTurnItem(completion, 1))
+        assertEquals("Internal wake", T3ProtocolParser.parseMessageAsTurnItem(
+            JsonObject(completion - "delegatedCompletion"), 1,
+        )?.text)
+        val notice = T3ProtocolParser.parseTurnItem(json.parseToJsonElement(
+            """{"type":"notification","id":"n","summary":"Review finished","detail":"Two findings."}""",
+        ).jsonObject, 1)!!
+        assertEquals("Review finished", notice.title)
+        assertEquals("Two findings.", notice.text)
+    }
+
+    @Test
     fun historyPreservesOpaqueCursorsAndResolvesTheServerRoute() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody(
@@ -339,6 +424,24 @@ class ProtocolTests {
             put("status", "completed")
         })!!
         assertEquals("resolved", closed.status)
+        val asyncRequest = json.parseToJsonElement(
+            """{"id":"req:abc","kind":"user_input","status":"pending","responseCapability":{"type":"message"}}""",
+        ).jsonObject
+        val linked = T3ProtocolParser.parseRuntimeRequest(asyncRequest, turn)!!
+        assertEquals(false, T3ProtocolParser.canDismissQuestion(opened.payloadJson))
+        assertEquals(true, T3ProtocolParser.canDismissQuestion(linked.payloadJson))
+        assertEquals(linked.payloadJson, T3ProtocolParser.questionPayload(turn, asyncRequest))
+        assertEquals(linked.payloadJson, T3ProtocolParser.questionPayload(turn, json.parseToJsonElement(linked.payloadJson).jsonObject))
+        assertEquals("turn:question", T3ProtocolParser.questionItemId(linked.payloadJson))
+        val command = T3Commands.dismissUserInput("thread", linked.requestId)
+        assertEquals("thread.user-input.dismiss", command["type"]?.jsonPrimitive?.content)
+        assertEquals("req:abc", command["requestId"]?.jsonPrimitive?.content)
+        assertEquals("thread", command["threadId"]?.jsonPrimitive?.content)
+        val dismissed = T3ProtocolParser.parseTurnItem(buildJsonObject {
+            turn.forEach { (key, value) -> put(key, value) }
+            put("status", "cancelled")
+        }, 1)!!
+        assertEquals("Question closed", dismissed.title)
     }
 
     @Test

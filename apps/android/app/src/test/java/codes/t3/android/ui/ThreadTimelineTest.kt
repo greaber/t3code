@@ -3,7 +3,7 @@ package codes.t3.android.ui
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ThreadItemEntity
-import codes.t3.android.data.mergeUserMessage
+import codes.t3.android.data.mergeMessage
 import codes.t3.android.ui.thread.TimelineDisplayEntry
 import codes.t3.android.ui.thread.groupTimelineItems
 import codes.t3.android.ui.thread.indexOfHistoryAnchor
@@ -20,21 +20,38 @@ class ThreadTimelineTest {
     fun liveTurnKeepsItsOrdinalAndUsesTheMessageBodyInEitherOrder() {
         val turn = fallback.copy(ordinal = 10, text = "", status = "completed")
         val expected = turn.copy(text = fallback.text)
-        assertEquals(expected, turn.mergeUserMessage(fallback, isFallback = false))
-        assertEquals(expected, fallback.mergeUserMessage(turn, isFallback = true))
-        assertEquals(expected, fallback.mergeUserMessage(expected, isFallback = true))
+        assertEquals(expected, turn.mergeMessage(fallback, isFallback = false))
+        assertEquals(expected, fallback.mergeMessage(turn, isFallback = true))
+        assertEquals(expected, fallback.mergeMessage(expected, isFallback = true))
         val revised = expected.copy(text = "Revised")
-        assertEquals(revised, revised.mergeUserMessage(expected, isFallback = false))
-        assertEquals(revised, fallback.mergeUserMessage(revised, isFallback = true))
+        assertEquals(revised, revised.mergeMessage(expected, isFallback = false))
+        assertEquals(revised, fallback.mergeMessage(revised, isFallback = true))
+    }
+
+    @Test
+    fun replayCannotRestoreAWithdrawnAssistantReply() {
+        val echo = fallback.copy(type = "assistant_message", role = "assistant")
+        val withdrawn = echo.copy(ordinal = 2, text = "", status = "cancelled")
+        assertEquals(withdrawn, withdrawn.mergeMessage(echo, isFallback = false))
+        assertEquals(withdrawn, echo.mergeMessage(withdrawn, isFallback = true))
+        assertEquals(emptyList<TimelineDisplayEntry>(), groupTimelineItems(listOf(withdrawn)).entries)
+    }
+
+    @Test
+    fun subagentReportsStaySeparateFromAdjacentWork() {
+        val command = fallback.copy(type = "command_execution", itemId = "command")
+        val report = fallback.copy(type = "subagent", itemId = "report")
+        val timeline = groupTimelineItems(listOf(command, report))
+        assertEquals(TimelineDisplayEntry.Single(report), timeline.entries.last())
     }
 
     @Test
     fun queuedEditsReplaceOlderEchoesUntilTheAuthoritativeTurnArrives() {
         val edited = fallback.copy(text = "Edited", updatedAt = 2)
-        assertEquals(edited, edited.mergeUserMessage(fallback, isFallback = true))
-        assertEquals(edited, fallback.mergeUserMessage(edited, isFallback = true))
+        assertEquals(edited, edited.mergeMessage(fallback, isFallback = true))
+        assertEquals(edited, fallback.mergeMessage(edited, isFallback = true))
         val turn = fallback.copy(status = "completed", ordinal = 12)
-        assertEquals(turn, edited.mergeUserMessage(turn, isFallback = true))
+        assertEquals(turn, edited.mergeMessage(turn, isFallback = true))
     }
 
     @Test

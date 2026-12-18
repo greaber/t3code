@@ -281,10 +281,22 @@ interface ThreadItemDao {
     @Query("SELECT * FROM thread_items WHERE environmentId = :envId AND threadId = :threadId AND itemId = :itemId")
     suspend fun getById(envId: String, threadId: String, itemId: String): ThreadItemEntity?
 
+    @Query(
+        """
+        DELETE FROM thread_items
+        WHERE environmentId = :envId AND threadId = :threadId AND itemId = :turnItemId AND type = 'reasoning'
+        """,
+    )
+    suspend fun deletePromotedReasoning(envId: String, threadId: String, turnItemId: String)
+
     @Transaction
-    suspend fun saveUserMessage(item: ThreadItemEntity, isFallback: Boolean) {
+    suspend fun saveMessage(item: ThreadItemEntity, turnItemId: String?) {
+        // Claude can promote a thinking block to an update under the same turn ID.
+        if (turnItemId != null && item.type == "assistant_message" && turnItemId != item.itemId) {
+            deletePromotedReasoning(item.environmentId, item.threadId, turnItemId)
+        }
         val existing = getById(item.environmentId, item.threadId, item.itemId)
-        val merged = item.mergeUserMessage(existing, isFallback)
+        val merged = item.mergeMessage(existing, isFallback = turnItemId == null)
         if (existing != merged) upsert(merged)
     }
 

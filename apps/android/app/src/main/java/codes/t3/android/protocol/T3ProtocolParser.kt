@@ -636,6 +636,18 @@ object T3ProtocolParser {
         return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count)
     }
 
+    private fun userMessageTitle(obj: JsonObject): String? {
+        val audio = audioTitle(obj)
+        if (obj["createdBy"] != JsonPrimitive("agent") || obj["scheduledTaskId"] != null) return audio
+        val linked = obj["linkedSender"] as? JsonObject
+        val sender = when {
+            obj["creationSource"] == JsonPrimitive("server") -> "T3 Code"
+            else -> linked?.get("title")?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }?.let { "Agent · $it" } ?: "Agent"
+        }
+        return if (audio == null) sender else "$sender · $audio"
+    }
+
     private fun audioTitle(obj: JsonObject): String? {
         val files = obj["attachments"] as? JsonArray ?: return null
         val file = files.firstNotNullOfOrNull { element ->
@@ -648,6 +660,30 @@ object T3ProtocolParser {
             }
         } ?: return null
         return "Audio · ${file.take(255)}"
+    }
+
+    // WireProjection compacts successful send_to_user outputs across providers. OpenCode
+    // also returns these through execute. Tool input alone never confirms delivery.
+    private val t3ToolPrefix = Regex("""(?i)(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ])""")
+    private val t3Namespace = Regex("""(?i)t3(?:[-_]code[-_]direct|[-_]?code)(?:[.:/]|\s*·\s*)""")
+    private val t3Servers = setOf("t3-code", "t3_code", "t3code", "t3-code-direct", "t3_code_direct")
+    private val completedSuffix = Regex("""(?i)\s+completed?$""")
+
+    private fun sentMessage(toolName: String, output: JsonObject?): String? {
+        val text = output?.get("sentMessage") as? JsonPrimitive ?: return null
+        if (!text.isString || text.content.length > 4000 || text.content.isBlank()) return null
+        if (output["isError"] == JsonPrimitive(true)) return null
+        if (toolName == "execute") return text.content
+        val name = toolName.trim().replace(completedSuffix, "")
+        if (!name.endsWith("send_to_user")) return null
+        val prefix = name.removeSuffix("send_to_user").lowercase()
+        val known = when {
+            prefix.startsWith("mcp__") && prefix.endsWith("__") ->
+                prefix.removePrefix("mcp__").removeSuffix("__") in t3Servers
+            prefix.startsWith("t3-code-") && prefix.endsWith("_") -> true
+            else -> prefix.isEmpty() || t3Namespace.matches(prefix) || t3ToolPrefix.matches(prefix)
+        }
+        return text.content.takeIf { known }
     }
 
     fun parseTurnItem(
@@ -676,7 +712,7 @@ object T3ProtocolParser {
                     ordinal = ordinal,
                     type = type,
                     role = "user",
-                    title = audioTitle(obj),
+                    title = userMessageTitle(obj),
                     text = text,
                     detailJson = null,
                     streaming = false,
@@ -686,19 +722,20 @@ object T3ProtocolParser {
                 )
             }
             "assistant_message" -> {
-                val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull
+                val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    .ifEmpty { msgId?.let { messageTextById[it] }.orEmpty() }
+                    .ifEmpty { if (status == "cancelled") "" else msgId?.let { messageTextById[it] }.orEmpty() }
                 ParsedTurnItem(
-                    itemId = id,
+                    itemId = msgId?.let { "msg:$it" } ?: id,
                     ordinal = ordinal,
                     type = type,
                     role = "assistant",
-                    title = obj["phase"]?.jsonPrimitive?.contentOrNull,
+                    title = if (obj["delivery"] == JsonPrimitive("async")) "async"
+                        else obj["phase"]?.jsonPrimitive?.contentOrNull,
                     text = text,
                     detailJson = null,
                     streaming = streaming,
-                    status = status,
+                    status = status ?: if (streaming) "running" else "completed",
                     createdAt = createdAt,
                     updatedAt = updatedAt,
                 )
@@ -801,6 +838,23 @@ object T3ProtocolParser {
             }
             "dynamic_tool" -> {
                 val toolName = obj["toolName"]?.jsonPrimitive?.contentOrNull ?: "Tool"
+                if (status == "completed") {
+                    sentMessage(toolName, obj["output"] as? JsonObject)?.let { text ->
+                        return ParsedTurnItem(
+                            itemId = id,
+                            ordinal = ordinal,
+                            type = "assistant_message",
+                            role = "assistant",
+                            title = null,
+                            text = text,
+                            detailJson = null,
+                            streaming = false,
+                            status = status,
+                            createdAt = createdAt,
+                            updatedAt = updatedAt,
+                        )
+                    }
+                }
                 ParsedTurnItem(
                     itemId = id,
                     ordinal = ordinal,
@@ -822,7 +876,8 @@ object T3ProtocolParser {
                 ordinal = ordinal,
                 type = type,
                 role = "tool",
-                title = "Subagent (${obj["driver"]?.jsonPrimitive?.contentOrNull ?: "agent"})",
+                title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { "Subagent · $it" } ?: "Subagent (${obj["driver"]?.jsonPrimitive?.contentOrNull ?: "agent"})",
                 text = obj["result"]?.jsonPrimitive?.contentOrNull
                     ?: obj["progress"]?.jsonPrimitive?.contentOrNull
                     ?: obj["prompt"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -851,7 +906,7 @@ object T3ProtocolParser {
                 ordinal = ordinal,
                 type = type,
                 role = "system",
-                title = "Question",
+                title = questionTitle(status),
                 text = (obj["questions"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonObject)?.get("question")?.jsonPrimitive?.contentOrNull }
                     ?.joinToString("\n")
@@ -881,6 +936,19 @@ object T3ProtocolParser {
                     updatedAt = updatedAt,
                 )
             }
+            "notification" -> ParsedTurnItem(
+                itemId = id,
+                ordinal = ordinal,
+                type = type,
+                role = "system",
+                title = obj["summary"]?.jsonPrimitive?.contentOrNull,
+                text = obj["detail"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                detailJson = null,
+                streaming = false,
+                status = status,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            )
             "system_notice", "run_interrupt_request", "run_interrupt_result" -> ParsedTurnItem(
                 itemId = id,
                 ordinal = ordinal,
@@ -954,6 +1022,8 @@ object T3ProtocolParser {
     }
 
     fun parseMessageAsTurnItem(obj: JsonObject, fallbackOrdinal: Int): ParsedTurnItem? {
+        // A notification's message is the prompt sent to the agent. Its turn item is user-facing.
+        if (obj["notification"] is JsonObject || obj["delegatedCompletion"] is JsonObject) return null
         val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
         val role = obj["role"]?.jsonPrimitive?.contentOrNull ?: "assistant"
         val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)
@@ -964,7 +1034,7 @@ object T3ProtocolParser {
             ordinal = fallbackOrdinal,
             type = if (role == "user") "user_message" else "assistant_message",
             role = role,
-            title = if (role == "user") audioTitle(obj) else null,
+            title = if (role == "user") userMessageTitle(obj) else null,
             text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             detailJson = null,
             streaming = obj["streaming"]?.jsonPrimitive?.booleanOrNull == true,
@@ -1020,7 +1090,9 @@ object T3ProtocolParser {
                 ?.let { "Approve $it" }
                 ?: "Approval Required"
         }
-        val effectivePayload = if (linkedItem != null && (linkedItem["questions"] != null || linkedItem["options"] != null)) {
+        val effectivePayload = if (rawKind == "user_input") {
+            questionPayload(obj, linkedItem)
+        } else if (linkedItem != null && linkedItem["options"] != null) {
             linkedItem.toString()
         } else {
             obj.toString()
@@ -1036,6 +1108,33 @@ object T3ProtocolParser {
             createdAt = createdAt,
         )
     }
+
+    internal fun questionTitle(status: String?) = when (status) {
+        "completed" -> "Question answered"
+        "cancelled" -> "Question closed"
+        else -> "Question"
+    }
+
+    // The form and the server's permission to dismiss it can arrive in either order.
+    internal fun questionPayload(latest: JsonObject, previous: JsonObject?): String {
+        val item = when {
+            latest["questions"] is JsonArray -> latest
+            previous?.get("questions") is JsonArray -> previous
+            else -> latest
+        }
+        val capability = (latest["responseCapability"] ?: previous?.get("responseCapability")) as? JsonObject
+        val message = JsonPrimitive("message")
+        if (item["responseMode"] != message &&
+            (capability?.get("type") == message || previous?.get("responseMode") == message)
+        ) {
+            return JsonObject(item + ("responseMode" to JsonPrimitive("message"))).toString()
+        }
+        return item.toString()
+    }
+
+    internal fun canDismissQuestion(payloadJson: String): Boolean = runCatching {
+        json.parseToJsonElement(payloadJson).jsonObject["responseMode"] == JsonPrimitive("message")
+    }.getOrDefault(false)
 
     internal fun questionItemId(payloadJson: String): String? = runCatching {
         val item = json.parseToJsonElement(payloadJson).jsonObject

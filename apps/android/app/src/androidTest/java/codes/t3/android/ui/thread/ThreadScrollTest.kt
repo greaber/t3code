@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -96,6 +97,19 @@ class ThreadScrollTest {
             it(0f, -500f)
         }
         compose.onNodeWithText("Streaming…").assertIsNotDisplayed()
+    }
+
+    @Test
+    fun tappingReportTextKeepsItOpenUntilTheHeaderIsTapped() {
+        val report = reply.copy(type = "subagent", title = "Review", text = "Build passed", streaming = false)
+        runBlocking { items.upsert(report) }
+        openThread()
+        awaitText("Review")
+        compose.onNodeWithText("Review").performClick()
+        compose.onNodeWithText("Build passed").performTouchInput { click() }
+        compose.onNodeWithText("Build passed").assertIsDisplayed()
+        compose.onNodeWithText("Review").performClick()
+        compose.onNodeWithText("Build passed").assertDoesNotExist()
     }
 
     @Test

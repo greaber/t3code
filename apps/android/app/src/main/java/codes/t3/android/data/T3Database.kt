@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {
@@ -75,6 +75,28 @@ abstract class T3Database : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Refresh on next sync. Old rows lack message IDs or sender attribution and
+                // can truncate direct messages. Keep the offline copy until a snapshot arrives.
+                db.execSQL(
+                    """
+                    UPDATE threads SET lastSyncedSequence = NULL
+                    WHERE EXISTS (
+                        SELECT 1 FROM thread_items i
+                        WHERE i.environmentId = threads.environmentId AND i.threadId = threads.threadId
+                          AND (i.type IN ('user_message', 'assistant_message', 'notification', 'user_input_request', 'subagent')
+                               OR (i.type = 'dynamic_tool' AND (i.title LIKE '%send_to_user%' OR i.title = 'execute')))
+                    ) OR EXISTS (
+                        SELECT 1 FROM pending_requests r
+                        WHERE r.environmentId = threads.environmentId AND r.threadId = threads.threadId
+                          AND r.kind = 'user_input' AND r.status = 'pending'
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun get(context: Context): T3Database =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -83,7 +105,7 @@ abstract class T3Database : RoomDatabase() {
                     "t3_local_mirror.sqlite",
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

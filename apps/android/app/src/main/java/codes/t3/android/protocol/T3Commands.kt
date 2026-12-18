@@ -162,6 +162,13 @@ object T3Commands {
         return JsonObject(result)
     }
 
+    fun dismissUserInput(threadId: String, requestId: String): JsonObject = buildJsonObject {
+        put("type", "thread.user-input.dismiss")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("requestId", requestId)
+    }
+
     fun respondUserInput(
         threadId: String,
         requestId: String,

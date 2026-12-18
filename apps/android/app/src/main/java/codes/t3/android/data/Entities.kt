@@ -118,12 +118,15 @@ data class ThreadItemEntity(
 
 // The turn owns ordering and metadata. Its text can be omitted when the message event
 // already supplied it, and replay can deliver that message again after the turn.
-internal fun ThreadItemEntity.mergeUserMessage(existing: ThreadItemEntity?, isFallback: Boolean): ThreadItemEntity {
+internal fun ThreadItemEntity.mergeMessage(existing: ThreadItemEntity?, isFallback: Boolean): ThreadItemEntity {
     if (existing == null) return this
-    // A queued message can be edited before any turn has been created.
-    if (isFallback && existing.status == null && updatedAt >= existing.updatedAt) return this
+    // Queued edits and streaming replies can precede their first turn item.
+    if (isFallback && existing.status == null) {
+        return if (updatedAt >= existing.updatedAt) copy(ordinal = existing.ordinal) else existing
+    }
     val turn = if (isFallback) existing else this
     val message = if (isFallback) this else existing
+    if (turn.type == "assistant_message" && turn.status == "cancelled") return turn
     return if (turn.text.isEmpty() && message.text.isNotEmpty()) turn.copy(text = message.text) else turn
 }
 
