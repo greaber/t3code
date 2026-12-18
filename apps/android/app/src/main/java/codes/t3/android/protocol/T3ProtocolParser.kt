@@ -845,7 +845,7 @@ object T3ProtocolParser {
                             ordinal = ordinal,
                             type = "assistant_message",
                             role = "assistant",
-                            title = "sent",
+                            title = null,
                             text = text,
                             detailJson = null,
                             streaming = false,
@@ -876,7 +876,8 @@ object T3ProtocolParser {
                 ordinal = ordinal,
                 type = type,
                 role = "tool",
-                title = "Subagent (${obj["driver"]?.jsonPrimitive?.contentOrNull ?: "agent"})",
+                title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { "Subagent · $it" } ?: "Subagent (${obj["driver"]?.jsonPrimitive?.contentOrNull ?: "agent"})",
                 text = obj["result"]?.jsonPrimitive?.contentOrNull
                     ?: obj["progress"]?.jsonPrimitive?.contentOrNull
                     ?: obj["prompt"]?.jsonPrimitive?.contentOrNull.orEmpty(),

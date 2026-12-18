@@ -85,8 +85,12 @@ abstract class T3Database : RoomDatabase() {
                     WHERE EXISTS (
                         SELECT 1 FROM thread_items i
                         WHERE i.environmentId = threads.environmentId AND i.threadId = threads.threadId
-                          AND (i.type IN ('user_message', 'assistant_message', 'notification', 'user_input_request')
+                          AND (i.type IN ('user_message', 'assistant_message', 'notification', 'user_input_request', 'subagent')
                                OR (i.type = 'dynamic_tool' AND (i.title LIKE '%send_to_user%' OR i.title = 'execute')))
+                    ) OR EXISTS (
+                        SELECT 1 FROM pending_requests r
+                        WHERE r.environmentId = threads.environmentId AND r.threadId = threads.threadId
+                          AND r.kind = 'user_input' AND r.status = 'pending'
                     )
                     """.trimIndent(),
                 )

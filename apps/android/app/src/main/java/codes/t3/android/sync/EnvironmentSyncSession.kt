@@ -814,7 +814,8 @@ class EnvironmentSyncSession(
             prompt = next.prompt ?: existing.prompt,
             reason = next.reason ?: existing.reason,
             payloadJson = if (next.kind == "user_input") {
-                T3ProtocolParser.questionPayload(payload, json.parseToJsonElement(existing.payloadJson).jsonObject)
+                val previous = runCatching { json.parseToJsonElement(existing.payloadJson).jsonObject }.getOrNull()
+                T3ProtocolParser.questionPayload(payload, previous)
             } else next.payloadJson,
         )
         db.pendingRequests().upsert(merged)

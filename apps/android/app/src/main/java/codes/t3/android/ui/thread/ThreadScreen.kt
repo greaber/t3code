@@ -1015,10 +1015,8 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
             ) {
                 val heading = when {
                     item.type == "proposed_plan" -> "PROPOSED PLAN"
-                    item.title == "sent" -> stringResource(R.string.app_name)
                     item.title == "async" || item.title == "commentary" -> stringResource(R.string.thread_agent_update)
                     item.title == "partial_answer" -> stringResource(R.string.thread_partial_answer)
-                    item.title == "final_answer" -> stringResource(R.string.thread_final_answer)
                     else -> null
                 }
                 if (heading != null) {
@@ -1128,19 +1126,23 @@ private fun TimelineItemRow(item: ThreadItemEntity, scroll: ThreadScrollState) {
 @Composable
 private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollState, groupKey: String? = null) {
     val expanded = scroll.isExpanded(item.itemId) ?: (item.type == "todo_list")
+    val report = item.type == "subagent" || item.type == "notification"
+    val toggle = Modifier.clickable {
+        scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(T3Colors.Surface)
             .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
-            .clickable {
-                scroll.setExpanded(item.itemId, !expanded, hasContent = item.text.isNotBlank(), groupKey = groupKey)
-            }
-            .padding(horizontal = 11.dp, vertical = 8.dp),
+            .then(if (report) Modifier else toggle),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (report) toggle else Modifier)
+                .padding(horizontal = 11.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -1166,7 +1168,7 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
                         FontFamily.SansSerif
                     },
                     color = T3Colors.Muted,
-                    maxLines = if (item.type == "notification") Int.MAX_VALUE else 1,
+                    maxLines = if (report) Int.MAX_VALUE else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1178,13 +1180,14 @@ private fun CollapsibleWorkCard(item: ThreadItemEntity, scroll: ThreadScrollStat
             )
         }
         if (expanded && item.text.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            if (item.type == "subagent" || item.type == "notification") {
-                MarkdownText(markdown = item.text)
+            val body = Modifier.padding(start = 11.dp, end = 11.dp, bottom = 8.dp)
+            if (report) {
+                MarkdownText(markdown = item.text, modifier = body)
                 return@Column
             }
             Text(
                 text = item.text.take(4000),
+                modifier = body,
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = if (item.type == "command_execution" || item.type == "file_change") {
                     FontFamily.Monospace
