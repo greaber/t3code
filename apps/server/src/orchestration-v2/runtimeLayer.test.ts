@@ -11817,8 +11817,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           );
         yield* Effect.yieldNow;
         const now = yield* DateTime.now;
-        const failStart = (continuation: OrchestrationV2Run) =>
-          write(`${continuation.id}:failed`, { ...continuation, status: "failed" }, [
+        const failStart = (continuation: OrchestrationV2Run) => {
+          assert.isNotNull(continuation.rootNodeId);
+          return write(`${continuation.id}:failed`, { ...continuation, status: "failed" }, [
             {
               id: EventId.make(`${continuation.id}:error`),
               type: "turn-item.updated",
@@ -11852,6 +11853,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               },
             },
           ]);
+        };
         yield* failStart(continuation);
         yield* Fiber.join(held);
         const retriesOf = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
