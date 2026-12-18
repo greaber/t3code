@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import { limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -185,7 +186,7 @@ it.effect.each(["sqlite"] as const)(
         updatedAt: now,
         type: "command_execution" as const,
         input: "echo history",
-        output: "historical result",
+        output: "old output\n".repeat(10_000) + "historical result",
       };
       yield* store.apply({
         id: EventId.make("item-event"),
@@ -195,6 +196,7 @@ it.effect.each(["sqlite"] as const)(
         occurredAt: now,
         payload: item,
       });
+      const [handoff] = yield* store.getHandoffItems(threadId);
       if (storage === "sqlite") {
         const sql = yield* SqlClient.SqlClient;
         yield* sql`INSERT INTO orchestration_v2_projection_messages
@@ -288,8 +290,18 @@ it.effect.each(["sqlite"] as const)(
       assert.equal(context.messages.find((m) => m.id === messageId)?.text, "Continue");
       assert.isTrue(context.hasConversation);
       assert.deepEqual(context.turnItems, []);
-      assert.deepEqual(yield* store.getTurnStartHistory(threadId), [item]);
-      assert.deepEqual(yield* store.getTurnStartHistory(threadId, [oldRunId]), [item]);
+      const [history] = yield* store.getTurnStartHistory(threadId);
+      assert.ok(history?.type === "command_execution" && history.output !== undefined);
+      assert.isBelow(history.output.length, 3_000);
+      assert.deepEqual(limitCommandOutput(history), limitCommandOutput(item));
+      assert.deepEqual(yield* store.getTurnStartHistory(threadId, [oldRunId]), [history]);
+      assert.deepEqual(handoff, history);
+      assert.equal(
+        yield* store.sumTurnStartHistory(threadId, (row) =>
+          row.type === "command_execution" ? (row.output?.length ?? 0) : 0,
+        ),
+        item.output.length,
+      );
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, [runId]), []);
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, []), []);
       const resultId = TurnItemId.make("interrupt-result");
