@@ -263,6 +263,8 @@ def handoff(db, busy):
             SELECT thread_id, run_id, provider_thread_id, provider_turn_id
             FROM orchestration_v2_projection_turn_items
             WHERE type IN ('command_execution','dynamic_tool') AND status='running'
+              -- Match the partial active-items index even with the stricter status above.
+              AND status IN ('pending','running','waiting')
         """))
         active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
                   for t in turns}
