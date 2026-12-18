@@ -736,39 +736,30 @@ class EnvironmentSyncSession(
         }
     }
 
-    private suspend fun applyThreadDomainEvent(threadId: String, sequence: Long, event: JsonObject) {
+    // Keep the request read and write together with its turn so a concurrent answer
+    // cannot be overwritten by an older pending event.
+    private suspend fun applyThreadDomainEvent(threadId: String, sequence: Long, event: JsonObject) = db.withTransaction {
         val type = event["type"]?.jsonPrimitive?.contentOrNull
         val payload = event["payload"] as? JsonObject
         when (type) {
             "turn-item.updated" -> {
                 if (payload != null) {
+                    val itemType = payload["type"]?.jsonPrimitive?.contentOrNull
+                    if (itemType == "approval_request" || itemType == "user_input_request") {
+                        applyRequestUpdate(threadId, payload, isTurn = true)
+                    }
                     val nextOrd = db.threadItems().getMaxOrdinal(envId, threadId) + 1
                     T3ProtocolParser.parseTurnItem(payload, fallbackOrdinal = nextOrd)?.let { parsed ->
                         val row = parsed.toEntity(envId, threadId)
                         if (row.type == "user_message" || row.type == "assistant_message") {
                             db.threadItems().saveMessage(row, isFallback = false)
+                        } else if (row.type == "user_input_request" && row.status in setOf("waiting", "pending", "running")) {
+                            val previous = db.threadItems().getById(envId, threadId, row.itemId)
+                            if (previous?.status != "completed" && previous?.status != "cancelled") {
+                                db.threadItems().upsert(row)
+                            }
                         } else {
                             db.threadItems().upsert(row)
-                        }
-                    }
-                    val itemType = payload["type"]?.jsonPrimitive?.contentOrNull
-                    if (itemType == "approval_request" || itemType == "user_input_request") {
-                        T3ProtocolParser.parseRuntimeRequest(payload, linkedItem = payload)?.let { parsedReq ->
-                            val existing = db.pendingRequests().getById(envId, threadId, parsedReq.requestId)
-                            val merged = if (existing != null) {
-                                existing.copy(
-                                    status = if (existing.status == "pending") parsedReq.status else existing.status,
-                                    title = parsedReq.title,
-                                    prompt = parsedReq.prompt ?: existing.prompt,
-                                    reason = parsedReq.reason ?: existing.reason,
-                                    payloadJson = if (parsedReq.kind == "user_input") {
-                                        T3ProtocolParser.questionPayload(payload, json.parseToJsonElement(existing.payloadJson).jsonObject)
-                                    } else parsedReq.payloadJson,
-                                )
-                            } else {
-                                parsedReq.toEntity(envId, threadId)
-                            }
-                            db.pendingRequests().upsert(merged)
                         }
                     }
                 }
@@ -785,30 +776,7 @@ class EnvironmentSyncSession(
                 }
             }
             "runtime-request.updated" -> {
-                if (payload != null) {
-                    T3ProtocolParser.parseRuntimeRequest(payload)?.let { parsed ->
-                        val existing = db.pendingRequests().getById(envId, threadId, parsed.requestId)
-                        val entity = parsed.toEntity(envId, threadId)
-                        val merged = if (existing != null) {
-                            entity.copy(
-                                status = if (existing.status == "pending") entity.status else existing.status,
-                                title = if (entity.title == "Approval Required" && existing.title != "Approval Required") {
-                                    existing.title
-                                } else {
-                                    entity.title
-                                },
-                                prompt = entity.prompt ?: existing.prompt,
-                                reason = entity.reason ?: existing.reason,
-                                payloadJson = if (entity.kind == "user_input") {
-                                    T3ProtocolParser.questionPayload(payload, json.parseToJsonElement(existing.payloadJson).jsonObject)
-                                } else entity.payloadJson,
-                            )
-                        } else {
-                            entity
-                        }
-                        db.pendingRequests().upsert(merged)
-                    }
-                }
+                if (payload != null) applyRequestUpdate(threadId, payload, isTurn = false)
             }
             "run.created", "run.updated" -> {
                 if (payload != null) {
@@ -825,11 +793,31 @@ class EnvironmentSyncSession(
                 }
             }
             "thread.deleted" -> {
-                db.withTransaction { removeThread(threadId) }
-                return
+                removeThread(threadId)
+                return@withTransaction
             }
         }
         db.threads().updateSyncedSequence(envId, threadId, sequence)
+    }
+
+    private suspend fun applyRequestUpdate(threadId: String, payload: JsonObject, isTurn: Boolean) {
+        val parsed = T3ProtocolParser.parseRuntimeRequest(payload, linkedItem = payload.takeIf { isTurn }) ?: return
+        val next = parsed.toEntity(envId, threadId)
+        val existing = db.pendingRequests().getById(envId, threadId, parsed.requestId)
+        if (existing == null) {
+            db.pendingRequests().upsert(next)
+            return
+        }
+        val merged = (if (isTurn) existing else next).copy(
+            status = if (existing.status != "pending" && (isTurn || next.kind == "user_input")) existing.status else next.status,
+            title = if (!isTurn && next.title == "Approval Required") existing.title else next.title,
+            prompt = next.prompt ?: existing.prompt,
+            reason = next.reason ?: existing.reason,
+            payloadJson = if (next.kind == "user_input") {
+                T3ProtocolParser.questionPayload(payload, json.parseToJsonElement(existing.payloadJson).jsonObject)
+            } else next.payloadJson,
+        )
+        db.pendingRequests().upsert(merged)
     }
 
     private suspend fun runOutboxLoop(socket: EffectRpcSocket) {

@@ -646,10 +646,11 @@ internal fun ThreadScreen(
                         try {
                             action()
                         } catch (error: Exception) {
-                            submitting = false
                             ensureActive()
                             Toast.makeText(context, error.message ?: "Failed", Toast.LENGTH_SHORT).show()
                             syncManager.reloadThread(envId, threadId)
+                        } finally {
+                            submitting = false
                         }
                     }
                 }

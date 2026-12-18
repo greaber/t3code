@@ -1010,7 +1010,7 @@ object T3ProtocolParser {
 
     fun parseMessageAsTurnItem(obj: JsonObject, fallbackOrdinal: Int): ParsedTurnItem? {
         // A notification's message is the prompt sent to the agent. Its turn item is user-facing.
-        if (obj["notification"] is JsonObject) return null
+        if (obj["notification"] is JsonObject || obj["delegatedCompletion"] is JsonObject) return null
         val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
         val role = obj["role"]?.jsonPrimitive?.contentOrNull ?: "assistant"
         val createdAt = parseIsoToEpochMs(obj["createdAt"]?.jsonPrimitive?.contentOrNull)

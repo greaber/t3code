@@ -311,6 +311,13 @@ class ProtocolTests {
             """{"id":"m","role":"user","text":"Internal wake","notification":{"summary":"Review finished"}}""",
         ).jsonObject
         assertEquals(null, T3ProtocolParser.parseMessageAsTurnItem(message, 1))
+        val completion = json.parseToJsonElement(
+            """{"id":"d","role":"user","text":"Internal wake","delegatedCompletion":{"parentRunId":"p","taskIds":["t"]}}""",
+        ).jsonObject
+        assertEquals(null, T3ProtocolParser.parseMessageAsTurnItem(completion, 1))
+        assertEquals("Internal wake", T3ProtocolParser.parseMessageAsTurnItem(
+            JsonObject(completion - "delegatedCompletion"), 1,
+        )?.text)
         val notice = T3ProtocolParser.parseTurnItem(json.parseToJsonElement(
             """{"type":"notification","id":"n","summary":"Review finished","detail":"Two findings."}""",
         ).jsonObject, 1)!!
