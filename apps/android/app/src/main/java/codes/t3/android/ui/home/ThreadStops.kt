@@ -15,6 +15,18 @@ import kotlinx.coroutines.flow.transformLatest
 // Match the desktop grace between a run ending and a continuation arriving.
 internal const val STOP_GRACE_MS = 5_000L
 
+private fun SidebarRow.stopSilenced(end: Long): Boolean {
+    val info = thread.sidebar
+    // Auto-settlement on merge uses the last activity time, even for an unread result.
+    val acknowledged = (thread.lastVisitedAt ?: 0L) >= end ||
+        thread.settledOverride == "settled" && thread.settledAt != end
+    val snoozed = shelf == Shelf.Snoozed || info.snoozedUntil != null &&
+        end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
+    return nested || shelf == Shelf.Archived || acknowledged || snoozed ||
+        thread.hasPendingRequest && thread.pendingRequestKind != "auth_refresh" ||
+        childRequest || info.hasGuestRequest == true
+}
+
 internal class ThreadStops {
     private data class Seen(val handled: Long, val pending: Long? = null, val deadline: Long? = null)
     private val seen = mutableMapOf<ThreadKey, Seen>()
@@ -36,10 +48,7 @@ internal class ThreadStops {
                 if (previous?.deadline != null) seen[key] = previous.copy(deadline = null)
                 continue
             }
-            val snoozed = row.shelf == Shelf.Snoozed || info.snoozedUntil != null &&
-                end < info.snoozedUntil && end >= (info.snoozedAt ?: 0L)
-            val silent = row.nested || row.shelf == Shelf.Archived || t.settledOverride == "settled" ||
-                snoozed || t.hasPendingRequest || row.childRequest || info.hasGuestRequest == true
+            val silent = row.stopSilenced(end)
             val held = row.remoteWorking || info.quietStop == true ||
                 t.runtime != "completed" && t.runtime != "failed"
             if (previous == null || silent || end <= previous.handled || held) {
@@ -70,26 +79,28 @@ internal suspend fun watchThreadStops(sync: T3SyncManager, sidebar: StateFlow<Si
             do {
                 val ready = mutableListOf<ThreadListRow>()
                 val next = stops.observe(list, System.currentTimeMillis()) { ready.add(it) }
-                for (thread in ready) emit(thread)
+                if (ready.isNotEmpty()) emit(ready)
                 if (next == null) break
                 delay((next - System.currentTimeMillis()).coerceAtLeast(1L))
             } while (true)
-        }.collect { thread ->
-            val env = thread.environmentId
-            val context = sync.db.threadContext(env, thread.projectId)
-            val latest = sidebar.value.rows.find { it.thread.key == thread.key } ?: return@collect
-            if (env !in sync.currentLists.value || sync.isFocused(env, thread.threadId) ||
-                latest.remoteWorking || latest.childRequest || latest.thread.hasPendingRequest ||
-                latest.thread.sidebar.completedAt != thread.sidebar.completedAt ||
-                latest.thread.runtime != thread.runtime || latest.thread.settledOverride == "settled" ||
-                latest.shelf == Shelf.Snoozed || latest.shelf == Shelf.Archived
-            ) return@collect
-            val reason = when {
-                thread.runtime == "failed" -> "Thread failed · Review the error"
-                thread.planReady -> "Plan ready for review"
-                else -> "Ready for review · Settle or follow up"
+        }.collect { ready ->
+            for (thread in ready) {
+                val env = thread.environmentId
+                val end = thread.sidebar.completedAt ?: continue
+                val context = sync.db.threadContext(env, thread.projectId)
+                val latest = sidebar.value.rows.find { it.thread.key == thread.key } ?: continue
+                if (env !in sync.currentLists.value || sync.isFocused(env, thread.threadId) ||
+                    latest.remoteWorking || latest.stopSilenced(end) || latest.thread.sidebar.quietStop == true ||
+                    latest.thread.sidebar.completedAt != end || latest.thread.runtime != thread.runtime
+                ) continue
+                val reason = when {
+                    thread.runtime == "failed" -> "Thread failed · Review the error"
+                    thread.planReady -> "Plan ready for review"
+                    latest.shelf == Shelf.Settled -> "Ready for review"
+                    else -> "Ready for review · Settle or follow up"
+                }
+                sync.notifier.notifyThreadUpdate(env, thread.threadId, latest.thread.title, reason, context)
             }
-            sync.notifier.notifyThreadUpdate(env, thread.threadId, thread.title, reason, context)
         }
     }
 }

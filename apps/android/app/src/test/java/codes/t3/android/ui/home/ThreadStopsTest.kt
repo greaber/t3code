@@ -59,6 +59,21 @@ class ThreadStopsTest {
         assertEquals(listOf("root"), delivered)
     }
 
+    @Test fun aReadResultDoesNotAlertDuringReplayButAnUnseenAutomaticSettlementDoes() {
+        see(0, done(1), connected = emptySet())
+        see(10, done(1))
+        val readElsewhere = done(2).copy(lastVisitedAt = 3)
+        see(20, readElsewhere)
+        see(6_000, readElsewhere)
+        assertTrue(delivered.isEmpty())
+        see(7_000, running)
+        see(8_000, done(8_000))
+        val autoSettled = done(8_000).copy(settledOverride = "settled", settledAt = 8_000)
+        see(8_100, autoSettled)
+        see(13_000, autoSettled)
+        assertEquals(listOf("root"), delivered)
+    }
+
     @Test fun onlyNotifiesAfterAnUninterruptedStopAndOnlyOnce() {
         see(0, done(1))
         see(6_000, done(1))
@@ -126,6 +141,7 @@ class ThreadStopsTest {
             stop.copy(hasPendingRequest = true, pendingRequestKind = "user_only"),
             stop.copy(archivedAt = 50),
             stop.copy(settledOverride = "settled"),
+            stop.copy(settledOverride = "settled", settledAt = 101),
             stop.copy(sidebar = stop.sidebar.copy(snoozedAt = 50, snoozedUntil = 500)),
             stop.copy(sidebar = parsed(""""latestRunStopRequested":true""")),
             stop.copy(sidebar = parsed(""""pendingBackgroundTasks":[{"kind":"background_task"}]""")),

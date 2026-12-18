@@ -344,6 +344,40 @@ it("keeps a completed parent quiet while a remote child works and cancels the al
   expect(TestNotification.sent.map((sent) => sent.title)).toEqual(["Input needed"]);
 });
 
+it.each(["auto", "manual", "read"])(
+  "only alerts for an unseen result after %s during the grace",
+  async (action) => {
+    await using app = setup();
+    using _timers = fakeTimers();
+    app.start();
+    const stopped = {
+      ...thread,
+      latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:00:01.000Z" },
+    };
+    state.shells.set("one", shell(stopped));
+    const later = DateTime.makeUnsafe("2026-09-13T07:00:02.000Z");
+    const result = toV2ThreadShell(stopped);
+    state.shells.set("one", {
+      status: "live",
+      snapshot: Option.some({
+        threads: [
+          {
+            ...result,
+            ...(action === "read"
+              ? { lastVisitedAt: later }
+              : {
+                  settledOverride: "settled",
+                  settledAt: action === "auto" ? result.latestRunCompletedAt : later,
+                }),
+          },
+        ],
+      }),
+    });
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(TestNotification.sent).toHaveLength(action === "auto" ? 1 : 0);
+  },
+);
+
 it("skips a failure followed by a retry and announces a failure that persists", async () => {
   await using app = setup();
   using _timers = fakeTimers();

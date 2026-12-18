@@ -628,6 +628,9 @@ class EnvironmentSyncSession(
     }
 
     private suspend fun maybeNotifyShellChange(previous: ThreadEntity?, next: ThreadEntity) {
+        if (previous?.sidebar?.hasGuestRequest == true && next.sidebar.hasGuestRequest != true) {
+            notifier.cancelThreadUpdate(envId, next.threadId)
+        }
         if (next.sidebar.finishedDelegateCard(next.pendingRequestKind) || next.archivedAt != null ||
             next.pendingRequestKind == "auth_refresh" ||
             next.isSubagent && next.sidebar.childRunLive == false && next.sidebar.sideChat != true ||

@@ -38,10 +38,12 @@ function harness() {
 
 describe("createThreadNotificationGate", () => {
   it("skips a completion seen while snoozed, but still notifies attention", () => {
+    using _timers = fakeTimers();
     const { notify, observe } = harness();
     observe(working);
     observe(completed(1), snoozed);
     observe({ ...completed(1) });
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(notify).not.toHaveBeenCalled();
     observe({ ...working, attention: "run-2:approval" }, snoozed);
     expect(notify.mock.calls).toEqual([["thread", "input"]]);

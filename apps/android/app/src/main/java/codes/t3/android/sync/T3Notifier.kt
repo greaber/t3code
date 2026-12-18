@@ -89,6 +89,13 @@ class T3Notifier(private val context: Context) {
             .build()
     }
 
+    private fun threadTag(envId: String, threadId: String) = "thread:${envId.length}:$envId:$threadId"
+
+    fun cancelThreadUpdate(envId: String, threadId: String) {
+        val tag = threadTag(envId, threadId)
+        NotificationManagerCompat.from(context).cancel(tag, tag.hashCode())
+    }
+
     fun notifyThreadUpdate(
         envId: String,
         threadId: String,
@@ -97,7 +104,7 @@ class T3Notifier(private val context: Context) {
         contextLabel: String,
     ) {
         if (!canPostNotifications()) return
-        val tag = "thread:${envId.length}:$envId:$threadId"
+        val tag = threadTag(envId, threadId)
         val notificationId = tag.hashCode()
         val openPending = threadPendingIntent(envId, threadId, notificationId, tag)
         val title = threadTitle.ifBlank { threadId }
@@ -105,7 +112,9 @@ class T3Notifier(private val context: Context) {
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(reason)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$title\n$contextLabel\n$reason"))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                listOf(title, contextLabel, reason).filter(String::isNotBlank).joinToString("\n")
+            ))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)
@@ -161,7 +170,9 @@ class T3Notifier(private val context: Context) {
             .setContentTitle(header)
             .addExtras(bundleOf(EXTRA_ENV_ID to envId, EXTRA_THREAD_ID to threadId, EXTRA_REQUEST_ID to requestId))
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$threadTitle\n$contextLabel\n$body"))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                listOf(threadTitle, contextLabel, body).filter(String::isNotBlank).joinToString("\n")
+            ))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPending)

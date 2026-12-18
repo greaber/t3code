@@ -710,7 +710,8 @@ private fun ThreadRowCard(
                 isLive -> "Working"
                 unseenFailure -> "Failed"
                 thread.settledOverride != "settled" && thread.sidebar.snoozedUntil?.let {
-                    it <= System.currentTimeMillis() && it > (thread.lastVisitedAt ?: 0L)
+                    it <= System.currentTimeMillis() && it > (thread.lastVisitedAt ?: 0L) &&
+                        it > (thread.sidebar.completedAt ?: 0L)
                 } == true -> "Woke"
                 thread.runtime == "completed" && thread.lastVisitedAt != null &&
                     (thread.sidebar.completedAt ?: 0L) > thread.lastVisitedAt -> "Done"

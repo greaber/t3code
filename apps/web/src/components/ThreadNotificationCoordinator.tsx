@@ -331,10 +331,15 @@ export function startThreadNotifications(
     entry.gate.retain(new Set(next.keys()));
     const now = Date.now();
     for (const [prior, state] of changed) {
+      // Auto-settlement on merge uses the last activity time. It does not mean the result was read.
+      const acknowledged =
+        state.completedAt !== null &&
+        (Date.parse(state.thread.lastVisitedAt ?? "") >= state.completedAt ||
+          (state.thread.settledOverride === "settled" &&
+            Date.parse(state.thread.settledAt ?? "") !== state.completedAt));
       entry.gate.observe(state.thread.id, prior, state, {
         archived: state.thread.archivedAt !== null,
-        quiet:
-          state.raw.latestRunStopRequested === true || state.thread.settledOverride === "settled",
+        quiet: state.raw.latestRunStopRequested === true || acknowledged,
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });
     }
