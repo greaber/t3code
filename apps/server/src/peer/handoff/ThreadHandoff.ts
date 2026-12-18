@@ -1,5 +1,7 @@
 import {
   CommandId,
+  formatAsyncQuestions,
+  RuntimeRequestId,
   type EnvironmentId,
   isMovedThreadId,
   linkOriginIsFenced,
@@ -33,6 +35,7 @@ import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
+import { AsyncAnswerHistory, asyncAnswerPrefix } from "../../orchestration-v2/asyncAnswer.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
@@ -268,7 +271,27 @@ const make = Effect.gen(function* () {
         recentMessageLimit: 2_000,
       })
       .pipe(
-        Effect.map((records) => {
+        Effect.flatMap(
+          Effect.fnUntraced(function* (records) {
+            const answers = new AsyncAnswerHistory();
+            const ids = records.messages.flatMap((message) =>
+              message.role === "user" &&
+              message.id.startsWith(asyncAnswerPrefix) &&
+              message.id.length > asyncAnswerPrefix.length
+                ? [RuntimeRequestId.make(message.id.slice(asyncAnswerPrefix.length))]
+                : [],
+            );
+            if (ids.length) {
+              const questions = yield* threads.getThreadRecords(threadId, ["turnItems"], {
+                turnItemTypes: ["user_input_request"],
+                turnItemRequestIds: ids,
+              });
+              for (const item of questions.turnItems) answers.add(item);
+            }
+            return { answers, records };
+          }),
+        ),
+        Effect.map(({ answers, records }) => {
           const messages: Array<OrchestratorMcpImportedMessage> = [];
           let bytes = 0;
           for (const message of records.messages.toReversed()) {
@@ -281,12 +304,22 @@ const make = Effect.gen(function* () {
               continue;
             const imported = {
               role: message.role === "user" ? ("user" as const) : ("assistant" as const),
-              text: message.text.slice(0, 200_000),
+              text: answers.message(message).text.slice(0, 200_000),
               createdAt: DateTime.formatIso(message.createdAt),
             };
-            bytes += Buffer.byteLength(JSON.stringify(imported)) + 1;
-            if (bytes > 4 * 1024 * 1024) break;
-            messages.push(imported);
+            // The import only carries messages. Keep the question and its reply together at the cutoff.
+            const card = answers.questions.get(message.id);
+            const pair: OrchestratorMcpImportedMessage[] = [imported];
+            if (card?.questions.length) {
+              pair.push({
+                role: "assistant",
+                text: formatAsyncQuestions(card.questions).slice(0, 200_000),
+                createdAt: DateTime.formatIso(card.startedAt ?? card.updatedAt),
+              });
+            }
+            for (const row of pair) bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
+            if (messages.length + pair.length > 2_000 || bytes > 4 * 1024 * 1024) break;
+            messages.push(...pair);
           }
           return messages.reverse();
         }),

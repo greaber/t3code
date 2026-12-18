@@ -1,3 +1,4 @@
+import { AsyncAnswerHistory, asyncAnswerPrefix } from "./asyncAnswer.ts";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
@@ -4084,6 +4085,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     });
 
+    // A reply can be on a different page from its question. Seek only the matching
+    // request IDs and their nodes, without reading the rest of the thread.
+    const readAnswerHistory = Effect.fnUntraced(function* (
+      items: readonly {
+        readonly type: string;
+        readonly threadId: ThreadId;
+        readonly messageId?: MessageId;
+      }[],
+    ) {
+      const requests: Array<{ threadId: ThreadId; id: string }> = [];
+      for (const item of items) {
+        if (item.type === "user_message" && item.messageId?.startsWith(asyncAnswerPrefix)) {
+          requests.push({
+            threadId: item.threadId,
+            id: item.messageId.slice(asyncAnswerPrefix.length),
+          });
+        }
+      }
+      if (!requests.length) return undefined;
+      const history = new AsyncAnswerHistory();
+      const rows = yield* sql<PayloadRow>`
+        SELECT item.payload_json
+        FROM json_each(${yield* encodeTimelineSources(requests)}) AS wanted
+        CROSS JOIN orchestration_v2_projection_runtime_requests AS request
+          ON request.runtime_request_id = json_extract(wanted.value, '$.id')
+          AND request.thread_id = json_extract(wanted.value, '$.threadId')
+        CROSS JOIN orchestration_v2_projection_turn_items AS item
+          ON item.node_id = request.node_id AND item.thread_id = request.thread_id
+        WHERE item.type = 'user_input_request'
+          AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
+      `;
+      for (const row of rows) history.add(yield* decodeTurnItemPayload(row.payload_json));
+      return history;
+    });
+
     const readCanonicalProjection = Effect.fn("ProjectionStore.readCanonicalProjection")(
       function* (
         threadId: ThreadId,
@@ -4945,6 +4981,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           for (const row of rows) messageOrdinals.set(row.message_id, row.ordinal);
         }
         const orderedMessages = sortMessagesByTurnItemOrder(messages, turnItems, messageOrdinals);
+        const history = yield* readAnswerHistory(turnItems);
         const projection = {
           thread,
           runs,
@@ -4955,9 +4992,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           providerThreads,
           providerTurns,
           runtimeRequests,
-          messages: orderedMessages,
+          messages: history
+            ? orderedMessages.map((message) => history.message(message))
+            : orderedMessages,
           plans,
-          turnItems,
+          turnItems: history ? turnItems.map((item) => history.turnItem(item)) : turnItems,
           checkpointScopes,
           checkpoints,
           contextHandoffs,
@@ -5877,7 +5916,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         }
         if (runIds?.length === 0) return;
         const eligible = sql`type IN ('user_message','assistant_message','command_execution','error',
-              'run_interrupt_result','file_change','proposed_plan')`;
+              'run_interrupt_result','file_change','proposed_plan','user_input_request')`;
         const keys = yield* sql<{ readonly rowid: number; readonly bytes: number }>`
           SELECT rowid, octet_length(payload_json) AS bytes
           FROM orchestration_v2_projection_turn_items
@@ -5887,6 +5926,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ${runIds === undefined ? sql`` : turnItemRunIdsMatch(threadId, runIds)}
           ORDER BY ${runIds === undefined ? sql`ordinal` : sql`+ordinal`} ASC, turn_item_id ASC
         `;
+        const history = new AsyncAnswerHistory();
         for (let start = 0; start < keys.length;) {
           // One oversized item can occupy a page on its own.
           const ids: number[] = [];
@@ -5905,7 +5945,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           `;
           const payloads = new Map(rows.map((row) => [row.rowid, row.payload_json]));
           for (; start < end; start++) {
-            visit(yield* decodeTurnItemPayload(payloads.get(keys[start]!.rowid)!));
+            const item = yield* decodeTurnItemPayload(payloads.get(keys[start]!.rowid)!);
+            history.add(item);
+            visit(history.turnItem(item));
           }
         }
       },
@@ -8301,6 +8343,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               const byIdentity = new Map(
                 payloads.map((row) => [`${row.thread_id}:${row.turn_item_id}`, row.payload_json]),
               );
+              const history = yield* readAnswerHistory(rows.map((row) => row.item));
               // One synchronous pass: a jump materializes thousands of rows, and a fiber
               // step per row costs more than decoding it.
               return yield* Effect.try({
@@ -8309,7 +8352,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     const payload = byIdentity.get(`${row.sourceThreadId}:${row.sourceItemId}`);
                     if (row.synthetic === undefined && payload === undefined)
                       throw new ProjectionStoreReadError({ threadId });
-                    const item = row.synthetic ?? decodeTurnItemPayloadSync(payload);
+                    const raw = row.synthetic ?? decodeTurnItemPayloadSync(payload);
+                    const item = history?.turnItem(raw) ?? raw;
                     return {
                       position: row.canonicalPosition,
                       visibility: row.visibility,
@@ -8772,6 +8816,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const byIdentity = new Map(
               payloads.map((row) => [`${row.thread_id}:${row.turn_item_id}`, row.payload_json]),
             );
+            const history = yield* readAnswerHistory(page.map((row) => row.item));
             const items = yield* Effect.forEach(page, (row) =>
               Effect.gen(function* () {
                 if (row.synthetic !== undefined)
@@ -8799,7 +8844,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   sourceThreadId: row.sourceThreadId,
                   sourceItemId: row.sourceItemId,
                   visibility: row.visibility,
-                  item,
+                  item: history?.turnItem(item) ?? item,
                 };
               }),
             );

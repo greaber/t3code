@@ -238,6 +238,7 @@ export const readForkHistoryItems = Effect.fn(
 const DELTA_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
   "user_message",
   "assistant_message",
+  "user_input_request",
   "command_execution",
   "file_change",
   "checkpoint",
@@ -250,6 +251,10 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
       return `- User: ${item.text.trim()}`;
     case "assistant_message":
       return `- Assistant: ${item.text.trim()}`;
+    case "user_input_request": {
+      const question = historicalMessage(item);
+      return question ? `- Assistant: ${question.text}` : null;
+    }
     case "command_execution":
       return `- Command: ${compactText(item.input)}`;
     case "file_change":

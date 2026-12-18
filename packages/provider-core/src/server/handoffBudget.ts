@@ -8,7 +8,7 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
-import { withMessageSenderNote } from "@t3tools/contracts";
+import { formatAsyncQuestions, withMessageSenderNote } from "@t3tools/contracts";
 
 import * as Config from "effect/Config";
 import * as Option from "effect/Option";
@@ -171,6 +171,11 @@ export function historicalMessage(
   switch (item.type) {
     case "user_message":
       text = withMessageSenderNote(item, item.text);
+      break;
+    case "user_input_request":
+      if (item.responseMode !== "message" || !item.questionAnswer || !item.questions.length)
+        return null;
+      text = formatAsyncQuestions(item.questions);
       break;
     case "assistant_message":
       text = item.text;

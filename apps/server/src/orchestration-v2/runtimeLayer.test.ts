@@ -1,3 +1,4 @@
+import { historicalMessage } from "@t3tools/provider-core/server/handoffBudget";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
@@ -2360,6 +2361,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     threadId: ThreadId,
     runId: RunId | null,
     responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
+    singleQuestion = false,
   ) {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
@@ -2450,7 +2452,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
                 options: [],
                 required: false,
               },
-            ],
+            ].slice(0, singleQuestion ? 1 : undefined),
           },
         },
       ],
@@ -2626,10 +2628,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         assert.equal(answered.turnItems.find((row) => row.id === itemId)?.status, "completed");
         assert.lengthOf(answered.runs, recovered.runs.length + 1);
         assert.equal(answered.messages.at(-1)?.runId, answered.runs.at(-1)?.id);
-        assert.equal(
-          answered.messages.at(-1)?.text,
-          "Which color?\nBlue\n\nWhich sizes?\nSmall, Large",
-        );
+        assert.equal(answered.messages.at(-1)?.text, "1. Blue\n\n2. Small, Large");
         assert.deepEqual(
           (yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
             CommandId.make(`recovery-answer-${trigger}-${scope}`),
@@ -2637,6 +2636,130 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           ["provider-turn.start"],
         );
       }),
+  );
+
+  const sendSingleAnswer = Effect.fnUntraced(function* (key: string, answer: string) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make(`runtime-late-answer-${key}`);
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`${threadId}:create`),
+      createdBy: "user",
+      creationSource: "web",
+      threadId,
+      projectId: ProjectId.make("runtime-late-answer-project"),
+      title: "Late answer",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: process.cwd(),
+    });
+    const { requestId } = yield* seedPendingQuestion(threadId, null, { type: "message" }, true);
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: CommandId.make(`${threadId}:send`),
+      threadId,
+      requestId,
+      answers: { color: answer },
+    });
+    const result = yield* orchestrator.getThreadProjection(threadId);
+    return { result, threadId, requestId };
+  });
+
+  it.effect.each([
+    {
+      key: "multiline",
+      answer: "Blue.\n\nKeep this second paragraph.",
+      text: "Blue.\n\nKeep this second paragraph.",
+    },
+    { key: "compact", answer: "/compact", text: "1. /compact" },
+    { key: "goal", answer: "/goal stop", text: "1. /goal stop" },
+    { key: "logout", answer: "/logout", text: "1. /logout" },
+    { key: "skill", answer: "$deploy", text: "1. $deploy" },
+  ])("delivers a single answer as literal user input ($answer)", ({ key, answer, text }) =>
+    Effect.gen(function* () {
+      const { result, threadId, requestId } = yield* sendSingleAnswer(key, answer);
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const messageId = MessageId.make(`async-answer:${requestId}`);
+      assert.equal(
+        (yield* store.getMessagesById(threadId, [messageId])).get(messageId)?.text,
+        text,
+      );
+      assert.equal(result.messages[0]?.text, text);
+      assert.equal(result.messages[0]?.id, `async-answer:${requestId}`);
+      const history = yield* store.getTurnStartHistory(threadId);
+      assert.deepEqual(
+        history
+          .map(historicalMessage)
+          .filter(Boolean)
+          .map((row) => [row?.role, row?.text]),
+        [
+          ["assistant", "Which color?"],
+          ["user", text],
+        ],
+      );
+      assert.equal(result.runtimeRequests[0]?.answers?.color, answer);
+      assert.equal(result.turnItems.find((item) => item.type === "user_message")?.text, text);
+    }),
+  );
+
+  it.effect("repairs only exact legacy answer pairs, even when the question is off the page", () =>
+    Effect.gen(function* () {
+      yield* seedProject({
+        projectId: ProjectId.make("runtime-late-answer-project"),
+        title: "Late answer",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: null,
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      const { result, threadId } = yield* sendSingleAnswer("legacy", "Blue");
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const message = result.messages[0]!;
+      const item = result.turnItems.find((row) => row.type === "user_message")!;
+      const write = Effect.fnUntraced(function* (id: string, text: string) {
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          commandId: CommandId.make(`${threadId}:${id}`),
+          events: [
+            {
+              type: "message.updated",
+              id: EventId.make(`${id}:message`),
+              threadId,
+              occurredAt: now,
+              payload: { ...message, text },
+            },
+            {
+              type: "turn-item.updated",
+              id: EventId.make(`${id}:item`),
+              threadId,
+              occurredAt: now,
+              payload: { ...item, text },
+            },
+          ],
+        });
+      });
+      const legacy = "Which color?\nBlue";
+      yield* write("combined", legacy);
+      const page = yield* store.getTimelinePage(threadId, { limit: 1, itemId: item.id });
+      assert.equal(page.items.length, 1);
+      const reply = page.items[0]?.item;
+      assert.equal(reply?.type === "user_message" && reply.text, "Blue");
+      const { projection } = yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
+      assert.equal(projection.messages[0]?.text, "Blue");
+      assert.equal(projection.turnItems.find((row) => row.type === "user_message")?.text, "Blue");
+      const history = yield* store.getTurnStartHistory(threadId);
+      assert.equal(history.find((row) => row.type === "user_message")?.text, "Blue");
+      assert.equal((yield* store.searchThread({ threadId, query: "Which color" })).totalMatches, 0);
+      assert.equal(
+        (yield* store.getMessagesById(threadId, [message.id])).get(message.id)?.text,
+        legacy,
+      );
+      const edited = legacy + " with white trim.";
+      yield* write("edited", edited);
+      assert.equal((yield* store.getThreadProjection(threadId)).messages[0]?.text, edited);
+    }),
   );
 
   it.effect("answers an async question after its provider exits and commits the answer once", () =>
@@ -2761,7 +2884,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         });
       }
       assert.equal(answered.messages.length, 1);
-      assert.equal(answered.messages[0]?.text, "Which color?\nBlue\n\nWhich sizes?\nNone selected");
+      assert.equal(answered.messages[0]?.text, "1. Blue\n\n2. None selected");
       assert.equal(answered.messages[0]?.role, "user");
       assert.equal(answered.runs.length, 1);
       assert.deepEqual(
@@ -2870,7 +2993,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       });
       const answered = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(answered.messages.length, 1);
-      assert.equal(answered.messages[0]?.text, "Which color?\n\nWhich sizes?\nSmall");
+      assert.equal(answered.messages[0]?.text, "1. [Attachment]\n\n2. Small");
       assert.deepEqual(answered.messages[0]?.attachments, [screenshot]);
     }),
   );

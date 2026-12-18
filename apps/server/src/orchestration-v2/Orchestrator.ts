@@ -85,7 +85,7 @@ import {
   ThreadLinkedPullRequest,
   ThreadId,
   TurnItemId,
-  TrimmedNonEmptyString,
+  formatAsyncAnswer,
   managedRuntimeModeCeilingMessage,
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -103,6 +103,7 @@ import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullR
 import { outputRequestProblem } from "./runOutput.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
+import { asyncAnswerPrefix } from "./asyncAnswer.ts";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
   backgroundWorkHoldsCompletion,
@@ -236,10 +237,6 @@ import {
 import { deletionCascadeIds, planDeletionCascade, planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-
-const isMessageQuestionAnswer = Schema.is(
-  Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
-);
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
@@ -12220,7 +12217,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.decision === "decline" || command.decision === "cancel"
           ? ("cancelled" as const)
           : ("completed" as const);
-      const replies: string[] = [];
+      let replyText = "";
       if (
         runtimeRequest.responseCapability.type === "message" &&
         resolvedNodeStatus !== "cancelled"
@@ -12250,54 +12247,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: "The provider for this project is disabled.",
           });
         }
-        const questionIds = new Set(approvalTurnItem.questions.map((question) => question.id));
-        if (
-          !Object.entries(answers ?? {}).every(
-            ([questionId, answer]) =>
-              questionIds.has(questionId) || isMessageQuestionAnswer(answer),
-          )
-        ) {
+        const reply = formatAsyncAnswer(
+          approvalTurnItem.questions,
+          answers ?? {},
+          command.attachmentsByQuestionId ?? {},
+        );
+        if ("error" in reply) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
-            cause: "Answer each question before sending.",
+            cause: reply.error,
           });
         }
-        for (const question of approvalTurnItem.questions) {
-          const answer = answers?.[question.id];
-          if (
-            question.multiSelect === true &&
-            question.required !== true &&
-            Array.isArray(answer) &&
-            answer.length === 0
-          ) {
-            replies.push(`${question.question}\nNone selected`);
-            continue;
-          }
-          const answered = isMessageQuestionAnswer(answer);
-          // Clients send "" for a skipped optional question or an attachment-only answer.
-          if (!answered && !command.attachmentsByQuestionId?.[question.id]?.length) {
-            if (question.required === false) continue;
-            return yield* new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause: "Answer each question before sending.",
-            });
-          }
-          if (!answered) {
-            replies.push(question.question);
-            continue;
-          }
-          const text = typeof answer === "string" ? answer : answer.join(", ");
-          replies.push(`${question.question}\n${text.trim()}`);
-        }
-        if (replies.length === 0) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Enter an answer before sending.",
-          });
-        }
+        replyText = reply.text;
       }
 
       const now = yield* DateTime.now;
@@ -12425,6 +12387,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...approvalTurnItem,
             ...(approvalTurnItem.type === "user_input_request" && answers !== undefined
               ? {
+                  ...(runtimeRequest.responseCapability.type === "message"
+                    ? { responseMode: "message" as const }
+                    : {}),
                   questionAnswer: {
                     requestId: command.requestId,
                     answers,
@@ -12483,8 +12448,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           type: "message.dispatch" as const,
           commandId: command.commandId,
           threadId: command.threadId,
-          messageId: MessageId.make(`async-answer:${command.requestId}`),
-          text: replies.join("\n\n"),
+          messageId: MessageId.make(asyncAnswerPrefix + command.requestId),
+          text: replyText,
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
           createdBy: "user" as const,
           creationSource: "server" as const,
