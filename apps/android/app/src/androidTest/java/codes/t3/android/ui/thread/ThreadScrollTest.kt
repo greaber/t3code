@@ -1,6 +1,7 @@
 package codes.t3.android.ui.thread
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
@@ -36,7 +37,7 @@ class ThreadScrollTest {
     private val items = app.syncManager.db.threadItems()
     private val requests = app.syncManager.db.pendingRequests()
     private val env = UUID.randomUUID().toString()
-    private var visible by mutableStateOf(true)
+    private var visits by mutableStateOf(listOf(0))
     private val reply = ThreadItemEntity(
         env, "thread", "reply", 1, "assistant_message", "assistant", null,
         "Line\n".repeat(90), null, true, null, 1, 1,
@@ -52,7 +53,7 @@ class ThreadScrollTest {
         val positions = ThreadScrollPositions()
         compose.setContent {
             T3Theme {
-                if (visible) {
+                for (visit in visits) key(visit) {
                     ThreadScreen(
                         envId = env,
                         threadId = "thread",
@@ -71,6 +72,13 @@ class ThreadScrollTest {
         compose.waitUntil {
             compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    private fun closeAndReopen(whileAway: () -> Unit = {}) {
+        compose.runOnIdle { visits = emptyList() }
+        compose.waitForIdle()
+        whileAway()
+        compose.runOnIdle { visits = listOf(0) }
     }
 
     @Test
@@ -116,11 +124,39 @@ class ThreadScrollTest {
         fun outputTop() = compose.onNodeWithText("Line", substring = true, useUnmergedTree = true)
             .getUnclippedBoundsInRoot().top
         val saved = outputTop()
-        compose.runOnIdle { visible = false }
-        compose.waitForIdle()
-        compose.runOnIdle { visible = true }
+        closeAndReopen()
         awaitText("Worked")
         assertEquals(saved, outputTop())
+    }
+
+    @Test
+    fun reopeningBeforeTheOldScreenExitsUsesTheLatestReadingPosition() {
+        runBlocking { items.upsert(reply) }
+        openThread()
+        awaitText("Line")
+        compose.onNode(hasScrollToIndexAction()).performSemanticsAction(SemanticsActions.ScrollBy) {
+            it(0f, -900f)
+        }
+        fun readingTop() = compose.onNodeWithText("Line", substring = true).getUnclippedBoundsInRoot().top
+        val saved = readingTop()
+        fun reopenDuringExit() {
+            // NavHost keeps the outgoing screen composed during its fade.
+            val next = visits.single() + 1
+            compose.runOnIdle { visits = visits + next }
+            compose.waitUntil {
+                compose.onAllNodesWithText("Line", substring = true).fetchSemanticsNodes().size == 2
+            }
+            compose.runOnIdle { visits = listOf(next) }
+        }
+        reopenDuringExit()
+        assertEquals(saved, readingTop())
+        // Make sure jumping to the end supersedes a previously cached position.
+        closeAndReopen()
+        awaitText("Line")
+        assertEquals(saved, readingTop())
+        compose.onNodeWithContentDescription(app.getString(R.string.thread_jump_to_bottom)).performClick()
+        reopenDuringExit()
+        compose.onNodeWithText("Streaming…").assertIsDisplayed()
     }
 
     @Test
@@ -139,13 +175,12 @@ class ThreadScrollTest {
         awaitText("Added text")
         assertEquals(saved, readingTop())
 
-        compose.runOnIdle { visible = false }
-        compose.waitForIdle()
-        runBlocking {
-            items.upsert(reply.copy(itemId = "earlier", ordinal = 0, text = "History\n".repeat(10)))
-            items.upsert(reply.copy(itemId = "later", ordinal = 2, text = "Latest", streaming = false))
+        closeAndReopen {
+            runBlocking {
+                items.upsert(reply.copy(itemId = "earlier", ordinal = 0, text = "History\n".repeat(10)))
+                items.upsert(reply.copy(itemId = "later", ordinal = 2, text = "Latest", streaming = false))
+            }
         }
-        compose.runOnIdle { visible = true }
         awaitText("Added text")
         assertEquals(saved, readingTop())
         jump.performClick()

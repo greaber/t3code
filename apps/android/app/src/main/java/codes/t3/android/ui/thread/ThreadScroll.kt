@@ -22,10 +22,28 @@ internal data class ReadingPosition(
     val workExpansion: Map<String, Boolean>,
 )
 
-// Keep only positions away from the end. A new visit otherwise opens at the latest content.
-internal class ThreadScrollPositions : LruCache<Pair<String, String>, ReadingPosition>(100)
+internal class ThreadScrollPositions {
+    private val saved = LruCache<Pair<String, String>, ReadingPosition>(100)
+    // NavHost can reopen a thread while the previous screen is still fading out.
+    private val active = mutableMapOf<Pair<String, String>, ThreadScrollState>()
 
-internal class ThreadScrollState(index: Int, position: ReadingPosition?) : NestedScrollConnection {
+    fun restore(key: Pair<String, String>): ReadingPosition? {
+        val current = active[key] ?: return saved.get(key)
+        return current.readingPosition()
+    }
+
+    fun enter(key: Pair<String, String>, scroll: ThreadScrollState) {
+        active[key] = scroll
+    }
+
+    fun leave(key: Pair<String, String>, scroll: ThreadScrollState) {
+        if (!active.remove(key, scroll)) return
+        val position = scroll.readingPosition()
+        if (position == null) saved.remove(key) else saved.put(key, position)
+    }
+}
+
+internal class ThreadScrollState(index: Int, private val position: ReadingPosition?) : NestedScrollConnection {
     val list = LazyListState(index, position?.offset ?: 0)
     // The pixel offset inside a work group is meaningful only with the same steps open.
     private val workExpansion = mutableStateMapOf<String, Boolean>().apply {
@@ -41,8 +59,10 @@ internal class ThreadScrollState(index: Int, position: ReadingPosition?) : Neste
     }
 
     fun readingPosition(): ReadingPosition? {
+        val visible = list.layoutInfo.visibleItemsInfo
+        if (visible.isEmpty()) return position
         if (following || !list.canScrollForward) return null
-        val row = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "older" } ?: return null
+        val row = visible.firstOrNull { it.key != "older" } ?: return null
         val key = row.key as? String ?: return null
         return ReadingPosition(key, -row.offset, workExpansion.toMap())
     }
@@ -93,7 +113,7 @@ internal fun rememberThreadScroll(
     // Wait for Room's first rows before choosing the initial position. Header and
     // message counts can change on subsequent syncs without starting a new visit.
     val scroll = remember(key, count > 0) {
-        val saved = if (count > 0) positions.get(key) else null
+        val saved = if (count > 0) positions.restore(key) else null
         val index = saved?.let { timeline.indexOfPosition(it.key, outbox) } ?: -1
         if (index >= 0) ThreadScrollState(index + headerSize, saved)
         else ThreadScrollState(count + headerSize, null)
@@ -101,10 +121,8 @@ internal fun rememberThreadScroll(
     if (count == 0) return scroll
 
     DisposableEffect(scroll) {
-        onDispose {
-            val saved = scroll.readingPosition()
-            if (saved == null) positions.remove(key) else positions.put(key, saved)
-        }
+        positions.enter(key, scroll)
+        onDispose { positions.leave(key, scroll) }
     }
     LaunchedEffect(scroll) { scroll.followBottom() }
     return scroll
