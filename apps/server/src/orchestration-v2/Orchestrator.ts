@@ -9567,19 +9567,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               providerSwitchCoveredRuns.map((run) => run.id),
             )),
           ];
-    // The reply and completed card commit together. The history query still sees the pending card.
-    if (providerSwitchCoveredRuns.length && command.messageId.startsWith(asyncAnswerPrefix)) {
+    // Recovered questions without a run are outside the run-filtered history.
+    if (
+      providerSwitchCoveredRuns.length &&
+      providerSwitchNeedsFullContext &&
+      contextBoundary === 0 &&
+      command.messageId.startsWith(asyncAnswerPrefix)
+    ) {
       const question = projection.turnItems.find(
         (item) =>
           item.type === "user_input_request" &&
+          item.runId === null &&
           item.questionAnswer &&
           asyncAnswerPrefix + item.requestId === command.messageId,
       );
-      if (question) {
-        const index = providerSwitchItems.findIndex((item) => item.id === question.id);
-        if (index < 0) providerSwitchItems.push(question);
-        else providerSwitchItems[index] = question;
-      }
+      if (question && !providerSwitchItems.some((item) => item.id === question.id))
+        providerSwitchItems.push(question);
     }
     const providerSwitchTransferId =
       providerSwitchCoveredRuns.length === 0 || latestHandoffRun === undefined
@@ -12261,9 +12264,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: "The provider for this project is disabled.",
           });
         }
+        answers ??= {};
         const reply = formatAsyncAnswer(
           approvalTurnItem.questions,
-          answers ?? {},
+          answers,
           command.attachmentsByQuestionId ?? {},
         );
         if ("error" in reply) {

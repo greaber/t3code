@@ -2590,6 +2590,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       OrchestrationV2TurnItem,
       "id" | "threadId" | "runId" | "nodeId" | "parentItemId" | "type" | "status" | "ordinal"
     > & {
+      readonly asyncQuestion?: boolean;
       readonly inputIntent?: Extract<
         OrchestrationV2TurnItem,
         { type: "user_message" }
@@ -4097,8 +4098,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           requests.set(item.messageId.slice(asyncAnswerPrefix.length), item.threadId);
         } else if (
           item.type === "user_input_request" &&
-          "questionAnswer" in item &&
-          item.questionAnswer &&
+          "requestId" in item &&
+          (item.status === "waiting" || item.questionAnswer) &&
           !item.responseMode
         ) {
           // Older recovery upgraded the runtime request without marking the card.
@@ -7585,6 +7586,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
         );
 
+    // A message-mode reply has a separate card at its original position. Include both in
+    // message reads, even on old cards without responseMode, without exposing other activity.
+    const asyncQuestion = sql`item.type = 'user_input_request' AND item.status = 'completed' AND EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_messages AS reply
+      WHERE reply.message_id = ${asyncAnswerPrefix} || json_extract(item.payload_json, '$.questionAnswer.requestId')
+        AND reply.thread_id = item.thread_id
+    )`;
+    const inMessageView = sql`(item.type IN ('user_message', 'assistant_message', 'proposed_plan') OR (${asyncQuestion}))`;
+
     const readTimelineIndex: (
       threadId: ThreadId,
       seen: ReadonlySet<ThreadId>,
@@ -7605,10 +7615,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           message_id: string | null;
           status: OrchestrationV2TurnItem["status"];
           ordinal: number;
+          async_question: number;
           persistent_output: number;
           attempt_id: string | null;
           attempt_status: string | null;
         }>`SELECT item.turn_item_id, item.run_id, item.node_id, item.parent_item_id, item.type, item.status, item.ordinal,
+          CASE WHEN item.type = 'user_input_request' THEN (${asyncQuestion}) ELSE 0 END AS async_question,
           ${includeAttempts ? sql`item.inline_work_output` : sql`0`} AS persistent_output,
           ${includeAttempts ? sql`attempt.attempt_id` : sql`NULL`} AS attempt_id,
           ${includeAttempts ? sql`attempt.status` : sql`NULL`} AS attempt_status,
@@ -7641,6 +7653,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           runStatus: row.run_id === null ? undefined : runStatuses.get(row.run_id),
           attemptId: row.attempt_id,
           attemptStatus: row.attempt_status,
+          ...(row.async_question ? { asyncQuestion: true } : {}),
           persistentOutput: row.persistent_output === 1,
           ...(row.input_intent === null ? {} : { inputIntent: row.input_intent }),
           ...(row.created_by === null ? {} : { createdBy: row.created_by }),
@@ -8674,7 +8687,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const candidates = (yield* local.read(
         messagesOnly
           ? sql`AND item.ordinal >= ${start}
-              AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`
+              AND ${inMessageView}`
           : sql`AND item.ordinal >= ${start}`,
         sql`LIMIT ${firstPosition - base + Math.min(options.limit, totalItems) + 1 + hiddenAfter}`,
       )).filter(local.isVisible);
@@ -8703,7 +8716,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           (!messagesOnly ||
             (yield* local.read(
               sql`AND item.ordinal < ${start}
-                AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`,
+                AND ${inMessageView}`,
               sql`LIMIT ${local.hidden.length + 1}`,
             )).some(local.isVisible)));
       return { matching, totalItems, hasEarlier };
@@ -8791,6 +8804,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 .filter((row) =>
                   options.itemId === undefined
                     ? options.view === "activity" ||
+                      row.item.asyncQuestion ||
                       ["user_message", "assistant_message", "proposed_plan"].includes(row.item.type)
                     : row.sourceItemId === options.itemId,
                 )

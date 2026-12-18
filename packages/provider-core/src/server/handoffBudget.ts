@@ -173,7 +173,11 @@ export function historicalMessage(
       text = withMessageSenderNote(item, item.text);
       break;
     case "user_input_request":
-      if (item.responseMode !== "message" || !item.questionAnswer || !item.questions.length)
+      if (
+        item.responseMode !== "message" ||
+        (item.status !== "waiting" && !item.questionAnswer) ||
+        !item.questions.length
+      )
         return null;
       text = formatAsyncQuestions(item.questions);
       break;

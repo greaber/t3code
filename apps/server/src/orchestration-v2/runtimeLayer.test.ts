@@ -1,5 +1,6 @@
 import { historicalMessage } from "@t3tools/provider-core/server/handoffBudget";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { conversationForImport } from "../peer/handoff/conversationForImport.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -2362,17 +2363,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     runId: RunId | null,
     responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
     singleQuestion = false,
+    suffix = "",
   ) {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
-    const requestId = RuntimeRequestId.make(`${threadId}:request`);
-    const nodeId = NodeId.make(`${threadId}:node`);
-    const itemId = TurnItemId.make(`${threadId}:item`);
+    const requestId = RuntimeRequestId.make(`${threadId}${suffix}:request`);
+    const nodeId = NodeId.make(`${threadId}${suffix}:node`);
+    const itemId = TurnItemId.make(`${threadId}${suffix}:item`);
     yield* eventSink.write({
-      commandId: CommandId.make(`${threadId}:seed`),
+      commandId: CommandId.make(`${threadId}${suffix}:seed`),
       events: [
         {
-          id: EventId.make(`${threadId}:node-event`),
+          id: EventId.make(`${threadId}${suffix}:node-event`),
           type: "node.updated",
           threadId,
           nodeId,
@@ -2396,7 +2398,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           },
         },
         {
-          id: EventId.make(`${threadId}:request-event`),
+          id: EventId.make(`${threadId}${suffix}:request-event`),
           type: "runtime-request.updated",
           threadId,
           nodeId,
@@ -2414,7 +2416,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           },
         },
         {
-          id: EventId.make(`${threadId}:item-event`),
+          id: EventId.make(`${threadId}${suffix}:item-event`),
           type: "turn-item.updated",
           threadId,
           nodeId,
@@ -2437,7 +2439,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
             updatedAt: now,
             requestId,
             questions: [
-              { id: "color", header: "Color", question: "Which color?", options: [] },
+              {
+                id: "color",
+                header: "Color",
+                question: suffix ? "Which other color?" : "Which color?",
+                options: [],
+              },
               {
                 id: "sizes",
                 header: "Sizes",
@@ -2670,46 +2677,53 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     return { orchestrator, threadId };
   });
 
-  it.effect(
-    "carries the just-answered question as assistant context when switching providers",
-    () =>
+  it.effect.each([false, true])(
+    "carries the just-answered question as assistant context when switching providers (fresh context: %s)",
+    (cleared) =>
       Effect.gen(function* () {
         const { orchestrator, threadId } = yield* createAnswerThread(
-          "provider-change",
+          `provider-change-${cleared}`,
           claudeInstanceId,
         );
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`${threadId}:ask`),
-          threadId,
-          messageId: MessageId.make(`${threadId}:prompt`),
-          text: "Ask about the color",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-          dispatchMode: { type: "start_immediately" },
+        const finishPrompt = Effect.fnUntraced(function* (freshContext: boolean) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:ask-${freshContext}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:prompt-${freshContext}`),
+            text: freshContext ? "Different topic" : "Ask about the color",
+            freshContext,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          const now = yield* DateTime.now;
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:done-${freshContext}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          return run;
         });
-        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const run = yield* finishPrompt(false);
         const { requestId } = yield* seedPendingQuestion(
           threadId,
           run.id,
           { type: "message" },
           true,
         );
-        const now = yield* DateTime.now;
-        const sink = yield* EventSink.EventSinkV2;
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make(`${threadId}:done`),
-              type: "run.updated",
-              threadId,
-              runId: run.id,
-              occurredAt: now,
-              payload: { ...run, status: "completed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
+        yield* seedPendingQuestion(threadId, run.id, { type: "message" }, true, "-second");
+        if (cleared) yield* finishPrompt(true);
         yield* orchestrator.dispatch({
           type: "thread.model-selection.set",
           commandId: CommandId.make(`${threadId}:switch`),
@@ -2729,10 +2743,43 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         assert.deepEqual(
           result.contextHandoffs
             .at(-1)
-            ?.history?.messages.filter((m) => m.text === "Which color?")
-            .map((m) => m.role),
-          ["assistant"],
+            ?.history?.messages.filter((m) => m.kind === "user_input_request")
+            .map((m) => [m.role, m.text]),
+          cleared
+            ? []
+            : [
+                ["assistant", "Which color?"],
+                ["assistant", "Which other color?"],
+              ],
         );
+      }),
+  );
+
+  it.effect(
+    "keeps an attachment-only reply associated with its question without an answers field",
+    () =>
+      Effect.gen(function* () {
+        const { orchestrator, threadId } = yield* createAnswerThread("attachment-only");
+        const { requestId } = yield* seedPendingQuestion(threadId, null, { type: "message" }, true);
+        const screenshot = {
+          type: "image" as const,
+          id: createAttachmentId(threadId)!,
+          name: "screen.png",
+          mimeType: "image/png",
+          sizeBytes: 3,
+        };
+        yield* orchestrator.dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make(`${threadId}:answer`),
+          threadId,
+          requestId,
+          attachmentsByQuestionId: { color: [screenshot] },
+        });
+        const result = yield* orchestrator.getThreadProjection(threadId);
+        const card = result.turnItems.find((row) => row.type === "user_input_request")!;
+        assert.deepEqual(card.questionAnswer?.attachmentsByQuestionId.color, [screenshot]);
+        assert.equal(historicalMessage(card)?.text, "Which color?");
+        assert.equal(result.messages[0]?.text, "[Attachment]");
       }),
   );
 
@@ -2839,6 +2886,28 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         ],
       });
       yield* write("combined", legacy);
+      const conversation = yield* store.getTimelinePage(threadId, { view: "messages", limit: 10 });
+      assert.deepEqual(
+        conversation.items.map((row) => row.item.type),
+        ["user_input_request", "user_message"],
+      );
+      const latest = yield* store.getTimelinePage(threadId, {
+        view: "messages",
+        limit: 1,
+        afterPosition: conversation.items[0]!.position,
+      });
+      assert.equal(latest.items[0]?.item.type, "user_message");
+      for (const text of [legacy, "Blue"]) {
+        const imported = conversationForImport([{ ...message, text }], [recoveredCard]);
+        assert.deepEqual(
+          imported.map((row) => [row.role, row.text]),
+          [
+            ["assistant", "Which color?"],
+            ["user", "Blue"],
+          ],
+        );
+        assert.equal(imported[0]?.createdAt, imported[1]?.createdAt);
+      }
       const page = yield* store.getTimelinePage(threadId, { limit: 1, itemId: item.id });
       assert.equal(page.items.length, 1);
       const reply = page.items[0]?.item;

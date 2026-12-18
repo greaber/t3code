@@ -1,6 +1,5 @@
 import {
   CommandId,
-  formatAsyncQuestions,
   RuntimeRequestId,
   type EnvironmentId,
   isMovedThreadId,
@@ -9,7 +8,6 @@ import {
   ThreadHandoffError,
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadHandoff,
-  type OrchestratorMcpImportedMessage,
   type ProjectId,
   type RuntimeMode,
   type ThreadHandoffOption,
@@ -35,7 +33,7 @@ import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
-import { AsyncAnswerHistory, asyncAnswerPrefix } from "../../orchestration-v2/asyncAnswer.ts";
+import { asyncAnswerPrefix } from "../../orchestration-v2/asyncAnswer.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
@@ -44,6 +42,7 @@ import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityRes
 import { forkParked } from "../../serverActivation.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
 import * as PeerLinks from "../PeerLinks.ts";
+import { conversationForImport } from "./conversationForImport.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
 /** What the thread there starts with, unless the move names its own. */
@@ -273,7 +272,6 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.flatMap(
           Effect.fnUntraced(function* (records) {
-            const answers = new AsyncAnswerHistory();
             const ids = records.messages.flatMap((message) =>
               message.role === "user" &&
               message.id.startsWith(asyncAnswerPrefix) &&
@@ -281,48 +279,15 @@ const make = Effect.gen(function* () {
                 ? [RuntimeRequestId.make(message.id.slice(asyncAnswerPrefix.length))]
                 : [],
             );
-            if (ids.length) {
-              const questions = yield* threads.getThreadRecords(threadId, ["turnItems"], {
-                turnItemTypes: ["user_input_request"],
-                turnItemRequestIds: ids,
-              });
-              for (const item of questions.turnItems) answers.add(item);
-            }
-            return { answers, records };
+            const questions = ids.length
+              ? (yield* threads.getThreadRecords(threadId, ["turnItems"], {
+                  turnItemTypes: ["user_input_request"],
+                  turnItemRequestIds: ids,
+                })).turnItems
+              : [];
+            return conversationForImport(records.messages, questions);
           }),
         ),
-        Effect.map(({ answers, records }) => {
-          const messages: Array<OrchestratorMcpImportedMessage> = [];
-          let bytes = 0;
-          for (const message of records.messages.toReversed()) {
-            if (
-              message.streaming ||
-              message.notification !== undefined ||
-              message.delegatedCompletion !== undefined ||
-              message.text.trim() === ""
-            )
-              continue;
-            const imported = {
-              role: message.role === "user" ? ("user" as const) : ("assistant" as const),
-              text: answers.message(message).text.slice(0, 200_000),
-              createdAt: DateTime.formatIso(message.createdAt),
-            };
-            // The import only carries messages. Keep the question and its reply together at the cutoff.
-            const card = answers.questions.get(message.id);
-            const pair: OrchestratorMcpImportedMessage[] = [imported];
-            if (card?.questions.length) {
-              pair.push({
-                role: "assistant",
-                text: formatAsyncQuestions(card.questions).slice(0, 200_000),
-                createdAt: DateTime.formatIso(card.startedAt ?? card.updatedAt),
-              });
-            }
-            for (const row of pair) bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
-            if (messages.length + pair.length > 2_000 || bytes > 4 * 1024 * 1024) break;
-            messages.push(...pair);
-          }
-          return messages.reverse();
-        }),
         Effect.mapError(
           () =>
             new ThreadHandoffError({

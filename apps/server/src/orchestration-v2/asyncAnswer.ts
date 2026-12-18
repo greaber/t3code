@@ -13,7 +13,10 @@ export class AsyncAnswerHistory {
   readonly questions = new Map<string, Question>();
 
   add(item: OrchestrationV2TurnItem) {
-    if (item.type === "user_input_request" && item.questionAnswer?.requestId === item.requestId) {
+    if (
+      item.type === "user_input_request" &&
+      (item.status === "waiting" || item.questionAnswer?.requestId === item.requestId)
+    ) {
       this.questions.set(asyncAnswerPrefix + item.requestId, item);
     }
   }
