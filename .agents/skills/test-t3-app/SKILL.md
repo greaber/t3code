@@ -31,8 +31,8 @@ Press `Ctrl+Alt+Shift+R` for a picker (GNOME takes that key for screen
 recording), call `window.t3dev.replay("showcase")`
 with `preview_evaluate`, or run
 `node apps/server/src/bin.ts thread start --base-dir .t3 --provider devReplay --model showcase <project> "go"`.
-For real provider behavior, follow the [fork's work-agent rules](../../../AGENTS.md#independent-review-and-merge),
-including the OpenAI model restriction and spending limits.
+For real provider tests, use the operator’s approved providers and models.
+Observe account limits and confirm any additional charges before testing.
 
 ## Use the Browser panel
 
