@@ -43,6 +43,12 @@ export class AsyncAnswerHistory {
   }
 
   turnItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+    if (
+      item.type === "user_input_request" &&
+      !item.responseMode &&
+      this.questions.get(asyncAnswerPrefix + item.requestId)?.id === item.id
+    )
+      return { ...item, responseMode: "message" };
     return item.type === "user_message" ? this.message(item) : item;
   }
 }

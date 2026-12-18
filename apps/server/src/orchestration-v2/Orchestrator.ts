@@ -9567,6 +9567,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               providerSwitchCoveredRuns.map((run) => run.id),
             )),
           ];
+    // The reply and completed card commit together. The history query still sees the pending card.
+    if (providerSwitchCoveredRuns.length && command.messageId.startsWith(asyncAnswerPrefix)) {
+      const question = projection.turnItems.find(
+        (item) =>
+          item.type === "user_input_request" &&
+          item.questionAnswer &&
+          asyncAnswerPrefix + item.requestId === command.messageId,
+      );
+      if (question) {
+        const index = providerSwitchItems.findIndex((item) => item.id === question.id);
+        if (index < 0) providerSwitchItems.push(question);
+        else providerSwitchItems[index] = question;
+      }
+    }
     const providerSwitchTransferId =
       providerSwitchCoveredRuns.length === 0 || latestHandoffRun === undefined
         ? null

@@ -238,7 +238,6 @@ export const readForkHistoryItems = Effect.fn(
 const DELTA_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
   "user_message",
   "assistant_message",
-  "user_input_request",
   "command_execution",
   "file_change",
   "checkpoint",
@@ -287,7 +286,12 @@ function newestLinesWithin(
   }
   const omitted = digest
     .slice(0, index + 1)
-    .filter((item) => typeof item === "string" || DELTA_ITEM_TYPES.has(item.type)).length;
+    .filter(
+      (item) =>
+        typeof item === "string" ||
+        DELTA_ITEM_TYPES.has(item.type) ||
+        (item.type === "user_input_request" && historicalMessage(item) !== null),
+    ).length;
   return { kept, omitted };
 }
 
