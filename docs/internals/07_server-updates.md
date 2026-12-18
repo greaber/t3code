@@ -54,9 +54,12 @@ On managed Linux hosts the [idle watcher](../../scripts/ops/t3-restart-when-idle
 a handoff when both `T3CODE_DURABLE_CODEX=1` and `T3CODE_RESTART_READINESS=1` were loaded from
 `service.env`. The watcher accounts for work outside the provider, including terminals and upcoming
 jobs. Only the serving process knows whether it can preserve every live turn and tool connection.
-It must reserve all participating hosts and pause new dispatches before acknowledging the restart.
-A refusal or abandoned request releases those reservations. A confirmed restart still depends on
-the replacement starting in time with compatible configuration. Older helpers require ordinary idle activation.
+It must reserve every host and pause dispatches, terminal launches and settings writes together.
+A refusal or abandonment before commit releases the reservations. After commit only the launcher
+that owns this server can act on its time-limited request. The launcher checks systemd will start
+the staged executable on exit. The watcher only verifies the result, since a delayed restart by
+service name could stop a different server. Rejoining still depends on timely startup and compatible
+configuration. Older launchers and helpers require ordinary idle activation.
 
 Treat all threads sharing one Codex process as a single handoff. The host can keep the native
 turns and MCP connections alive, but the outgoing server owns the callbacks and credentials.

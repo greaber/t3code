@@ -269,6 +269,7 @@ describe("webhook route", () => {
       [{ _tag: "blocked_by_policy" }, 403, "blocked_by_policy"],
       [{ _tag: "rate_limited", outcome: "rate_limited" }, 429, "rate_limited"],
       [{ _tag: "rate_limited", outcome: "queue_full" }, 429, "queue_full"],
+      [{ _tag: "restarting" }, 503, "restarting"],
       [{ _tag: "expired" }, 410, "expired"],
     ];
     for (const [result, status, outcome] of cases) {
@@ -277,6 +278,7 @@ describe("webhook route", () => {
         const response = await handler(post("/api/hooks/id/tok", "{}"));
         expect(response.status).toBe(status);
         expect(response.headers.get("x-t3-hook-outcome")).toBe(outcome);
+        if (status === 503) expect(response.headers.get("retry-after")).toBe("5");
         if (status === 429) expect(await response.json()).toEqual({ error: outcome });
       } finally {
         await dispose();

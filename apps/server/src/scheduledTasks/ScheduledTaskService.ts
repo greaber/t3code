@@ -34,6 +34,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -50,6 +51,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { RestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -172,6 +174,7 @@ export type WebhookDeliveryOutcome =
   | "filtered"
   | "not_found"
   | "blocked_by_policy"
+  | "restarting"
   | "error";
 
 export type WebhookTriggerResult =
@@ -184,6 +187,7 @@ export type WebhookTriggerResult =
   | { readonly _tag: "rejected_signature" }
   | { readonly _tag: "disabled" }
   | { readonly _tag: "blocked_by_policy" }
+  | { readonly _tag: "restarting" }
   | {
       readonly _tag: "rate_limited";
       readonly outcome: "rate_limited" | "queue_full";
@@ -494,6 +498,7 @@ export const layer = Layer.effect(
     const mac = yield* Mac.Mac;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const admission = yield* RestartAdmission;
     const serviceScope = yield* Effect.scope;
     const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
     const secretRequests = yield* SecretRequests.SecretRequests;
@@ -1365,6 +1370,8 @@ export const layer = Layer.effect(
           tasks,
           (task) =>
             runTask(task, "scheduled").pipe(
+              Effect.asVoid,
+              (work) => admission?.track(work, Effect.void) ?? work,
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
               ),
@@ -1783,12 +1790,20 @@ export const layer = Layer.effect(
           taskId: input.id,
         });
       }
-      return yield* runTask(task, "manual").pipe(
+      const dispatch = runTask(task, "manual").pipe(
         Effect.mapError((cause) =>
           isScheduledTaskError(cause)
             ? cause
             : taskError("Could not run schedule task.", { taskId: input.id, cause }),
         ),
+      );
+      return yield* (
+        admission?.track(
+          dispatch,
+          Effect.failSync(() =>
+            taskError("A server update is starting. Retry when reconnected.", { taskId: task.id }),
+          ),
+        ) ?? dispatch
       );
     });
 
@@ -2241,6 +2256,7 @@ export const layer = Layer.effect(
             );
       const observe = (outcome: WebhookDeliveryOutcome) =>
         observeDelivery(request, outcome, receivedAt, now);
+      const restarting = observe("restarting").pipe(Effect.as({ _tag: "restarting" as const }));
       const deliveryId = ScheduledTaskWebhookDeliveryId.make(
         request.relayDeliveryId === undefined
           ? `delivery:${yield* random
@@ -2266,7 +2282,7 @@ export const layer = Layer.effect(
       // request dropped in between (the relay hangs up after its timeout)
       // would leave a claimed delivery that never runs, or a queue slot that
       // is never released.
-      return yield* Effect.uninterruptible(
+      const accept = Effect.uninterruptible(
         Effect.gen(function* () {
           if (request.relayDeliveryId !== undefined) {
             const claimed = yield* sql<{ relay_delivery_id: string }>`
@@ -2558,18 +2574,38 @@ export const layer = Layer.effect(
               outcome: "duplicate",
             } as const);
           }
-          yield* observe("accepted");
           const permit = yield* webhookPermit(task.id);
-          yield* runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
+          const dispatch = runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
             permit.withPermits(1),
             Effect.ensuring(release),
             // A relay-delivered webhook is traced to the relay; the run it starts is local work
             // whose spans carry workspace paths.
             withLocalTracing,
-            Effect.forkIn(serviceScope),
           );
+          if (admission === undefined) {
+            yield* Effect.forkIn(dispatch, serviceScope);
+          } else {
+            // Immediate deliveries have no durable queue. Keep the request's slot until
+            // the worker owns its own, including its wait for the per-task permit.
+            const entered = yield* Deferred.make<boolean>();
+            const worker = yield* admission
+              .track(
+                Deferred.succeed(entered, true).pipe(Effect.andThen(dispatch)),
+                Effect.succeed(false),
+              )
+              .pipe(Effect.forkIn(serviceScope));
+            // A closing scope can interrupt the worker before it even starts.
+            worker.addObserver(() => Deferred.doneUnsafe(entered, Effect.succeed(false)));
+            if (!(yield* Deferred.await(entered))) {
+              yield* release;
+              yield* markDeliveryFailed(deliveryId, "The run failed to start.");
+              yield* releaseFailedDelivery(deliveryId);
+              return yield* restarting;
+            }
+          }
           // Dispatch owns the accepted delivery now; retries must keep its claim.
           claimAcquired = false;
+          yield* observe("accepted");
           return { _tag: "accepted" as const, deliveryId, outcome: "accepted" as const };
         }).pipe(
           Effect.onError(() =>
@@ -2583,6 +2619,7 @@ export const layer = Layer.effect(
           ),
         ),
       );
+      return yield* admission?.track(accept, restarting) ?? accept;
     });
 
     const dispatchPending = Effect.fn("ScheduledTaskService.dispatchPendingWebhooks", {
@@ -2679,7 +2716,11 @@ export const layer = Layer.effect(
             (reserved) =>
               reserved
                 ? webhookPermit(taskId).pipe(
-                    Effect.flatMap((permit) => dispatch.pipe(permit.withPermits(1))),
+                    Effect.flatMap((permit) =>
+                      (admission?.track(dispatch, Effect.void) ?? dispatch).pipe(
+                        permit.withPermits(1),
+                      ),
+                    ),
                     Effect.catch((cause) =>
                       Effect.logWarning("Pending webhook dispatch failed", { cause }),
                     ),

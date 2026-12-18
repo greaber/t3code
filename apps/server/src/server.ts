@@ -126,6 +126,7 @@ import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
+import { makeRestartAdmission, RestartAdmission } from "./orchestration-v2/RestartAdmission.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -1452,6 +1453,13 @@ const layerMakeServer = Layer.unwrap(
       HeapSnapshot.layer,
     );
 
+    const environment = yield* HostProcess.Environment;
+    const restartAdmission =
+      (yield* HostProcess.Platform) === "linux" &&
+      environment.T3CODE_DURABLE_CODEX === "1" &&
+      environment.T3CODE_RESTART_READINESS === "1"
+        ? makeRestartAdmission()
+        : undefined;
     return layerServerApplication.pipe(
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
@@ -1472,6 +1480,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
+      Layer.provide(Layer.succeed(RestartAdmission, restartAdmission)),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );
   }),

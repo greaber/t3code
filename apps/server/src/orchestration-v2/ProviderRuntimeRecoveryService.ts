@@ -255,10 +255,12 @@ export const make = Effect.gen(function* () {
     runIds: readonly string[],
   ) {
     const { restartIdle, restartAdmission } = outbox;
+    const prepare = starter?.prepareReservation;
     if (
       !durable ||
       !manager?.hasParkedSession ||
       !starter?.rejoin ||
+      !prepare ||
       !restartIdle ||
       !restartAdmission ||
       !runIds.length ||
@@ -279,14 +281,32 @@ export const make = Effect.gen(function* () {
         if (!reservation) return;
         participants.push({
           reserve: reservation.reserve(turns),
-          confirm: reservation.confirm(turns),
+          confirm: Effect.gen(function* () {
+            const prepared = [];
+            for (const turn of turns) {
+              const next = yield* prepare(turn);
+              if (!next) return false;
+              prepared.push(next);
+            }
+            return yield* reservation.confirm(prepared);
+          }),
           cancel: reservation.cancel,
         });
       }
       if (remaining.size !== 0) return;
       return participants;
     });
-    return yield* reserveAll(restartAdmission, findParticipants, restartIdle);
+    const recheck = Effect.gen(function* () {
+      if (!(yield* restartIdle)) return false;
+      const groups = yield* candidates;
+      if (!groups) return false;
+      const remaining = new Set(runIds);
+      for (const group of groups.values()) {
+        for (const turn of group) if (!remaining.delete(turn.runId)) return false;
+      }
+      return remaining.size === 0;
+    });
+    return yield* reserveAll(restartAdmission, findParticipants, recheck);
   });
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {

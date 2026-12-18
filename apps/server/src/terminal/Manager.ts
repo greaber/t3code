@@ -84,6 +84,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
+import { RestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
@@ -1786,6 +1787,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const context = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(context);
 
+  const restartAdmission = yield* RestartAdmission;
   const logsDir = options.logsDir;
   const historyLineLimit = options.historyLineLimit ?? DEFAULT_HISTORY_LINE_LIMIT;
   const historyByteLimit = options.historyByteLimit ?? DEFAULT_HISTORY_BYTE_LIMIT;
@@ -3762,14 +3764,24 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return liveSession;
   });
 
-  const openLocked = (input: TerminalOpenInput, supportsSnapshotSequenceState?: boolean) =>
-    withWorkspaceLease(
+  const openLocked = (input: TerminalOpenInput, supportsSnapshotSequenceState?: boolean) => {
+    const launch = withWorkspaceLease(
       path.resolve(input.worktreePath ?? input.cwd),
       openWithWorkspaceLease(input).pipe(
         Effect.scoped,
         Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
       ),
     );
+    return (
+      restartAdmission?.track(
+        launch,
+        Effect.failSync(
+          () =>
+            new TerminalNotRunningError({ threadId: input.threadId, terminalId: input.terminalId }),
+        ),
+      ) ?? launch
+    );
+  };
 
   const open: TerminalManager["Service"]["open"] = (input) =>
     withThreadLock(

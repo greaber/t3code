@@ -1647,8 +1647,9 @@ const ParkedTurns = Schema.Array(
 const isParkedTurns = Schema.is(ParkedTurns);
 
 // A parked descriptor crosses a JSON boundary, which drops omitted optional fields.
+const parkedValue = (input: unknown): unknown => JSON.parse(JSON.stringify(input));
 const matchesParkedValue = (saved: unknown, current: unknown) =>
-  Equal.equals(saved, JSON.parse(JSON.stringify(current)) as unknown);
+  Equal.equals(saved, parkedValue(current));
 
 interface ActiveCodexTurnContext {
   promptPending?: boolean;
@@ -9715,10 +9716,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     Effect.catchCause(() => Effect.succeed(false)),
                   );
                 }),
-                confirm: (turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
+                confirm: (turns: readonly ProviderAdapter.ReservableProviderTurn[]) =>
                   restartSnapshot(turns).pipe(
                     Effect.flatMap((snapshot) =>
-                      snapshot === undefined
+                      !snapshot ||
+                      !snapshot.every((saved, index) => {
+                        const next = turns[index];
+                        return (
+                          next !== undefined &&
+                          matchesParkedValue(parkedValue(saved.policy), next.runtimePolicy) &&
+                          matchesParkedValue(parkedValue(saved.selection), next.modelSelection)
+                        );
+                      })
                         ? Effect.succeed(false)
                         : Effect.promise(() => host.reserveRestart()),
                     ),

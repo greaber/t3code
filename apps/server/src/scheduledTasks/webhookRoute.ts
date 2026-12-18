@@ -179,6 +179,8 @@ export const layer = HttpApiBuilder.group(
           return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");
         case "rate_limited":
           return json(429, { error: result.outcome }, result.outcome);
+        case "restarting":
+          return json(503, { error: "restarting" }, "restarting", { "retry-after": "5" });
         case "expired":
           return json(410, { error: "delivery_too_old" }, "expired");
         case "error":

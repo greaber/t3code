@@ -32,6 +32,11 @@ async function setup() {
       baseDir,
       stateDir: baseDir,
       version,
+      restart: (target, deadline) => {
+        assert.equal(target, targetVersion);
+        assert.isTrue(Number.isSafeInteger(deadline));
+        calls.push("requested");
+      },
       reserve: (ids) =>
         Effect.sync(() => {
           calls.push(...ids);
@@ -101,9 +106,12 @@ it
         await NodeFSP.writeFile(fixture.environment, "T3CODE_DURABLE_CODEX=0\n");
       if (operation === "busy") fixture.invalidate();
       channel.socket.write("commit\n");
-      assert.strictEqual(await channel.read(), operation === "accept" ? "accepted\n" : undefined);
+      assert.strictEqual(await channel.read(), operation === "accept" ? "requested\n" : undefined);
     }
     await fixture.cancelled;
-    assert.deepEqual(fixture.calls, ["run", "cancelled"]);
+    assert.deepEqual(
+      fixture.calls,
+      operation === "accept" ? ["run", "requested", "cancelled"] : ["run", "cancelled"],
+    );
   },
 );

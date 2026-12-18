@@ -1,9 +1,15 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+
+export const RestartAdmission = Context.Reference<
+  ReturnType<typeof makeRestartAdmission> | undefined
+>("t3/RestartAdmission", { defaultValue: () => undefined });
 
 // Never wait for a dispatch that could itself be waiting for a provider response.
 // A restart loses to any operation already admitted.
 export function makeRestartAdmission() {
   let paused = false;
+  let cancelling = false;
   let active = 0;
   const enter = Effect.sync(() => {
     if (paused) return false;
@@ -23,11 +29,17 @@ export function makeRestartAdmission() {
       );
     },
     pause: Effect.sync(() => {
-      if (paused || active !== 0) return false;
+      if (paused || cancelling || active !== 0) return false;
       paused = true;
       return true;
     }),
+    // A held MCP mutation can arrive as soon as the first helper resumes.
+    beginCancellation: Effect.sync(() => {
+      cancelling = true;
+      paused = false;
+    }),
     resume: Effect.sync(() => {
+      cancelling = false;
       paused = false;
     }),
   };
@@ -49,12 +61,18 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
 ) {
   if (!(yield* admission.pause)) return;
   const attempted: RestartParticipant[] = [];
-  const cancel = Effect.suspend(() =>
-    Effect.forEach(attempted, (item) => item.cancel.pipe(Effect.ignoreCause({ log: true })), {
-      concurrency: "unbounded",
-      discard: true,
-    }),
-  ).pipe(Effect.ensuring(admission.resume), Effect.uninterruptible);
+  const cancel = admission.beginCancellation.pipe(
+    Effect.andThen(
+      Effect.suspend(() =>
+        Effect.forEach(attempted, (item) => item.cancel.pipe(Effect.ignoreCause({ log: true })), {
+          concurrency: "unbounded",
+          discard: true,
+        }),
+      ),
+    ),
+    Effect.ensuring(admission.resume),
+    Effect.uninterruptible,
+  );
   let held = false;
   return yield* Effect.gen(function* () {
     const candidates = yield* inspect;

@@ -66,3 +66,30 @@ it.effect.each(["inspect", "empty", "reserve", "confirm", "outbox", "accepted"] 
       assert.isTrue(yield* gate.pause);
     }),
 );
+
+it.effect(
+  "lets held tool calls dispatch before releasing the first helper while excluding a new reservation",
+  () =>
+    Effect.gen(function* () {
+      const gate = makeRestartAdmission();
+      const results: boolean[] = [];
+      const hold = yield* reserveAll(
+        gate,
+        Effect.succeed([
+          {
+            reserve: Effect.succeed(true),
+            confirm: Effect.succeed(true),
+            cancel: Effect.gen(function* () {
+              results.push(yield* gate.track(Effect.succeed(true), Effect.succeed(false)));
+              results.push(yield* gate.pause);
+            }),
+          },
+        ]),
+        Effect.succeed(true),
+      );
+      assert.isDefined(hold);
+      yield* hold.cancel;
+      assert.deepEqual(results, [true, false]);
+      assert.isTrue(yield* gate.pause);
+    }),
+);

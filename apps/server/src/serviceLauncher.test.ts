@@ -214,6 +214,65 @@ const fakeServiceUnit = (
   });
 
 it.layer(NodeServices.layer)("service state persistence", (it) => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "stops only its own current child for a live staged restart with the new service loaded",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-staged-restart-" });
+        const runtime = path.join(root, "runtime");
+        const statePath = path.join(runtime, "service-state.json");
+        const unit = yield* fakeServiceUnit(fs, path, root, "1.0.0");
+        const next = yield* writeFakeRuntime(fs, path, path.join(runtime, "versions", "1.1.0"), "");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(runtime, "versions", "1.0.0"),
+          `
+        const fs = require("node:fs");
+        const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+        if (!context.stagedRestart) throw Error("missing restart support");
+        const runtime = ${JSON.stringify(runtime)};
+        fs.writeFileSync(runtime+"/service-state.json", JSON.stringify({protocol:context.protocol,activeVersion:"1.1.0"}));
+        fs.writeFileSync(runtime+"/.restart-pending", "1.1.0");
+        fs.writeFileSync(${JSON.stringify(unit.path)}, ${JSON.stringify(renderBootServiceUnit(unitPlan(root, "1.1.0")))});
+        const request={type:"restart-staged",targetVersion:"1.1.0"};
+        const now=Number(process.hrtime.bigint()/1000000n);
+        process.on("SIGTERM", () => {
+          if(fs.existsSync(runtime+"/desktop-update-restart")) fs.writeFileSync(runtime+"/stopped", "planned");
+          process.exit(0);
+        });
+        process.send({...request, expiresAtMs:now-1});
+        process.send({...request, expiresAtMs:now+10000});
+        process.send({...request, expiresAtMs:now+10000});
+        setTimeout(() => process.exit(2), 3000);
+      `,
+        );
+        const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" };
+        yield* Effect.promise(() => writeServiceState(statePath, state));
+        const checks: string[] = [];
+        const launcher = new Launcher(root, state, {
+          serviceUnit: {
+            ...unit,
+            confirmsRestart: async (command) => {
+              checks.push(command);
+              return checks.length === 2;
+            },
+          },
+          environment: {
+            T3_BOOT_SERVICE_UNIT: "t3code.service",
+            T3CODE_DURABLE_CODEX: "1",
+            T3CODE_RESTART_READINESS: "1",
+          },
+        });
+        yield* Effect.promise(() => launcher.run());
+        assert.equal(yield* fs.readFileString(path.join(runtime, "stopped")), "planned");
+        assert.deepEqual(checks, [next, next]);
+        assert.equal(unit.reloads, 2);
+      }),
+  );
+
   it.effect.each([
     "startup",
     "log write fails",

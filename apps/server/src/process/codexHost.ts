@@ -5,6 +5,8 @@ import * as NodeNet from "node:net";
 import * as NodeStreamConsumers from "node:stream/consumers";
 import * as NodeTimers from "node:timers";
 
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+
 import {
   hostPaths,
   lockHost,
@@ -31,7 +33,8 @@ async function prepareHost(paths: ReturnType<typeof hostPaths>) {
 
 function spawnCodex(config: HostBootstrap, path: string) {
   const args = [...config.args, "--listen", `unix://${path}`];
-  const options = { env: config.env, stdio: "ignore" as const };
+  // Launchers need not forward signals to their listener. Own a separate session for both.
+  const options = { env: config.env, stdio: "ignore" as const, detached: true };
   const setpriv = "/usr/bin/setpriv";
   if (!NodeFS.existsSync(setpriv)) return NodeChildProcess.spawn(config.binaryPath, args, options);
   // Check the parent after setting the death signal to cover a crash between fork and prctl.
@@ -76,6 +79,15 @@ export async function runCodexHost(
     readFrames(socket, (frame) => handle(socket, frame as HostRequest));
   });
 
+  function signalChild(signal: NodeJS.Signals) {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      signalProcessGroup(child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  }
+
   function stop() {
     if (stopping) return;
     stopping = true;
@@ -83,7 +95,7 @@ export async function runCodexHost(
     relay.close();
     const finish = () => {
       server.close();
-      void removeHostDirectory(paths)
+      void removeHostDirectory(paths, nativeInode)
         .finally(() => lock.close())
         .then(
           () => controller?.end(retiring ? "true\n" : "false\n"),
@@ -92,8 +104,8 @@ export async function runCodexHost(
     };
     if (!child) return finish();
     child.once("close", finish);
-    child.kill("SIGTERM");
-    NodeTimers.setTimeout(() => child?.kill("SIGKILL"), 2_000).unref();
+    signalChild("SIGTERM");
+    NodeTimers.setTimeout(() => signalChild("SIGKILL"), 2_000).unref();
   }
 
   const ownsNativeSocket = () =>
@@ -206,7 +218,7 @@ export async function runCodexHost(
   }
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stop);
-  process.on("exit", () => child?.kill("SIGKILL"));
+  process.on("exit", () => signalChild("SIGKILL"));
   server.on("error", stop);
   server.listen(paths.control, () => process.stdout.write("1"));
 }

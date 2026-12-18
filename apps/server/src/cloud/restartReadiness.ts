@@ -20,6 +20,7 @@ interface Options {
   readonly baseDir: string;
   readonly stateDir: string;
   readonly version: string;
+  readonly restart: (targetVersion: string, expiresAtMs: number) => void;
   readonly reserve: (runIds: readonly string[]) => Effect.Effect<RestartHold | undefined>;
 }
 
@@ -126,14 +127,17 @@ export async function listenForRestart(
           return;
         const reservation = hold;
         const unlock = release;
-        // A lost acknowledgement must not strand the server in restart mode.
+        // Only this server's supervising launcher can stop it. Give the launcher
+        // a shorter deadline on the same monotonic clock than the admission hold.
+        const expiresAtMs = Number(process.hrtime.bigint() / 1_000_000n) + Math.floor(leaseMs / 2);
+        options.restart(target, expiresAtMs);
         const timer = NodeTimers.setTimeout(() => {
           committed = undefined;
           unlock();
           void run(reservation.cancel);
         }, leaseMs);
         committed = { timer, release: unlock };
-        socket.end("accepted\n");
+        socket.end("requested\n");
         return;
       }
     } finally {

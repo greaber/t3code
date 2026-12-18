@@ -1,3 +1,4 @@
+import { makeRestartAdmission, RestartAdmission } from "./orchestration-v2/RestartAdmission.ts";
 import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -150,6 +151,20 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+  it.effect("keeps the active restart preference stable until the reservation is released", () => {
+    const gate = makeRestartAdmission();
+    return Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const previous = (yield* service.getSettings).continueThreadsAfterServerUpdate;
+      const patch = { continueThreadsAfterServerUpdate: !previous };
+      assert.isTrue(yield* gate.pause);
+      yield* Effect.flip(service.updateSettings(patch));
+      assert.equal((yield* service.getSettings).continueThreadsAfterServerUpdate, previous);
+      yield* gate.resume;
+      yield* service.updateSettings(patch);
+      assert.equal((yield* service.getSettings).continueThreadsAfterServerUpdate, !previous);
+    }).pipe(Effect.provide(layerServerSettings()), Effect.provideService(RestartAdmission, gate));
+  });
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

@@ -429,7 +429,7 @@ def guarded_claim(identity, candidate, key, inspect, clock):
                 "The staged runtime changed. No restart.")
         remaining()
         record(key, "attempted")
-        exchange(b"commit\n", b"accepted\n")
+        exchange(b"commit\n", b"requested\n")
     remaining()
 
 
@@ -450,6 +450,12 @@ def restart(identity):
 def restart_and_verify(command, target, old_pid, env):
     subprocess.run([command, "service", "restart", "--base-dir", BASE],
                    check=True, stdin=subprocess.DEVNULL, env=env)
+    verify_restart((None, old_pid, None, target))
+
+
+def verify_restart(identity):
+    _, old_pid, _, target = identity
+    command = RT / "versions" / target / "t3"
     for _ in range(90):
         try:
             server = json.loads((DATA / "server-runtime.json").read_text())
@@ -542,7 +548,7 @@ def record(key, action):
         tmp.replace(STATE / "last")
 
 
-def follow(*, probe=None, activate=restart, clock=time.monotonic, pause=time.sleep):
+def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.monotonic, pause=time.sleep):
     last_reason = None
     while MARKER.exists():
         try:
@@ -568,7 +574,12 @@ def follow(*, probe=None, activate=restart, clock=time.monotonic, pause=time.sle
                     record(key, "attempted")
                     print(f"Quiet window and final check passed. Activating {expected[3]}.", flush=True)
                 try:
-                    activate(expected)
+                    # The exact serving process has requested its own replacement.
+                    # Never issue an unconditional stop after the reservation expires.
+                    if candidate:
+                        verify(expected)
+                    else:
+                        activate(expected)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     print(f"Restart or verification failed ({type(exc).__name__}). Check service status. "
                           "No retry for this staging.", flush=True)

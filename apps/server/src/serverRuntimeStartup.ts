@@ -711,7 +711,8 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   );
 
   const reserve = providerRuntimeRecovery.reserveRestart;
-  if (launcher.managed && reserve) {
+  const restart = launcher.restartStaged;
+  if (launcher.managed && reserve && restart) {
     const run = Effect.runPromiseWith(yield* Effect.context<never>());
     yield* Effect.forkScoped(
       commandGate.awaitCommandReady.pipe(
@@ -725,6 +726,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
                     stateDir: serverConfig.stateDir,
                     version: packageJson.version,
                     reserve,
+                    restart,
                   },
                   run,
                 ),

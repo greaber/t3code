@@ -136,6 +136,7 @@ export interface ServiceUnit {
   readonly path: string;
   /** systemd and Task Scheduler keep a loaded copy; launchd re-reads the plist at bootstrap. */
   readonly reload: () => Promise<void>;
+  readonly confirmsRestart?: (command: string) => Promise<boolean>;
 }
 
 const SCHTASKS = () => windowsSystem32Path(process.env, "schtasks.exe");
@@ -228,6 +229,26 @@ async function serviceUnitFromEnvironment(
     );
   return {
     path: NodePath.join(unitDir, unitName),
+    confirmsRestart: async (command) => {
+      const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
+        "systemctl",
+        [
+          "--user",
+          "show",
+          unitName,
+          "--property=MainPID,ActiveState,Restart,NeedDaemonReload,ExecStart",
+        ],
+        { timeout: 5000 },
+      );
+      const lines = stdout.trim().split("\n");
+      return (
+        lines.includes("MainPID=" + process.pid) &&
+        lines.includes("Restart=always") &&
+        lines.includes("ActiveState=active") &&
+        lines.includes("NeedDaemonReload=no") &&
+        lines.some((line) => line.startsWith("ExecStart={ path=" + command + " ;"))
+      );
+    },
     reload: async () => {
       await new Promise<void>((resolve, reject) => {
         NodeChildProcess.spawn("systemctl", ["--user", "daemon-reload"], {
@@ -1114,18 +1135,20 @@ export class Launcher {
     this.#stopRequested = true;
     this.#stopSignal.abort();
     this.#clearTimer();
-    this.#enqueue(async () => {
-      // Let in-progress updates start replacements first; replacements observe the marker and own pre-activation tunnel cleanup.
-      this.#stopping = true;
-      // An exit-78 transition queued before this one may have started the owner poll.
-      this.#clearTimer();
-      const child = this.#child?.process;
-      this.#child = null;
-      if (child !== undefined) await this.#terminate(child, signal);
-      this.#done = true;
-      this.#completion.resolve();
-    });
+    this.#enqueue(() => this.#finishStop(signal));
     await this.#completion.promise.catch(() => undefined);
+  }
+
+  async #finishStop(signal: NodeJS.Signals) {
+    // Let in-progress updates start replacements first; replacements observe the marker and own pre-activation tunnel cleanup.
+    this.#stopping = true;
+    // An exit-78 transition queued before this one may have started the owner poll.
+    this.#clearTimer();
+    const child = this.#child?.process;
+    this.#child = null;
+    if (child !== undefined) await this.#terminate(child, signal);
+    this.#done = true;
+    this.#completion.resolve();
   }
 
   #clearTimer(): void {
@@ -1292,6 +1315,7 @@ export class Launcher {
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
       childVersion: version,
+      ...(this.#canRestartStaged() ? { stagedRestart: true } : {}),
       ...(update === undefined ? {} : { update }),
     };
     const spawnArguments = runtimeSpawnArguments(paths);
@@ -1342,8 +1366,80 @@ export class Launcher {
     }
   }
 
+  #canRestartStaged() {
+    return (
+      this.#serviceUnit?.confirmsRestart !== undefined &&
+      this.#environment[SERVICE_UNIT_ENV] === "t3code.service" &&
+      this.#environment.T3CODE_DURABLE_CODEX === "1" &&
+      this.#environment.T3CODE_RESTART_READINESS === "1"
+    );
+  }
+
+  // A stale watcher must never stop a new service by name. This transition runs
+  // on the owning launcher, serialized with updates and scoped to one child.
+  async #restartStaged(child: ManagedChild, target: string, expiresAtMs: number) {
+    const unit = this.#serviceUnit;
+    const valid = () => {
+      const remaining = expiresAtMs - Number(process.hrtime.bigint() / 1_000_000n);
+      return (
+        remaining > 0 &&
+        remaining <= 15_000 &&
+        !this.#stopRequested &&
+        child.role === "active" &&
+        child.process.exitCode === null &&
+        child.process.signalCode === null &&
+        child.process.connected
+      );
+    };
+    if (
+      !unit?.confirmsRestart ||
+      !this.#canRestartStaged() ||
+      !valid() ||
+      compareExactServiceVersions(target, child.version) <= 0
+    )
+      return;
+    try {
+      // The outgoing server holds the selection lock until shutdown. Reload
+      // before stopping so Restart=always starts the newly staged launcher.
+      const state = await readServiceState(this.#statePath);
+      if (
+        state.update ||
+        state.activeVersion !== target ||
+        (await NodeFSP.readFile(restartPendingPath(this.#baseDir), "utf8")).trim() !== target ||
+        !(await runtimeExists(this.#baseDir, target))
+      )
+        return;
+      await unit.reload();
+      if (
+        !(await unit.confirmsRestart(
+          NodePath.join(this.#baseDir, "runtime", "versions", target, "t3"),
+        )) ||
+        !valid()
+      )
+        return;
+      // The launcher cannot import the Effect-backed contracts barrel at startup.
+      const marker: typeof import("@t3tools/contracts").DESKTOP_UPDATE_RESTART_MARKER_FILE =
+        "desktop-update-restart";
+      const file = NodePath.join(this.#baseDir, "runtime", marker);
+      NodeFS.writeFileSync(file, "", { mode: 0o600, flag: "wx" });
+      if (!valid()) {
+        NodeFS.unlinkSync(file);
+        return;
+      }
+    } catch {
+      this.#log("[service-launcher] Declined staged restart during preparation.\n");
+      return;
+    }
+    this.#stopRequested = true;
+    this.#stopSignal.abort();
+    await this.#finishStop("SIGTERM");
+  }
+
   async #handleMessage(child: ManagedChild, message: ServiceLauncherChildMessage): Promise<void> {
     if (this.#child !== child || this.#stopping) return;
+    if (message.type === "restart-staged") {
+      return this.#restartStaged(child, message.targetVersion, message.expiresAtMs);
+    }
     if (message.type === "request-update") {
       await this.#handleUpdateRequest(child, message);
       return;

@@ -127,12 +127,18 @@ export interface ServiceState {
 }
 
 export interface ServiceLauncherContext {
+  readonly stagedRestart?: true;
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
   readonly update?: ServiceUpdateRecord;
 }
 
 export type ServiceLauncherChildMessage =
+  | {
+      readonly type: "restart-staged";
+      readonly targetVersion: string;
+      readonly expiresAtMs: number;
+    }
   | {
       readonly type: "request-update";
       readonly targetVersion: string;
@@ -345,6 +351,7 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   return {
     protocol: parsed.protocol,
     childVersion: parsed.childVersion,
+    ...(parsed.stagedRestart === true ? { stagedRestart: true } : {}),
     ...(update === undefined ? {} : { update }),
   };
 }
@@ -353,6 +360,15 @@ export function decodeServiceLauncherChildMessage(
   value: unknown,
 ): ServiceLauncherChildMessage | undefined {
   if (!isRecord(value)) return undefined;
+  if (
+    value.type === "restart-staged" &&
+    typeof value.targetVersion === "string" &&
+    isExactServiceVersion(value.targetVersion) &&
+    typeof value.expiresAtMs === "number" &&
+    Number.isSafeInteger(value.expiresAtMs)
+  ) {
+    return { type: value.type, targetVersion: value.targetVersion, expiresAtMs: value.expiresAtMs };
+  }
   if (
     value.type === "request-update" &&
     typeof value.targetVersion === "string" &&

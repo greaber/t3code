@@ -90,6 +90,7 @@ class WatcherTest(unittest.TestCase):
         self.key = watcher.generation()
         self.now = 0
         self.activated = []
+        self.verified = []
         self.preflight = self.enterContext(patch.object(watcher, "output", return_value=json.dumps({
             "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 1,
         })))
@@ -113,9 +114,9 @@ class WatcherTest(unittest.TestCase):
             self.assertEqual("attempted", watcher.disposition(watcher.generation()))
             self.activated.append(self.now)
 
-        watcher.follow(activate=activate, pause=pause, clock=lambda: self.now)
+        watcher.follow(activate=activate, verify=lambda identity: self.verified.append(self.now), pause=pause, clock=lambda: self.now)
 
-    def exchange(self, *, ready=b"ready\n", accepted=b"accepted\n", before_ready=lambda: None,
+    def exchange(self, *, ready=b"ready\n", accepted=b"requested\n", before_ready=lambda: None,
                  before_ack=lambda: None):
         conn, _ = self.listener.accept()
         conn.settimeout(3)
@@ -189,7 +190,8 @@ class WatcherTest(unittest.TestCase):
                 self.db.commit()
 
         self.assertEqual(b"commit\n", self.guarded(1000, step))
-        self.assertEqual([660], self.activated)
+        self.assertEqual([660], self.verified)
+        self.assertFalse(self.activated)
         self.preflight.assert_called_once_with(self.command, "__service-preflight", "--database-path",
                                                watcher.DATA / "statev2.sqlite", "--launcher-protocol", "4")
 
@@ -201,7 +203,8 @@ class WatcherTest(unittest.TestCase):
             self.follow(630)
             self.assertEqual(b"", first.result())
             self.assertEqual(b"commit\n", second.result())
-        self.assertEqual([630], self.activated)
+        self.assertEqual([630], self.verified)
+        self.assertFalse(self.activated)
 
     def test_missing_private_endpoint_does_not_count_toward_idle(self):
         self.turns()

@@ -18,7 +18,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -32,7 +31,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { makeRestartAdmission } from "./RestartAdmission.ts";
+import { RestartAdmission, type makeRestartAdmission } from "./RestartAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
@@ -440,13 +439,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) => new EffectOutboxError({ operation, cause })),
       );
 
-    const environment = yield* HostProcess.Environment;
-    const restartAdmission =
-      (yield* HostProcess.Platform) === "linux" &&
-      environment.T3CODE_DURABLE_CODEX === "1" &&
-      environment.T3CODE_RESTART_READINESS === "1"
-        ? makeRestartAdmission()
-        : undefined;
+    const restartAdmission = yield* RestartAdmission;
     const service: EffectOutboxV2Shape = {
       ...(restartAdmission ? { restartAdmission } : {}),
       restartIdle: sql`SELECT 1 FROM orchestration_v2_effect_outbox

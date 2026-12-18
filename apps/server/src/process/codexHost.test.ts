@@ -11,6 +11,7 @@ import * as NodeStreamConsumers from "node:stream/consumers";
 
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { vi } from "vite-plus/test";
 
 import {
   hasParkedCodexHost,
@@ -195,6 +196,46 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     await (await test.open()).close();
   });
 
+  it.each([true, false])("reopens after wrapper exit (listener unlinks %s)", async (unlink) => {
+    await using test = await fixture();
+    const wrapper = `
+      const child = require("node:child_process").spawn(process.execPath, process.argv.slice(1), {
+        stdio: ["ignore", "ignore", "ignore", "ipc"]
+      });
+      child.once("exit", () => process.exit(0));
+    `;
+    const listener = `
+      function stop() {
+        if (${String(unlink)}) {
+          require("node:fs").unlinkSync(process.argv.at(-1).slice("unix://".length));
+        }
+        process.exit(0);
+      }
+      process.on("SIGTERM", () => {
+        if (process.connected) process.once("disconnect", stop);
+        else stop();
+      });
+      ${native}
+    `;
+    const launcher = ["-e", wrapper, "--"];
+    const host = await test.open({ args: [...launcher, ...launcher, "-e", listener, "--"] });
+    const { exited } = await observeExit(host.socketPath);
+    try {
+      await host.close();
+      await expect(NodeFSP.stat(test.paths.directory)).rejects.toMatchObject({ code: "ENOENT" });
+      await exited;
+    } finally {
+      if (NodeFS.existsSync(host.socketPath)) {
+        NodeNet.createConnection(host.socketPath)
+          .on("error", () => {})
+          .end("exit");
+        await exited;
+        await test.retire();
+      }
+    }
+    await (await test.open()).close();
+  });
+
   it("leaves a surviving native listener and untrusted socket entries intact", async () => {
     await using test = await fixture();
     const { directory, native } = test.paths;
@@ -341,13 +382,58 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     const adopted = await test.open({ adopt: true });
     expect(await identify(adopted)).toEqual(original);
     expect(await adopted.reserveRestart()).toBe(true);
-    await adopted.cancelRestart();
     const moved = adopted.socketPath + ".moved";
     await NodeFSP.rename(adopted.socketPath, moved);
     try {
       expect(await adopted.reserveRestart()).toBe(false);
     } finally {
       await NodeFSP.rename(moved, adopted.socketPath);
+    }
+    const newThread = { ...target, threadId: "after-refusal" };
+    await expect(adopted.register(newThread)).rejects.toThrow();
+    await adopted.cancelRestart();
+    await adopted.register(newThread);
+  });
+
+  it("drains late restart replies without losing the owner or stranding the relay", async () => {
+    await using test = await fixture();
+    using dial = vi.spyOn(NodeNet.Socket.prototype, "connect");
+    const host = await test.open({ wrap: withCgroups() });
+    const owner = dial.mock.contexts[0];
+    if (!(owner instanceof NodeNet.Socket)) throw new Error("Missing controller");
+    const original = await identify(host);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      expect(await host.reserveRestart()).toBe(true);
+      owner.pause();
+      const recheck = host.reserveRestart();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await Promise.race([recheck, Promise.resolve("pending")])).toBe(false);
+      expect(owner.timeout).toBe(0);
+
+      const release = host.cancelRestart().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await Promise.race([release, Promise.resolve("pending")])).toBeInstanceOf(Error);
+      expect(owner.timeout).toBe(0);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await host.reserveRestart()).toBe(false);
+      const credential = host.register(target);
+      expect(owner.timeout).toBe(15_000);
+      owner.resume();
+      await expect(credential).resolves.toMatchObject({ endpoint: expect.any(String) });
+      expect(await identify(host)).toEqual(original);
+
+      expect(await host.reserveRestart()).toBe(true);
+      const unregister = host.unregister(target.threadId);
+      const pending = host.reserveRestart();
+      const cancel = host.cancelRestart();
+      expect(owner.timeout).toBe(15_000);
+      expect(await pending).toBe(false);
+      await Promise.all([unregister, cancel]);
+      expect(owner.timeout).toBe(0);
+    } finally {
+      owner.resume();
+      vi.useRealTimers();
     }
   });
 
