@@ -1591,7 +1591,7 @@ describe("CodexAdapterV2 session initialize", () => {
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
 
-  it.effect.each(["rejected", "undecodable"])("guards a shared host on %s resume", (reply) =>
+  it.effect.each(["rejected", "archive", "undecodable"])("guards %s resume", (reply) =>
     Effect.gen(function* () {
       const nativeThreadId = "goal-thread";
       const threadId = ThreadId.make("active");
@@ -1644,16 +1644,35 @@ describe("CodexAdapterV2 session initialize", () => {
             {
               type: "emit_inbound",
               frame:
-                reply === "rejected"
-                  ? {
+                reply === "undecodable"
+                  ? { id: 6, result: {} }
+                  : {
                       id: 6,
                       error: {
                         code: -32600,
-                        message: "thread busy-thread already has an active writer",
+                        message:
+                          reply === "archive"
+                            ? "session busy-thread is archived"
+                            : "thread busy-thread already has an active writer",
                       },
-                    }
-                  : { id: 6, result: {} },
+                    },
             },
+            ...(reply === "archive"
+              ? [
+                  {
+                    type: "expect_outbound" as const,
+                    frame: {
+                      id: 7,
+                      method: "thread/unarchive",
+                      params: { threadId: "busy-thread" },
+                    },
+                  },
+                  {
+                    type: "emit_inbound" as const,
+                    frame: { id: 7, error: { code: -32600, message: "cannot unarchive" } },
+                  },
+                ]
+              : []),
           ]),
         }),
         (entry) =>
@@ -1736,7 +1755,7 @@ describe("CodexAdapterV2 session initialize", () => {
         providerThread: busy,
         runId: RunId.make("busy-run"),
       });
-      assert.equal(yield* session.runtime.parkForRestart(turns), reply === "rejected");
+      assert.equal(yield* session.runtime.parkForRestart(turns), reply !== "undecodable");
     }).pipe(
       Effect.scoped,
       Effect.provide(

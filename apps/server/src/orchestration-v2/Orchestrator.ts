@@ -213,7 +213,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
-import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
+import { ProviderSessionManagerV2, retryRestartLoad } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
@@ -3646,25 +3646,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (providerThread?.providerSessionId == null) return;
       const session = yield* providerSessions.get(providerThread.providerSessionId);
       if (Option.isNone(session) || session.value.endRestartLoad === undefined) return;
-      // Several starts can fail before the adapter learns which retry owns the load.
-      let sourceId = run.restartContinuationOfRunId;
-      const seen = new Set([runId]);
-      while (session.value.retryRestartLoad !== undefined && !seen.has(sourceId)) {
-        seen.add(sourceId);
-        yield* session.value.retryRestartLoad({
-          providerThread,
-          runId: sourceId,
-          retryRunId: runId,
-        });
-        const source = yield* projectionStore.getRun(threadId, sourceId);
-        if (
-          source?.status !== "failed" ||
-          source.providerThreadId !== providerThread.id ||
-          source.restartContinuationOfRunId === undefined
-        )
-          break;
-        sourceId = source.restartContinuationOfRunId;
-      }
+      yield* retryRestartLoad(session.value, providerThread, run, (id) =>
+        projectionStore.getRun(threadId, id),
+      );
       yield* session.value.endRestartLoad({ providerThread, runId });
     },
     Effect.catchCause((cause) => Effect.logWarning("Failed to end a restart load", { cause })),

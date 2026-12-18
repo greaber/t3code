@@ -499,6 +499,10 @@ function makeLocalCommandHarness(input: {
   readonly ensureThreadFailure?: unknown;
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeFailure?: ProviderAdapter.ProviderAdapterV2Error;
+  readonly restartLoad?: Pick<
+    ProviderAdapter.ProviderAdapterV2SessionRuntime,
+    "retryRestartLoad" | "endRestartLoad"
+  >;
   readonly interruptOpen?: boolean;
   readonly interruptRunBeforeOpenFailure?: boolean;
   readonly writeFailure?: unknown;
@@ -1158,6 +1162,7 @@ function makeLocalCommandHarness(input: {
     lastError: null,
   };
   const resumeFallbackSession = {
+    ...input.restartLoad,
     driver: providerThread.driver,
     providerSession,
     resumeThread: () =>
@@ -1432,6 +1437,7 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
+          forgetLoadedProviderThread: () => Effect.void,
           get: () =>
             Effect.succeed(
               input.previousTurn?.liveSession === false
@@ -3403,6 +3409,59 @@ effectIt.effect("fails rather than retries a provider thread request with an unk
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");
   }),
+);
+
+effectIt.effect(
+  "abandons a restart load from an earlier failed start before opening a fresh session",
+  () =>
+    Effect.gen(function* () {
+      const first = RunId.make("first-load");
+      const retry = RunId.make("failed-before-load");
+      let owner: RunId | undefined = first;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        historyReadFailureAfterFallback: "No history available on the replacement",
+        restartLoad: {
+          retryRestartLoad: ({ runId, retryRunId }) =>
+            Effect.sync(() => {
+              if (owner === runId) owner = retryRunId;
+            }),
+          endRestartLoad: ({ runId, providerThread }) =>
+            Effect.sync(() => {
+              if (
+                owner === runId &&
+                providerThread.nativeThreadRef?.nativeId === "native-resume-thread"
+              )
+                owner = undefined;
+            }),
+        },
+      });
+      const projection = harness.projection();
+      const run = projection.runs[0]!;
+      harness.setProjection({
+        ...projection,
+        runs: [
+          { ...run, id: first, ordinal: 1, status: "failed", activeAttemptId: null },
+          {
+            ...run,
+            id: retry,
+            ordinal: 2,
+            status: "failed",
+            activeAttemptId: null,
+            restartContinuationOfRunId: first,
+          },
+          { ...run, ordinal: 3, restartContinuationOfRunId: retry },
+        ],
+      });
+      let stillLoaded: RunId | undefined = first;
+      harness.fallbackEnsureThread.mockImplementation(() => {
+        stillLoaded = owner;
+        return Effect.succeed({ ...projection.providerThreads.at(-1)!, nativeThreadRef: null });
+      });
+      const failure = yield* Effect.flip(harness.start);
+      expect(failure.cause).toMatchObject({ _tag: "ProjectionStoreReadError" });
+      expect(stillLoaded).toBeUndefined();
+    }),
 );
 
 effectIt.effect("fails rather than starts a fresh thread when a resume outcome is unknown", () =>

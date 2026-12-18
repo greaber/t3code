@@ -10309,7 +10309,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       !restartLoad.loaded &&
                       isCodexAppServerRequestError(error) &&
                       error.operation === "receive-response" &&
-                      error.method === "thread/resume"
+                      (error.method === "thread/resume" || error.method === "thread/unarchive")
                     )
                       restartLoads.delete(nativeThreadId);
                   }),

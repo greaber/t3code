@@ -2134,17 +2134,10 @@ export const layer: Layer.Layer<
               handoff.toProviderThreadId === providerThread.id &&
               handoff.strategy === "manual_context",
           );
-        // The failed start that this run retries can leave the thread loaded, and then no load
-        // tells the provider which run its restart load is for.
-        if (
-          run.restartContinuationOfRunId !== undefined &&
-          session.retryRestartLoad !== undefined
-        ) {
-          yield* session.retryRestartLoad({
-            providerThread,
-            runId: run.restartContinuationOfRunId,
-            retryRunId: run.id,
-          });
+        if (run.restartContinuationOfRunId !== undefined) {
+          yield* ProviderSessionManager.retryRestartLoad(session, providerThread, run, (id) =>
+            Effect.succeed(projection.runs.find((source) => source.id === id)),
+          );
         }
         const resumed = yield* Effect.result(
           uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory
@@ -2255,6 +2248,10 @@ export const layer: Layer.Layer<
             ],
           });
           if (!abandoned.committed) return undefined;
+        }
+        // The replacement's first turn cannot settle a load on the old native thread.
+        if (run.restartContinuationOfRunId !== undefined && session.endRestartLoad !== undefined) {
+          yield* session.endRestartLoad({ providerThread, runId: run.id });
         }
         yield* providerSessions.forgetLoadedProviderThread({
           providerSessionId: session.providerSessionId,
