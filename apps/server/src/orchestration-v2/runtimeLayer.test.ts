@@ -2843,6 +2843,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       assert.equal(page.items.length, 1);
       const reply = page.items[0]?.item;
       assert.equal(reply?.type === "user_message" && reply.text, "Blue");
+      const detail = yield* store.getTurnItem({ threadId, itemId: item.id });
+      assert.equal(detail?.type === "user_message" && detail.text, "Blue");
       const { projection } = yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
       assert.equal(projection.messages[0]?.text, "Blue");
       assert.equal(projection.turnItems.find((row) => row.type === "user_message")?.text, "Blue");

@@ -7256,6 +7256,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             : decodeTurnItemPayload(rows[0].payload_json),
         ),
         Effect.flatMap((item) => {
+          if (item?.type === "user_message" && item.messageId.startsWith(asyncAnswerPrefix)) {
+            return readAnswerHistory([item]).pipe(
+              Effect.map((history) => history?.turnItem(item) ?? item),
+            );
+          }
           if (item?.type !== "notification" || item.detail?.trim() || item.runId === null) {
             return Effect.succeed(item);
           }
