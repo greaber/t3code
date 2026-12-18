@@ -15,6 +15,12 @@ import androidx.core.content.ContextCompat
 import codes.t3.android.MainActivity
 import codes.t3.android.R
 
+private fun requestTagPrefix(envId: String, threadId: String) =
+    "req:${envId.length}:$envId:${threadId.length}:$threadId:"
+
+internal fun requestTag(envId: String, threadId: String, requestId: String) =
+    requestTagPrefix(envId, threadId) + requestId
+
 class T3Notifier(private val context: Context) {
     companion object {
         const val CHANNEL_SYNC = "t3_sync_service"
@@ -24,7 +30,6 @@ class T3Notifier(private val context: Context) {
         const val EXTRA_THREAD_ID = "t3_thread_id"
         const val EXTRA_REQUEST_ID = "t3_request_id"
         const val EXTRA_DECISION = "t3_decision"
-        const val EXTRA_NOTIFICATION_ID = "t3_notification_id"
     }
 
     init {
@@ -107,7 +112,8 @@ class T3Notifier(private val context: Context) {
         prompt: String?,
     ) {
         if (!canPostNotifications()) return
-        val notificationId = ("req:$envId:$threadId:$requestId").hashCode()
+        val tag = requestTag(envId, threadId, requestId)
+        val notificationId = tag.hashCode()
         val openPending = threadPendingIntent(envId, threadId, notificationId)
         val header = if (kind == "user_input") "Question · $threadTitle" else "Approval · $threadTitle"
         val body = prompt?.take(180)?.ifBlank { "Agent is waiting for your input" }
@@ -135,19 +141,28 @@ class T3Notifier(private val context: Context) {
             )
         }
 
-        postAlert(notificationId, builder.build())
+        postAlert(notificationId, builder.build(), tag)
     }
 
-    private fun postAlert(notificationId: Int, notification: Notification) {
+    private fun postAlert(notificationId: Int, notification: Notification, tag: String? = null) {
         try {
-            NotificationManagerCompat.from(context).notify(notificationId, notification)
+            NotificationManagerCompat.from(context).notify(tag, notificationId, notification)
         } catch (_: SecurityException) {
             // Permission can be revoked after the check. Keep processing server updates.
         }
     }
 
-    fun cancelNotification(notificationId: Int) {
-        NotificationManagerCompat.from(context).cancel(notificationId)
+    fun cancelThreadRequests(envId: String, threadId: String) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val prefix = requestTagPrefix(envId, threadId)
+        for (alert in manager.activeNotifications) {
+            if (alert.tag?.startsWith(prefix) == true) manager.cancel(alert.tag, alert.id)
+        }
+    }
+
+    fun cancelPendingRequest(envId: String, threadId: String, requestId: String) {
+        val tag = requestTag(envId, threadId, requestId)
+        NotificationManagerCompat.from(context).cancel(tag, tag.hashCode())
     }
 
     private fun threadPendingIntent(envId: String, threadId: String, requestCode: Int): PendingIntent {
@@ -172,11 +187,11 @@ class T3Notifier(private val context: Context) {
         notificationId: Int,
     ): PendingIntent {
         val intent = Intent(context, NotificationActionReceiver::class.java).apply {
+            identifier = requestTag(envId, threadId, requestId)
             putExtra(EXTRA_ENV_ID, envId)
             putExtra(EXTRA_THREAD_ID, threadId)
             putExtra(EXTRA_REQUEST_ID, requestId)
             putExtra(EXTRA_DECISION, decision)
-            putExtra(EXTRA_NOTIFICATION_ID, notificationId)
         }
         return PendingIntent.getBroadcast(
             context,

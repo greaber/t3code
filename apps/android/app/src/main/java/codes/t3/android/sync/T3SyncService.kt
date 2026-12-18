@@ -151,7 +151,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val threadId = intent.getStringExtra(T3Notifier.EXTRA_THREAD_ID) ?: return
         val requestId = intent.getStringExtra(T3Notifier.EXTRA_REQUEST_ID) ?: return
         val decision = intent.getStringExtra(T3Notifier.EXTRA_DECISION) ?: return
-        val notifId = intent.getIntExtra(T3Notifier.EXTRA_NOTIFICATION_ID, 0)
 
         val app = context.applicationContext as? T3Application ?: return
         val pendingResult = goAsync()
@@ -159,9 +158,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
             try {
                 app.syncManager.start()
                 app.syncManager.respondApproval(envId, threadId, requestId, decision)
-                if (notifId != 0) {
-                    app.syncManager.notifier.cancelNotification(notifId)
-                }
             } catch (_: Throwable) {
                 // User can still tap into the thread if offline.
             } finally {

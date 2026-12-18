@@ -21,6 +21,7 @@ object T3RpcMethods {
     const val SERVER_REFRESH_PROVIDERS = "server.refreshProviders"
     const val SUBSCRIBE_SHELL = "orchestration.subscribeShell"
     const val SUBSCRIBE_THREAD = "orchestration.subscribeThread"
+    const val GET_THREAD_FAMILY = "orchestration.getThreadFamily"
     const val SYNC_THREADS = "orchestration.syncThreads"
     const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
     const val LAUNCH_THREAD = "orchestration.launchThread"
@@ -582,6 +583,18 @@ object T3ProtocolParser {
             }
         }
 
+        return ParsedThreadProjection(
+            threadId = threadId,
+            snapshotSequence = snapshotSequence,
+            title = title,
+            status = status,
+            activeRunId = activeRunId,
+            items = parsedItems,
+            requests = parseRuntimeRequests(projectionObj),
+        )
+    }
+
+    internal fun parseRuntimeRequests(projectionObj: JsonObject): List<ParsedRuntimeRequest> {
         val requestItemById = buildMap<String, JsonObject> {
             fun collectFrom(arr: JsonArray?) {
                 if (arr == null) return
@@ -592,26 +605,16 @@ object T3ProtocolParser {
                     put(reqId, item)
                 }
             }
-            collectFrom(rawTurnItems)
-            collectFrom(visibleItems)
+            collectFrom(projectionObj["turnItems"] as? JsonArray)
+            collectFrom(projectionObj["visibleTurnItems"] as? JsonArray)
         }
 
         val requestsArr = projectionObj["runtimeRequests"] as? JsonArray ?: JsonArray(emptyList())
-        val parsedRequests = requestsArr.mapNotNull { elem ->
+        return requestsArr.mapNotNull { elem ->
             val r = elem as? JsonObject ?: return@mapNotNull null
             val reqId = r["id"]?.jsonPrimitive?.contentOrNull
             parseRuntimeRequest(r, reqId?.let { requestItemById[it] })
         }
-
-        return ParsedThreadProjection(
-            threadId = threadId,
-            snapshotSequence = snapshotSequence,
-            title = title,
-            status = status,
-            activeRunId = activeRunId,
-            items = parsedItems,
-            requests = parsedRequests,
-        )
     }
 
     internal fun parseHistoryPage(page: JsonObject): List<ParsedTurnItem> {
@@ -1063,8 +1066,10 @@ object T3ProtocolParser {
                 else -> "approval"
             }
         val rawStatus = obj["status"]?.jsonPrimitive?.contentOrNull ?: "pending"
-        val status = if (!isTurn) rawStatus else when (rawStatus) {
-            "waiting", "running", "pending" -> "pending"
+        val status = when {
+            rawStatus == "waiting" -> "pending"
+            !isTurn -> rawStatus
+            rawStatus == "running" || rawStatus == "pending" -> "pending"
             else -> "resolved"
         }
         val createdAt = parseIsoToEpochMs(
