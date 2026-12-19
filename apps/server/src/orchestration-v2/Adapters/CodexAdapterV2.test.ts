@@ -1605,7 +1605,7 @@ describe("CodexAdapterV2 session initialize", () => {
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
 
-  it.effect.each(["scheduled", "interactive", "loading", "failed"] as const)(
+  it.effect.each(["scheduled", "interactive", "loading", "failed", "replacement"] as const)(
     "releases the tool relay only after the last native session unloads (%s)",
     (first) =>
       Effect.gen(function* () {
@@ -1646,15 +1646,22 @@ describe("CodexAdapterV2 session initialize", () => {
             entries: withConfigReadBeforeTurnStart([
               ...replayPreamble("scheduled").slice(0, 3),
               ...start(2, "scheduled"),
-              ...(first === "failed"
-                ? unload(3, "scheduled")
-                : first === "loading"
-                  ? [
-                      ...unload(3, "scheduled"),
-                      ...start(4, "interactive"),
-                      ...unload(5, "interactive"),
-                    ]
-                  : [...start(3, "interactive"), ...unload(4, first), ...unload(5, last)]),
+              ...(first === "replacement"
+                ? [
+                    ...start(3, "interactive"),
+                    ...start(4, "replacement"),
+                    ...unload(5, "replacement"),
+                    ...unload(6, "scheduled"),
+                  ]
+                : first === "failed"
+                  ? unload(3, "scheduled")
+                  : first === "loading"
+                    ? [
+                        ...unload(3, "scheduled"),
+                        ...start(4, "interactive"),
+                        ...unload(5, "interactive"),
+                      ]
+                    : [...start(3, "interactive"), ...unload(4, first), ...unload(5, last)]),
             ]),
           }),
           undefined,
@@ -1680,7 +1687,21 @@ describe("CodexAdapterV2 session initialize", () => {
           },
         );
         const scheduled = yield* session.ensureThread(owner);
-        if (first === "loading") {
+        if (first === "replacement") {
+          const interactive = yield* session.ensureThread(owner);
+          const replacement = yield* session.runtime.ensureThread({
+            threadId: owner,
+            existingProviderThread: { ...interactive, nativeThreadRef: null },
+            forceNewNativeThread: true,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* session.runtime.unloadThread!({
+            providerThread: { ...replacement, id: interactive.id },
+          });
+          assert.deepEqual(removed, []);
+          yield* session.runtime.unloadThread!({ providerThread: scheduled });
+        } else if (first === "loading") {
           const second = yield* session.ensureThread(owner).pipe(Effect.forkChild);
           yield* Deferred.await(loading);
           yield* session.runtime.unloadThread!({ providerThread: scheduled });
