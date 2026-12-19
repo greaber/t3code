@@ -22,6 +22,7 @@ HOME = Path.home()
 BASE = HOME / ".t3"
 DATA = BASE / "userdata"
 RT = BASE / "runtime"
+CGROUPS = Path("/sys/fs/cgroup")
 UNIT = "t3-restart-when-idle"
 STATE = HOME / ".local" / "state" / UNIT
 MARKER = RT / ".restart-pending"
@@ -77,7 +78,7 @@ def snapshot():
             and Path(f"/proc/{pid}/exe").readlink() == RT / "versions" / current / "t3"
             and Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1] == info["MainPID"],
             "The running server does not match the service.")
-    cgroup = Path("/sys/fs/cgroup") / info["ControlGroup"].lstrip("/")
+    cgroup = CGROUPS / info["ControlGroup"].lstrip("/")
     require(cgroup.name == "t3code.service" and cgroup.is_dir(), "No T3 cgroup.")
     identity = (info["InvocationID"], str(pid), current, version)
     return identity, cgroup, port
@@ -348,7 +349,7 @@ def session_host(group, session, procfs=Path("/proc")):
     require(len(fields) > 19 and fields[19].isdigit(), "Missing Codex host start time.")
     cgroup = (proc / "cgroup").read_text().strip()
     require(cgroup.startswith("0::/"), "Missing Codex host scope.")
-    scope = Path("/sys/fs/cgroup") / cgroup[4:]
+    scope = CGROUPS / cgroup[4:]
     require(scope.parent == group.parent / "app-t3code.slice" / "app-t3code-agents.slice"
             and continuing_host(proc, (proc / "exe").readlink(), scope),
             "Codex host is outside its durable scope.")
@@ -393,6 +394,9 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
             return False
         # If Chrome restarts a helper, it inherits the main process's new
         # scope. Walk the real children and verify every original member too.
+        group = (procfs / pid / "cgroup").read_text().strip()
+        if not group.startswith("0::/"):
+            return False
         pending = [(pid, server_pid)]
         tree = set()
         while pending:
@@ -401,8 +405,7 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
                 return False
             tree.add(member)
             if member != pid:
-                if member not in pids and ((procfs / member / "cgroup").read_text()
-                                           != (procfs / pid / "cgroup").read_text()):
+                if member not in pids and (procfs / member / "cgroup").read_text().strip() != group:
                     return False
                 owner, binary, args = process(member)
                 roles = [arg for arg in args if arg.startswith("--type=")]
@@ -415,7 +418,10 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
                     return False
             for task in (procfs / member / "task").iterdir():
                 pending.extend((child, member) for child in (task / "children").read_text().split())
-        if not pids <= tree:
+        # A concurrent exit can omit a surviving child from /proc/.../children.
+        # Account for the browser's own scope independently of that walk.
+        browser_scope = set((CGROUPS / group[4:] / "cgroup.procs").read_text().split())
+        if pid not in browser_scope or tree != pids | browser_scope:
             return False
         # A transfer can outlive the page that initiated it.
         connections = output("ss", "-Hntaup")

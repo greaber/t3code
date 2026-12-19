@@ -653,6 +653,11 @@ class WatcherTest(unittest.TestCase):
 
     def test_only_an_empty_server_owned_preview_browser_can_be_idle(self):
         proc = self.base / "proc"
+        groups = self.base / "cgroups"
+        self.stack.enter_context(patch.object(watcher, "CGROUPS", groups))
+        moved = groups / "app.slice/app-org.chromium.Chromium-71.scope/cgroup.procs"
+        moved.parent.mkdir(parents=True)
+        moved.write_text("71\n")
         exe = self.base / "tools/chrome-headless-shell/linux64/158.0.8127.88/chrome-headless-shell"
         profile = watcher.DATA / "server-browser/profiles/default"
         flags = f"--remote-debugging-pipe --user-data-dir={profile}"
@@ -684,12 +689,18 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(watcher.warm_preview(server, helpers, proc))
         # A relaunched network helper inherits the browser's new scope.
         original = helpers - {"73"}
+        moved.write_text("71\n73\n")
+        # A concurrent exit can make /proc omit another, still active child.
+        (proc / "71/task/71/children").write_text("72")
+        self.assertFalse(watcher.warm_preview(server, original, proc))
+        (proc / "71/task/71/children").write_text("72 73")
         self.assertFalse(watcher.warm_preview(server, original, proc))
         self.preflight.return_value = ""
         self.assertTrue(watcher.warm_preview(server, original, proc))
         (proc / "73/cgroup").write_text("0::/app.slice/other.scope\n")
         self.assertFalse(watcher.warm_preview(server, original, proc))
         (proc / "73/cgroup").write_text("0::/app.slice/app-org.chromium.Chromium-71.scope\n")
+        moved.write_text("71\n")
         # An active page on another browser thread must block even outside this scope.
         extra = proc / "71/task/80"
         extra.mkdir()
