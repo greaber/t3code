@@ -113,11 +113,14 @@ the same checks the watcher uses. A handoff candidate still needs five stable mi
 and a reservation from the running server. The sample can identify a tool that needs
 to finish, an unresolved request, or an active or unrecognized browser preview.
 
-An old environment-link card can still say “waiting” after its thread settles. It no
-longer blocks a handoff when the watcher can verify that the owning run, attempt and
-turn completed before settlement and the thread has no pending request. A persistent
-preview profile can keep Chromium running after the last tab closes. The watcher checks
-the whole browser process tree and network activity before treating those helpers as idle.
+An environment-link card can still say “waiting” after its thread settles. It stops
+blocking handoff only if it predates settlement, the owning run, attempt and turn had
+all finished by then, and the thread has no pending request.
+
+A persistent preview profile can keep Chromium running after the last tab closes.
+For both ordinary idle updates and guarded handoffs, the watcher verifies the browser
+belongs to this server and checks its whole process tree and network activity. An
+open page, a download in progress or an unknown helper still blocks the update.
 
 Check the user journal for
 `t3-restart-when-idle.service`. An explicit refusal starts another five-minute window.

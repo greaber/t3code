@@ -240,14 +240,20 @@ def handoff(db, busy):
                 JOIN orchestration_v2_projection_runs r ON r.thread_id=th.thread_id
                 JOIN orchestration_v2_projection_run_attempts a
                   ON a.thread_id=r.thread_id AND a.run_id=r.run_id
+                 AND a.provider_instance_id=r.provider_instance_id AND a.provider_thread_id=r.provider_thread_id
                 JOIN orchestration_v2_projection_provider_turns pt
                   ON pt.thread_id=a.thread_id AND pt.run_attempt_id=a.attempt_id
+                 AND pt.provider_thread_id=a.provider_thread_id
                 WHERE i.status='waiting' AND json_extract(i.payload_json,'$.linkStatus')='pending'
                   AND th.thread_id=i.thread_id AND r.run_id=i.run_id
                   AND pt.provider_thread_id=i.provider_thread_id AND pt.provider_turn_id=i.provider_turn_id
                   AND r.status='completed' AND a.status='completed' AND pt.status='completed'
-                  AND julianday(json_extract(th.payload_json,'$.settledAt')) >
-                      max(julianday(i.updated_at), julianday(r.completed_at), julianday(pt.completed_at))
+                  AND json_extract(th.payload_json,'$.settledOverride')='settled'
+                  AND julianday(json_extract(th.payload_json,'$.settledAt')) > julianday(i.updated_at)
+                  -- Automatic settlement can use the last run's exact completion time.
+                  AND julianday(json_extract(th.payload_json,'$.settledAt')) >=
+                      max(julianday(r.completed_at), julianday(json_extract(a.payload_json,'$.completedAt')),
+                          julianday(pt.completed_at))
                   AND (json_extract(th.payload_json,'$.unsettledAt') IS NULL OR
                        julianday(json_extract(th.payload_json,'$.settledAt')) >
                        julianday(json_extract(th.payload_json,'$.unsettledAt')))
@@ -382,13 +388,22 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
         profiles = [Path(a.split("=", 1)[1]) for a in args if a.startswith("--user-data-dir=")]
         if len(profiles) != 1 or profiles[0].parent != DATA / "server-browser/profiles":
             return False
-        pids.add(pid)
-        children = set()
-        for member in pids:
+        # If Chrome restarts a helper, it inherits the main process's new
+        # scope. Walk the real children and verify every original member too.
+        pending = [(pid, server_pid)]
+        tree = set()
+        while pending:
+            member, parent = pending.pop()
+            if member in tree:
+                return False
+            tree.add(member)
             if member != pid:
+                if member not in pids and ((procfs / member / "cgroup").read_text()
+                                           != (procfs / pid / "cgroup").read_text()):
+                    return False
                 owner, binary, args = process(member)
                 roles = [arg for arg in args if arg.startswith("--type=")]
-                if owner not in pids or binary != exe or len(roles) != 1:
+                if owner != parent or binary != exe or len(roles) != 1:
                     return False
                 if roles[0] == "--type=utility":
                     if "--utility-sub-type=network.mojom.NetworkService" not in args:
@@ -396,12 +411,12 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
                 elif roles[0] not in ("--type=zygote", "--type=gpu-process"):
                     return False
             for task in (procfs / member / "task").iterdir():
-                children.update((task / "children").read_text().split())
-        if children != pids - {pid}:
+                pending.extend((child, member) for child in (task / "children").read_text().split())
+        if not pids <= tree:
             return False
         # A transfer can outlive the page that initiated it.
         connections = output("ss", "-Hntaup")
-        return pids.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
+        return tree.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 

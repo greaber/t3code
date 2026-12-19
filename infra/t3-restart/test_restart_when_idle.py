@@ -77,11 +77,13 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES
 
 SETTLED_LINK = """
 INSERT INTO orchestration_v2_projection_threads VALUES
-    ('old','{"settledAt":"2026-11-21T07:23:26Z"}',NULL,NULL);
-INSERT INTO orchestration_v2_projection_runs (thread_id,run_id,status,completed_at) VALUES
-    ('old','done','completed','2026-11-21T06:45:18Z');
-INSERT INTO orchestration_v2_projection_run_attempts (thread_id,run_id,attempt_id,status)
-    VALUES ('old','done','attempt','completed');
+    ('old','{"settledOverride":"settled","settledAt":"2026-11-21T07:23:26Z"}',NULL,NULL);
+INSERT INTO orchestration_v2_projection_runs
+    (thread_id,run_id,provider_instance_id,provider_thread_id,status,completed_at) VALUES
+    ('old','done','custom','p0','completed','2026-11-21T06:45:18Z');
+INSERT INTO orchestration_v2_projection_run_attempts
+    (thread_id,run_id,attempt_id,provider_instance_id,provider_thread_id,status,payload_json)
+    VALUES ('old','done','attempt','custom','p0','completed','{"completedAt":"2026-11-21T06:45:18Z"}');
 INSERT INTO orchestration_v2_projection_provider_turns
     (thread_id,provider_thread_id,provider_turn_id,run_attempt_id,status,completed_at)
     VALUES ('old','p0','past','attempt','completed','2026-11-21T06:45:17Z');
@@ -188,15 +190,35 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(("waiting",), self.db.execute(
             "SELECT status FROM orchestration_v2_projection_turn_items WHERE turn_item_id='link'").fetchone())
 
+    def test_auto_settlement_uses_last_completion_time_but_must_follow_link_update(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK + """
+            UPDATE orchestration_v2_projection_threads SET payload_json=json_set(
+                payload_json,'$.settledAt','2026-11-21T06:45:18Z') WHERE thread_id='old';
+            UPDATE orchestration_v2_projection_provider_turns SET completed_at='2026-11-21T06:45:18Z'
+                WHERE thread_id='old';
+        """)
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        self.db.execute("UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-11-21T06:45:18Z'")
+        self.db.commit()
+        self.assertIn("blocking link request", watcher.check(self.identity, allow_handoff=True))
+
     def test_unsettled_or_ambiguous_link_and_other_requests_still_block(self):
         for change in (
             "UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='old'",
+            """UPDATE orchestration_v2_projection_threads SET payload_json=json_set(
+                payload_json,'$.settledOverride','active') WHERE thread_id='old'""",
             """UPDATE orchestration_v2_projection_threads SET payload_json=json_set(
                 payload_json,'$.unsettledAt','2026-11-22T00:00:00Z') WHERE thread_id='old'""",
             "UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-11-22T00:00:00Z'",
             "UPDATE orchestration_v2_projection_turn_items SET run_id=NULL",
             "UPDATE orchestration_v2_projection_turn_items SET provider_turn_id='missing'",
             "UPDATE orchestration_v2_projection_run_attempts SET run_id='other' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_run_attempts SET provider_thread_id='other' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_runs SET provider_instance_id='other' WHERE run_id='done'",
+            """UPDATE orchestration_v2_projection_run_attempts SET payload_json=json_set(
+                payload_json,'$.completedAt','2026-11-22') WHERE thread_id='old'""",
+            "UPDATE orchestration_v2_projection_run_attempts SET payload_json='{}' WHERE thread_id='old'",
             "UPDATE orchestration_v2_projection_runs SET completed_at='2026-11-22' WHERE run_id='done'",
             "UPDATE orchestration_v2_projection_turn_items SET payload_json='{}'",
             "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE run_id='done'",
@@ -640,6 +662,7 @@ class WatcherTest(unittest.TestCase):
             (task / "children").write_text(children)
             (root / "exe").unlink(missing_ok=True)
             (root / "exe").symlink_to(executable)
+            (root / "cgroup").write_text("0::/app.slice/app-org.chromium.Chromium-71.scope\n")
             (root / "stat").write_text(f"{pid} (chrome-headless) S {parent} 1 1 0")
             (root / "cmdline").write_bytes(f"{executable} --headless {args}\0".encode())
 
@@ -656,7 +679,14 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(watcher.warm_preview(server, helpers | {"75"}, proc))
         self.preflight.return_value = 'tcp ESTAB 0 0 local remote users:(("chrome",pid=73,fd=8))'
         self.assertFalse(watcher.warm_preview(server, helpers, proc))
+        # A relaunched network helper inherits the browser's new scope.
+        original = helpers - {"73"}
+        self.assertFalse(watcher.warm_preview(server, original, proc))
         self.preflight.return_value = ""
+        self.assertTrue(watcher.warm_preview(server, original, proc))
+        (proc / "73/cgroup").write_text("0::/app.slice/other.scope\n")
+        self.assertFalse(watcher.warm_preview(server, original, proc))
+        (proc / "73/cgroup").write_text("0::/app.slice/app-org.chromium.Chromium-71.scope\n")
         # An active page on another browser thread must block even outside this scope.
         extra = proc / "71/task/80"
         extra.mkdir()
