@@ -40,19 +40,19 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this.length = 0;
   }
 
-  private append(pcm: Float32Array) {
-    for (const sample of pcm) {
+  private readonly append = (pcm: Float32Array, count = pcm.length) => {
+    for (let i = 0; i < count; i++) {
       if (this.samples === 16_000 * 300) {
         this.recording = false;
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
         this.port.postMessage("limit");
         break;
       }
-      this.chunk[this.length++] = sample;
+      this.chunk[this.length++] = pcm[i]!;
       this.samples++;
       if (this.length === this.chunk.length) this.publish();
     }
-  }
+  };
 
   process(inputs: Float32Array[][]): boolean {
     if (!this.recording) return true;
@@ -76,7 +76,7 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
         this.levelSamples = 0;
       }
     }
-    if (!this.meterOnly) this.append(this.resampler.push(mono));
+    if (!this.meterOnly) this.resampler.pushInto(mono, this.append);
     return true;
   }
 }
