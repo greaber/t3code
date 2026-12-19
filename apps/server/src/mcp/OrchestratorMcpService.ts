@@ -83,6 +83,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -2650,7 +2651,24 @@ const make = Effect.gen(function* () {
             ),
           );
         const replayed = tasks.find((candidate) => candidate.id === replayedId);
-        if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
+        if (replayed !== undefined) {
+          yield* requireScheduledTaskWithinLimits(replayed, limits);
+          // A retry can arrive after the first run bound its thread. Acknowledge the
+          // original selection without editing that thread or undoing intervening edits.
+          if (input.target !== undefined) {
+            if (
+              replayed.projectId !== projectId ||
+              !Equal.equals(replayed.modelSelection, modelSelection) ||
+              replayed.runtimeMode !== runtimeMode
+            ) {
+              return yield* failure(
+                "invalid_request",
+                "This clientRequestId already scheduled a different target. Use scheduledTaskId to edit it.",
+              );
+            }
+            return yield* summarizeScheduledTask(scope, { parent, limits }, replayed);
+          }
+        }
       }
       const { task } = yield* scheduledTasks
         .upsert(upsertInput, {
@@ -2761,6 +2779,7 @@ const make = Effect.gen(function* () {
         const { task } = yield* scheduledTasks
           .upsert(upsertInput, {
             requireUnbound: input.target !== undefined && upsertInput.threadMode !== "new_thread",
+            expected: existing,
           })
           .pipe(
             Effect.mapError((error) =>

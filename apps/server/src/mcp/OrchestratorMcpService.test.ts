@@ -4822,6 +4822,40 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
     );
 
+    it.effect("a retry after the first run returns the bound handoff without rewriting it", () =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const request = {
+          projectId,
+          prompt: existing.prompt,
+          schedule,
+          freshSession: true,
+          target: { providerInstanceId: scheduledProvider.instanceId },
+          clientRequestId: "handoff",
+        };
+        const create = (task: ScheduledTask) =>
+          OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.flatMap((mcp) => mcp.scheduleTask(client, request)),
+            Effect.provide(service(masterRepository, saved, task, inputs)),
+          );
+        yield* create(existing);
+        const [first] = yield* Ref.get(inputs);
+        assert.isDefined(first?.commandId);
+        const id = ScheduledTaskService.scheduledTaskIdForCommand(first.commandId);
+        const replay = yield* create({
+          ...existing,
+          id,
+          threadId: parentThreadId,
+          threadMode: "fresh_session",
+          modelSelection: first.modelSelection,
+          runtimeMode: first.runtimeMode,
+        });
+        assert.equal(replay.scheduledTaskId, id);
+        assert.lengthOf(yield* Ref.get(inputs), 1);
+      }),
+    );
+
     it.effect(
       "scheduled targets enforce destination models, supported permissions and the saved task's ceiling",
       () =>

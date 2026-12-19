@@ -38,6 +38,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Duration from "effect/Duration";
 import * as Metric from "effect/Metric";
@@ -205,9 +206,9 @@ const decodeScheduleJson = Schema.decodeUnknownEffect(
 const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy),
 );
-const ModelSelectionJson = Schema.fromJsonString(ScheduledTask.fields.modelSelection);
-const decodeModelSelectionJson = Schema.decodeUnknownEffect(ModelSelectionJson);
-const encodeModelSelectionJson = Schema.encodeSync(ModelSelectionJson);
+const decodeModelSelectionJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ScheduledTask.fields.modelSelection),
+);
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
@@ -272,6 +273,17 @@ interface WebhookDeliveryRow {
   readonly error: string | null;
 }
 
+interface SaveConditions {
+  readonly requireUnbound: boolean;
+  readonly expected?: Pick<ScheduledTask, "modelSelection" | "runtimeMode">;
+}
+
+// Compare against the bytes we read. Decoding can normalize options and reorder keys.
+interface TaskSnapshot {
+  readonly task: ScheduledTask;
+  readonly modelJson: string;
+}
+
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
@@ -279,7 +291,7 @@ export class ScheduledTaskService extends Context.Service<
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
-      options?: { readonly requireUnbound: boolean },
+      options?: SaveConditions,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
     readonly setEnabled: (
       input: ScheduledTaskSetEnabledInput,
@@ -629,7 +641,9 @@ export const layer = Layer.effect(
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
 
-    const findTask = Effect.fn("ScheduledTaskService.findTask")(function* (id: ScheduledTaskId) {
+    const findSnapshot = Effect.fn("ScheduledTaskService.findSnapshot")(function* (
+      id: ScheduledTaskId,
+    ) {
       const rows = yield* getRows(id).pipe(
         Effect.mapError((cause) =>
           taskError("Could not load schedule task.", { taskId: id, cause }),
@@ -637,8 +651,14 @@ export const layer = Layer.effect(
       );
       const row = rows[0];
       if (row === undefined) return null;
-      return withPolicy(yield* decodeRow(row, yield* readWebhookOrigin));
+      return {
+        task: withPolicy(yield* decodeRow(row, yield* readWebhookOrigin)),
+        modelJson: row.model_selection_json,
+      };
     });
+
+    const findTask = (id: ScheduledTaskId) =>
+      findSnapshot(id).pipe(Effect.map((snapshot) => snapshot?.task ?? null));
 
     const findWebhookCredentials = (id: ScheduledTaskId) =>
       getRows(id).pipe(
@@ -671,6 +691,7 @@ export const layer = Layer.effect(
       task: ScheduledTask,
       requireExisting: boolean,
       requireUnbound: boolean,
+      expected: TaskSnapshot | null,
       /** The schedule this save read, when it left the schedule unchanged. */
       keptSchedule: ScheduledTask["schedule"] | null,
       /** The thread this save unbinds; any other stored thread is kept. */
@@ -717,7 +738,7 @@ export const layer = Layer.effect(
           ${task.threadId},
           ${scheduledTaskThreadMode(task)},
           ${JSON.stringify(task.workspaceStrategy)},
-          ${encodeModelSelectionJson(task.modelSelection)},
+          ${JSON.stringify(task.modelSelection)},
           ${task.runtimeMode},
           ${task.interactionMode},
           ${task.createdBy},
@@ -776,7 +797,12 @@ export const layer = Layer.effect(
             ELSE scheduled_tasks.webhook_secret
           END
         -- A first run that bound its thread first owns the model now.
-        WHERE ${requireUnbound ? 1 : 0} = 0 OR scheduled_tasks.thread_id IS NULL
+        WHERE (${requireUnbound ? 1 : 0} = 0 OR scheduled_tasks.thread_id IS NULL)
+          -- Even a rename copies the target the caller validated. Never write a stale copy back.
+          AND (${expected === null ? 1 : 0} = 1 OR (
+            scheduled_tasks.model_selection_json = ${expected?.modelJson ?? null}
+            AND scheduled_tasks.runtime_mode = ${expected?.task.runtimeMode ?? null}
+          ))
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
@@ -786,8 +812,8 @@ export const layer = Layer.effect(
           rows.length > 0
             ? Effect.void
             : taskError(
-                requireUnbound
-                  ? "Scheduled task was removed or bound to a thread. Reload it before changing its model."
+                requireUnbound || expected !== null
+                  ? "Scheduled task was removed, bound to a thread or changed its target. Reload it before editing."
                   : "Schedule task not found.",
                 { taskId: task.id },
               ),
@@ -921,13 +947,13 @@ export const layer = Layer.effect(
     // A thread deleted before the binding landed already ran its task cleanup, so apply that
     // cleanup here; a later deletion finds the binding. An unconfirmed lookup keeps the binding.
     const bindThread = Effect.fn("ScheduledTaskService.bindThread")(
-      function* (task: ScheduledTask, threadId: ThreadId) {
+      function* ({ task, modelJson }: TaskSnapshot, threadId: ThreadId) {
         yield* sql`
           UPDATE scheduled_tasks SET thread_id = ${threadId}
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
             AND project_id = ${task.projectId}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
-            AND model_selection_json = ${encodeModelSelectionJson(task.modelSelection)}
+            AND model_selection_json = ${modelJson}
             AND runtime_mode = ${task.runtimeMode}
         `;
         const shell = yield* threadManagement.getThreadShell(threadId);
@@ -1057,8 +1083,8 @@ export const layer = Layer.effect(
       const startedAtIso = iso(startedAt);
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
-        const active = yield* findTask(task.id);
-        if (active === null) {
+        const snapshot = yield* findSnapshot(task.id);
+        if (snapshot === null) {
           if (webhook !== undefined) {
             return yield* new WebhookDeliverySkipped({
               reason: "The task was deleted before this delivery ran.",
@@ -1069,6 +1095,7 @@ export const layer = Layer.effect(
           }
           return { task, threadId: null, dispatchFailed: false };
         }
+        const active = snapshot.task;
         if (
           webhook !== undefined &&
           (yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} AND state = 'completed'`.pipe(
@@ -1217,7 +1244,7 @@ export const layer = Layer.effect(
                   ),
                   Effect.map((launched) => launched.threadId),
                   Effect.tap((threadId) =>
-                    threadMode === "new_thread" ? Effect.void : bindThread(active, threadId),
+                    threadMode === "new_thread" ? Effect.void : bindThread(snapshot, threadId),
                   ),
                 ),
               )
@@ -1521,7 +1548,18 @@ export const layer = Layer.effect(
       // Look up by the *resolved* id so idempotent creates (commandId replays)
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
-      const existingTask = yield* findTask(id);
+      const snapshot = yield* findSnapshot(id);
+      const existingTask = snapshot?.task ?? null;
+      const expected = options?.expected;
+      if (
+        expected !== undefined &&
+        (expected.runtimeMode !== existingTask?.runtimeMode ||
+          !Equal.equals(expected.modelSelection, existingTask.modelSelection))
+      ) {
+        return yield* taskError("Scheduled task target changed. Reload it before editing.", {
+          taskId: id,
+        });
+      }
       const threadMode = resolveThreadMode(input, existingTask);
       const keptThreadId =
         input.threadId ?? (input.unbindThread === true ? null : (existingTask?.threadId ?? null));
@@ -1653,6 +1691,7 @@ export const layer = Layer.effect(
         task,
         input.requireExisting === true,
         options?.requireUnbound === true,
+        expected === undefined ? null : snapshot,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,

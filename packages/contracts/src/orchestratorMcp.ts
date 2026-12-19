@@ -830,7 +830,7 @@ const ScheduledModelTarget = Schema.optional(
   Schema.StructWithRest(ModelTarget, [Schema.Record(Schema.String, Schema.Unknown)])
     .annotate({
       description:
-        "New thread model. Set bindToCurrentThread=false. Omit to inherit on create or keep on update.",
+        "Provider, model and options for a new thread. Set bindToCurrentThread=false to start one. Omit to inherit on creation or keep the saved model on update.",
     })
     .check(
       Schema.makeFilter(

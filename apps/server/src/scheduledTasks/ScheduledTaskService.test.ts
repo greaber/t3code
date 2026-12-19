@@ -783,7 +783,12 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
       } as const;
       yield* service.upsert({ ...input, threadMode: "fresh_session" });
 
+      // Older writes used JSON.stringify on the input. Its key order is not guaranteed.
+      const sql = yield* SqlClient.SqlClient;
+      const stored = JSON.stringify({ model: input.modelSelection.model, instanceId: "codex" });
+      yield* sql`UPDATE scheduled_tasks SET model_selection_json = ${stored} WHERE task_id = ${input.id}`;
       assert.equal((yield* service.runNow({ id: input.id })).threadId, launched);
+      assert.equal((yield* service.list()).tasks[0]?.threadId, launched);
       const staleEdit = yield* service
         .upsert(
           {
@@ -1056,8 +1061,16 @@ it.effect.each([
       } else if (change === "edited to use another model") {
         yield* service.upsert(
           { ...input, modelSelection: { ...input.modelSelection, model: "other" } },
-          { requireUnbound: true },
+          { requireUnbound: true, expected: input },
         );
+        const staleRename = yield* service
+          .upsert(
+            { ...input, title: "Renamed", requireExisting: true },
+            { requireUnbound: false, expected: input },
+          )
+          .pipe(Effect.flip);
+        assert.match(staleRename.message, /Reload/);
+        assert.equal((yield* service.list()).tasks[0]?.modelSelection.model, "other");
       } else {
         yield* service.upsert({ ...input, projectId: ProjectId.make("project:moved") });
       }
