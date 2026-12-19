@@ -189,14 +189,14 @@ export const make = Effect.gen(function* () {
   // A mount or a directory's on-disk name does not change under a running server.
   // A miss is not cached: the directory may not exist yet.
   const physicalSourceIds = new Map<string, Promise<string | undefined>>();
-  const physicalSourceId = (dir: string, hasArchive = false) =>
+  const physicalSourceId = (dir: string, resolveParent = false) =>
     Effect.promise(() => {
-      const key = hasArchive ? `archive\0${dir}` : dir;
+      const key = resolveParent ? `archive\0${dir}` : dir;
       const cached = physicalSourceIds.get(key);
       if (cached !== undefined) return cached;
       // The configured sessions name identifies both roots even while only the archive exists.
       const id = readPhysicalSourceId(
-        hasArchive ? { parent: path.dirname(dir), child: path.basename(dir) } : dir,
+        resolveParent ? { parent: path.dirname(dir), child: path.basename(dir) } : dir,
         hostScope,
         hostPlatform,
       );
@@ -527,9 +527,11 @@ export const make = Effect.gen(function* () {
         const key = `${provider}\0${dir}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const sourceId = rootsWithArchives.has(directory)
-          ? yield* physicalSourceId(directory, true)
-          : yield* physicalSourceId(dir);
+        // A live child may be a symlink or a separate mount. Only reconstruct a missing root.
+        const sourceId = yield* physicalSourceId(
+          dir,
+          !currentVolumeId && rootsWithArchives.has(directory),
+        );
         const primary =
           archiveOf === undefined ? undefined : sourceCache.get(provider + "\0" + archiveOf);
         dirs.push({

@@ -1835,6 +1835,9 @@ describe("UsageService", () => {
     Effect.gen(function* () {
       const { home: temp, settings } = yield* setup;
       const home = yield* Effect.promise(() => NodeFSP.realpath(temp));
+      const desktopId = (report: UsageSummary) =>
+        report.sources.find((source) => source.fingerprint.provider === "codex")?.fingerprint
+          .physicalSourceId;
       const { activeOnly, summary, others } = yield* Effect.gen(function* () {
         const sessions = NodePath.join(home, "shared-codex", "sessions");
         const archive = NodePath.join(home, "shared-codex", "archived_sessions");
@@ -1888,7 +1891,21 @@ describe("UsageService", () => {
         yield* Effect.promise(() => NodeFSP.rename(sessions, sessions + "-old"));
         const missing = yield* cold("missing");
         yield* Effect.promise(() => NodeFSP.mkdir(sessions));
-        return { activeOnly, summary, others: [empty, missing, yield* cold("recreated")] };
+        const recreated = yield* cold("recreated");
+        if (desktop) {
+          yield* Effect.promise(async () => {
+            await NodeFSP.rmdir(sessions);
+            await NodeFSP.symlink(sessions + "-old", sessions, "junction");
+          });
+          assert.strictEqual(
+            desktopId(yield* cold("linked")),
+            physicalSourceIdOf(
+              "shared-desktop",
+              yield* Effect.promise(() => NodeFSP.realpath(sessions)),
+            ),
+          );
+        }
+        return { activeOnly, summary, others: [empty, missing, recreated] };
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -1934,9 +1951,6 @@ describe("UsageService", () => {
       );
       assert.strictEqual(totalOutputTokens(summary), 51);
       if (desktop) {
-        const desktopId = (report: UsageSummary) =>
-          report.sources.find((source) => source.fingerprint.provider === "codex")?.fingerprint
-            .physicalSourceId;
         assert.isDefined(desktopId(activeOnly));
         assert.strictEqual(desktopId(summary), desktopId(activeOnly));
       }
