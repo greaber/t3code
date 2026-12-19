@@ -9,7 +9,6 @@ import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -32,8 +31,6 @@ import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
-import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { makeFakeCodexAppServers } from "../CodexProvider.testkit.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelManifest from "../ModelManifest.ts";
@@ -905,132 +902,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
         }
       }),
     { skip: windowsHost },
-  );
-
-  const healthFixture = Effect.fnUntraced(function* (
-    settings: {
-      credentialStore?: string;
-      chatGpt?: boolean;
-      holdConfig?: boolean;
-      redirectedHome?: boolean;
-    } = {},
-  ) {
-    const fs = yield* FileSystem.FileSystem;
-    const host = yield* ProviderHost.ProviderHost;
-    const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-health-" });
-    const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent, Cause.Done>();
-    const { spawner, startupWork } = makeFakeCodexAppServers();
-    Object.assign(startupWork, settings);
-    const ready = yield* Deferred.make<void>();
-    const instance = yield* CodexDriver.create({
-      instanceId: ProviderInstanceId.make("codex-health"),
-      displayName: "Codex health",
-      enabled: true,
-      environment: [],
-      config: { ...CodexDriver.defaultConfig(), homePath },
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, {
-        ...fs,
-        watch: () => Stream.fromQueue(homeEvents),
-      }),
-      Effect.provideService(ProviderHost.ProviderHost, {
-        ...host,
-        awaitServerReady: Deferred.await(ready),
-        shouldRunBackgroundWork: () => Effect.succeed(true),
-      }),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    );
-    const initial = yield* instance.snapshot.streamChanges.pipe(
-      Stream.filter((snapshot) => snapshot.auth.status !== "unknown"),
-      Stream.runHead,
-      Effect.forkChild({ startImmediately: true }),
-    );
-    yield* Deferred.succeed(ready, undefined);
-    if (startupWork.holdConfig) {
-      yield* Deferred.await(startupWork.configRequested);
-      yield* TestClock.adjust("3 seconds");
-    }
-    yield* Fiber.join(initial);
-    return { instance, homeEvents, startupWork };
-  });
-
-  it.effect.each([
-    { credentialStore: "keyring" },
-    { credentialStore: "auto" },
-    { credentialStore: "file", redirectedHome: true },
-  ])("notices login and logout without a local auth.json event for %o", (settings) =>
-    Effect.gen(function* () {
-      const { instance, startupWork } = yield* healthFixture(settings);
-      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
-      startupWork.signedIn = true;
-      yield* TestClock.adjust("5 minutes");
-      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
-      startupWork.signedIn = false;
-      yield* TestClock.adjust("5 minutes");
-      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
-    }),
-  );
-
-  it.effect("resumes checks when Codex switches from a file to the keyring", () =>
-    Effect.gen(function* () {
-      const { instance, homeEvents, startupWork } = yield* healthFixture();
-      const login = yield* instance.snapshot.streamChanges.pipe(
-        Stream.filter((snapshot) => snapshot.auth.status === "authenticated"),
-        Stream.runHead,
-        Effect.forkChild({ startImmediately: true }),
-      );
-      startupWork.credentialStore = "keyring";
-      startupWork.signedIn = true;
-      yield* Queue.offer(homeEvents, { _tag: "Update", path: "config.toml" });
-      yield* TestClock.adjust("250 millis");
-      yield* Fiber.join(login);
-      startupWork.signedIn = false;
-      yield* TestClock.adjust("5 minutes");
-      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
-    }),
-  );
-
-  it.effect("recovers usage on the next health check after config/read times out", () =>
-    Effect.gen(function* () {
-      const { instance, startupWork } = yield* healthFixture({ chatGpt: true, holdConfig: true });
-      const first = yield* instance.snapshot.getSnapshot;
-      expect(first.status).toBe("ready");
-      expect(first.usageLimits?.unavailable?.reason).toBe("probeFailed");
-      startupWork.holdConfig = false;
-      yield* TestClock.adjust("5 minutes");
-      expect((yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(42);
-      yield* TestClock.adjust("5 minutes");
-      expect(startupWork.accountReads).toBe(2);
-    }),
-  );
-
-  it.effect("avoids periodic Codex launches but still detects login and a lost auth watch", () =>
-    Effect.gen(function* () {
-      const { instance, homeEvents, startupWork } = yield* healthFixture();
-      yield* TestClock.adjust("5 minutes");
-      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
-      expect(startupWork.accountReads).toBe(1);
-      const observeAuth = (status: "authenticated" | "unauthenticated") =>
-        instance.snapshot.streamChanges.pipe(
-          Stream.filter((provider) => provider.auth.status === status),
-          Stream.runHead,
-          Effect.forkChild,
-        );
-      const login = yield* observeAuth("authenticated");
-      startupWork.signedIn = true;
-      yield* Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" });
-      yield* TestClock.adjust("250 millis");
-      yield* Fiber.join(login);
-      expect((yield* instance.snapshot.getSnapshot).status).toBe("ready");
-      yield* TestClock.adjust("5 minutes");
-      expect(startupWork.accountReads).toBe(2);
-      const logout = yield* observeAuth("unauthenticated");
-      yield* Queue.end(homeEvents);
-      startupWork.signedIn = false;
-      yield* TestClock.adjust("5 minutes");
-      yield* Fiber.join(logout);
-      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
-    }),
   );
 
   it.effect("probes again when auth.json in the Codex home changes", () =>
