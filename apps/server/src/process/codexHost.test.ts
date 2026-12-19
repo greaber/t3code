@@ -239,7 +239,7 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     await (await test.open()).close();
   });
 
-  it("cleans up when the listener unlinks between the socket check and the probe", async () => {
+  it("rechecks a resetting socket on shutdown and handles unlink during the next probe", async () => {
     await using test = await fixture();
     const { directory, native } = test.paths;
     await NodeFSP.mkdir(directory, { mode: 0o700 });
@@ -249,6 +249,14 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
       await NodeEvents.EventEmitter.once(listener, "listening");
       const inode = (await NodeFSP.lstat(native)).ino;
       using dial = vi.spyOn(NodeNet.Socket.prototype, "connect");
+      function reset(this: NodeNet.Socket) {
+        return this.destroy(Object.assign(new Error("connection reset"), { code: "ECONNRESET" }));
+      }
+      dial.mockImplementationOnce(reset);
+      await expect(removeHostDirectory(test.paths)).rejects.toThrow();
+      expect((await NodeFSP.lstat(native)).ino).toBe(inode);
+
+      dial.mockImplementationOnce(reset);
       dial.mockImplementationOnce(function (this: NodeNet.Socket) {
         listener.close();
         return this.connect(native);
