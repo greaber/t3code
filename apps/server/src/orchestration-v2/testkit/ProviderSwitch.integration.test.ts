@@ -7330,13 +7330,16 @@ describe("orchestration v2 provider switching", () => {
     "answered",
     "interrupted",
     "answered-later",
+    "accepted-after-drop",
+    "slash-command",
   ] as const)("delivers only unanswered voice notes on a provider switch (%s)", (scenario) =>
     Effect.gen(function* () {
       const name = `voice-handoff-${scenario}`;
       const cwd = yield* checkpointWorkspace(name);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
-      const dropped = scenario === "inline" || scenario === "injected";
+      const injected = scenario === "injected" || scenario === "accepted-after-drop";
+      const dropped = scenario === "inline" || injected;
       const registry = ProviderAdapterRegistry.layerFromAdapters([
         makeTestAdapter({
           instanceId: CODEX_MODEL_SELECTION.instanceId,
@@ -7362,8 +7365,10 @@ describe("orchestration v2 provider switching", () => {
           modelSelection: CLAUDE_MODEL_SELECTION,
           responseByRunOrdinal: { 2: dropped ? "" : "Done", 3: "Done" },
           capturedTurns,
-          ...(scenario === "injected" ? { injectedHistory } : {}),
-          interruptedRunOrdinals: new Set(dropped ? [2] : []),
+          ...(injected ? { injectedHistory } : {}),
+          interruptedRunOrdinals: new Set(
+            scenario === "accepted-after-drop" ? [2, 3] : dropped ? [2] : [],
+          ),
           promptDroppedRunOrdinals: new Set(dropped ? [2] : []),
         }),
       ]);
@@ -7410,7 +7415,14 @@ describe("orchestration v2 provider switching", () => {
             messageId: MessageId.make(`${name}-message-${step}`),
             createdBy: "user",
             creationSource: "web",
-            text: step === 1 ? "" : step === 2 ? "Continue" : `Request ${step}`,
+            text:
+              step === 1
+                ? ""
+                : step === 2
+                  ? scenario === "slash-command"
+                    ? "/implement review"
+                    : "Continue"
+                  : `Request ${step}`,
             attachments,
             modelSelection:
               step === 1 || (step === 2 && scenario === "answered-later")
@@ -7433,7 +7445,13 @@ describe("orchestration v2 provider switching", () => {
           return;
         }
         const switched = yield* send(2, scenario === "reattached" ? [recording] : []);
-        if (scenario === "injected") assert.isNotEmpty(yield* Ref.get(injectedHistory));
+        if (injected) assert.isNotEmpty(yield* Ref.get(injectedHistory));
+        if (scenario === "slash-command") {
+          assert.deepEqual(switched, []);
+          assert.deepEqual(yield* send(3), [recording]);
+          assert.deepEqual(yield* send(4), []);
+          return;
+        }
         assert.deepEqual(
           switched,
           scenario === "fresh" || scenario === "answered" ? [] : [recording],

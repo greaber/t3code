@@ -1477,7 +1477,7 @@ export const layer: Layer.Layer<
       // History carries text. Even an injected history can precede a dropped prompt, so
       // the recording remains due until the destination actually takes the prompt.
       const voiceHandoffs =
-        run.freshContext || slashCommand
+        run.freshContext || slashCommand || (handoffs.length === 0 && missedRunIds.size === 0)
           ? []
           : projection.contextHandoffs.filter(
               (handoff) =>
@@ -1499,7 +1499,12 @@ export const layer: Layer.Layer<
       if (voiceHandoffs.length > 0) {
         for (const source of projection.runs) {
           if (source.ordinal >= run.ordinal) continue;
-          if (source.status === "completed" && !compactionMessageIds().has(source.userMessageId)) {
+          if (
+            (source.status === "completed" ||
+              (source.providerThreadId === providerThread.id &&
+                deliveredAttemptIds.has(source.activeAttemptId))) &&
+            !compactionMessageIds().has(source.userMessageId)
+          ) {
             unanswered.clear();
           } else if (
             (source.status === "failed" || source.status === "interrupted") &&
@@ -1673,7 +1678,10 @@ export const layer: Layer.Layer<
                 // Counted even on turns that defer it; over-reserving only shrinks history.
                 sideChatContext: sideChatHandoff?.summaryText ?? "",
               }),
-              attachments: [...carriedVoiceNotes, ...providerMessage.attachments],
+              attachments:
+                carriedVoiceNotes.length === 0
+                  ? providerMessage.attachments
+                  : [...carriedVoiceNotes, ...providerMessage.attachments],
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
