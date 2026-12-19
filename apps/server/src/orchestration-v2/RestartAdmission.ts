@@ -56,7 +56,7 @@ export interface RestartParticipant extends RestartHold {
 
 export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E, E2>(
   admission: ReturnType<typeof makeRestartAdmission>,
-  inspect: Effect.Effect<readonly RestartParticipant[] | undefined, E>,
+  inspect: "idle" | Effect.Effect<readonly RestartParticipant[] | undefined, E>,
   recheck: Effect.Effect<boolean, E2>,
 ) {
   if (!(yield* admission.pause)) return;
@@ -75,15 +75,17 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
   );
   let held = false;
   return yield* Effect.gen(function* () {
-    const candidates = yield* Effect.interruptible(inspect);
-    if (!candidates?.length) return;
-    for (const item of candidates) {
-      attempted.push(item);
-      if (!(yield* Effect.interruptible(item.reserve))) return;
+    if (inspect !== "idle") {
+      const candidates = yield* Effect.interruptible(inspect);
+      if (!candidates?.length) return;
+      for (const item of candidates) {
+        attempted.push(item);
+        if (!(yield* Effect.interruptible(item.reserve))) return;
+      }
     }
     const confirm = Effect.gen(function* () {
       if (!(yield* recheck)) return false;
-      for (const item of candidates) {
+      for (const item of attempted) {
         if (!(yield* item.confirm)) return false;
       }
       return true;

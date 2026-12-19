@@ -4,7 +4,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
@@ -67,6 +67,7 @@ async function setup(reserve?: Effect.Effect<RestartHold | undefined>) {
   };
   return {
     marker,
+    socketPath: NodePath.join(baseDir, `restart-${process.pid}.sock`),
     restartMarker: NodePath.join(runtime, "desktop-update-restart"),
     environment,
     calls,
@@ -89,6 +90,8 @@ it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       { ...query, pid: 1 + process.pid },
       { ...query, targetVersion: version },
       { ...query, runIds: [] },
+      { ...query, idle: true },
+      { ...query, idle: true, runIds: undefined },
       { ...query, runIds: ["run", "run"] },
       { ...query, targetVersion: "0.1.13-grant.19" },
     ]) {
@@ -96,6 +99,62 @@ it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       assert.isUndefined(await fixture.connect(invalid).read());
       assert.deepEqual(fixture.calls, []);
     }
+  },
+);
+
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "withdraws an obsolete idle guard after reconfiguration but keeps refusing invalid settings",
+  async () => {
+    for (const [configuration, withdraw] of [
+      ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=1\nOTHER=1\n", true],
+      ["", false],
+      ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=invalid\n", false],
+      ["T3CODE_DURABLE_CODEX=0\n", true],
+      ["T3CODE_DURABLE_CODEX=1\n", true],
+      ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=0\n", true],
+    ] as const) {
+      await using fixture = await setup();
+      await NodeFSP.writeFile(fixture.environment, configuration);
+      assert.isUndefined(await fixture.connect().read());
+      assert.isTrue((await NodeFSP.stat(fixture.socketPath)).isSocket());
+      const channel = fixture.connect({ ...query, runIds: [], idle: true });
+      assert.isUndefined(await channel.read());
+      assert.deepEqual(fixture.calls, []);
+      if (withdraw)
+        await expect(NodeFSP.stat(fixture.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+      else assert.isTrue((await NodeFSP.stat(fixture.socketPath)).isSocket());
+    }
+  },
+);
+
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "withdraws idle readiness only for an expired restart marker without removing it",
+  async () => {
+    for (const stale of [false, true]) {
+      await using fixture = await setup();
+      await NodeFSP.writeFile(fixture.restartMarker, "", { mode: 0o600 });
+      if (stale) await NodeFSP.utimes(fixture.restartMarker, 1, 1);
+      const channel = fixture.connect({ ...query, runIds: [], idle: true });
+      assert.isUndefined(await channel.read());
+      assert.deepEqual(fixture.calls, []);
+      assert.isTrue((await NodeFSP.stat(fixture.restartMarker)).isFile());
+      if (stale)
+        await expect(NodeFSP.stat(fixture.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+      else assert.isTrue((await NodeFSP.stat(fixture.socketPath)).isSocket());
+    }
+  },
+);
+
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "holds and rechecks an explicitly idle server before requesting restart",
+  async () => {
+    await using fixture = await setup();
+    const channel = fixture.connect({ ...query, runIds: [], idle: true });
+    assert.equal(await channel.read(), "ready\n");
+    channel.socket.write("commit\n");
+    assert.equal(await channel.read(), "requested\n");
+    await fixture.cancelled;
+    assert.deepEqual(fixture.calls, ["requested", "cancelled"]);
   },
 );
 

@@ -15,6 +15,9 @@ import {
 
 const DESKTOP_UPDATE_RESTART_MARKER_TTL = Duration.minutes(1);
 
+export const isFreshRestartMarker = (at: number, now: number) =>
+  now - at < Duration.toMillis(DESKTOP_UPDATE_RESTART_MARKER_TTL);
+
 export const pendingServiceUpdateExists = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
@@ -45,22 +48,22 @@ export const pendingUpdateHandoffExists = Effect.gen(function* () {
 const restartMarkers = new WeakMap<ServerConfig.ServerConfig["Service"], number>();
 const readRestartMarker = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
-  const fresh = (at: number, now: number) =>
-    now - at < Duration.toMillis(DESKTOP_UPDATE_RESTART_MARKER_TTL);
   const observed = restartMarkers.get(config);
-  if (observed !== undefined) return fresh(observed, yield* Clock.currentTimeMillis);
+  if (observed !== undefined) return isFreshRestartMarker(observed, yield* Clock.currentTimeMillis);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const markerPath = path.join(config.baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
   const marker = yield* fs.stat(markerPath).pipe(Effect.option);
   if (Option.isNone(marker)) {
     const concurrent = restartMarkers.get(config);
-    return concurrent !== undefined && fresh(concurrent, yield* Clock.currentTimeMillis);
+    return (
+      concurrent !== undefined && isFreshRestartMarker(concurrent, yield* Clock.currentTimeMillis)
+    );
   }
   const timestamp = Option.getOrUndefined(marker.value.mtime)?.getTime();
   if (timestamp !== undefined) restartMarkers.set(config, timestamp);
   yield* fs.remove(markerPath).pipe(Effect.ignore);
-  return timestamp !== undefined && fresh(timestamp, yield* Clock.currentTimeMillis);
+  return timestamp !== undefined && isFreshRestartMarker(timestamp, yield* Clock.currentTimeMillis);
 });
 
 export const desktopUpdateRestartPending = readRestartMarker;

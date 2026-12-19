@@ -100,8 +100,8 @@ directory and the active `t3-restart-when-idle.path` unit.
 
 Only subsequent updates can reserve eligible live turns. A detached benchmark started
 by Codex can stay in its durable systemd scope through a guarded update. The watcher
-matches the session’s host lock, PID, start time and scope throughout the five-minute
-window. Starting with an outgoing `0.1.13-grant.19` server, a native Codex command
+matches the session’s host lock, PID, start time and scope before and during the
+reservation. Starting with an outgoing `0.1.13-grant.19` server, a native Codex command
 can keep running if the watcher and server verify its identity and owner through
 commit. Earlier servers need a gap between commands. In-flight MCP calls and dynamic
 tools still have to finish. Ordinary idle restarts still wait for all benchmark workers
@@ -109,9 +109,17 @@ to exit. Workers launched before durable hosting was enabled need to finish or r
 checkpoint before that first restart.
 
 Running `~/.local/bin/t3-restart-when-idle` without arguments gives a read-only sample of
-the same checks the watcher uses. A handoff candidate still needs five stable minutes
-and a reservation from the running server. The sample can identify a tool that needs
-to finish, an unresolved request, or an active or unrecognized browser preview.
+the same checks the watcher uses. The watcher requests a reservation on the first
+eligible sample, including just after a turn starts or finishes. The running server
+pauses new work while both sides recheck. A request that arrives during the pause
+may need a retry. Tasks due in the next five minutes still block activation.
+
+An idle server can grant this reservation starting with a **running** version of
+`0.1.13-grant.25`. An older idle server or a server without a guard still requires
+a minute free of recent turns followed by five quiet minutes and a final check.
+Saved feedback, thread-move and environment-link cards survive idle updates.
+Pending runtime requests still block idle activation. Only transferring a live
+turn requires the incoming runtime to support the current Codex handoff format.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had
@@ -123,6 +131,13 @@ belongs to this server and checks its whole process tree and network activity. A
 open page, a download in progress or an unknown helper still blocks the update.
 
 Check the user journal for
-`t3-restart-when-idle.service`. An explicit refusal starts another five-minute window.
+`t3-restart-when-idle.service`. After a refusal the watcher retries on the next
+sample, normally 30 seconds later.
 If the launch outcome is unknown, check the running server and staging before restaging.
-To return to idle-only updates, remove the readiness flag and let the next update activate at idle.
+To return to idle-only updates, remove `T3CODE_RESTART_READINESS` from the private
+service environment file. On the next idle reservation the running server declines
+and withdraws its socket. The watcher then requires the full ordinary idle window.
+A change to the launch environment rules out live transfer. If both flags are still
+enabled, the guard withdraws on an idle attempt. An expired restart marker also
+requires the ordinary idle window. A fresh marker or an unverifiable environment
+still blocks activation.

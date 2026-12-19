@@ -255,21 +255,23 @@ export const make = Effect.gen(function* () {
     runIds: readonly string[],
   ) {
     const { restartIdle, restartAdmission } = outbox;
+    if (!durable || !restartIdle || !restartAdmission) return;
+    if (runIds.length === 0) {
+      // Check all providers under the same pause as live handoffs. An empty set
+      // of recoverable Codex turns alone says nothing about other active work.
+      return yield* reserveAll(restartAdmission, "idle", restartIdle("idle"));
+    }
     const prepare = starter?.prepareReservation;
     if (
-      !durable ||
       !manager?.hasParkedSession ||
       !starter?.rejoin ||
       !prepare ||
-      !restartIdle ||
-      !restartAdmission ||
-      !runIds.length ||
       new Set(runIds).size !== runIds.length
     )
       return;
     const commands = new Map<string, readonly string[]>();
     const findParticipants = Effect.gen(function* () {
-      if (!(yield* restartIdle)) return;
+      if (!(yield* restartIdle("handoff"))) return;
       const groups = yield* candidates;
       if (!groups) return;
       const remaining = new Set(runIds);
@@ -299,7 +301,7 @@ export const make = Effect.gen(function* () {
       return participants;
     });
     const recheck = Effect.gen(function* () {
-      if (!(yield* restartIdle)) return false;
+      if (!(yield* restartIdle("handoff"))) return false;
       const groups = yield* candidates;
       if (!groups) return false;
       const remaining = new Set(runIds);
