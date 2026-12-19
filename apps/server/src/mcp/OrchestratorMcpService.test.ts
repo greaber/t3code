@@ -4687,6 +4687,11 @@ describe("OrchestratorMcpService provider resolution", () => {
       capabilities: new Set(["orchestration"]),
       issuedAt: 1,
     };
+    const scheduledProvider = providerSnapshot({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      model: "claude-sonnet-5-5",
+    });
     const service = (
       git: Partial<GitVcsDriver.GitVcsDriver["Service"]>,
       saved: Ref.Ref<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>,
@@ -4706,16 +4711,28 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeCrypto.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadShell: () => Effect.succeed(null),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  ...parentProjection([]),
+                  thread: { ...parentProjection([]).thread, projectId },
+                }),
+              isProviderInstanceEnabledForProject: ({ instanceId }) =>
+                Effect.succeed(instanceId === scheduledProvider.instanceId),
             }),
             ServerSettings.layerTest(
               defaults.environment === undefined
                 ? {}
                 : { defaultModelSelection: defaults.environment },
             ),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
-            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-              list: () => Effect.succeed([]),
-            }),
+            providerRegistryLayer([
+              scheduledProvider,
+              providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5",
+              }),
+            ]),
+            adapterRegistryLayer([scheduledProvider.instanceId, codexInstanceId]),
             Layer.mock(ProjectService.ProjectService)({
               getById: () =>
                 Effect.succeedSome({
@@ -4748,6 +4765,99 @@ describe("OrchestratorMcpService provider resolution", () => {
       resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
     };
     const schedule = { type: "interval", everyMs: 3_600_000 } as const;
+
+    it.effect(
+      "a new scheduled thread and an unbound handoff use their explicit model and options",
+      () =>
+        Effect.gen(function* () {
+          const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(
+              service(
+                masterRepository,
+                yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]),
+                { ...existing, threadId: parentThreadId, threadMode: "continue" },
+                inputs,
+              ),
+            ),
+          );
+          const target = yield* decodeTarget({
+            providerInstanceId: scheduledProvider.instanceId,
+            model: "claude-sonnet-5-5",
+            options: { effort: "high" },
+          });
+          const create = { projectId, prompt: "Check the build", schedule, target };
+          const update = { scheduledTaskId: existing.id, target };
+          assert.equal(
+            (yield* mcp.scheduleTask(scope, create).pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          assert.equal(
+            (yield* mcp.updateScheduledTask(scope, update).pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          yield* mcp.scheduleTask(scope, {
+            ...create,
+            bindToCurrentThread: false,
+            freshSession: true,
+          });
+          yield* mcp.updateScheduledTask(scope, { ...update, bindToCurrentThread: false });
+          const expected = {
+            instanceId: scheduledProvider.instanceId,
+            model: "claude-sonnet-5-5",
+            options: [{ id: "effort", value: "high" }],
+          };
+          assert.deepEqual(
+            (yield* Ref.get(inputs)).map((input) => [input.threadMode, input.modelSelection]),
+            [
+              ["fresh_session", expected],
+              ["new_thread", expected],
+            ],
+          );
+        }),
+    );
+
+    it.effect(
+      "checks project availability and keeps the selected model across unrelated edits",
+      () =>
+        Effect.gen(function* () {
+          const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(
+              service(
+                masterRepository,
+                yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]),
+                existing,
+                inputs,
+                { project: null },
+              ),
+            ),
+          );
+          const create = { projectId, prompt: "Check the build", schedule };
+          const denied = yield* mcp
+            .scheduleTask(client, {
+              ...create,
+              target: { providerInstanceId: codexInstanceId, model: "gpt-5" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "provider_unavailable");
+          yield* mcp.scheduleTask(client, {
+            ...create,
+            target: {
+              providerInstanceId: scheduledProvider.instanceId,
+              model: "claude-sonnet-5-5",
+            },
+          });
+          yield* mcp.updateScheduledTask(client, { scheduledTaskId: existing.id, title: "Edited" });
+          assert.deepEqual(
+            (yield* Ref.get(inputs)).map((input) => input.modelSelection),
+            [
+              { instanceId: scheduledProvider.instanceId, model: "claude-sonnet-5-5" },
+              existing.modelSelection,
+            ],
+          );
+        }),
+    );
 
     it.effect("starts from the project's default branch", () =>
       Effect.gen(function* () {

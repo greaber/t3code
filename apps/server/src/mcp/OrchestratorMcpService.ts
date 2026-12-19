@@ -1446,14 +1446,7 @@ const make = Effect.gen(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
     );
-    const selection = resolveProjectSettings(settings, project.id, project).settings
-      .defaultModelSelection;
-    if (selection === null)
-      return yield* failure(
-        "invalid_request",
-        `Project ${project.id} has no default model, so this caller cannot pick one for it.`,
-      );
-    return selection;
+    return resolveProjectSettings(settings, project.id, project).settings.defaultModelSelection;
   });
   const secretRequests = yield* SecretRequests.SecretRequests;
 
@@ -1740,7 +1733,7 @@ const make = Effect.gen(function* () {
     const instanceId =
       input.target?.providerInstanceId ??
       (input.target?.driverKind === undefined
-        ? input.parent.thread.modelSelection.instanceId
+        ? input.source.modelSelection?.instanceId
         : undefined);
     const resolved = resolveTarget({
       ...input,
@@ -1766,7 +1759,11 @@ const make = Effect.gen(function* () {
   };
 
   const resolveTarget = Effect.fn("OrchestratorMcpService.resolveTarget")(function* (input: {
-    readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly source: {
+      readonly projectId: ProjectId;
+      readonly runtimeMode: RuntimeMode;
+      readonly modelSelection: ModelSelection | null;
+    };
     readonly projectId: ProjectId;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
@@ -1796,7 +1793,7 @@ const make = Effect.gen(function* () {
         (candidate) => providerConstraints(candidate, true).length === 0,
       );
       const inheritedCandidate = healthyCandidates.find(
-        (candidate) => candidate.instanceId === input.parent.thread.modelSelection.instanceId,
+        (candidate) => candidate.instanceId === input.source.modelSelection?.instanceId,
       );
       const orderedCandidates = [
         ...(inheritedCandidate === undefined ? [] : [inheritedCandidate]),
@@ -1823,8 +1820,11 @@ const make = Effect.gen(function* () {
         );
       }
     }
-    instanceId ??= input.parent.thread.modelSelection.instanceId;
+    instanceId ??= input.source.modelSelection?.instanceId;
 
+    if (instanceId === undefined) {
+      return yield* failure("invalid_request", "Select a provider for this project.");
+    }
     const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
     if (provider === undefined) {
       return yield* failure(
@@ -1849,14 +1849,14 @@ const make = Effect.gen(function* () {
       );
     }
 
-    const inheritedSelection = input.parent.thread.modelSelection;
+    const inheritedSelection = input.source.modelSelection;
     const requestedModel = input.target?.model;
     const antigravityTarget =
       requestedModel === undefined ? undefined : antigravitySuffixedModel(provider, requestedModel);
     const model =
       antigravityTarget?.model ??
       requestedModel ??
-      (instanceId === inheritedSelection.instanceId
+      (instanceId === inheritedSelection?.instanceId
         ? inheritedSelection.model
         : provider.models[0]?.slug);
     if (model === undefined) {
@@ -1867,7 +1867,7 @@ const make = Effect.gen(function* () {
     }
     if (
       requestedModel !== undefined ||
-      (input.projectId !== input.parent.thread.projectId && !input.skipProjectEnablementFilter)
+      (input.projectId !== input.source.projectId && !input.skipProjectEnablementFilter)
     ) {
       yield* requireAdvertisedModel(provider, model);
     }
@@ -1876,18 +1876,18 @@ const make = Effect.gen(function* () {
     const requestedOptions = yield* validateModelOptions(provider, model, input.target?.options);
     if (input.skipAgentModeRefusal !== true) {
       yield* refuseAgentModePick({
-        callerRuntimeMode: input.parent.thread.runtimeMode,
+        callerRuntimeMode: input.source.runtimeMode,
         picked: requestedOptions,
         descriptors: descriptors ?? [],
         held:
-          instanceId === input.parent.thread.modelSelection.instanceId
-            ? input.parent.thread.modelSelection.options
+          instanceId === input.source.modelSelection?.instanceId
+            ? input.source.modelSelection.options
             : undefined,
       });
     }
 
     const inheritsOptions =
-      instanceId === inheritedSelection.instanceId &&
+      instanceId === inheritedSelection?.instanceId &&
       (advertised?.slug ?? model) ===
         (advertisedModel(provider, inheritedSelection.model)?.slug ?? inheritedSelection.model);
     let options = inheritsOptions
@@ -2531,6 +2531,54 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  const scheduledModelSelection = Effect.fn("OrchestratorMcpService.scheduledModelSelection")(
+    function* (input: {
+      readonly projectId: ProjectId;
+      readonly bound: boolean;
+      readonly runtimeMode: RuntimeMode;
+      readonly modelSelection: ModelSelection | null;
+      readonly target: OrchestratorMcpScheduleTaskInput["target"];
+    }) {
+      if (input.target === undefined) {
+        if (input.modelSelection === null) {
+          return yield* failure(
+            "invalid_request",
+            `Project ${input.projectId} has no default model, so this caller cannot pick one for it.`,
+          );
+        }
+        return input.modelSelection;
+      }
+      if (input.bound) {
+        return yield* failure(
+          "invalid_request",
+          "A bound task uses its thread's model. Set bindToCurrentThread=false to use target.",
+        );
+      }
+      const project = yield* requireProject(input.projectId);
+      const resolved = yield* resolveTargetRechecking({
+        source: input,
+        projectId: input.projectId,
+        target: input.target,
+        providers: yield* loadProviders,
+        cwd: project.workspaceRoot,
+      });
+      const instanceId = resolved.modelSelection.instanceId;
+      if (
+        !(yield* threadManagement.isProviderInstanceEnabledForProject({
+          projectId: input.projectId,
+          instanceId,
+        }))
+      ) {
+        return yield* failure(
+          "provider_unavailable",
+          `Provider ${instanceId} is disabled for this project.`,
+        );
+      }
+      yield* resolveRuntimeMode(input.runtimeMode, input.runtimeMode, resolved);
+      return resolved.modelSelection;
+    },
+  );
+
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
@@ -2548,8 +2596,14 @@ const make = Effect.gen(function* () {
             : "bindToCurrentThread binds to this thread, which belongs to a different project.",
         );
       }
-      const modelSelection =
-        parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+      const modelSelection = yield* scheduledModelSelection({
+        projectId,
+        bound: bindToCurrentThread,
+        runtimeMode: limits.runtimeMode,
+        modelSelection:
+          parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project)),
+        target: input.target,
+      });
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
@@ -2689,7 +2743,13 @@ const make = Effect.gen(function* () {
                   ? "new_thread"
                   : "continue",
           workspaceStrategy,
-          modelSelection: existing.modelSelection,
+          modelSelection: yield* scheduledModelSelection({
+            projectId: existing.projectId,
+            bound: threadId !== null,
+            runtimeMode: existing.runtimeMode,
+            modelSelection: existing.modelSelection,
+            target: input.target,
+          }),
           runtimeMode: existing.runtimeMode,
           interactionMode: existing.interactionMode,
           createdBy: existing.createdBy,
@@ -3052,7 +3112,7 @@ const make = Effect.gen(function* () {
       const worktreePath = changesProject ? null : parent.thread.worktreePath;
       const branch = changesProject ? null : parent.thread.branch;
       const target = yield* resolveTargetRechecking({
-        parent,
+        source: parent.thread,
         projectId,
         target: input.target,
         providers,
@@ -3492,7 +3552,7 @@ const make = Effect.gen(function* () {
                     .pipe(Effect.mapError(threadManagementFailure))
                 : null;
               const target = yield* resolveTargetRechecking({
-                parent,
+                source: parent.thread,
                 projectId: parent.thread.projectId,
                 target:
                   committedThread === null

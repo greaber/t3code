@@ -97,7 +97,7 @@ export const OrchestratorMcpTargetOptions = Schema.Union([
 ]);
 export type OrchestratorMcpTargetOptions = typeof OrchestratorMcpTargetOptions.Type;
 
-export const OrchestratorMcpTarget = Schema.Struct({
+const ModelTarget = Schema.Struct({
   providerInstanceId: Schema.optional(
     ProviderInstanceId.annotate({
       description: "Provider instance id from `orchestrator_capabilities`.",
@@ -115,6 +115,10 @@ export const OrchestratorMcpTarget = Schema.Struct({
         "Ids vary by provider; see `orchestrator_capabilities`. Given values override inherited. [] or {} clears.",
     }),
   ),
+});
+
+export const OrchestratorMcpTarget = Schema.Struct({
+  ...ModelTarget.fields,
   environmentId: Schema.optional(
     EnvironmentId.annotate({
       description:
@@ -820,7 +824,15 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
 
+const ScheduledModelTarget = Schema.optional(
+  ModelTarget.annotate({
+    description:
+      "Provider, model and options for a new thread. Set bindToCurrentThread=false to start one. Omit to inherit on creation or keep the saved model on update.",
+  }),
+);
+
 export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
+  target: ScheduledModelTarget,
   environmentId: OrchestratorMcpEnvironmentTarget,
   projectId: OrchestratorMcpProjectTarget,
   prompt: OrchestratorMcpPrompt,
@@ -897,6 +909,7 @@ export type OrchestratorMcpListScheduledTasksResult =
   typeof OrchestratorMcpListScheduledTasksResult.Type;
 
 export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
+  target: ScheduledModelTarget,
   environmentId: OrchestratorMcpEnvironmentTarget,
   scheduledTaskId: ScheduledTaskId,
   prompt: Schema.optional(OrchestratorMcpPrompt),
