@@ -7323,6 +7323,146 @@ describe("orchestration v2 provider switching", () => {
   );
 
   it.effect.each([
+    "inline",
+    "injected",
+    "reattached",
+    "fresh",
+    "answered",
+    "interrupted",
+    "answered-later",
+  ] as const)("delivers only unanswered voice notes on a provider switch (%s)", (scenario) =>
+    Effect.gen(function* () {
+      const name = `voice-handoff-${scenario}`;
+      const cwd = yield* checkpointWorkspace(name);
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const dropped = scenario === "inline" || scenario === "injected";
+      const registry = ProviderAdapterRegistry.layerFromAdapters([
+        makeTestAdapter({
+          instanceId: CODEX_MODEL_SELECTION.instanceId,
+          driver: CODEX_DRIVER,
+          capabilities: CodexProviderCapabilitiesV2,
+          modelSelection: CODEX_MODEL_SELECTION,
+          responseByRunOrdinal: { 1: scenario === "answered" ? "Done" : "", 2: "Handled on Codex" },
+          capturedTurns,
+          failedRunOrdinals: new Set(
+            scenario === "answered" || scenario === "interrupted" ? [] : [1],
+          ),
+          interruptedRunOrdinals: new Set(scenario === "interrupted" ? [1] : []),
+          failure: makeProviderFailure({
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+          }),
+        }),
+        makeTestAdapter({
+          instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+          driver: CLAUDE_DRIVER,
+          capabilities: ClaudeProviderCapabilitiesV2,
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          responseByRunOrdinal: { 2: dropped ? "" : "Done", 3: "Done" },
+          capturedTurns,
+          ...(scenario === "injected" ? { injectedHistory } : {}),
+          interruptedRunOrdinals: new Set(dropped ? [2] : []),
+          promptDroppedRunOrdinals: new Set(dropped ? [2] : []),
+        }),
+      ]);
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${name}-create`),
+          threadId,
+          projectId,
+          createdBy: "user",
+          creationSource: "web",
+          title: name,
+          modelSelection: CODEX_MODEL_SELECTION,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+        });
+        const recording: ChatAttachment = {
+          type: "file",
+          id: "voice-note-12345678-1234-1234-1234-123456789abc",
+          name: "recording.wav",
+          mimeType: "audio/wav",
+          sizeBytes: 1200,
+        };
+        const other: ChatAttachment = {
+          type: "file",
+          id: "text-file-12345678-1234-1234-1234-123456789abc",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 80,
+        };
+        const send = Effect.fn("send")(function* (
+          step: number,
+          attachments: ReadonlyArray<ChatAttachment> = [],
+        ) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${name}-send-${step}`),
+            threadId,
+            messageId: MessageId.make(`${name}-message-${step}`),
+            createdBy: "user",
+            creationSource: "web",
+            text: step === 1 ? "" : step === 2 ? "Continue" : `Request ${step}`,
+            attachments,
+            modelSelection:
+              step === 1 || (step === 2 && scenario === "answered-later")
+                ? CODEX_MODEL_SELECTION
+                : CLAUDE_MODEL_SELECTION,
+            ...(step === 2 && scenario === "fresh" ? { freshContext: true } : {}),
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          yield* waitForIdle(threadId);
+          yield* worker.drain();
+          const turns = yield* Ref.get(capturedTurns);
+          assert.lengthOf(turns, step);
+          return turns.at(-1)!.attachments;
+        });
+        yield* send(1, [recording, other]);
+        if (scenario === "answered-later") {
+          yield* send(2);
+          assert.deepEqual(yield* send(3), []);
+          return;
+        }
+        const switched = yield* send(2, scenario === "reattached" ? [recording] : []);
+        if (scenario === "injected") assert.isNotEmpty(yield* Ref.get(injectedHistory));
+        assert.deepEqual(
+          switched,
+          scenario === "fresh" || scenario === "answered" ? [] : [recording],
+        );
+        assert.deepEqual(yield* send(3), dropped ? [recording] : []);
+        if (dropped) assert.deepEqual(yield* send(4), []);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            {
+              name,
+              runtimePolicyOverride: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: {
+                  type: "readOnly",
+                  access: { type: "fullAccess" },
+                  networkAccess: false,
+                },
+              },
+            },
+            registry,
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect.each([
     "same-provider-retry",
     "cancelled-dropped",
     "cancelled-by-restart",

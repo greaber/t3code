@@ -10,6 +10,7 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
+  type ChatAttachment,
   type CheckpointId,
   type MessageId,
   type OrchestrationV2DomainEvent,
@@ -1455,6 +1456,82 @@ export const layer: Layer.Layer<
         .filter((part) => part !== "")
         .join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(Effect.orElseSucceed(() => undefined));
+      const deliveredAttemptIds = new Set(
+        projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
+      );
+      const droppedAttemptIds = new Set(
+        projection.providerTurns
+          .filter((turn) => !isDeliveredProviderTurn(turn))
+          .map((turn) => turn.runAttemptId),
+      );
+      const missedRuns = projection.runs.filter(
+        (source) =>
+          source.ordinal < run.ordinal &&
+          source.providerThreadId === providerThread.id &&
+          (source.status === "failed" ||
+            source.status === "interrupted" ||
+            (source.status === "cancelled" && droppedAttemptIds.has(source.activeAttemptId))) &&
+          !deliveredAttemptIds.has(source.activeAttemptId),
+      );
+      const missedRunIds = new Set(missedRuns.map((source) => source.id));
+      // History carries text. Even an injected history can precede a dropped prompt, so
+      // the recording remains due until the destination actually takes the prompt.
+      const voiceHandoffs =
+        run.freshContext || slashCommand
+          ? []
+          : projection.contextHandoffs.filter(
+              (handoff) =>
+                handoff.threadId === input.threadId &&
+                handoff.toProviderThreadId === providerThread.id &&
+                handoff.status === "ready" &&
+                (handoffs.includes(handoff) ||
+                  (handoff.delivery?.status === "injected" &&
+                    missedRunIds.has(handoff.targetRunId))) &&
+                projection.contextTransfers.some(
+                  (transfer) =>
+                    transfer.id === handoff.transferId &&
+                    transfer.type === "provider_handoff" &&
+                    transfer.sourceThreadId === input.threadId &&
+                    transfer.targetThreadId === input.threadId,
+                ),
+            );
+      const unanswered = new Set<RunId>();
+      if (voiceHandoffs.length > 0) {
+        for (const source of projection.runs) {
+          if (source.ordinal >= run.ordinal) continue;
+          if (source.status === "completed" && !compactionMessageIds().has(source.userMessageId)) {
+            unanswered.clear();
+          } else if (
+            (source.status === "failed" || source.status === "interrupted") &&
+            source.providerInstanceId !== run.providerInstanceId &&
+            voiceHandoffs.some(
+              (handoff) =>
+                source.ordinal >= handoff.coveredRunOrdinals.from &&
+                source.ordinal <= handoff.coveredRunOrdinals.to &&
+                source.providerThreadId !== null &&
+                handoff.fromProviderThreadIds.includes(source.providerThreadId),
+            )
+          ) {
+            unanswered.add(source.id);
+          }
+        }
+      }
+      const carriedVoiceNotes: ChatAttachment[] = [];
+      if (unanswered.size > 0) {
+        const seen = new Set(providerMessage.attachments.map((file) => file.id));
+        for (const item of yield* projectionStore.getTurnStartHistory(input.threadId, [
+          ...unanswered,
+        ])) {
+          if (item.type !== "user_message" || item.runId === null || !unanswered.has(item.runId))
+            continue;
+          for (const file of item.attachments) {
+            if (file.type !== "file" || !file.mimeType.startsWith("audio/") || seen.has(file.id))
+              continue;
+            seen.add(file.id);
+            carriedVoiceNotes.push(file);
+          }
+        }
+      }
       const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
         const measuredContext = latestNativeContextUsage(projection, providerThread);
         const previousSelection =
@@ -1503,14 +1580,6 @@ export const layer: Layer.Layer<
           ...deliveredItemIds,
           ...settledHandoffs.flatMap((handoff) => handoff.delivery?.omittedItemIds ?? []),
         ]);
-        const deliveredAttemptIds = new Set(
-          projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
-        );
-        const droppedAttemptIds = new Set(
-          projection.providerTurns
-            .filter((turn) => !isDeliveredProviderTurn(turn))
-            .map((turn) => turn.runAttemptId),
-        );
         const acceptedAttempts = projection.attempts.filter(
           (source) =>
             source.providerThreadId === providerThread.id && deliveredAttemptIds.has(source.id),
@@ -1584,16 +1653,6 @@ export const layer: Layer.Layer<
           ...loadedProviderThread,
           contextUsage: handoffUsage,
         };
-        const missedRuns = projection.runs.filter(
-          (source) =>
-            source.ordinal < run.ordinal &&
-            source.providerThreadId === providerThread.id &&
-            (source.status === "failed" ||
-              source.status === "interrupted" ||
-              (source.status === "cancelled" && droppedAttemptIds.has(source.activeAttemptId))) &&
-            !deliveredAttemptIds.has(source.activeAttemptId),
-        );
-        const missedRunIds = new Set(missedRuns.map((source) => source.id));
         return {
           sameNativeThread,
           handoffUsage,
@@ -1614,7 +1673,7 @@ export const layer: Layer.Layer<
                 // Counted even on turns that defer it; over-reserving only shrinks history.
                 sideChatContext: sideChatHandoff?.summaryText ?? "",
               }),
-              attachments: providerMessage.attachments,
+              attachments: [...carriedVoiceNotes, ...providerMessage.attachments],
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -1682,7 +1741,12 @@ export const layer: Layer.Layer<
               ? item.attachments
               : [],
           );
-          return { handoffs, attachments };
+          if (carriedVoiceNotes.length === 0) return { handoffs, attachments };
+          const ids = new Set(attachments.map((file) => file.id));
+          return {
+            handoffs,
+            attachments: [...attachments, ...carriedVoiceNotes.filter((file) => !ids.has(file.id))],
+          };
         },
       );
       const prepareRecoveryHandoff = Effect.fn("ProviderTurnStartService.prepareRecoveryHandoff")(
