@@ -1067,9 +1067,15 @@ const harness = Effect.fnUntraced(function* (
   const clock = yield* Latch.make(true);
   /** With `registered`, a server whose files define only those. */
   const boot = <A, E>(use: Effect.Effect<A, E, Workflows.Workflows>, registered = all) =>
-    Effect.raceFirst(
-      Effect.scoped(Effect.provide(use, engineOf(registered))),
-      Effect.forever(Effect.andThen(clock.await, TestClock.adjust("1 second"))),
+    // Each in-memory runner gets machine id 0. Advance the test clock between boots
+    // so two engines cannot generate identical message ids in the same millisecond.
+    TestClock.adjust("1 second").pipe(
+      Effect.andThen(
+        Effect.raceFirst(
+          Effect.scoped(Effect.provide(use, engineOf(registered))),
+          Effect.forever(Effect.andThen(clock.await, TestClock.adjust("1 second"))),
+        ),
+      ),
     );
   return { counts, failures, latch, boot, agents, forge, clock, database };
 });
@@ -1248,6 +1254,50 @@ it.effect("a signal to a paused run is kept for the resume and does not run the 
       }),
     );
     assert.deepStrictEqual(yield* Ref.get(counts), { "bad tries": 3, bad: 1 });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a slow database write does not restart a running step with retries disabled", () =>
+  Effect.gen(function* () {
+    const connection = yield* Deferred.make<SqlClient.SqlClient>();
+    const { boot, clock, latch } = yield* harness(
+      Layer.effect(
+        WorkflowStore.WorkflowStore,
+        Effect.gen(function* () {
+          yield* Deferred.succeed(connection, yield* SqlClient.SqlClient);
+          return yield* WorkflowStore.make;
+        }),
+      ),
+    );
+    const starts = yield* Ref.make(0);
+    const job = workflow("slow-write", { version: 1, payload: Schema.Struct({}) }, () =>
+      step(
+        "work",
+        { returns: Schema.Void, ...once },
+        Effect.gen(function* () {
+          yield* Ref.update(starts, (n) => n + 1);
+          yield* Deferred.succeed(latch.entered, undefined);
+          yield* Deferred.await(latch.release);
+        }),
+      ),
+    );
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start("slow-write", {}, { idempotencyKey: "once" });
+        yield* Deferred.await(latch.entered);
+        yield* clock.close;
+        yield* TestClock.adjust(0);
+        const sql = yield* Deferred.await(connection);
+        // Keep the shared connection busy past the shard lock's 35-second lifetime.
+        yield* sql.withTransaction(TestClock.adjust("40 seconds"));
+        yield* clock.open;
+        yield* Deferred.succeed(latch.release, undefined);
+        yield* workflows.waitFor(runId, status("completed"));
+        assert.strictEqual(yield* Ref.get(starts), 1);
+      }),
+      [job],
+    );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
