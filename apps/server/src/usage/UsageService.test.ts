@@ -1835,34 +1835,46 @@ describe("UsageService", () => {
     Effect.gen(function* () {
       const { home, settings } = yield* setup;
       const summary = yield* Effect.gen(function* () {
-        for (const [directory, id, output] of [
-          ["sessions", "codex", 17],
-          ["archived_sessions", "codex", 17],
-          ["archived_sessions", "codex-personal", 23],
-        ] as const) {
-          const sessions = NodePath.join(home, "shared-codex", directory);
-          yield* Effect.promise(async () => {
-            await NodeFSP.mkdir(sessions, { recursive: true });
-            await NodeFSP.writeFile(
-              NodePath.join(sessions, `${id}-rollout.jsonl`),
-              [
-                { type: "session_meta", payload: { id } },
-                { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
-                {
-                  type: "event_msg",
-                  timestamp: "2026-08-01T10:00:00Z",
-                  payload: {
-                    type: "token_count",
-                    info: { last_token_usage: { input_tokens: 10, output_tokens: output } },
-                  },
-                },
-              ]
-                .map((line) => encodeUnknownJsonString(line))
-                .join("\n") + "\n",
-            );
-          });
-        }
+        const sessions = NodePath.join(home, "shared-codex", "sessions");
+        const archive = NodePath.join(home, "shared-codex", "archived_sessions");
+        const active = NodePath.join(sessions, "rollout.jsonl");
+        const archived = NodePath.join(archive, "rollout.jsonl");
+        const usage = (output: number) => ({
+          type: "event_msg",
+          timestamp: "2026-08-01T10:00:00Z",
+          payload: {
+            type: "token_count",
+            info: { last_token_usage: { input_tokens: 10, output_tokens: output } },
+          },
+        });
+        const rollout = (id: string, output: number) =>
+          [
+            { type: "session_meta", payload: { id } },
+            { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
+            usage(output),
+          ]
+            .map((line) => encodeUnknownJsonString(line))
+            .join("\n") + "\n";
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(sessions, { recursive: true });
+          await NodeFSP.writeFile(active, rollout("codex", 17));
+        });
         const service = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 17);
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(archive);
+          await NodeFSP.copyFile(active, archived);
+          await NodeFSP.writeFile(
+            NodePath.join(archive, "personal.jsonl"),
+            rollout("codex-personal", 23),
+          );
+        });
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 40);
+        // The cached active copy lacks the last turn of the archived session.
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(active);
+          await NodeFSP.appendFile(archived, encodeUnknownJsonString(usage(11)) + "\n");
+        });
         return yield* service.readSummary(WINDOW);
       }).pipe(
         Effect.scoped,
@@ -1902,7 +1914,7 @@ describe("UsageService", () => {
           }),
         ),
       );
-      assert.strictEqual(totalOutputTokens(summary), 40);
+      assert.strictEqual(totalOutputTokens(summary), 51);
       assert.deepStrictEqual(
         summary.sources
           .filter((source) => source.fingerprint.provider === "codex" && source.status === "ok")

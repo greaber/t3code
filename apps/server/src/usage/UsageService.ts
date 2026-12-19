@@ -1149,6 +1149,7 @@ export const make = Effect.gen(function* () {
       }
     }
     const crossFileSessions = sharedSessions(filesByDir.flat());
+    const sharedSessionIds = new Map<UsageProviderKind, Set<string>>();
 
     for (const [
       index,
@@ -1167,9 +1168,11 @@ export const make = Effect.gen(function* () {
       let scannedFiles = 0;
       let skippedFiles = 0;
       let malformedRecords = 0;
-      // Distinct per directory. Buckets carry per-cell session counts, but a
-      // session spans days and models, so clients total this figure instead.
-      const sessionIds = new Set<string>();
+      // Clients sum directory counts. A cached rollout and its longer archived copy
+      // can both contribute events, but only the first should count the session.
+      const sessionIds = sharedSessionIds.get(provider) ?? new Set<string>();
+      if (sharedSessionProviders.has(provider)) sharedSessionIds.set(provider, sessionIds);
+      const previousSessionCount = sessionIds.size;
       let counted = false;
 
       for (const file of filesByDir[index] ?? []) {
@@ -1227,7 +1230,7 @@ export const make = Effect.gen(function* () {
         scannedFiles,
         skippedFiles,
         malformedRecords,
-        distinctSessions: sessionIds.size,
+        distinctSessions: sessionIds.size - previousSessionCount,
         message:
           malformedRecords > 0
             ? [sourceMessage, formatMalformedUsageWarning(malformedRecords)]
