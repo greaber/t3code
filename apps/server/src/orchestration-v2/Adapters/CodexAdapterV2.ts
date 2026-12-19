@@ -2779,6 +2779,58 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const host = client.host;
+        // The relay belongs to the conversation. A fresh scheduled run and an interactive
+        // session can share it, and thread/start returns the native ID only after registration.
+        type RelayOwners = Map<string | symbol, ProviderThreadId | undefined>;
+        const relayOwners = new Map<ThreadId, RelayOwners>();
+        const retainRelay = (
+          owner: ThreadId,
+          nativeId: string | symbol,
+          providerThreadId?: ProviderThreadId,
+        ) => {
+          if (!host) return;
+          const owners: RelayOwners = relayOwners.get(owner) ?? new Map();
+          // A replacement keeps the provider row. Only its new native ID will get an idle unload.
+          if (providerThreadId !== undefined) {
+            for (const [id, row] of owners) {
+              if (row === providerThreadId && id !== nativeId) owners.delete(id);
+            }
+          }
+          owners.set(nativeId, providerThreadId);
+          relayOwners.set(owner, owners);
+        };
+        const releaseRelay = (owner: ThreadId, nativeId: string | symbol) =>
+          Effect.suspend(() => {
+            if (!host) return Effect.void;
+            const owners = relayOwners.get(owner);
+            owners?.delete(nativeId);
+            if (owners?.size) return Effect.void;
+            relayOwners.delete(owner);
+            return Effect.promise(() => host.unregister(owner)).pipe(Effect.ignoreCause);
+          });
+        const withRelayLoad =
+          (owner: ThreadId | null, existingId?: ProviderThreadId) =>
+          <E, R>(load: Effect.Effect<OrchestrationV2ProviderThread, E, R>) =>
+            !host || owner === null
+              ? load
+              : Effect.acquireUseRelease(
+                  Effect.sync(() => {
+                    const pending = Symbol();
+                    retainRelay(owner, pending);
+                    return pending;
+                  }),
+                  () => load,
+                  (pending, exit) => {
+                    if (Exit.isSuccess(exit) && exit.value.nativeThreadRef?.nativeId != null) {
+                      retainRelay(
+                        owner,
+                        exit.value.nativeThreadRef.nativeId,
+                        existingId ?? exit.value.id,
+                      );
+                    }
+                    return releaseRelay(owner, pending);
+                  },
+                );
         const readMcpSession = Effect.fn("CodexAdapterV2.readMcpSession")(function* (
           threadId: ThreadId | null,
         ) {
@@ -9494,6 +9546,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
             }
+            retainRelay(turnInput.threadId, threadId, turnInput.providerThread.id);
             const mcpSession = yield* readMcpSession(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const config = yield* client
@@ -10246,6 +10299,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return yield* toProtocolError("Running Codex turn does not match the saved session");
             yield* ensureInitialized;
             appThreadByNativeThread.set(nativeThreadId, turnInput.threadId);
+            retainRelay(turnInput.threadId, nativeThreadId, turnInput.providerThread.id);
             const context = yield* registerRootTurn({
               turnInput,
               nativeTurnId,
@@ -10567,6 +10621,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               ),
               withAppServerDeadline("thread/start"),
+              withRelayLoad(threadInput.threadId, threadInput.existingProviderThread?.id),
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterEnsureThreadError({
@@ -10674,6 +10729,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             },
             (effect, threadInput) =>
               effect.pipe(
+                withRelayLoad(threadInput.threadId ?? threadInput.providerThread.appThreadId),
                 Effect.mapError((cause) =>
                   isCodexActiveWriterError(cause)
                     ? new ProviderAdapter.ProviderAdapterThreadInUseError({
@@ -10962,8 +11018,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (unloadInput) {
               const nativeThreadId = yield* getNativeThreadId(unloadInput.providerThread);
               const owner = unloadInput.providerThread.appThreadId;
-              if (host && owner)
-                yield* Effect.promise(() => host.unregister(owner)).pipe(Effect.ignoreCause);
+              if (owner) yield* releaseRelay(owner, nativeThreadId);
               sessionApprovals.delete(nativeThreadId);
               // Another writer can take an unloaded thread, so its goal is no longer T3's to pause.
               restartLoads.delete(nativeThreadId);
@@ -11868,6 +11923,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             },
             (effect, threadInput) =>
               effect.pipe(
+                withRelayLoad(threadInput.targetThreadId),
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterForkThreadError({
