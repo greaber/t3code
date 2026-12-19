@@ -7332,20 +7332,29 @@ describe("orchestration v2 provider switching", () => {
     "answered-later",
     "accepted-after-drop",
     "slash-command",
+    "injected-command",
+    "scheduled-fresh",
+    "explicit-fresh",
   ] as const)("delivers only unanswered voice notes on a provider switch (%s)", (scenario) =>
     Effect.gen(function* () {
       const name = `voice-handoff-${scenario}`;
       const cwd = yield* checkpointWorkspace(name);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
-      const injected = scenario === "injected" || scenario === "accepted-after-drop";
-      const dropped = scenario === "inline" || injected;
+      const command = scenario === "slash-command" || scenario === "injected-command";
+      const injected =
+        scenario === "injected" ||
+        scenario === "accepted-after-drop" ||
+        scenario === "injected-command";
+      const dropped = scenario === "inline" || (injected && !command);
+      const freshBetween = scenario === "scheduled-fresh" || scenario === "explicit-fresh";
       const registry = ProviderAdapterRegistry.layerFromAdapters([
         makeTestAdapter({
           instanceId: CODEX_MODEL_SELECTION.instanceId,
           driver: CODEX_DRIVER,
           capabilities: CodexProviderCapabilitiesV2,
           modelSelection: CODEX_MODEL_SELECTION,
+          nativeThreadGeneration: yield* Ref.make(0),
           responseByRunOrdinal: { 1: scenario === "answered" ? "Done" : "", 2: "Handled on Codex" },
           capturedTurns,
           failedRunOrdinals: new Set(
@@ -7419,16 +7428,19 @@ describe("orchestration v2 provider switching", () => {
               step === 1
                 ? ""
                 : step === 2
-                  ? scenario === "slash-command"
+                  ? command
                     ? "/implement review"
                     : "Continue"
                   : `Request ${step}`,
             attachments,
             modelSelection:
-              step === 1 || (step === 2 && scenario === "answered-later")
+              step === 1 || (step === 2 && (scenario === "answered-later" || freshBetween))
                 ? CODEX_MODEL_SELECTION
                 : CLAUDE_MODEL_SELECTION,
-            ...(step === 2 && scenario === "fresh" ? { freshContext: true } : {}),
+            ...(step === 2 && (scenario === "fresh" || freshBetween) ? { freshContext: true } : {}),
+            ...(step === 2 && scenario === "scheduled-fresh"
+              ? { scheduledTaskId: ScheduledTaskId.make(name) }
+              : {}),
             dispatchMode: { type: "start_immediately" },
           });
           yield* worker.drain();
@@ -7439,14 +7451,14 @@ describe("orchestration v2 provider switching", () => {
           return turns.at(-1)!.attachments;
         });
         yield* send(1, [recording, other]);
-        if (scenario === "answered-later") {
-          yield* send(2);
-          assert.deepEqual(yield* send(3), []);
+        if (scenario === "answered-later" || freshBetween) {
+          assert.deepEqual(yield* send(2), []);
+          assert.deepEqual(yield* send(3), scenario === "scheduled-fresh" ? [recording] : []);
           return;
         }
         const switched = yield* send(2, scenario === "reattached" ? [recording] : []);
         if (injected) assert.isNotEmpty(yield* Ref.get(injectedHistory));
-        if (scenario === "slash-command") {
+        if (command) {
           assert.deepEqual(switched, []);
           assert.deepEqual(yield* send(3), [recording]);
           assert.deepEqual(yield* send(4), []);

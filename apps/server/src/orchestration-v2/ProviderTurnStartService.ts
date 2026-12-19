@@ -1474,10 +1474,22 @@ export const layer: Layer.Layer<
           !deliveredAttemptIds.has(source.activeAttemptId),
       );
       const missedRunIds = new Set(missedRuns.map((source) => source.id));
-      // History carries text. Even an injected history can precede a dropped prompt, so
-      // the recording remains due until the destination actually takes the prompt.
+      // A native command can inject the text but cannot take the recording.
+      const deferredVoiceRunIds = new Set(missedRunIds);
+      if (projection.contextHandoffs.length > 0 && compactionMessageIds().size > 0) {
+        for (const source of projection.runs) {
+          if (
+            source.providerThreadId === providerThread.id &&
+            compactionMessageIds().has(source.userMessageId)
+          ) {
+            deferredVoiceRunIds.add(source.id);
+          }
+        }
+      }
       const voiceHandoffs =
-        run.freshContext || slashCommand || (handoffs.length === 0 && missedRunIds.size === 0)
+        run.freshContext ||
+        slashCommand ||
+        (handoffs.length === 0 && deferredVoiceRunIds.size === 0)
           ? []
           : projection.contextHandoffs.filter(
               (handoff) =>
@@ -1486,7 +1498,7 @@ export const layer: Layer.Layer<
                 handoff.status === "ready" &&
                 (handoffs.includes(handoff) ||
                   (handoff.delivery?.status === "injected" &&
-                    missedRunIds.has(handoff.targetRunId))) &&
+                    deferredVoiceRunIds.has(handoff.targetRunId))) &&
                 projection.contextTransfers.some(
                   (transfer) =>
                     transfer.id === handoff.transferId &&
@@ -1495,11 +1507,12 @@ export const layer: Layer.Layer<
                     transfer.targetThreadId === input.threadId,
                 ),
             );
-      const unanswered = new Set<RunId>();
+      const unanswered = new Map<RunId, number>();
       if (voiceHandoffs.length > 0) {
         for (const source of projection.runs) {
           if (source.ordinal >= run.ordinal) continue;
           if (
+            !source.freshContext &&
             (source.status === "completed" ||
               (source.providerThreadId === providerThread.id &&
                 deliveredAttemptIds.has(source.activeAttemptId))) &&
@@ -1517,17 +1530,33 @@ export const layer: Layer.Layer<
                 handoff.fromProviderThreadIds.includes(source.providerThreadId),
             )
           ) {
-            unanswered.add(source.id);
+            unanswered.set(source.id, source.ordinal);
           }
         }
       }
       const carriedVoiceNotes: ChatAttachment[] = [];
       if (unanswered.size > 0) {
         const seen = new Set(providerMessage.attachments.map((file) => file.id));
-        for (const item of yield* projectionStore.getTurnStartHistory(input.threadId, [
-          ...unanswered,
-        ])) {
-          if (item.type !== "user_message" || item.runId === null || !unanswered.has(item.runId))
+        // The turn-start projection has only the current run's prompts. Read intervening
+        // fresh prompts with the candidates to distinguish a user reset from a schedule.
+        const first = unanswered.values().next().value!;
+        const fresh = projection.runs.filter(
+          (source) =>
+            source.freshContext && source.ordinal >= first && source.ordinal < run.ordinal,
+        );
+        const turnItems = yield* projectionStore.getTurnStartHistory(input.threadId, [
+          ...new Set([...unanswered.keys(), ...fresh.map((source) => source.id)]),
+        ]);
+        const boundary = contextBoundaryOrdinal({ runs: fresh, turnItems });
+        for (const source of fresh) {
+          if (isScheduledFreshRun(source, turnItems)) unanswered.delete(source.id);
+        }
+        for (const item of turnItems) {
+          if (
+            item.type !== "user_message" ||
+            item.runId === null ||
+            (unanswered.get(item.runId) ?? -1) < boundary
+          )
             continue;
           for (const file of item.attachments) {
             if (file.type !== "file" || !file.mimeType.startsWith("audio/") || seen.has(file.id))
