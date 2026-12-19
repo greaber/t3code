@@ -37,6 +37,7 @@ import {
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as CodexClient from "effect-codex-app-server/client";
+import type { CodexHostConnection } from "../../process/codexHostClient.ts";
 import * as CodexReplay from "effect-codex-app-server/replay";
 import * as CodexError from "effect-codex-app-server/errors";
 import type * as CodexSchema from "effect-codex-app-server/schema";
@@ -1513,6 +1514,7 @@ describe("CodexAdapterV2 session initialize", () => {
     compatibility?: CodexAdapterV2.CodexAdapterV2Options["compatibility"],
     parked?: unknown[],
     watchCommandStops?: CodexAdapterV2.CodexAdapterV2Options["watchCommandStops"],
+    relay?: Pick<CodexHostConnection, "register" | "unregister">,
   ) =>
     Effect.gen(function* () {
       const driver = yield* CodexReplay.makeReplayDriver(
@@ -1546,6 +1548,7 @@ describe("CodexAdapterV2 session initialize", () => {
                             register: () =>
                               Promise.reject(new Error("Unexpected MCP registration")),
                             unregister: () => Promise.resolve(),
+                            ...relay,
                             close: () => Promise.resolve(),
                             reserveRestart: () => Promise.resolve(true),
                             cancelRestart: () => Promise.resolve(),
@@ -1601,6 +1604,116 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
+
+  it.effect.each(["scheduled", "interactive", "loading", "failed"] as const)(
+    "releases the tool relay only after the last native session unloads (%s)",
+    (first) =>
+      Effect.gen(function* () {
+        const owner = ThreadId.make("same-conversation");
+        const removed: string[] = [];
+        let registrations = 0;
+        const loading = yield* Deferred.make<void>();
+        const release = Promise.withResolvers<void>();
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-codex-mcp"),
+          threadId: owner,
+          providerSessionId: "shared-provider",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer replay",
+          browserToolsAvailable: true,
+        });
+        const start = (id: number, nativeId: string) =>
+          replayPreamble(nativeId)
+            .slice(3, 5)
+            .map((entry) => withReplayRequestId(entry, id));
+        const unload = (id: number, threadId: string): CodexReplay.CodexAppServerReplayEntry[] => [
+          {
+            type: "expect_outbound",
+            label: "unsubscribe",
+            frame: { id, method: "thread/unsubscribe", params: { threadId } },
+          },
+          {
+            type: "emit_inbound",
+            label: "unsubscribed",
+            frame: { id, result: { status: "unsubscribed" } },
+          },
+        ];
+        const last = first === "scheduled" ? "interactive" : "scheduled";
+        const session = yield* openReplaySession(
+          makeCodexReplayTranscript({
+            scenario: "shared-mcp-lifetime",
+            entries: withConfigReadBeforeTurnStart([
+              ...replayPreamble("scheduled").slice(0, 3),
+              ...start(2, "scheduled"),
+              ...(first === "failed"
+                ? unload(3, "scheduled")
+                : first === "loading"
+                  ? [
+                      ...unload(3, "scheduled"),
+                      ...start(4, "interactive"),
+                      ...unload(5, "interactive"),
+                    ]
+                  : [...start(3, "interactive"), ...unload(4, first), ...unload(5, last)]),
+            ]),
+          }),
+          undefined,
+          undefined,
+          [],
+          undefined,
+          {
+            register: (input) => {
+              if (++registrations === 2) {
+                if (first === "failed")
+                  return Promise.reject(new Error("Test registration failure"));
+                if (first === "loading") {
+                  Deferred.doneUnsafe(loading, Effect.void);
+                  return release.promise.then(() => input);
+                }
+              }
+              return Promise.resolve(input);
+            },
+            unregister: (threadId) => {
+              removed.push(threadId);
+              return Promise.resolve();
+            },
+          },
+        );
+        const scheduled = yield* session.ensureThread(owner);
+        if (first === "loading") {
+          const second = yield* session.ensureThread(owner).pipe(Effect.forkChild);
+          yield* Deferred.await(loading);
+          yield* session.runtime.unloadThread!({ providerThread: scheduled });
+          assert.deepEqual(removed, []);
+          release.resolve();
+          yield* session.runtime.unloadThread!({ providerThread: yield* Fiber.join(second) });
+        } else if (first === "failed") {
+          yield* session.ensureThread(owner).pipe(Effect.flip);
+          assert.deepEqual(removed, []);
+          yield* session.runtime.unloadThread!({ providerThread: scheduled });
+        } else {
+          const interactive = yield* session.ensureThread(owner);
+          yield* session.runtime.unloadThread!({
+            providerThread: first === "interactive" ? interactive : scheduled,
+          });
+          assert.deepEqual(removed, []);
+          yield* session.runtime.unloadThread!({
+            providerThread: last === "interactive" ? interactive : scheduled,
+          });
+        }
+        assert.deepEqual(removed, [owner]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
 
   it.effect.each(["rejected", "archive", "undecodable"])("guards %s resume", (reply) =>
     Effect.gen(function* () {
