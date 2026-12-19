@@ -1834,7 +1834,7 @@ describe("UsageService", () => {
   it.effect("counts active and archived rollouts once in a shared managed Codex home", () =>
     Effect.gen(function* () {
       const { home, settings } = yield* setup;
-      const summary = yield* Effect.gen(function* () {
+      const { summary, cold } = yield* Effect.gen(function* () {
         const sessions = NodePath.join(home, "shared-codex", "sessions");
         const archive = NodePath.join(home, "shared-codex", "archived_sessions");
         const active = NodePath.join(sessions, "rollout.jsonl");
@@ -1875,13 +1875,20 @@ describe("UsageService", () => {
           await NodeFSP.rm(active);
           await NodeFSP.appendFile(archived, encodeUnknownJsonString(usage(11)) + "\n");
         });
-        return yield* service.readSummary(WINDOW);
+        const summary = yield* service.readSummary(WINDOW);
+        const other = yield* UsageService.make.pipe(
+          Effect.provide(
+            ServerConfig.layerTest(process.cwd(), NodePath.join(home, "other-server")),
+          ),
+        );
+        return { summary, cold: yield* other.readSummary(WINDOW) };
       }).pipe(
         Effect.scoped,
         Effect.provide(
           layerService({
             prefix: "usage-managed-accounts",
             home,
+            environment: { T3CODE_HOST_ID: "shared-host" },
             settings: {
               ...settings,
               providerInstances: {
@@ -1915,12 +1922,22 @@ describe("UsageService", () => {
         ),
       );
       assert.strictEqual(totalOutputTokens(summary), 51);
+      assert.deepStrictEqual(summary.buckets, cold.buckets);
       assert.deepStrictEqual(
         summary.sources
           .filter((source) => source.fingerprint.provider === "codex" && source.status === "ok")
           .map((source) => source.distinctSessions),
-        [1, 1],
+        [2],
       );
+      const merged = mergeUsage(
+        [
+          { environmentId: EnvironmentId.make("a"), label: "cached", summary },
+          { environmentId: EnvironmentId.make("b"), label: "cold", summary: cold },
+        ],
+        summary.contractVersion,
+      );
+      assert.strictEqual(merged.outputTokens, 51);
+      assert.strictEqual(merged.sessions, 2);
     }),
   );
 

@@ -566,9 +566,10 @@ export const codexUsageReader: ProviderUsageReader<
         ? { ...config, homePath: environmentHome }
         : config,
     );
+    const sessions = path.resolve(layout.sharedHomePath, "sessions");
     return [
-      { dir: path.resolve(layout.sharedHomePath, "sessions") },
-      { dir: path.resolve(layout.sharedHomePath, "archived_sessions") },
+      { dir: sessions },
+      { dir: path.resolve(layout.sharedHomePath, "archived_sessions"), archiveOf: sessions },
     ];
   }),
 };

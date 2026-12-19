@@ -114,6 +114,7 @@ interface TranscriptSource {
   readonly provider: UsageProviderKind;
   readonly format: TranscriptUsageFormat<unknown>;
   readonly dir: string;
+  readonly archiveOf?: string;
   readonly volumeId: string;
   readonly physicalSourceId?: string;
   readonly fileName?: string;
@@ -483,7 +484,7 @@ export const make = Effect.gen(function* () {
     );
     sources.push({ provider: "grok", format: grokUsageFormat, directories: grokDirectories });
     for (const { provider, format, directories } of sources) {
-      for (const { dir: directory, fileName, refreshing } of directories) {
+      for (const { dir: directory, archiveOf, fileName, refreshing } of directories) {
         if (refreshing) {
           const key = `${provider}\0${directory}`;
           if (seen.has(key)) continue;
@@ -519,11 +520,14 @@ export const make = Effect.gen(function* () {
         if (seen.has(key)) continue;
         seen.add(key);
         const sourceId = yield* physicalSourceId(dir);
+        const primary =
+          archiveOf === undefined ? undefined : sourceCache.get(provider + "\0" + archiveOf);
         dirs.push({
           provider,
           format,
           dir,
           volumeId,
+          ...(primary === undefined ? {} : { archiveOf: primary.dir }),
           ...(sourceId === undefined ? {} : { physicalSourceId: sourceId }),
           ...(fileName === undefined ? {} : { fileName }),
         });
@@ -763,6 +767,7 @@ export const make = Effect.gen(function* () {
   interface ScannedDir {
     readonly provider: UsageProviderKind;
     readonly dir: string;
+    readonly archiveOf?: string;
     readonly volumeId: string;
     readonly physicalSourceId?: string;
     readonly hostId?: string;
@@ -790,6 +795,7 @@ export const make = Effect.gen(function* () {
       provider,
       dir,
       volumeId,
+      ...(source.archiveOf === undefined ? {} : { archiveOf: source.archiveOf }),
       ...(physicalSourceId === undefined ? {} : { physicalSourceId }),
     };
     const exists = yield* fileSystem
@@ -1149,33 +1155,48 @@ export const make = Effect.gen(function* () {
       }
     }
     const crossFileSessions = sharedSessions(filesByDir.flat());
-    const sharedSessionIds = new Map<UsageProviderKind, Set<string>>();
+    // Servers sharing a home can have different cached prefixes of a moved session.
+    // Keep its events under one source so clients never sum two servers' copies.
+    const scans = scannedDirs.map((scan, index) => ({ ...scan, usageFiles: filesByDir[index]! }));
+    const reports: typeof scans = [];
+    for (const scan of scans) {
+      const primary =
+        scan.archiveOf === undefined
+          ? undefined
+          : reports.find(
+              (entry) => entry.provider === scan.provider && entry.dir === scan.archiveOf,
+            );
+      if (!primary) {
+        reports.push(scan);
+        continue;
+      }
+      primary.usageFiles = primary.usageFiles.concat(scan.usageFiles);
+      primary.files ??= scan.files;
+      if (scan.status === "partial") {
+        primary.status = "partial";
+        primary.message = [primary.message, scan.message].filter(Boolean).join(" ");
+      }
+    }
 
-    for (const [
-      index,
-      {
-        provider,
-        dir,
-        volumeId,
-        physicalSourceId,
-        files,
-        status,
-        message,
-        refreshing,
-        hostId: sourceHostId,
-      },
-    ] of scannedDirs.entries()) {
+    for (const {
+      provider,
+      dir,
+      volumeId,
+      physicalSourceId,
+      files,
+      status,
+      message,
+      refreshing,
+      hostId: sourceHostId,
+      usageFiles,
+    } of reports) {
       let scannedFiles = 0;
       let skippedFiles = 0;
       let malformedRecords = 0;
-      // Clients sum directory counts. A cached rollout and its longer archived copy
-      // can both contribute events, but only the first should count the session.
-      const sessionIds = sharedSessionIds.get(provider) ?? new Set<string>();
-      if (sharedSessionProviders.has(provider)) sharedSessionIds.set(provider, sessionIds);
-      const previousSessionCount = sessionIds.size;
+      const sessionIds = new Set<string>();
       let counted = false;
 
-      for (const file of filesByDir[index] ?? []) {
+      for (const file of usageFiles) {
         malformedRecords += file.malformedRecords.length;
         if (file.records.length === 0) {
           skippedFiles += 1;
@@ -1230,7 +1251,7 @@ export const make = Effect.gen(function* () {
         scannedFiles,
         skippedFiles,
         malformedRecords,
-        distinctSessions: sessionIds.size - previousSessionCount,
+        distinctSessions: sessionIds.size,
         message:
           malformedRecords > 0
             ? [sourceMessage, formatMalformedUsageWarning(malformedRecords)]

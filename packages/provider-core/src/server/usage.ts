@@ -130,6 +130,8 @@ export type ProviderUsageReader<Config, R> =
       ) => Effect.Effect<
         ReadonlyArray<{
           readonly dir: string;
+          /** Report this archive under the preceding directory's usage source. */
+          readonly archiveOf?: string;
           readonly fileName?: string;
           readonly refreshing?: true;
         }>,
