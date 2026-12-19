@@ -82,6 +82,12 @@ const optionObjectMap = {
   additionalProperties: { anyOf: [{ type: "string" }, { type: "boolean" }] },
 };
 
+it("advertises a plain scheduled model target with its provider options", () => {
+  const tool = OrchestratorToolkit.tools.schedule_task;
+  expect(advertisedOptions(tool, ["target"])).not.toHaveProperty("allOf");
+  expect(advertisedOptions(tool, ["target", "options"])).toMatchObject(optionObjectMap);
+});
+
 it("advertises target.options and modelSelection.options as an object map, not an array-or-object union", () => {
   const delegate = advertisedOptions(OrchestratorToolkit.tools.delegate_task, [
     "target",

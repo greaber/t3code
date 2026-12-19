@@ -10,6 +10,15 @@ const isNullSchema = (value: Json) =>
 const isBareAnyOf = (value: Json): value is { anyOf: Array<Json> } =>
   Predicate.isObject(value) && Array.isArray(value.anyOf) && Object.keys(value).length === 1;
 
+// StructWithRest uses this clause to retain unknown keys for validation.
+// On an object schema it adds no constraints, and some clients cannot represent allOf.
+const isOpenObject = (value: Json) =>
+  Predicate.isObject(value) &&
+  value.type === "object" &&
+  Object.keys(value).length === 2 &&
+  Predicate.isObject(value.additionalProperties) &&
+  Object.keys(value.additionalProperties).length === 0;
+
 // A `Schema.fromJsonString` fallback. Advertised beside object shapes, it invites stringified input.
 const isJsonStringSchema = (value: Json) =>
   Predicate.isObject(value) &&
@@ -98,6 +107,13 @@ const compact = (schema: Json, optional: boolean): Json => {
   let result: JsonObject = {};
   for (const [key, value] of Object.entries(schema)) {
     if (key === "additionalProperties" && value === true) continue;
+    if (
+      key === "allOf" &&
+      schema.type === "object" &&
+      Array.isArray(value) &&
+      value.every(isOpenObject)
+    )
+      continue;
     if (SAFE_INTEGER_BOUNDS[key] === value) continue;
     if (isNonStringEnum(key, value)) continue;
     result[key] =
