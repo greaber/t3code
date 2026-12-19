@@ -708,19 +708,6 @@ const seedRollbackHistory = Effect.gen(function* () {
         modelSelection,
         providerThreadId,
         userMessageId: MessageId.make(`rollback-history-message-${ordinal}`),
-        ...(ordinal === 3
-          ? {
-              delegatedCompletion: {
-                disposition: "open" as const,
-                nextGeneration: 3,
-                delivery: {
-                  generation: 2,
-                  messageId: MessageId.make("rollback-pending-wake"),
-                  taskIds: [NodeId.make("rollback-pending-task")],
-                },
-              },
-            }
-          : {}),
         rootNodeId: nodeId(ordinal),
         activeAttemptId: attemptId(ordinal),
         status,
@@ -1060,14 +1047,6 @@ it.layer(layerProjections)("rollback history reads", (it) => {
         "checkpoints",
       ]);
       assert.isTrue(records.runs.every((run) => run.status === "rolled_back"));
-      assert.deepEqual(
-        records.runs.find((run) => run.id === history.runId(3))?.delegatedCompletion,
-        {
-          disposition: "disposed",
-          nextGeneration: 3,
-          delivery: null,
-        },
-      );
       assert.isTrue(records.nodes.every((node) => node.status === "rolled_back"));
       assert.sameMembers(
         records.checkpoints

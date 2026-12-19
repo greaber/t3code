@@ -7,7 +7,6 @@ import type {
   ProjectId,
   ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
-import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
   latestExecutedRun,
   latestRootProviderFailure,
@@ -160,7 +159,6 @@ import {
   cancelledBeforeStart,
   continuationFailedBeforePrompt,
   continuationStartRetryDelayMs,
-  delegatedDeliveryStartRetry,
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
   delegatedTaskRuns,
@@ -2225,7 +2223,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-    Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId, delayMs?: number) {
+    Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
       const controls = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
         runIds: [parentRunId],
       });
@@ -2234,7 +2232,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const delivery = cohort?.delivery;
       if (
         parentRun === undefined ||
-        parentRun.status === "rolled_back" ||
         cohort?.disposition !== "open" ||
         delivery == null ||
         delivery.taskIds.length === 0 ||
@@ -2276,7 +2273,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         driver: providerThread.driver,
         detail: null,
         delivery: "message_text",
-        ...(delayMs === undefined ? {} : { delayMs }),
         delegatedCompletion: {
           parentRunId,
           generation: delivery.generation,
@@ -7614,28 +7610,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This thread can no longer be resumed from that run.",
         });
       }
-      // Resume would resend the dropped message. A reserved retry already owns its
-      // results and may also carry siblings, so let that delivery run exactly once.
-      const unsent = unsentManualContinuationSource(command, projection);
-      const completion =
-        unsent &&
-        projection.messages.find((message) => message.id === unsent.userMessageId)
-          ?.delegatedCompletion;
-      if (completion !== undefined) {
-        const owner = projection.runs.find((run) => run.id === completion.parentRunId);
-        const cohort = owner?.delegatedCompletion;
-        if (
-          owner?.status !== "rolled_back" &&
-          cohort?.disposition === "open" &&
-          cohort.delivery?.taskIds.some((id) => completion.taskIds.includes(id))
-        ) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "This task result is already queued for automatic delivery.",
-          });
-        }
-      }
     }
     if (command.usageLimitContinuationOfRunId !== undefined) {
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
@@ -8061,7 +8035,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       const delivery = parentRun?.delegatedCompletion?.delivery;
       if (
-        parentRun?.status === "rolled_back" ||
         parentRun?.delegatedCompletion?.disposition !== "open" ||
         delivery === null ||
         delivery === undefined ||
@@ -15720,7 +15693,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const cohort = input.parentRun?.delegatedCompletion;
     if (
       input.parentRun === undefined ||
-      input.parentRun.status === "rolled_back" ||
       input.parentProjection.thread.archivedAt !== null ||
       input.parentProjection.thread.deletedAt !== null ||
       (cohort !== undefined && cohort.disposition !== "open")
@@ -16464,7 +16436,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const delivery = cohort?.delivery;
     if (
       parentRun === undefined ||
-      parentRun.status === "rolled_back" ||
       cohort === undefined ||
       delivery === null ||
       delivery === undefined ||
@@ -16474,34 +16445,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
-    const retryPlan =
-      (deliveryRun.status === "failed" || deliveryRun.status === "interrupted") &&
-      cohort.disposition === "open" &&
-      projection.thread.archivedAt === null &&
-      projection.thread.deletedAt === null &&
-      !(yield* projectionStore.hasRunInterruptRequest(threadId, runId))
-        ? delegatedDeliveryStartRetry(
-            deliveryRun,
-            parentRun.id,
-            delivery.taskIds,
-            yield* projectionStore.getThreadRecords(
-              threadId,
-              ["runs", "messages", "providerTurns", "turnItems"],
-              {
-                messageRoles: ["user"],
-                delegatedTaskMessagesOnly: true,
-                turnItemTypes: ["error"],
-                turnItemRunIds: [runId],
-              },
-            ),
-          )
-        : undefined;
     const now = yield* DateTime.now;
     const nextTaskStates = new Map<
       OrchestrationV2Subagent["id"],
       OrchestrationV2Subagent["completionDelivery"]
     >();
-    let retryDelayMs: number | undefined;
     for (const task of projection.subagents) {
       if (
         task.origin !== "app_owned" ||
@@ -16511,10 +16459,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
-      const retryTask = retryPlan?.retryTaskIds.has(task.id) === true;
-      if (retryTask) retryDelayMs = retryPlan.delayMs;
       nextTaskStates.set(task.id, {
-        state: deliveryRun.status === "cancelled" || retryTask ? "pending" : "delivered",
+        state: deliveryRun.status === "cancelled" ? "pending" : "delivered",
         observedByRunId: null,
       });
     }
@@ -16599,7 +16545,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ]);
     if (nextDelivery !== null) {
-      yield* offerDelegatedCompletionDelivery(threadId, parentRun.id, retryDelayMs);
+      yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
     }
   });
 

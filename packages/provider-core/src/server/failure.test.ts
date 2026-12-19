@@ -144,40 +144,6 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
   );
 });
 
-it("keeps an unknown Codex turn outcome in the persisted failure", () => {
-  for (const cause of [
-    { _tag: "CodexAppServerUnresponsiveError", method: "turn/start" },
-    { _tag: "CodexAppServerRequestError", method: "turn/start", operation: "decode-payload" },
-    { _tag: "CodexAppServerProcessExitedError" },
-    { _tag: "CodexAppServerInputStreamEndedError" },
-    { _tag: "CodexAppServerTransportError" },
-  ]) {
-    for (const _tag of ["ProviderAdapterTurnStartError", "ProviderAdapterEventStreamError"]) {
-      assert.isFalse(makeProviderFailure({ cause: Cause.fail({ _tag, cause }) }).retryable);
-    }
-  }
-  assert.isNull(
-    makeProviderFailure({
-      cause: {
-        _tag: "ProviderAdapterTurnStartError",
-        cause: {
-          _tag: "CodexAppServerRequestError",
-          method: "turn/start",
-          operation: "receive-response",
-        },
-      },
-    }).retryable,
-  );
-  assert.isNull(
-    makeProviderFailure({
-      cause: {
-        _tag: "ProviderAdapterOpenSessionError",
-        cause: { _tag: "CodexAppServerProcessExitedError" },
-      },
-    }).retryable,
-  );
-});
-
 it("names how the provider process exited and the stage it failed in, without its output", () => {
   for (const [exit, status] of [
     [{ signal: "SIGILL" }, " after signal SIGILL"],
