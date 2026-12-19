@@ -825,10 +825,20 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
 
 const ScheduledModelTarget = Schema.optional(
-  ModelTarget.annotate({
-    description:
-      "Provider, model and options for a new thread. Set bindToCurrentThread=false to start one. Omit to inherit on creation or keep the saved model on update.",
-  }),
+  // A normal Struct strips extra keys. Dropping a nested environmentId or projectId
+  // would silently send the run to the wrong destination.
+  Schema.StructWithRest(ModelTarget, [Schema.Record(Schema.String, Schema.Unknown)])
+    .annotate({
+      description:
+        "New thread model. Set bindToCurrentThread=false. Omit to inherit on create or keep on update.",
+    })
+    .check(
+      Schema.makeFilter(
+        (target) =>
+          Object.keys(target).every((key) => Object.hasOwn(ModelTarget.fields, key)) ||
+          "Only providerInstanceId, driverKind, model and options belong in target. Set projectId and environmentId at the top level.",
+      ),
+    ),
 );
 
 export const OrchestratorMcpScheduleTaskInput = Schema.Struct({

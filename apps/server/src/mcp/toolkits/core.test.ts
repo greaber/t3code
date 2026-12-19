@@ -9,6 +9,7 @@ import {
   CommandId,
   EnvironmentId,
   NodeId,
+  OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
@@ -1159,6 +1160,15 @@ it.effect("hides act-as-caller tools from a client caller", () =>
   ),
 );
 
+const decodeScheduledTask = Schema.decodeUnknownSync(ScheduledTask);
+
+it("rejects misplaced scheduling destinations instead of silently running locally", () => {
+  const decode = Schema.decodeUnknownSync(OrchestratorMcpSaveScheduledTaskInput);
+  for (const target of [{ environmentId: "env:other" }, { projectId: "project:other" }]) {
+    expect(() => decode({ scheduledTaskId: "task-auto", target })).toThrow();
+  }
+});
+
 it.effect("a caller cannot rewrite a scheduled task that runs above its own modes", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1186,6 +1196,11 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
       freshSession: true,
     });
     expect(fresh.structuredContent).toMatchObject({ freshSession: true });
+    const bound = yield* call("schedule_task", {
+      scheduledTaskId: "task-bound",
+      target: { model: "other" },
+    });
+    expect(declaredFailure(bound)).toMatchObject({ code: "invalid_request" });
     const incomplete = yield* call("schedule_task", { prompt: "Run nightly" });
     expect(declaredFailure(incomplete)).toMatchObject({ code: "invalid_request" });
   }).pipe(
@@ -1193,7 +1208,11 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
       layerOrchestratorToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
-        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(null),
+          }),
+        ),
         Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
@@ -1204,6 +1223,10 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
                 tasks: [
                   scheduledTask("task-full-access", "full-access"),
                   scheduledTask("task-auto", "auto"),
+                  decodeScheduledTask({
+                    ...(scheduledTask("task-bound", "auto") as object),
+                    threadId: "thread:bound",
+                  }),
                 ],
               }),
             upsert: (input) =>

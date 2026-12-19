@@ -1614,6 +1614,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed(providers),
       refreshInstance: () => Effect.succeed(providers),
+      refreshWorkspaceSnapshot: () => Effect.succeed(providers),
     });
 
   const adapterRegistryLayer = (instanceIds: ReadonlyArray<ProviderInstanceId>) =>
@@ -4687,11 +4688,14 @@ describe("OrchestratorMcpService provider resolution", () => {
       capabilities: new Set(["orchestration"]),
       issuedAt: 1,
     };
-    const scheduledProvider = providerSnapshot({
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      driver: ProviderDriverKind.make("claudeAgent"),
-      model: "claude-sonnet-5-5",
-    });
+    const scheduledProvider = {
+      ...providerSnapshot({
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        model: "claude-sonnet-5-5",
+      }),
+      supportedRuntimeModes: ["approval-required", "auto-accept-edits"] as const,
+    };
     const service = (
       git: Partial<GitVcsDriver.GitVcsDriver["Service"]>,
       saved: Ref.Ref<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>,
@@ -4714,7 +4718,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               getThreadRecords: () =>
                 Effect.succeed({
                   ...parentProjection([]),
-                  thread: { ...parentProjection([]).thread, projectId },
+                  thread: { ...parentProjection([]).thread, projectId, archivedAt: null },
                 }),
               isProviderInstanceEnabledForProject: ({ instanceId }) =>
                 Effect.succeed(instanceId === scheduledProvider.instanceId),
@@ -4734,6 +4738,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             ]),
             adapterRegistryLayer([scheduledProvider.instanceId, codexInstanceId]),
             Layer.mock(ProjectService.ProjectService)({
+              workspaceScanDirectory: Effect.succeed,
               getById: () =>
                 Effect.succeedSome({
                   id: projectId,
@@ -4813,6 +4818,50 @@ describe("OrchestratorMcpService provider resolution", () => {
               ["fresh_session", expected],
               ["new_thread", expected],
             ],
+          );
+        }),
+    );
+
+    it.effect(
+      "scheduled targets enforce destination models, supported permissions and the saved task's ceiling",
+      () =>
+        Effect.gen(function* () {
+          const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(
+              service(
+                masterRepository,
+                yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]),
+                existing,
+                inputs,
+              ),
+            ),
+          );
+          const create = {
+            projectId,
+            prompt: "Check the build",
+            schedule,
+            bindToCurrentThread: false,
+          };
+          const crossProject = yield* mcp
+            .scheduleTask(scope, {
+              ...create,
+              projectId: ProjectId.make("project:destination"),
+              target: { providerInstanceId: codexInstanceId },
+            })
+            .pipe(Effect.flip);
+          assert.equal(crossProject.code, "model_unavailable");
+          const target = { providerInstanceId: scheduledProvider.instanceId };
+          yield* mcp.scheduleTask(scope, { ...create, target });
+          yield* mcp.updateScheduledTask(scope, { scheduledTaskId: existing.id, target });
+          const mode = yield* decodeTarget({ ...target, options: { "_t3/session-mode": "other" } });
+          const denied = yield* mcp
+            .updateScheduledTask(scope, { scheduledTaskId: existing.id, target: mode })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "runtime_mode_escalation_denied");
+          assert.deepEqual(
+            (yield* Ref.get(inputs)).map((input) => input.runtimeMode),
+            ["auto-accept-edits", "approval-required"],
           );
         }),
     );

@@ -1,6 +1,6 @@
 {
   "name": "@t3tools/web",
-  "version": "0.1.13-grant.25",
+  "version": "0.1.13-grant.26",
   "private": true,
   "type": "module",
   "scripts": {

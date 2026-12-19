@@ -2531,53 +2531,52 @@ const make = Effect.gen(function* () {
     return task;
   });
 
-  const scheduledModelSelection = Effect.fn("OrchestratorMcpService.scheduledModelSelection")(
-    function* (input: {
-      readonly projectId: ProjectId;
-      readonly bound: boolean;
-      readonly runtimeMode: RuntimeMode;
-      readonly modelSelection: ModelSelection | null;
-      readonly target: OrchestratorMcpScheduleTaskInput["target"];
-    }) {
-      if (input.target === undefined) {
-        if (input.modelSelection === null) {
-          return yield* failure(
-            "invalid_request",
-            `Project ${input.projectId} has no default model, so this caller cannot pick one for it.`,
-          );
-        }
-        return input.modelSelection;
-      }
-      if (input.bound) {
+  const scheduledTarget = Effect.fn("OrchestratorMcpService.scheduledTarget")(function* (input: {
+    readonly projectId: ProjectId;
+    readonly sourceProjectId: ProjectId;
+    readonly workspaceRoot?: string;
+    readonly bound: boolean;
+    readonly runtimeMode: RuntimeMode;
+    readonly modelSelection: ModelSelection | null;
+    readonly target: OrchestratorMcpScheduleTaskInput["target"];
+  }) {
+    if (input.target === undefined) {
+      if (input.modelSelection === null) {
         return yield* failure(
           "invalid_request",
-          "A bound task uses its thread's model. Set bindToCurrentThread=false to use target.",
+          `Project ${input.projectId} has no default model, so this caller cannot pick one for it.`,
         );
       }
-      const project = yield* requireProject(input.projectId);
-      const resolved = yield* resolveTargetRechecking({
-        source: input,
+      return { modelSelection: input.modelSelection, runtimeMode: input.runtimeMode };
+    }
+    if (input.bound) {
+      return yield* failure(
+        "invalid_request",
+        "A bound task uses its thread's model. Set bindToCurrentThread=false to use target.",
+      );
+    }
+    const resolved = yield* resolveTargetRechecking({
+      source: { ...input, projectId: input.sourceProjectId },
+      projectId: input.projectId,
+      target: input.target,
+      providers: yield* loadProviders,
+      cwd: input.workspaceRoot ?? (yield* requireProject(input.projectId)).workspaceRoot,
+    });
+    const instanceId = resolved.modelSelection.instanceId;
+    if (
+      !(yield* threadManagement.isProviderInstanceEnabledForProject({
         projectId: input.projectId,
-        target: input.target,
-        providers: yield* loadProviders,
-        cwd: project.workspaceRoot,
-      });
-      const instanceId = resolved.modelSelection.instanceId;
-      if (
-        !(yield* threadManagement.isProviderInstanceEnabledForProject({
-          projectId: input.projectId,
-          instanceId,
-        }))
-      ) {
-        return yield* failure(
-          "provider_unavailable",
-          `Provider ${instanceId} is disabled for this project.`,
-        );
-      }
-      yield* resolveRuntimeMode(input.runtimeMode, input.runtimeMode, resolved);
-      return resolved.modelSelection;
-    },
-  );
+        instanceId,
+      }))
+    ) {
+      return yield* failure(
+        "provider_unavailable",
+        `Provider ${instanceId} is disabled for this project.`,
+      );
+    }
+    const runtimeMode = yield* resolveRuntimeMode(input.runtimeMode, undefined, resolved);
+    return { modelSelection: resolved.modelSelection, runtimeMode };
+  });
 
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
@@ -2596,8 +2595,10 @@ const make = Effect.gen(function* () {
             : "bindToCurrentThread binds to this thread, which belongs to a different project.",
         );
       }
-      const modelSelection = yield* scheduledModelSelection({
+      const { modelSelection, runtimeMode } = yield* scheduledTarget({
         projectId,
+        sourceProjectId: parent?.thread.projectId ?? projectId,
+        workspaceRoot: project.workspaceRoot,
         bound: bindToCurrentThread,
         runtimeMode: limits.runtimeMode,
         modelSelection:
@@ -2631,7 +2632,7 @@ const make = Effect.gen(function* () {
             : "new_thread",
         workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
-        runtimeMode: limits.runtimeMode,
+        runtimeMode,
         interactionMode: limits.interactionMode,
         createdBy: "agent",
         creationSource: "mcp",
@@ -2652,7 +2653,9 @@ const make = Effect.gen(function* () {
         if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
       }
       const { task } = yield* scheduledTasks
-        .upsert(upsertInput)
+        .upsert(upsertInput, {
+          requireUnbound: input.target !== undefined && upsertInput.threadMode !== "new_thread",
+        })
         .pipe(
           Effect.mapError((error) =>
             failure("orchestration_error", `Could not schedule task: ${error.message}`),
@@ -2743,20 +2746,22 @@ const make = Effect.gen(function* () {
                   ? "new_thread"
                   : "continue",
           workspaceStrategy,
-          modelSelection: yield* scheduledModelSelection({
+          ...(yield* scheduledTarget({
             projectId: existing.projectId,
+            sourceProjectId: existing.projectId,
             bound: threadId !== null,
             runtimeMode: existing.runtimeMode,
             modelSelection: existing.modelSelection,
             target: input.target,
-          }),
-          runtimeMode: existing.runtimeMode,
+          })),
           interactionMode: existing.interactionMode,
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };
         const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
+          .upsert(upsertInput, {
+            requireUnbound: input.target !== undefined && upsertInput.threadMode !== "new_thread",
+          })
           .pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not update scheduled task: ${error.message}`),
