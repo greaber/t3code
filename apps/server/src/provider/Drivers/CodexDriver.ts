@@ -396,21 +396,20 @@ export const CodexDriver: ProviderDriver<
                 cause,
               }),
           ),
-          Effect.tap((outcome) =>
+          Effect.flatMap((outcome) =>
             ResetCreditCoordinator.refreshAfterRedemption({
               outcome,
               getSnapshot: snapshot.getSnapshot,
               refresh: snapshot.refresh,
             }).pipe(
-              Effect.filterOrFail(
-                (confirmed) => confirmed,
-                () =>
-                  new ProviderDriverError({
-                    driver: DRIVER_KIND,
-                    instanceId,
-                    detail:
-                      "The reset was applied, but Codex could not confirm the new limits. Refresh to check.",
-                  }),
+              Effect.map((confirmed) =>
+                confirmed
+                  ? { outcome }
+                  : {
+                      outcome,
+                      warning:
+                        "The reset was applied, but Codex could not confirm the new limits. Refresh to check.",
+                    },
               ),
             ),
           ),

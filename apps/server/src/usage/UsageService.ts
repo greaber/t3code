@@ -59,6 +59,7 @@ import {
 import {
   DESKTOP_HOST_SCOPE_ENV,
   listTranscriptFiles,
+  physicalSourceIdOf,
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
@@ -114,6 +115,7 @@ interface TranscriptSource {
   readonly provider: UsageProviderKind;
   readonly format: TranscriptUsageFormat<unknown>;
   readonly dir: string;
+  readonly archiveOf?: string;
   readonly volumeId: string;
   readonly physicalSourceId?: string;
   readonly fileName?: string;
@@ -187,15 +189,21 @@ export const make = Effect.gen(function* () {
   // A mount or a directory's on-disk name does not change under a running server.
   // A miss is not cached: the directory may not exist yet.
   const physicalSourceIds = new Map<string, Promise<string | undefined>>();
-  const physicalSourceId = (dir: string) =>
+  const physicalSourceId = (dir: string, resolveParent = false) =>
     Effect.promise(() => {
-      const cached = physicalSourceIds.get(dir);
+      const key = resolveParent ? `archive\0${dir}` : dir;
+      const cached = physicalSourceIds.get(key);
       if (cached !== undefined) return cached;
-      const id = readPhysicalSourceId(dir, hostScope, hostPlatform);
-      physicalSourceIds.set(dir, id);
+      // The configured sessions name identifies both roots even while only the archive exists.
+      const id = readPhysicalSourceId(
+        resolveParent ? { parent: path.dirname(dir), child: path.basename(dir) } : dir,
+        hostScope,
+        hostPlatform,
+      );
+      physicalSourceIds.set(key, id);
       void id.then((resolved) => {
-        if (resolved === undefined && physicalSourceIds.get(dir) === id) {
-          physicalSourceIds.delete(dir);
+        if (resolved === undefined && physicalSourceIds.get(key) === id) {
+          physicalSourceIds.delete(key);
         }
       });
       return id;
@@ -483,7 +491,8 @@ export const make = Effect.gen(function* () {
     );
     sources.push({ provider: "grok", format: grokUsageFormat, directories: grokDirectories });
     for (const { provider, format, directories } of sources) {
-      for (const { dir: directory, fileName, refreshing } of directories) {
+      const rootsWithArchives = new Set(directories.map((entry) => entry.archiveOf));
+      for (const { dir: directory, archiveOf, fileName, refreshing } of directories) {
         if (refreshing) {
           const key = `${provider}\0${directory}`;
           if (seen.has(key)) continue;
@@ -518,12 +527,19 @@ export const make = Effect.gen(function* () {
         const key = `${provider}\0${dir}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const sourceId = yield* physicalSourceId(dir);
+        // A live child may be a symlink or a separate mount. Only reconstruct a missing root.
+        const sourceId = yield* physicalSourceId(
+          dir,
+          !currentVolumeId && rootsWithArchives.has(directory),
+        );
+        const primary =
+          archiveOf === undefined ? undefined : sourceCache.get(provider + "\0" + archiveOf);
         dirs.push({
           provider,
           format,
           dir,
           volumeId,
+          ...(primary === undefined ? {} : { archiveOf: primary.dir }),
           ...(sourceId === undefined ? {} : { physicalSourceId: sourceId }),
           ...(fileName === undefined ? {} : { fileName }),
         });
@@ -763,6 +779,7 @@ export const make = Effect.gen(function* () {
   interface ScannedDir {
     readonly provider: UsageProviderKind;
     readonly dir: string;
+    readonly archiveOf?: string;
     readonly volumeId: string;
     readonly physicalSourceId?: string;
     readonly hostId?: string;
@@ -790,6 +807,7 @@ export const make = Effect.gen(function* () {
       provider,
       dir,
       volumeId,
+      ...(source.archiveOf === undefined ? {} : { archiveOf: source.archiveOf }),
       ...(physicalSourceId === undefined ? {} : { physicalSourceId }),
     };
     const exists = yield* fileSystem
@@ -1149,30 +1167,57 @@ export const make = Effect.gen(function* () {
       }
     }
     const crossFileSessions = sharedSessions(filesByDir.flat());
+    // Servers sharing a home can have different cached prefixes of a moved session.
+    // Keep its events under one source so clients never sum two servers' copies.
+    const scans = scannedDirs.map((scan, index) => ({ ...scan, usageFiles: filesByDir[index]! }));
+    const reports: typeof scans = [];
+    for (const scan of scans) {
+      const primary =
+        scan.archiveOf === undefined
+          ? undefined
+          : reports.find(
+              (entry) => entry.provider === scan.provider && entry.dir === scan.archiveOf,
+            );
+      if (!primary) {
+        reports.push(scan);
+        continue;
+      }
+      primary.usageFiles = primary.usageFiles.concat(scan.usageFiles);
+      // The active directory can disappear or be recreated while the archive survives.
+      // Keep the legacy key and Windows/WSL identity, and match the archive across caches.
+      if (scan.volumeId) {
+        primary.volumeId ||= scan.volumeId;
+        primary.physicalSourceId ??= physicalSourceIdOf(
+          `archive\0${hostId}\0${scan.volumeId}`,
+          scan.dir,
+        );
+      }
+      primary.files ??= scan.files;
+      if (scan.status === "partial") {
+        primary.status = "partial";
+        primary.message = [primary.message, scan.message].filter(Boolean).join(" ");
+      }
+    }
 
-    for (const [
-      index,
-      {
-        provider,
-        dir,
-        volumeId,
-        physicalSourceId,
-        files,
-        status,
-        message,
-        refreshing,
-        hostId: sourceHostId,
-      },
-    ] of scannedDirs.entries()) {
+    for (const {
+      provider,
+      dir,
+      volumeId,
+      physicalSourceId,
+      files,
+      status,
+      message,
+      refreshing,
+      hostId: sourceHostId,
+      usageFiles,
+    } of reports) {
       let scannedFiles = 0;
       let skippedFiles = 0;
       let malformedRecords = 0;
-      // Distinct per directory. Buckets carry per-cell session counts, but a
-      // session spans days and models, so clients total this figure instead.
       const sessionIds = new Set<string>();
       let counted = false;
 
-      for (const file of filesByDir[index] ?? []) {
+      for (const file of usageFiles) {
         malformedRecords += file.malformedRecords.length;
         if (file.records.length === 0) {
           skippedFiles += 1;

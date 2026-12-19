@@ -489,7 +489,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             cause,
           }),
       ),
-      Effect.tap((outcome) =>
+      Effect.flatMap((outcome) =>
         ResetCreditCoordinator.refreshAfterRedemption({
           outcome,
           getSnapshot: snapshot.getSnapshot,
@@ -497,15 +497,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             Effect.andThen(snapshot.refresh),
           ),
         }).pipe(
-          Effect.filterOrFail(
-            (confirmed) => confirmed,
-            () =>
-              new ProviderDriverError({
-                driver: DRIVER_KIND,
-                instanceId,
-                detail:
-                  "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
-              }),
+          Effect.map((confirmed) =>
+            confirmed
+              ? { outcome }
+              : {
+                  outcome,
+                  warning:
+                    "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
+                },
           ),
         ),
       ),
