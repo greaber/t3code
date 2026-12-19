@@ -1,105 +1,26 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as Cause from "effect/Cause";
+import { CodexSettings } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
-import * as Sink from "effect/Sink";
-import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
   applyPreferredCodexDefaultModel,
+  checkCodexProviderStatus,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   makeCodexSkillsProbe,
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
+import { makeFakeCodexAppServers } from "./CodexProvider.testkit.ts";
 
-function makeFakeCodexAppServers() {
-  const helpers: Array<{
-    readonly codexHome: unknown;
-    readonly crash: Effect.Effect<void>;
-    readonly requests: Array<unknown>;
-    closed: boolean;
-  }> = [];
-  const spawner = ChildProcessSpawner.make((command) =>
-    Effect.gen(function* () {
-      const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
-      const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-      const crash = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(1)).pipe(
-        Effect.andThen(Queue.end(output)),
-        Effect.asVoid,
-      );
-      const helper = {
-        codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
-        crash,
-        requests: [] as Array<unknown>,
-        closed: false,
-      };
-      helpers.push(helper);
-      yield* Effect.addFinalizer(() => Effect.sync(() => (helper.closed = true)));
-      const respond = (id: unknown, result: unknown) =>
-        Queue.offer(output, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
-      return ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(900_000_000 + helpers.length),
-        exitCode: Deferred.await(exited),
-        isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
-        kill: () => crash,
-        unref: Effect.succeed(Effect.void),
-        stdin: Sink.forEach((chunk: string | Uint8Array) =>
-          Effect.forEach(
-            (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
-              .split("\n")
-              .filter(Boolean),
-            (line) => {
-              const frame = JSON.parse(line) as {
-                readonly id?: number;
-                readonly method: string;
-                readonly params?: { readonly cwds: ReadonlyArray<string> };
-              };
-              if (frame.id === undefined) return Effect.void;
-              if (frame.method === "initialize") {
-                return respond(frame.id, {
-                  codexHome: "/codex-home",
-                  platformFamily: "unix",
-                  platformOs: "linux",
-                  userAgent: "codex/0.0.0",
-                });
-              }
-              helper.requests.push(frame.params);
-              return respond(frame.id, {
-                data: (frame.params?.cwds ?? []).map((cwd) => ({
-                  cwd,
-                  errors: [],
-                  skills: [
-                    {
-                      name: `skill-in-${cwd}`,
-                      path: `${cwd}/SKILL.md`,
-                      enabled: true,
-                      description: "",
-                      scope: "repo",
-                    },
-                  ],
-                })),
-              });
-            },
-            { discard: true },
-          ),
-        ),
-        stdout: Stream.fromQueue(output),
-        stderr: Stream.empty,
-        all: Stream.empty,
-        getInputFd: () => Sink.drain,
-        getOutputFd: () => Stream.empty,
-      });
-    }),
-  );
-  return { helpers, spawner };
-}
+const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
 
 it.effect("reuses one Codex skills helper per launch until it idles out", () =>
   Effect.gen(function* () {
@@ -143,6 +64,34 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     yield* Scope.close(providerScope, Exit.void);
     assert.strictEqual(helpers[3]!.closed, true);
   }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+);
+
+it.effect("closing the provider stops a probed Codex during or after the probe", () =>
+  Effect.gen(function* () {
+    const { helpers, spawner, startupWork } = makeFakeCodexAppServers();
+    const check = (providerScope: Scope.Scope) =>
+      checkCodexProviderStatus(defaultCodexSettings, undefined, {}).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(Scope.Scope, providerScope),
+      );
+    startupWork.busy = true;
+
+    // The snapshot does not wait for Codex's startup work, but shutdown does not either.
+    const afterProbe = yield* Scope.make();
+    assert.strictEqual((yield* check(afterProbe)).status, "error");
+    yield* Deferred.await(startupWork.polled);
+    assert.strictEqual(helpers[0]!.closed, false);
+    yield* Scope.close(afterProbe, Exit.void);
+    assert.strictEqual(helpers[0]!.closed, true);
+
+    // Shutdown can also interrupt a probe in flight, after the provider scope started closing.
+    startupWork.holdAccount = true;
+    const duringProbe = yield* Scope.make();
+    yield* Effect.forkIn(check(duringProbe), duringProbe);
+    yield* Deferred.await(startupWork.accountRequested);
+    yield* Scope.close(duringProbe, Exit.void);
+    assert.strictEqual(helpers[1]!.closed, true);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.provideService(HostProcess.Platform, "linux")),
 );
 
 it("maps current Codex model capability fields", () => {

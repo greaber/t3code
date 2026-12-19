@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -31,6 +32,8 @@ import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { makeFakeCodexAppServers } from "../CodexProvider.testkit.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelManifest from "../ModelManifest.ts";
@@ -902,6 +905,56 @@ it.layer(layerTest)("CodexDriver", (it) => {
         }
       }),
     { skip: windowsHost },
+  );
+
+  it.effect("avoids periodic Codex launches but still detects login and a lost auth watch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
+      const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-health-" });
+      const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent, Cause.Done>();
+      const { spawner, startupWork } = makeFakeCodexAppServers();
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("codex-health"),
+        displayName: "Codex health",
+        enabled: true,
+        environment: [],
+        config: { ...CodexDriver.defaultConfig(), homePath },
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          watch: () => Stream.fromQueue(homeEvents),
+        }),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          shouldRunBackgroundWork: () => Effect.succeed(true),
+        }),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      yield* TestClock.adjust("5 minutes");
+      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+      expect(startupWork.accountReads).toBe(1);
+      const observeAuth = (status: "authenticated" | "unauthenticated") =>
+        instance.snapshot.streamChanges.pipe(
+          Stream.filter((provider) => provider.auth.status === status),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+      const login = yield* observeAuth("authenticated");
+      startupWork.signedIn = true;
+      yield* Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" });
+      yield* TestClock.adjust("250 millis");
+      yield* Fiber.join(login);
+      expect((yield* instance.snapshot.getSnapshot).status).toBe("ready");
+      yield* TestClock.adjust("5 minutes");
+      expect(startupWork.accountReads).toBe(2);
+      const logout = yield* observeAuth("unauthenticated");
+      yield* Queue.end(homeEvents);
+      startupWork.signedIn = false;
+      yield* TestClock.adjust("5 minutes");
+      yield* Fiber.join(logout);
+      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+    }),
   );
 
   it.effect("probes again when auth.json in the Codex home changes", () =>
