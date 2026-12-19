@@ -1,6 +1,6 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
-  ProviderConsumeResetCreditOutcome,
+  ProviderConsumeResetCreditResult,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
@@ -68,9 +68,10 @@ export interface ProviderInstance {
   readonly invalidateCaches?: Effect.Effect<void>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;
+  /** Once a credit is spent, a failed limits refresh is a warning on the successful result. */
   readonly consumeResetCredit?: (
     creditId: string | undefined,
-  ) => Effect.Effect<ProviderConsumeResetCreditOutcome, ProviderDriverError>;
+  ) => Effect.Effect<ProviderConsumeResetCreditResult, ProviderDriverError>;
   readonly orchestrationAdapter: ProviderAdapter.ProviderAdapterV2["Service"];
   readonly textGeneration: ProviderTextGeneration;
   readonly auth?: ProviderAuthController;

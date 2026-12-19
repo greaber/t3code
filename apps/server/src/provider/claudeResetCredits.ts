@@ -152,11 +152,15 @@ export function claudeResetCreditsToContract(
     const kind = grantKind(grant);
     byKind.set(kind, [...(byKind.get(kind) ?? []), grant]);
   }
+  const endsAt = (grant: typeof Grant.Type) =>
+    grant.ends_at == null ? Infinity : Date.parse(grant.ends_at);
   const options = (Object.keys(RESET_KINDS) as Array<ResetKind>).flatMap(
     (kind): Array<ServerProviderResetCreditOption> => {
       const grants = byKind.get(kind);
-      const target = grants?.[0];
-      if (!grants || !target) return [];
+      if (!grants) return [];
+      const target = grants.reduce((first, grant) =>
+        endsAt(grant) < endsAt(first) ? grant : first,
+      );
       const optionExpiresAt = expiresAt(target);
       return [
         {

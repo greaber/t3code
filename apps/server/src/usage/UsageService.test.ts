@@ -1831,15 +1831,16 @@ describe("UsageService", () => {
     }),
   );
 
-  it.effect("reads shared managed default and disabled extra account history once", () =>
+  it.effect("counts active and archived rollouts once in a shared managed Codex home", () =>
     Effect.gen(function* () {
       const { home, settings } = yield* setup;
       const summary = yield* Effect.gen(function* () {
-        for (const [id, output] of [
-          ["codex", 17],
-          ["codex-personal", 23],
+        for (const [directory, id, output] of [
+          ["sessions", "codex", 17],
+          ["archived_sessions", "codex", 17],
+          ["archived_sessions", "codex-personal", 23],
         ] as const) {
-          const sessions = NodePath.join(home, "shared-codex", "sessions");
+          const sessions = NodePath.join(home, "shared-codex", directory);
           yield* Effect.promise(async () => {
             await NodeFSP.mkdir(sessions, { recursive: true });
             await NodeFSP.writeFile(
@@ -1902,11 +1903,11 @@ describe("UsageService", () => {
         ),
       );
       assert.strictEqual(totalOutputTokens(summary), 40);
-      assert.strictEqual(
-        summary.sources.filter(
-          (source) => source.fingerprint.provider === "codex" && source.status === "ok",
-        ).length,
-        1,
+      assert.deepStrictEqual(
+        summary.sources
+          .filter((source) => source.fingerprint.provider === "codex" && source.status === "ok")
+          .map((source) => source.distinctSessions),
+        [1, 1],
       );
     }),
   );

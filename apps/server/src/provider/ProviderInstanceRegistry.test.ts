@@ -866,8 +866,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const before = yield* instance!.snapshot.refresh;
       expect(before.usageLimits?.windows[0]?.usedPercent).toBe(100);
       expect(before.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
-      const outcome = yield* instance!.consumeResetCredit!(undefined).pipe(Effect.result);
-      return { outcome, after: yield* instance!.snapshot.getSnapshot };
+      const result = yield* instance!.consumeResetCredit!(undefined);
+      return { result, after: yield* instance!.snapshot.getSnapshot };
     }).pipe(
       // macOS logins live in the Keychain, where resets are never read.
       Effect.provideService(HostProcess.Platform, "linux"),
@@ -907,24 +907,40 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
 
   it.live.skipIf(windowsHost)("refreshes Claude usage after redeeming a reset", () =>
     Effect.gen(function* () {
-      const { outcome, after } = yield* redeemClaudeReset({
+      const { result, after } = yield* redeemClaudeReset({
         result: "reset",
         usageFailsAfterClaim: false,
       });
-      expect(outcome).toMatchObject({ _tag: "Success", success: "reset" });
+      expect(result).toEqual({ outcome: "reset" });
       expect(after.usageLimits?.windows[0]?.usedPercent).toBe(0);
     }),
+  );
+
+  it.live.skipIf(windowsHost)(
+    "reports a successful Claude reset with a warning when the new limits cannot be read",
+    () =>
+      Effect.gen(function* () {
+        const { result } = yield* redeemClaudeReset({
+          result: "reset",
+          usageFailsAfterClaim: true,
+        });
+        expect(result).toEqual({
+          outcome: "reset",
+          warning:
+            "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
+        });
+      }),
   );
 
   it.live.skipIf(windowsHost)(
     "reports Claude's answer when a claim changed nothing and the re-probe fails",
     () =>
       Effect.gen(function* () {
-        const { outcome } = yield* redeemClaudeReset({
+        const { result } = yield* redeemClaudeReset({
           result: "already_used",
           usageFailsAfterClaim: true,
         });
-        expect(outcome).toMatchObject({ _tag: "Success", success: "alreadyRedeemed" });
+        expect(result).toEqual({ outcome: "alreadyRedeemed" });
       }),
   );
 
