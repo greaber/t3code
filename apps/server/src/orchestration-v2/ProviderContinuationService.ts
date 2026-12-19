@@ -65,6 +65,7 @@ export const layer = Layer.effectDiscard(
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const retryAttempts = yield* Ref.make(new Map<string, number>());
+    const delayedRetryKeys = new Set<string>();
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
     const clearRetryAttempt = (key: string) =>
@@ -161,13 +162,24 @@ export const layer = Layer.effectDiscard(
           return;
         }
         if (request.delegatedCompletion !== undefined) {
-          const retryKey = delegatedCompletionRetryKey(request, request.delegatedCompletion);
-          const delivery = currentDelegatedCompletionDelivery(
-            projection,
-            request.delegatedCompletion,
-          );
+          const completion = request.delegatedCompletion;
+          const retryKey = delegatedCompletionRetryKey(request, completion);
+          const delivery = currentDelegatedCompletionDelivery(projection, completion);
           if (delivery === undefined) {
             yield* clearRetryAttempt(retryKey);
+            return;
+          }
+          // Repeated recovery offers must not bypass a pending delay. Requests for the same
+          // thread are serialized, and the timer puts its request back through the same checks.
+          if (delayedRetryKeys.has(retryKey)) return;
+          const { delayMs, ...readyRequest } = request;
+          if (delayMs !== undefined && delayMs > 0) {
+            delayedRetryKeys.add(retryKey);
+            yield* Effect.sleep(`${delayMs} millis`).pipe(
+              Effect.ensuring(Effect.sync(() => delayedRetryKeys.delete(retryKey))),
+              Effect.andThen(requests.offer(readyRequest)),
+              Effect.forkScoped,
+            );
             return;
           }
           const commandId = yield* ids.allocate.command({

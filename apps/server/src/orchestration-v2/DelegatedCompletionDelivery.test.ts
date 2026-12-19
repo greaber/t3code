@@ -1914,6 +1914,87 @@ const queueCompletionWakeBesideRunningSibling = (key: string) =>
     };
   });
 
+it.effect.each(["retry", "dispose"] as const)(
+  "holds an undelivered wake through repeated recovery and rechecks it before dispatch (%s)",
+  (action) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make(`wake-failure-${action}`);
+      const parentRunId = RunId.make(`${threadId}-parent`);
+      const taskId = NodeId.make(`${threadId}-task`);
+      const read = orchestrator.getThreadProjection(threadId);
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make(`${threadId}-project`),
+        runId: parentRunId,
+        rootNodeId: NodeId.make(`${threadId}-root`),
+        taskId,
+        deliveryState: "claimed",
+        deliveryTaskIds: [taskId],
+        parentRunStatus: "completed",
+        now,
+      });
+      const first = (yield* read).runs[0]!.delegatedCompletion!.delivery!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make(`${threadId}-start`),
+        threadId,
+        messageId: first.messageId,
+        text: "Delegated task completed",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+        delegatedCompletion: { parentRunId, generation: first.generation, taskIds: [taskId] },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const wake = (yield* read).runs.find((run) => run.userMessageId === first.messageId)!;
+      // The provider failed at startup, before a turn could accept the prompt.
+      yield* sink.write({
+        events: [
+          {
+            ...runEvent({ threadId, runId: wake.id, ordinal: wake.ordinal, status: "failed", now }),
+            payload: { ...wake, status: "failed", completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* TestClock.adjust("4999 millis");
+      const held = yield* read;
+      assert.equal(held.subagents[0]?.completionDelivery?.state, "claimed");
+      assert.lengthOf(held.runs, 2);
+      const next = held.runs[0]!.delegatedCompletion!.delivery!;
+      assert.equal(next.generation, first.generation + 1);
+      if (action === "dispose") {
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make(`${threadId}-dispose`),
+          parentThreadId: threadId,
+          taskId,
+        });
+      }
+      const afterSequence = yield* sink.latestSequence();
+      yield* TestClock.adjust("1 millis");
+      if (action === "retry") {
+        yield* sink.stream({ afterSequence, eventType: "message.updated" }).pipe(
+          Stream.filter(
+            ({ event }) => event.type === "message.updated" && event.payload.id === next.messageId,
+          ),
+          Stream.runHead,
+        );
+      }
+      const after = yield* read;
+      assert.deepEqual(
+        after.messages.filter((m) => m.delegatedCompletion !== undefined).map((m) => m.id),
+        action === "retry" ? [first.messageId, next.messageId] : [first.messageId],
+      );
+    }).pipe(Effect.provide(layerContinuationWorkerTest), Effect.scoped),
+);
+
 it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
   it.effect.each([
     { name: "an interrupt keeps", holdQueue: false, siblingFinishesFirst: false },
