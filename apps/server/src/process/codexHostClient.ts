@@ -146,6 +146,8 @@ function socketIsLive(path: string) {
     probe.once("error", (error: NodeJS.ErrnoException) => {
       // A listener may have removed its socket after the inode check.
       if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve(false);
+      // A listener exiting mid-connect can reset the probe. Only its owner may retry cleanup.
+      else if (error.code === "ECONNRESET") resolve(true);
       else reject(error);
     });
     probe.once("connect", () => {
