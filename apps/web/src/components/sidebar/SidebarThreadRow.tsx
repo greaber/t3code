@@ -622,7 +622,7 @@ const dropVerbBadge: Record<SidebarDropVerb, ReactNode> = {
   unsettle: (
     <>
       <Undo2Icon aria-hidden className="size-3" />
-      <T>Un-settle</T>
+      <T>Move to Inbox</T>
     </>
   ),
   wake: (
@@ -1879,7 +1879,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     render={
                       <button
                         type="button"
-                        aria-label={gt("Un-settle thread")}
+                        aria-label={gt("Move to Inbox")}
                         onClick={handleUnsettleClick}
                         onPointerDown={handleActionPointerDown}
                         className={cn(
@@ -1890,7 +1890,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     }
                     label={
                       <>
-                        <T>Un-settle thread</T>
+                        <T>Move to Inbox</T>
                       </>
                     }
                   >

@@ -473,6 +473,7 @@ internal fun HomeScreen(
                             val collapsible = selectedFilter == ThreadFilter.All && searchQuery.isBlank()
                             val open = !collapsible || section in expanded
                             item(key = "section:$section") {
+                                val label = if (section == Shelf.Active) "Inbox" else section.name
                                 Row(
                                     Modifier.fillMaxWidth().clickable(enabled = collapsible) {
                                         expanded = if (open) expanded - section else expanded + section
@@ -480,14 +481,14 @@ internal fun HomeScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "$section (${sectionThreads.size})",
+                                        text = "$label (${sectionThreads.size})",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = T3Colors.Muted,
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (collapsible) Icon(
                                         if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                                        if (open) "Collapse $section" else "Expand $section",
+                                        if (open) "Collapse $label" else "Expand $label",
                                         tint = T3Colors.Muted,
                                     )
                                 }
@@ -771,7 +772,7 @@ private fun ThreadRowCard(
                 },
             )
             DropdownMenuItem(
-                text = { Text(if (thread.settledOverride == "settled") "Move to Active" else "Settle") },
+                text = { Text(if (thread.settledOverride == "settled") "Move to Inbox" else "Settle") },
                 leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
                 onClick = {
                     menuExpanded = false

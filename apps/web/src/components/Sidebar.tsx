@@ -1761,7 +1761,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: gt("Failed to un-settle thread"),
+            title: gt("Failed to move thread to Inbox"),
             description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
           }),
         );
@@ -2303,7 +2303,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           if (
             plan.unsettle &&
-            !(await run(unsettleThread(threadRef), gt("Failed to un-settle thread")))
+            !(await run(unsettleThread(threadRef), gt("Failed to move thread to Inbox")))
           )
             return;
           if (plan.unsnooze && !(await run(unsnoozeThread(threadRef), gt("Failed to wake thread"))))
@@ -2332,7 +2332,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               assignment.orderKey,
             ),
             plan.kind === "move-active"
-              ? gt("Failed to reorder active threads")
+              ? gt("Failed to reorder threads in Inbox")
               : gt("Failed to reorder pinned threads"),
           ))
         )
@@ -3812,7 +3812,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             <SidebarDragBoundary
                               key="pinned-divider"
                               marker="pinned-divider"
-                              label={gt("Active", { $context: "sidebar section" })}
+                              label={gt("Inbox", { $context: "sidebar section" })}
                               visible={from !== null}
                               isDropTarget={dragTargetSection === "active"}
                             />,
@@ -3823,7 +3823,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             <SidebarSectionPlaceholder
                               key="active-placeholder"
                               marker="active-placeholder"
-                              label={gt("Active", { $context: "sidebar section" })}
+                              label={gt("Inbox", { $context: "sidebar section" })}
                               showHint={
                                 from !== null &&
                                 (activeThreads.length === 0 ||

@@ -269,7 +269,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: m(msg("Failed to un-settle thread")),
+          title: m(msg("Failed to move thread to Inbox")),
           description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
         }),
       );
@@ -685,7 +685,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           : gt("Settled", { $context: "thread status" })
       }
       clockMinute={nowMinute}
-      actionLabel={isUnsettling ? gt("Un-settling...") : gt("Un-settle")}
+      actionLabel={isUnsettling ? gt("Moving to Inbox...") : gt("Move to Inbox")}
       actionDisabled={!canTriageThread || isUnsettling}
       onAction={() => void handleUnsettleActiveThreadStable()}
     />

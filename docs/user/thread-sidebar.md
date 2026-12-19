@@ -25,15 +25,15 @@ Threads don't require a project. Pick **No project** (or press `mod+alt+n` on we
 
 - **Resize or hide** (web/desktop): Drag the sidebar's right edge past its minimum width to hide it; hover the left window edge and click or drag the handle to bring it back.
 - **Drop files onto a thread** (web/desktop): Drag files from your computer onto any thread row to open it and attach them to its composer.
-- **Pin and reorder**: Pin a thread from its menu or drag threads between **Pinned**, **Active**, and **Settled** (or drag out of **Snoozed** to wake). On mobile, use **Arrange threads** or **Move up / Move down** in the thread menu. Custom order syncs across devices (requires an up-to-date server).
+- **Pin and reorder**: Pin a thread from its menu or drag threads between **Pinned**, **Inbox**, and **Settled** (or drag out of **Snoozed** to wake). On mobile, use **Arrange threads** or **Move up / Move down** in the thread menu. Custom order syncs across devices (requires an up-to-date server).
 - **Undo** (web/desktop): Unpinning, settling, snoozing, archiving, or discarding a draft shows a 5-second **Undo** toast (`mod+z`).
 - **Titles**: Choose **Regenerate title** from a thread's menu, or customize title style in **Settings → Threads → Text generation → Thread title instructions** (global or per-project).
 
 ### Working section (beta)
 
-Enabled by default (**Settings → General → Working section**, per device). Unpinned threads that are actively running—or waiting on subagents, watched PRs, or monitors—collapse into a **Working** section below Active, and return to the top of Active when they finish, fail, or need input.
+Enabled by default (**Settings → General → Working section**, per device). Unpinned threads that are actively running—or waiting on subagents, watched PRs, or monitors—collapse into a **Working** section below **Inbox**, and return to the top of **Inbox** when they finish, fail, or need input.
 
-While enabled, Active is sorted by most recent return (manual reordering is paused until you turn it off).
+The most recently returned threads appear first in **Inbox**. Turn off the Working section to reorder them manually.
 
 ### Group threads by project (beta)
 
@@ -41,11 +41,11 @@ Enable **Settings → Labs → Boring sidebar (group by project)** on web/deskto
 
 ## Settle, snooze, and archive
 
-| Action      | When to use          | Effect                                                                                                                                                                                                                                   |
-| ----------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Action      | When to use          | Effect                                                                                                                                                                                                                                                                                                  |
+| ----------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Settle**  | Task is done for now | Moves to **Settled** without stopping the agent, dismissing questions, or dropping background results, PR watches, or usage-limit resumes; stays searchable; any new message or wake reactivates it. Terminals stay open unless an action sets `stopOnSettle: true` (runs only while settled and idle). |
-| **Snooze**  | Defer until later    | Hides until wake time (thread keeps working in the background). Wakes early on approvals, questions, errors, or new messages.                                                                                                             |
-| **Archive** | Out of the way       | Leaves sidebar and search; lives in **Settings → Archive**. Refuses new messages (including from agents and scheduled tasks) until unarchived.                                                                                            |
+| **Snooze**  | Defer until later    | Hides until wake time (thread keeps working in the background). Wakes early on approvals, questions, errors, or new messages.                                                                                                                                                                           |
+| **Archive** | Out of the way       | Leaves sidebar and search; lives in **Settings → Archive**. Refuses new messages (including from agents and scheduled tasks) until unarchived.                                                                                                                                                          |
 
 > Tip: If a scheduled task targets a thread, settle it instead of archiving—archiving causes scheduled runs to fail.
 
@@ -53,7 +53,7 @@ Enable **Settings → Labs → Boring sidebar (group by project)** on web/deskto
 
 - **Automatic settlement**: Off by default, including on environments where you never changed these settings (earlier versions settled inactive threads after 7 days and threads whose PR merged or closed). Turn on inactivity or PR merge/close settlement in **Settings → Threads** (per environment or **All environments**), including **Keep threads with a PR**. Active work, pending questions/approvals, and waited-on background work prevent automatic settlement.
 - **Per-thread override**: Open a thread's menu → **Auto-settle behavior → Never** to exempt a single thread.
-- **Drag-to-settle** (web/desktop): Press and drag down/up from a thread's **Settle**, **Un-settle**, or **Wake** button to act on a contiguous range (`Esc` cancels).
+- **Drag-to-settle** (web/desktop): Press and drag down/up from a thread's **Settle**, **Move to Inbox**, or **Wake** button to act on a contiguous range (`Esc` cancels).
 - **Offline settle/snooze**: Queues locally (**Pending** / **Waiting to sync**) and syncs on reconnect; remote changes take precedence if the thread changed in the meantime.
 - **Worktree cleanup and stop actions on settle**: Enable **Run in the thread's worktree when the thread settles** (`"runOnSettle": true` in `t3.json`, e.g. `cargo clean`) or **Stop this action when the thread settles** (`"stopOnSettle": true`) on a project action. Settle actions run only while the thread is settled and idle—if the agent is already starting a turn when the thread settles, they are skipped for that settlement.
 

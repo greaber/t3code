@@ -242,7 +242,7 @@ export function useThreadActionMenu(input: {
           await reportFailure(m(msg("Failed to settle thread")), () => settleThread(threadRef));
           return;
         case "unsettle":
-          await reportFailure(m(msg("Failed to un-settle thread")), () =>
+          await reportFailure(m(msg("Failed to move thread to Inbox")), () =>
             unsettleThread(threadRef),
           );
           return;

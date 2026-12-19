@@ -187,7 +187,7 @@ export class ThreadActiveReorderUnsupportedError extends Schema.TaggedError<Thre
   },
 ) {
   override get message(): string {
-    return m(msg("Update this environment's server to reorder active threads."));
+    return m(msg("Update this environment's server to reorder threads in Inbox."));
   }
 }
 
