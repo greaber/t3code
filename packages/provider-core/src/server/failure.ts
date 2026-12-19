@@ -105,13 +105,15 @@ const PROVIDER_FAILURE_REASONS: Record<ProviderAdapterFailureReason, string> = {
  * defect text. `known` is the message of a domain error T3 raised itself;
  * `category` is the generic message of the innermost provider wrapper seen.
  */
-function curatedCauseMessages(cause: unknown): {
+function curatedCauseDetails(cause: unknown): {
+  readonly outcomeUnknown?: boolean;
   readonly known: string | undefined;
   readonly category: string | undefined;
 } {
   const seen = new Set<unknown>();
   let category: (typeof PROVIDER_FAILURE_CATEGORIES)[string];
   let reason: string | undefined;
+  let duringTurn = false;
   const categoryMessage = () => {
     if (category === undefined) return undefined;
     return reason
@@ -128,6 +130,16 @@ function curatedCauseMessages(cause: unknown): {
       if (typeof cause !== "object") break;
       const tag = (cause as Record<string, unknown>)._tag;
       switch (tag) {
+        case "ProviderAdapterTurnStartError":
+        case "ProviderAdapterEventStreamError":
+          duringTurn = true;
+          break;
+        case "CodexAppServerTransportError":
+        case "CodexAppServerInputStreamEndedError":
+        case "CodexAppServerProtocolParseError":
+          if (duringTurn)
+            return { known: undefined, category: categoryMessage(), outcomeUnknown: true };
+          break;
         case "ContextHandoffBudgetError":
           return { known: new ContextHandoffBudgetError().message, category: categoryMessage() };
         case "ContextHandoffBackgroundWorkError":
@@ -146,13 +158,23 @@ function curatedCauseMessages(cause: unknown): {
         case "ClaudeConversationNotFoundError":
         case "CursorModelUnavailableError":
         case "CodexGoalObjectiveTooLongError":
-        case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
         case "ProviderSetupError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
+        case "CodexAppServerUnresponsiveError":
+          return {
+            known: stringField(cause, "message"),
+            category: categoryMessage(),
+            outcomeUnknown: true,
+          };
         case "CodexAppServerRequestError": {
+          // A malformed reply gives no evidence that the CLI rejected the turn.
+          const request = cause as Record<string, unknown>;
+          if (request.method === "turn/start" && request.operation === "decode-payload") {
+            return { known: undefined, category: categoryMessage(), outcomeUnknown: true };
+          }
           // Only Codex's fixed-shape goal validation and managed-requirements
           // text is actionable and safe to show; other request error text stays hidden.
           const rejection = stringField(cause, "message");
@@ -198,6 +220,7 @@ function curatedCauseMessages(cause: unknown): {
           return {
             known: `${stage}. ${guidance}`,
             category: categoryMessage(),
+            outcomeUnknown: duringTurn && tag === "CodexAppServerProcessExitedError",
           };
         }
         // ACP reserves -32000 for auth_required; the agent's own text is not shown.
@@ -253,7 +276,7 @@ function processExitStatus(exited: object): string {
  * first, so a known reason is not hidden behind a wrapper's text.
  */
 export function knownProviderFailureMessage(cause: unknown): string | undefined {
-  return curatedCauseMessages(cause).known;
+  return curatedCauseDetails(cause).known;
 }
 
 function stringField(value: unknown, key: "message" | "code"): string | undefined {
@@ -335,7 +358,7 @@ export function makeProviderFailure(input: {
   readonly resetAt?: string | null;
   readonly verificationUrl?: unknown;
 }): OrchestrationV2ProviderFailure {
-  const curated = curatedCauseMessages(input.cause);
+  const curated = curatedCauseDetails(input.cause);
   const requestTooLarge =
     input.message !== undefined &&
     (REQUEST_TOO_LARGE_STATUS.test(input.message) || REQUEST_TOO_LARGE_REASON.test(input.message));
@@ -352,7 +375,7 @@ export function makeProviderFailure(input: {
     class: input.class ?? "unknown",
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
-    retryable: requestTooLarge ? false : (input.retryable ?? null),
+    retryable: requestTooLarge || curated.outcomeUnknown ? false : (input.retryable ?? null),
     ...(input.class === "usage_limit" &&
     input.resetAt != null &&
     Number.isFinite(Date.parse(input.resetAt))

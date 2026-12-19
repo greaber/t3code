@@ -7,6 +7,7 @@ import type {
   ProjectId,
   ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
+import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
   latestExecutedRun,
   latestRootProviderFailure,
@@ -2233,6 +2234,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const delivery = cohort?.delivery;
       if (
         parentRun === undefined ||
+        parentRun.status === "rolled_back" ||
         cohort?.disposition !== "open" ||
         delivery == null ||
         delivery.taskIds.length === 0 ||
@@ -7612,6 +7614,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This thread can no longer be resumed from that run.",
         });
       }
+      // Resume would resend the dropped message. A reserved retry already owns its
+      // results and may also carry siblings, so let that delivery run exactly once.
+      const unsent = unsentManualContinuationSource(command, projection);
+      const completion =
+        unsent &&
+        projection.messages.find((message) => message.id === unsent.userMessageId)
+          ?.delegatedCompletion;
+      if (completion !== undefined) {
+        const owner = projection.runs.find((run) => run.id === completion.parentRunId);
+        const cohort = owner?.delegatedCompletion;
+        if (
+          owner?.status !== "rolled_back" &&
+          cohort?.disposition === "open" &&
+          cohort.delivery?.taskIds.some((id) => completion.taskIds.includes(id))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "This task result is already queued for automatic delivery.",
+          });
+        }
+      }
     }
     if (command.usageLimitContinuationOfRunId !== undefined) {
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
@@ -8037,6 +8061,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       const delivery = parentRun?.delegatedCompletion?.delivery;
       if (
+        parentRun?.status === "rolled_back" ||
         parentRun?.delegatedCompletion?.disposition !== "open" ||
         delivery === null ||
         delivery === undefined ||
@@ -15695,6 +15720,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const cohort = input.parentRun?.delegatedCompletion;
     if (
       input.parentRun === undefined ||
+      input.parentRun.status === "rolled_back" ||
       input.parentProjection.thread.archivedAt !== null ||
       input.parentProjection.thread.deletedAt !== null ||
       (cohort !== undefined && cohort.disposition !== "open")
@@ -16438,6 +16464,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const delivery = cohort?.delivery;
     if (
       parentRun === undefined ||
+      parentRun.status === "rolled_back" ||
       cohort === undefined ||
       delivery === null ||
       delivery === undefined ||

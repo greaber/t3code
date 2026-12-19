@@ -538,7 +538,20 @@ export const layer: Layer.Layer<
                 ...(rootNode === undefined ? {} : { nodeId: rootNode.id }),
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload: { ...run, status: "rolled_back", completedAt: now },
+                payload: {
+                  ...run,
+                  status: "rolled_back",
+                  completedAt: now,
+                  ...(run.delegatedCompletion === undefined
+                    ? {}
+                    : {
+                        delegatedCompletion: {
+                          disposition: "disposed",
+                          nextGeneration: run.delegatedCompletion.nextGeneration,
+                          delivery: null,
+                        },
+                      }),
+                },
               }),
             );
             if (rootNode !== undefined) {

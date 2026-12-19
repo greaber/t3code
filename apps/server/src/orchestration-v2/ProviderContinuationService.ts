@@ -38,6 +38,7 @@ function currentDelegatedCompletionDelivery(
     (message) => message.id === completion.messageId,
   );
   if (
+    sourceRun?.status === "rolled_back" ||
     sourceRun?.delegatedCompletion?.disposition !== "open" ||
     delivery === null ||
     delivery === undefined ||

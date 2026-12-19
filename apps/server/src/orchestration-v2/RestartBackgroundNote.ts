@@ -475,12 +475,13 @@ export function delegatedDeliveryStartRetry(
   },
 ): DelegatedDeliveryStartRetryPlan | undefined {
   if (!delegatedDeliveryFailedBeforePrompt(deliveryRun, projection.providerTurns)) return;
-  // These fail the same way however often they start.
-  const failureClass = latestRootProviderFailure(deliveryRun, projection.turnItems)?.class;
+  // A lost response can leave no turn row even though the provider received the prompt.
+  const failure = latestRootProviderFailure(deliveryRun, projection.turnItems);
   if (
-    failureClass === "usage_limit" ||
-    failureClass === "permission_error" ||
-    failureClass === "validation_error"
+    failure?.retryable === false ||
+    failure?.class === "usage_limit" ||
+    failure?.class === "permission_error" ||
+    failure?.class === "validation_error"
   ) {
     return;
   }

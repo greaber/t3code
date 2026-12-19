@@ -396,6 +396,7 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
   const errorItem = (
     runId: RunId,
     failureClass: "provider_error" | "usage_limit" | "permission_error" | "validation_error",
+    retryable: boolean | null = null,
   ): OrchestrationV2TurnItem => ({
     id: TurnItemId.make(`item:err:${runId}`),
     threadId: ThreadId.make("thread:delivery"),
@@ -412,7 +413,7 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
     status: "failed",
     updatedAt: DateTime.makeUnsafe(1_000),
     type: "error",
-    failure: { class: failureClass, message: failureClass, code: null, retryable: null },
+    failure: { class: failureClass, message: failureClass, code: null, retryable },
   });
 
   const attempt1 = deliveryRun(2);
@@ -493,6 +494,16 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
       messages,
       providerTurns: [{ runAttemptId: attempt1.activeAttemptId }],
       turnItems: [],
+    }),
+  );
+
+  // The provider may have accepted a prompt whose response never reached the server.
+  assert.isUndefined(
+    delegatedDeliveryStartRetry(attempt1, parent.id, [taskA], {
+      runs: [parent, attempt1],
+      messages,
+      providerTurns: [],
+      turnItems: [errorItem(attempt1.id, "provider_error", false)],
     }),
   );
 
