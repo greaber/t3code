@@ -89,6 +89,8 @@ it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       { ...query, pid: 1 + process.pid },
       { ...query, targetVersion: version },
       { ...query, runIds: [] },
+      { ...query, idle: true },
+      { ...query, idle: true, runIds: undefined },
       { ...query, runIds: ["run", "run"] },
       { ...query, targetVersion: "0.1.13-grant.19" },
     ]) {
@@ -96,6 +98,19 @@ it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       assert.isUndefined(await fixture.connect(invalid).read());
       assert.deepEqual(fixture.calls, []);
     }
+  },
+);
+
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "holds and rechecks an explicitly idle server before requesting restart",
+  async () => {
+    await using fixture = await setup();
+    const channel = fixture.connect({ ...query, runIds: [], idle: true });
+    assert.equal(await channel.read(), "ready\n");
+    channel.socket.write("commit\n");
+    assert.equal(await channel.read(), "requested\n");
+    await fixture.cancelled;
+    assert.deepEqual(fixture.calls, ["requested", "cancelled"]);
   },
 );
 

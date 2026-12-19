@@ -238,7 +238,7 @@ const isEffectOutboxError = Schema.is(EffectOutboxError);
 
 export interface EffectOutboxV2Shape {
   readonly restartAdmission?: ReturnType<typeof makeRestartAdmission>;
-  readonly restartIdle?: Effect.Effect<boolean, EffectOutboxError>;
+  readonly restartIdle?: (mode: "handoff" | "idle") => Effect.Effect<boolean, EffectOutboxError>;
   readonly awaitAvailable: Effect.Effect<void>;
   readonly hasPendingProviderControl?: (
     threadId: ThreadId,
@@ -442,11 +442,34 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const restartAdmission = yield* RestartAdmission;
     const service: EffectOutboxV2Shape = {
       ...(restartAdmission ? { restartAdmission } : {}),
-      restartIdle: sql`SELECT 1 FROM orchestration_v2_effect_outbox
-        WHERE status IN ('pending','running') LIMIT 1`.pipe(
-        Effect.map((rows) => rows.length === 0),
-        Effect.mapError(
-          (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
+      restartIdle: Effect.fn("EffectOutbox.restartIdle")((mode) =>
+        sql`
+        SELECT 1 FROM orchestration_v2_effect_outbox WHERE status IN ('pending','running')
+        ${
+          mode === "idle"
+            ? sql`
+          UNION ALL SELECT 1 FROM orchestration_v2_projection_runs r
+            WHERE r.status IN ('queued','preparing','starting','running','waiting')
+              AND NOT (r.status = 'queued' AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_threads t
+                WHERE t.thread_id = r.thread_id
+                  AND r.requested_at < json_extract(t.payload_json, '$.settledAt')
+                  AND (json_extract(t.payload_json, '$.unsettledAt') IS NULL OR
+                       json_extract(t.payload_json, '$.settledAt') > json_extract(t.payload_json, '$.unsettledAt'))
+              ))
+          UNION ALL SELECT 1 FROM orchestration_v2_projection_provider_turns
+            WHERE status NOT IN ('completed','cancelled','interrupted','failed','rolled_back')
+          UNION ALL SELECT 1 FROM orchestration_v2_projection_provider_threads
+            WHERE status = 'active' OR json_array_length(payload_json,'$.pendingBackgroundTasks') > 0
+          UNION ALL SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'
+        `
+            : sql``
+        }
+        LIMIT 1`.pipe(
+          Effect.map((rows) => rows.length === 0),
+          Effect.mapError(
+            (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
+          ),
         ),
       ),
       enqueue: Effect.fn("EffectOutbox.enqueue")(

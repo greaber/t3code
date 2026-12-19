@@ -26,8 +26,13 @@ interface Options {
 }
 
 function decode(line: string, version: string) {
-  const request = JSON.parse(line) as { pid?: unknown; targetVersion?: unknown; runIds?: unknown };
-  const { targetVersion, runIds } = request;
+  const request = JSON.parse(line) as {
+    pid?: unknown;
+    targetVersion?: unknown;
+    runIds?: unknown;
+    idle?: unknown;
+  };
+  const { targetVersion, runIds, idle } = request;
   if (
     request.pid !== process.pid ||
     typeof targetVersion !== "string" ||
@@ -35,7 +40,7 @@ function decode(line: string, version: string) {
     !isExactServiceVersion(version) ||
     compareExactServiceVersions(targetVersion, version) <= 0 ||
     !Array.isArray(runIds) ||
-    !runIds.length ||
+    (runIds.length === 0 ? idle !== true : idle !== undefined) ||
     !runIds.every((id: unknown) => typeof id === "string" && id.length > 0) ||
     new Set(runIds).size !== runIds.length
   )

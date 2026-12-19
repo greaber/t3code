@@ -129,6 +129,9 @@ class WatcherTest(unittest.TestCase):
 
     def turns(self):
         self.db.executescript(RUNNING)
+        self.listen()
+
+    def listen(self):
         self.listener = self.stack.enter_context(socket.socket(socket.AF_UNIX))
         self.listener.bind(str(self.address))
         self.listener.listen()
@@ -148,7 +151,7 @@ class WatcherTest(unittest.TestCase):
 
         watcher.follow(activate=activate, verify=lambda identity: self.verified.append(self.now), pause=pause, clock=lambda: self.now)
 
-    def exchange(self, *, ready=b"ready\n", accepted=b"requested\n", before_ready=lambda: None,
+    def exchange(self, *, idle=False, ready=b"ready\n", accepted=b"requested\n", before_ready=lambda: None,
                  before_ack=lambda: None):
         conn, _ = self.listener.accept()
         conn.settimeout(3)
@@ -156,8 +159,9 @@ class WatcherTest(unittest.TestCase):
             line = reader.readline()
             if not line:
                 return None
-            self.assertEqual({"pid": os.getpid(), "targetVersion": self.identity[3],
-                              "runIds": ["r1", "r2"]}, json.loads(line))
+            expected = {"pid": os.getpid(), "targetVersion": self.identity[3]}
+            expected.update({"runIds": [], "idle": True} if idle else {"runIds": ["r1", "r2"]})
+            self.assertEqual(expected, json.loads(line))
             self.assertIsNone(watcher.disposition(self.key))
             before_ready()
             conn.sendall(ready)
@@ -170,7 +174,7 @@ class WatcherTest(unittest.TestCase):
                 conn.sendall(accepted)
             return commit
 
-    def guarded(self, until=300, step=lambda: None, **options):
+    def guarded(self, until=0, step=lambda: None, **options):
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(self.exchange, **options)
             self.follow(until, step)
@@ -181,12 +185,79 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual([300], self.activated)
         self.preflight.assert_not_called()
 
+    def test_idle_server_reserves_immediately_even_after_a_recent_completion(self):
+        self.listen()
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_runs (status, completed_at)
+            VALUES ('completed', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+        """)
+        self.assertEqual(b"commit\n", self.guarded(idle=True))
+        self.assertEqual([0], self.verified)
+        self.assertFalse(self.activated)
+
+    def test_idle_reservation_is_abandoned_if_runnable_work_appears(self):
+        self.listen()
+        self.assertEqual(b"", self.guarded(idle=True, before_ready=lambda: self.db.executescript(RUNNING)))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.activated)
+        self.assertFalse(self.verified)
+
+    def test_idle_guard_refusal_never_falls_through_to_an_ordinary_restart(self):
+        self.listen()
+        self.assertEqual(b"commit\n", self.guarded(idle=True, accepted=b"declined\n"))
+        self.assertFalse(self.activated)
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+
+    def test_recent_codex_turn_reserves_on_first_sample(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.24", self.identity[3])
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_runs SET requested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+        self.assertEqual([0], self.verified)
+        self.assertFalse(self.activated)
+
+    def test_idle_older_server_with_socket_keeps_recent_and_quiet_windows(self):
+        self.listen()
+        self.identity = (*self.identity[:2], "0.1.13-grant.24", self.identity[3])
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_runs (status, completed_at)
+            VALUES ('completed', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+        """)
+
+        def step():
+            if self.now == 60:
+                self.db.executescript("DELETE FROM orchestration_v2_projection_runs")
+
+        self.follow(360, step)
+        self.assertEqual([360], self.activated)
+        self.preflight.assert_not_called()
+
+    def test_idle_guard_refuses_unsettled_link_and_imminent_schedule(self):
+        self.listen()
+        self.db.executescript(SETTLED_LINK)
+        self.assertEqual(watcher.Handoff((), ()), watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("UPDATE orchestration_v2_projection_threads SET payload_json='{}'")
+        self.assertIn("blocking link request", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            DELETE FROM orchestration_v2_projection_turn_items;
+            INSERT INTO scheduled_tasks VALUES (1, datetime('now','+4 minutes'));
+        """)
+        self.assertIn("tasks due soon", watcher.check(self.identity, allow_handoff=True))
+        self.follow(600)
+        self.preflight.assert_not_called()
+        self.assertFalse(self.activated)
+
     def test_settled_historical_link_does_not_veto_other_threads(self):
         self.turns()
         self.db.executescript(SETTLED_LINK)
         self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
         self.assertEqual(b"commit\n", self.guarded())
-        self.assertEqual([300], self.verified)
+        self.assertEqual([0], self.verified)
         self.assertEqual(("waiting",), self.db.execute(
             "SELECT status FROM orchestration_v2_projection_turn_items WHERE turn_item_id='link'").fetchone())
 
@@ -295,35 +366,33 @@ class WatcherTest(unittest.TestCase):
                       clock=lambda: self.now, pause=pause)
         self.assertEqual([810], self.activated)
 
-    def test_handoff_resets_on_changed_native_turn_and_other_activity(self):
+    def test_first_safe_sample_after_other_activity_uses_current_native_turn(self):
         self.turns()
+        self.activity.return_value = {"agent child processes": 1}
 
         def step():
-            if self.now == 120:
-                self.activity.return_value = {"agent child processes": 1}
-            else:
+            if self.now == 30:
                 self.activity.return_value = {}
-            if self.now == 360:
                 self.db.execute("""UPDATE orchestration_v2_projection_provider_turns
                     SET payload_json=json_set(payload_json,'$.nativeTurnRef.nativeId','replacement')
                     WHERE thread_id='t2'""")
                 self.db.commit()
 
-        self.assertEqual(b"commit\n", self.guarded(1000, step))
-        self.assertEqual([660], self.verified)
+        self.assertEqual(b"commit\n", self.guarded(30, step))
+        self.assertEqual([30], self.verified)
         self.assertFalse(self.activated)
         self.preflight.assert_called_once_with(self.command, "__service-preflight", "--database-path",
                                                watcher.DATA / "statev2.sqlite", "--launcher-protocol", "4")
 
-    def test_busy_retries_only_after_another_window(self):
+    def test_busy_retries_on_next_sample(self):
         self.turns()
         with ThreadPoolExecutor(max_workers=1) as pool:
             first = pool.submit(self.exchange, ready=b"busy\n")
             second = pool.submit(self.exchange)
-            self.follow(630)
+            self.follow(30)
             self.assertEqual(b"", first.result())
             self.assertEqual(b"commit\n", second.result())
-        self.assertEqual([630], self.verified)
+        self.assertEqual([30], self.verified)
         self.assertFalse(self.activated)
 
     def test_missing_private_endpoint_does_not_count_toward_idle(self):
@@ -395,7 +464,12 @@ class WatcherTest(unittest.TestCase):
             new.write_text(self.identity[3])
             new.replace(self.marker)
 
-        for change in (new_work, lambda: setattr(self.activity, "return_value", {"terminal": 1}),
+        def replacement_turn():
+            self.db.executescript("""UPDATE orchestration_v2_projection_provider_turns
+                SET payload_json=json_set(payload_json,'$.nativeTurnRef.nativeId','replacement')
+                WHERE thread_id='t2';""")
+
+        for change in (new_work, replacement_turn, lambda: setattr(self.activity, "return_value", {"terminal": 1}),
                        lambda: self.command.write_text("changed"),
                        lambda: setattr(self.snapshot, "return_value", (("b" * 32, *self.identity[1:]), None, 1)),
                        restage, lambda: watcher.record(self.key, "skipped")):
@@ -413,7 +487,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_deadline_includes_reservation(self):
         self.turns()
-        self.assertEqual(b"", self.guarded(before_ready=lambda: setattr(self, "now", 309)))
+        self.assertEqual(b"", self.guarded(before_ready=lambda: setattr(self, "now", 9)))
         self.assertIsNone(watcher.disposition(self.key))
         self.assertFalse(self.activated)
 
@@ -444,14 +518,14 @@ class WatcherTest(unittest.TestCase):
 
     def test_stale_ack_does_not_restart(self):
         self.turns()
-        self.assertEqual(b"commit\n", self.guarded(before_ack=lambda: setattr(self, "now", 331)))
+        self.assertEqual(b"commit\n", self.guarded(before_ack=lambda: setattr(self, "now", 31)))
         self.assertFalse(self.activated)
 
     def test_refused_connection_and_preflight_timeout_do_not_claim(self):
         self.turns()
         self.listener.close()
         self.preflight.side_effect = [subprocess.TimeoutExpired("preflight", 8), self.preflight.return_value]
-        self.follow(630)
+        self.follow(30)
         self.assertEqual(2, self.preflight.call_count)
         self.assertFalse(self.activated)
         self.assertIsNone(watcher.disposition(self.key))
@@ -459,7 +533,7 @@ class WatcherTest(unittest.TestCase):
     def test_socket_read_timeout_never_claims_before_ready(self):
         self.turns()
         with patch.object(socket.socket, "recv", side_effect=TimeoutError) as receive:
-            self.follow(300)
+            self.follow(0)
         receive.assert_called_once()
         self.assertFalse(self.activated)
         self.assertIsNone(watcher.disposition(self.key))
@@ -479,22 +553,22 @@ class WatcherTest(unittest.TestCase):
             cmdline.write_bytes(b"t3\0serve\0")
             self.assertFalse(watcher.continuing_host(proc, exe, scope))
 
-    def test_frequent_commands_wait_for_a_gap_without_resetting_a_stable_turn(self):
+    def test_frequent_commands_use_the_first_gap(self):
         self.turns()
         self.db.execute("""INSERT INTO orchestration_v2_projection_turn_items VALUES
             ('t1','r1','command_execution','running',NULL,'p1','turn1','{}','item1')""")
         self.db.commit()
 
         def step():
-            if self.now < 360:
+            if self.now <= 90:
                 self.assertFalse(self.verified)
                 self.preflight.assert_not_called()
             self.db.execute("UPDATE orchestration_v2_projection_turn_items SET status=?",
-                            ("running" if self.now <= 330 and self.now != 90 else "completed",))
+                            ("completed" if self.now == 90 else "running",))
             self.db.commit()
 
-        self.assertEqual(b"commit\n", self.guarded(750, step))
-        self.assertEqual([360], self.verified)
+        self.assertEqual(b"commit\n", self.guarded(90, step))
+        self.assertEqual([90], self.verified)
         self.assertFalse(self.activated)
         self.assertEqual(1, self.log.getvalue().count("Waiting for a gap between commands."))
 
@@ -504,11 +578,13 @@ class WatcherTest(unittest.TestCase):
         self.snapshot.return_value = (self.identity, None, 1)
         self.db.executescript(COMMAND)
         self.assertEqual(1, watcher.check(self.identity)["unfinished tools"])
+        self.activity.return_value = {"terminal": 1}
 
         def step():
             if self.now == 270:
                 self.db.executescript(COMMAND.replace("cmd1", "cmd2").replace("item1", "item2"))
             if self.now == 300:
+                self.activity.return_value = {}
                 self.db.executescript("""UPDATE orchestration_v2_projection_turn_items
                     SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','cmd3')
                     WHERE turn_item_id='item1'""")
@@ -538,7 +614,7 @@ class WatcherTest(unittest.TestCase):
     def test_server_can_still_decline_running_commands(self):
         self.turns()
         self.db.executescript(COMMAND)
-        self.assertEqual(b"", self.guarded(600, ready=b"busy\n"))
+        self.assertEqual(b"", self.guarded(ready=b"busy\n"))
         self.preflight.assert_called_once()
         self.assertIsNone(watcher.disposition(self.key))
         self.assertFalse(self.verified)
@@ -590,7 +666,7 @@ class WatcherTest(unittest.TestCase):
                 self.preflight.assert_not_called()
                 self.assertFalse(self.activated)
 
-    def test_unsupported_host_logs_once_and_recovery_requires_a_fresh_window(self):
+    def test_unsupported_host_logs_once_and_recovery_reserves_immediately(self):
         self.turns()
         self.host.side_effect = watcher.Cancel("Codex host is outside its durable scope.")
 
@@ -598,8 +674,8 @@ class WatcherTest(unittest.TestCase):
             if self.now == 360:
                 self.host.side_effect = None
 
-        self.assertEqual(b"commit\n", self.guarded(660, step))
-        self.assertEqual([660], self.verified)
+        self.assertEqual(b"commit\n", self.guarded(360, step))
+        self.assertEqual([360], self.verified)
         log = self.log.getvalue()
         self.assertEqual(1, log.count("Codex host is outside its durable scope."))
         self.assertEqual(1, log.count(f"Watching {self.identity[2]} ->"))
@@ -827,18 +903,14 @@ class WatcherTest(unittest.TestCase):
         with self.assertRaises(watcher.Cancel):
             self.lookup(service, session, self.base)
 
-    def test_replaced_host_resets_window_and_cancels_final_check(self):
+    def test_replaced_host_cancels_final_check(self):
         self.turns()
 
         def change():
             self.host.return_value = self.host.return_value._replace(start=str(self.now))
 
-        def step():
-            if self.now == 270:
-                change()
-
-        self.assertEqual(b"", self.guarded(570, step, before_ready=change))
-        self.assertEqual(570, self.now - watcher.SAMPLE)
+        self.assertEqual(b"", self.guarded(before_ready=change))
+        self.assertEqual(0, self.now - watcher.SAMPLE)
         self.assertIsNone(watcher.disposition(self.key))
         self.assertFalse(self.verified)
 
@@ -863,7 +935,6 @@ class WatcherTest(unittest.TestCase):
         for sql in (
             "UPDATE orchestration_v2_projection_runs SET status='starting' WHERE run_id='r2'",
             "UPDATE orchestration_v2_projection_runs SET payload_json='{}' WHERE run_id='r2'",
-            "UPDATE orchestration_v2_projection_runs SET requested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
             "UPDATE orchestration_v2_projection_run_attempts SET status='superseded'",
             "UPDATE orchestration_v2_projection_provider_turns SET payload_json='{}'",
             "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(payload_json,'$.promptDropped',1)",

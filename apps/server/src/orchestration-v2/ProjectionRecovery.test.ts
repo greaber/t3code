@@ -20,6 +20,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
@@ -38,6 +39,7 @@ import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
+import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
 
 const layerTest = Layer.mergeAll(
   ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
@@ -139,6 +141,56 @@ const createRun = Effect.fn(function* (
   });
   return runId;
 });
+
+it.effect.each(["starting", "queued", "outbox"] as const)(
+  "holds idle admission and rejects a new %s operation at confirmation and reservation",
+  (work) => {
+    const gate = makeRestartAdmission();
+    return Effect.gen(function* () {
+      const { reserveRestart } = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      assert.isDefined(reserveRestart);
+      const admitted = gate.track(Effect.succeed(true), Effect.succeed(false));
+      const thread = yield* createThread("idle-restart");
+      const hold = yield* reserveRestart([]);
+      assert.isDefined(hold);
+      assert.isFalse(yield* admitted);
+      assert.isTrue(yield* hold.confirm);
+      if (work === "outbox") {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        yield* outbox.enqueue([
+          {
+            id: "effect:idle-restart",
+            commandId: CommandId.make("command:idle-restart"),
+            threadId: thread,
+            request: { type: "provider-turn.start", runId: RunId.make("run:idle-restart") },
+          },
+        ]);
+      } else {
+        yield* createRun(thread, work);
+      }
+      assert.isFalse(yield* hold.confirm);
+      yield* hold.cancel;
+      assert.isTrue(yield* admitted);
+      assert.isUndefined(yield* reserveRestart([]));
+      assert.isTrue(yield* admitted);
+    }).pipe(
+      Effect.provide(
+        layerRecoveryTest.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.Platform, "linux"),
+              Layer.succeed(HostProcess.Environment, {
+                T3CODE_DURABLE_CODEX: "1",
+                T3CODE_RESTART_READINESS: "1",
+              }),
+              Layer.succeed(RestartAdmission, gate),
+            ),
+          ),
+        ),
+      ),
+    );
+  },
+);
 
 it.effect.each(["startup", "shutdown"] as const)(
   "%s cancels queued buffered wakes and holds durable messages",
