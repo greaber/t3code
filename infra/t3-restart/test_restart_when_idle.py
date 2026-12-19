@@ -222,6 +222,9 @@ class WatcherTest(unittest.TestCase):
             "UPDATE orchestration_v2_projection_runs SET completed_at='2026-11-22' WHERE run_id='done'",
             "UPDATE orchestration_v2_projection_turn_items SET payload_json='{}'",
             "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE run_id='done'",
+            "UPDATE orchestration_v2_projection_runs SET status='cancelled' WHERE run_id='done'",
+            "UPDATE orchestration_v2_projection_run_attempts SET status='failed' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_provider_turns SET status='interrupted' WHERE provider_turn_id='past'",
             "UPDATE orchestration_v2_projection_provider_turns SET status='running' WHERE provider_turn_id='past'",
             "UPDATE orchestration_v2_projection_turn_items SET status='running'",
             "UPDATE orchestration_v2_projection_turn_items SET type='secret_request'",
@@ -715,13 +718,32 @@ class WatcherTest(unittest.TestCase):
 
         def activity(group, port, current, hosts, server):
             self.assertEqual(self.identity[1], server)
-            self.assertEqual(0, watcher.agent_children(service, current, (), server))
-            return {}
+            return watcher.agent_children(service, current, (), server)
 
         self.activity.side_effect = activity
         with patch.object(watcher, "warm_preview", return_value=True) as warm:
             self.assertEqual(b"", self.guarded(before_ready=lambda: setattr(warm, "return_value", False)))
-        self.assertIn("Preview browser has active or unverified work", self.log.getvalue())
+        self.assertIn("Work changed during reservation", self.log.getvalue())
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_status_shows_preview_and_unresolved_link_together(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK + """
+            UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='old';
+        """)
+        service = self.base / "t3code.service"
+        scope = self.base / "app-t3code.slice/app-t3code-agents.slice/t3code-preview-browser-deadbeef.scope"
+        scope.mkdir(parents=True)
+        (scope / "cgroup.procs").write_text("123\n")
+        self.activity.side_effect = lambda group, port, current, hosts, server: watcher.agent_children(
+            service, current, (), server)
+        with patch.object(watcher, "warm_preview", return_value=False), patch("sys.argv", ["t3-restart-when-idle"]):
+            watcher.main()
+            self.follow(2 * watcher.WINDOW)
+        sample = next(line for line in self.log.getvalue().splitlines() if line.startswith("Current sample"))
+        self.assertIn("1 blocking link request", sample)
+        self.assertIn("1 active or unverified preview", sample)
+        self.assertFalse(self.activated)
         self.assertIsNone(watcher.disposition(self.key))
 
     def test_only_verified_durable_scope_can_carry_terminal_workers(self):
@@ -732,14 +754,14 @@ class WatcherTest(unittest.TestCase):
         members = scope / "cgroup.procs"
         members.write_text(f"{os.getpid()}\n")
         # Use our test process as a busy member, with its actual executable and stat.
-        self.assertEqual(1, watcher.agent_children(service, self.identity[2]))
+        self.assertEqual({"agent child processes": 1}, watcher.agent_children(service, self.identity[2]))
         host = watcher.Host(scope, os.getpid(), "123")
-        self.assertEqual(0, watcher.agent_children(service, self.identity[2], (host,)))
+        self.assertEqual({}, watcher.agent_children(service, self.identity[2], (host,)))
         for parent in (root, root / "app-t3code-agents-abc123.slice"):
             other = parent / "t3code-codex-01234567.scope"
             other.mkdir(parents=True)
             (other / "cgroup.procs").write_text(f"{os.getpid()}\n")
-            self.assertEqual(1, watcher.agent_children(service, self.identity[2], (host,)))
+            self.assertEqual({"agent child processes": 1}, watcher.agent_children(service, self.identity[2], (host,)))
             (other / "cgroup.procs").unlink()
         members.write_text("")
         with self.assertRaises(watcher.Cancel):

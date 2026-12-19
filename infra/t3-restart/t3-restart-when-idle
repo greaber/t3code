@@ -274,7 +274,10 @@ def handoff(db, busy):
     """).fetchall()
     if blockers:
         for kind, total in blockers:
-            busy["blocking " + kind.replace("_", " ") + ("s" if total != 1 else "")] = total
+            label = kind.replace("_", " ")
+            if total != 1:
+                label += "es" if label.endswith("search") else "s"
+            busy["blocking " + label] = total
         return None
     requests = tuple(db.execute("""
         SELECT thread_id, provider_turn_id, json_extract(payload_json,'$.responseCapability.providerSessionId'),
@@ -426,9 +429,9 @@ def agent_children(group, current, hosts=(), server_pid=None):
     # behind can still be killed at shutdown, even if its turn has finished.
     root = group.parent / "app-t3code.slice"
     if not hosts and not root.exists():
-        return 0
+        return {}
     runtime_t3 = RT / "versions" / current / "t3"
-    count = 0
+    count = previews = 0
     carrying = {host.scope: str(host.pid) for host in hosts}
     for members in root.rglob("cgroup.procs"):
         pids = members.read_text().split()
@@ -438,8 +441,8 @@ def agent_children(group, current, hosts=(), server_pid=None):
             require(carrying.pop(members.parent) in pids, "Codex host changed scopes.")
             continue
         if pids and re.fullmatch(r"t3code-preview-browser-[0-9a-f]{8}\.scope", members.parent.name):
-            require(warm_preview(server_pid, pids),
-                    "Preview browser has active or unverified work. Waiting.")
+            if not warm_preview(server_pid, pids):
+                previews += 1
             continue
         for pid in pids:
             proc = Path("/proc") / pid
@@ -470,7 +473,12 @@ def agent_children(group, current, hosts=(), server_pid=None):
                     continue
             count += 1
     require(not carrying, "Codex scope disappeared.")
-    return count
+    busy = {}
+    if count:
+        busy["agent child processes"] = count
+    if previews:
+        busy["active or unverified preview" if previews == 1 else "active or unverified previews"] = previews
+    return busy
 
 
 def is_warm_codex_app_server(proc, exe):
@@ -524,8 +532,7 @@ def local_activity(group, port, current, hosts=(), server_pid=None):
                 break
         if "terminal" in busy:
             break
-    if children := agent_children(group, current, hosts, server_pid):
-        busy["agent child processes"] = children
+    busy.update(agent_children(group, current, hosts, server_pid))
     return busy
 
 
@@ -571,7 +578,8 @@ def check(expected, *, allow_handoff=False):
 def describe(busy):
     if isinstance(busy, Handoff):
         state = "waiting for a tool gap" if busy.needs_gap else "eligible for guarded handoff"
-        return f"{len(busy.turns)} Codex turns {state} (still requires a stable window and server approval)"
+        turns = "turn" if len(busy.turns) == 1 else "turns"
+        return f"{len(busy.turns)} Codex {turns} {state} (still requires a stable window and server approval)"
     return ", ".join(f"{n} {name}" for name, n in busy.items()) or "quiet"
 
 
