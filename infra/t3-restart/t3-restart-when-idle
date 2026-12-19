@@ -420,12 +420,14 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
                 pending.extend((child, member) for child in (task / "children").read_text().split())
         # A concurrent exit can omit a surviving child from /proc/.../children.
         # Account for the browser's own scope independently of that walk.
-        browser_scope = set((CGROUPS / group[4:] / "cgroup.procs").read_text().split())
+        scope_members = CGROUPS / group[4:] / "cgroup.procs"
+        browser_scope = set(scope_members.read_text().split())
         if pid not in browser_scope or tree != pids | browser_scope:
             return False
-        # A transfer can outlive the page that initiated it.
+        # A transfer can outlive its page, and its helper can change during ss.
         connections = output("ss", "-Hntaup")
-        return tree.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
+        return (tree.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
+                and set(scope_members.read_text().split()) == browser_scope)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 

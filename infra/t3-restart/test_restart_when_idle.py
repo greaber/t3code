@@ -697,6 +697,15 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(watcher.warm_preview(server, original, proc))
         self.preflight.return_value = ""
         self.assertTrue(watcher.warm_preview(server, original, proc))
+
+        def replace_during_socket_scan(*args):
+            moved.write_text("71\n75\n")
+            return 'tcp ESTAB 0 0 local remote users:(("chrome",pid=75,fd=8))'
+
+        with patch.object(watcher, "output", side_effect=replace_during_socket_scan) as scan:
+            self.assertFalse(watcher.warm_preview(server, original, proc))
+            scan.assert_called_once_with("ss", "-Hntaup")
+        moved.write_text("71\n73\n")
         (proc / "73/cgroup").write_text("0::/app.slice/other.scope\n")
         self.assertFalse(watcher.warm_preview(server, original, proc))
         (proc / "73/cgroup").write_text("0::/app.slice/app-org.chromium.Chromium-71.scope\n")
