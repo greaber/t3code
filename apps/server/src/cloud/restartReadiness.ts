@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeTimers from "node:timers";
 import * as NodeUtil from "node:util";
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { RestartHold } from "../orchestration-v2/RestartAdmission.ts";
 import {
@@ -16,6 +17,7 @@ import {
   parseServiceState,
 } from "./serviceProtocol.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+import { isFreshRestartMarker } from "./updateHandoff.ts";
 
 interface Options {
   readonly baseDir: string;
@@ -26,8 +28,13 @@ interface Options {
 }
 
 function decode(line: string, version: string) {
-  const request = JSON.parse(line) as { pid?: unknown; targetVersion?: unknown; runIds?: unknown };
-  const { targetVersion, runIds } = request;
+  const request = JSON.parse(line) as {
+    pid?: unknown;
+    targetVersion?: unknown;
+    runIds?: unknown;
+    idle?: unknown;
+  };
+  const { targetVersion, runIds, idle } = request;
   if (
     request.pid !== process.pid ||
     typeof targetVersion !== "string" ||
@@ -35,7 +42,7 @@ function decode(line: string, version: string) {
     !isExactServiceVersion(version) ||
     compareExactServiceVersions(targetVersion, version) <= 0 ||
     !Array.isArray(runIds) ||
-    !runIds.length ||
+    (runIds.length === 0 ? idle !== true : idle !== undefined) ||
     !runIds.every((id: unknown) => typeof id === "string" && id.length > 0) ||
     new Set(runIds).size !== runIds.length
   )
@@ -69,39 +76,73 @@ export async function listenForRestart(
       );
     return [file.dev, file.ino, file.ctimeNs].join(":");
   };
-  const initial = await stamp();
-  const flags = NodeUtil.parseEnv(await NodeFSP.readFile(environment, "utf8"));
+  const readEnvironment = async () => {
+    // Two edits can share a filesystem timestamp, including a flag changing from 1 to 0.
+    const identity = await stamp();
+    const contents = await NodeFSP.readFile(environment, "utf8");
+    if ((await stamp()) !== identity) throw new Error("service.env changed while reading");
+    return { identity, contents };
+  };
+  const initial = await readEnvironment();
+  const flags = NodeUtil.parseEnv(initial.contents);
   if (flags.T3CODE_DURABLE_CODEX !== "1" || flags.T3CODE_RESTART_READINESS !== "1")
     throw new Error("Service restart reservations are disabled");
   const runtime = NodePath.join(options.baseDir, "runtime");
   const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
   const restartMarker = NodePath.join(runtime, DESKTOP_UPDATE_RESTART_MARKER_FILE);
-  const selected = async (version: string) => {
-    // The launcher needs exclusive creation. Even a stale marker must leave the
-    // normal idle path available without overwriting another restart's intent.
-    const available = await NodeFSP.lstat(restartMarker).then(
-      () => false,
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-    );
-    if (!available) return false;
+  const server = NodeNet.createServer();
+  const selected = async (version: string, idle: boolean, now: number) => {
     const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
-    return (
-      state?.activeVersion === version &&
-      !state.update &&
-      (await stamp()) === initial &&
-      (
-        await NodeFSP.readFile(NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE), "utf8")
-      ).trim() === version
+    if (state?.activeVersion !== version || state.update) return false;
+    const pending = await NodeFSP.readFile(
+      NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE),
+      "utf8",
     );
+    if (pending.trim() !== version) return false;
+
+    const config = await readEnvironment();
+    const changed = config.identity !== initial.identity || config.contents !== initial.contents;
+    if (changed) {
+      const { T3CODE_RESTART_READINESS: readiness, T3CODE_DURABLE_CODEX: durable } =
+        NodeUtil.parseEnv(config.contents);
+      if (
+        readiness !== "0" &&
+        durable !== "0" &&
+        !(durable === "1" && (readiness === undefined || readiness === "1"))
+      )
+        return false;
+    }
+    // The launcher needs exclusive creation. Never overwrite another restart's intent.
+    const marker = await NodeFSP.lstat(restartMarker).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (
+      marker &&
+      (!marker.isFile() ||
+        marker.uid !== dir.uid ||
+        marker.size !== 0 ||
+        marker.mode & 0o022 ||
+        isFreshRestartMarker(marker.mtimeMs, now))
+    )
+      return false;
+    if (!changed && !marker) return true;
+
+    // Only an idle probe can retire an obsolete guard. Never turn a live
+    // handoff, an in-progress reservation or a work refusal into a fallback.
+    if (idle) server.close();
+    return false;
   };
 
   let current: NodeNet.Socket | undefined;
   let closing = false;
   let committed: { timer: NodeJS.Timeout; release: () => void } | undefined;
   async function handle(socket: NodeNet.Socket, signal: AbortSignal) {
-    const checkSelection = (version: string) =>
+    const checkSelection = (version: string, idle = false) =>
       run(
-        Effect.promise(() => selected(version)),
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          Effect.promise(() => selected(version, idle, now)),
+        ),
         { signal },
       );
     let release: (() => void) | undefined;
@@ -124,7 +165,12 @@ export async function listenForRestart(
               throw new Error("Installation in progress");
             },
           });
-          if (closing || socket.destroyed || !(await checkSelection(target)) || signal.aborted)
+          if (
+            closing ||
+            socket.destroyed ||
+            !(await checkSelection(target, request.runIds.length === 0)) ||
+            signal.aborted
+          )
             return;
           // Interrupt the probes inside reserveAll, never the transfer of a successful
           // reservation to this handler. Its finally block owns cancellation from then on.
@@ -178,7 +224,7 @@ export async function listenForRestart(
       }
     }
   }
-  const server = NodeNet.createServer((socket) => {
+  server.on("connection", (socket) => {
     socket.on("error", () => socket.destroy());
     if (closing || committed || current) return socket.destroy();
     current = socket;
@@ -208,7 +254,7 @@ export async function listenForRestart(
   });
   return () => {
     closing = true;
-    server.close();
+    if (server.listening) server.close();
     current?.destroy();
     if (committed) {
       // Shutdown consumes the reservation. The provider finalizer parks the hosts.

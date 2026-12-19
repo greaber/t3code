@@ -26,7 +26,7 @@ CGROUPS = Path("/sys/fs/cgroup")
 UNIT = "t3-restart-when-idle"
 STATE = HOME / ".local" / "state" / UNIT
 MARKER = RT / ".restart-pending"
-WINDOW = 5 * 60
+WINDOW = 5 * 60  # Only for ordinary restarts without a reservation.
 SAMPLE = 30
 # Finish inside the server's 10s handshake and its 30s restart reservation.
 GUARD_BUDGET = 8
@@ -36,8 +36,8 @@ class Cancel(Exception):
     """The previous observation must no longer count toward the idle window."""
 
 
-def output(*args):
-    return subprocess.check_output(args, timeout=8, text=True, stderr=subprocess.PIPE).strip()
+def output(*args, timeout=8):
+    return subprocess.check_output(args, timeout=timeout, text=True, stderr=subprocess.PIPE).strip()
 
 
 def require(condition, reason):
@@ -105,7 +105,6 @@ def work(db):
                 WHERE r2.thread_id = {thread_col} AND r2.status = 'running'
             )"""
 
-    # Also catch turns that both started and finished between two samples.
     checks = {
         "agent runs": f"""projection_runs r WHERE r.status NOT IN ('completed','cancelled','interrupted','failed','rolled_back')
             AND NOT (
@@ -142,9 +141,6 @@ def work(db):
             OR json_array_length(payload_json,'$.pendingBackgroundTasks') > 0""",
         "outbox work": "effect_outbox WHERE status IN ('pending','running')",
         "launches": "thread_launch_workflows WHERE status NOT IN ('completed','failed','cancelled')",
-        "recent turns": """projection_runs WHERE
-            requested_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')
-            OR completed_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')""",
     }
     queries = {k: "orchestration_v2_" + v for k, v in checks.items()}
     queries.update({
@@ -564,13 +560,27 @@ def check(expected, *, allow_handoff=False):
                                            uri=True, timeout=1)) as db:
         busy = work(db)
         candidate = None
-        if (allow_handoff and busy.get("agent runs") and guard_socket(identity[1])
+        if (allow_handoff and guard_socket(identity[1])
                 and (current := grant_version(identity[2])) and current < grant_version(identity[3])):
-            candidate = handoff(db, busy)
-            # Earlier servers refuse live commands. Keep sampling for a gap
-            # instead of losing the stable window to a predictable refusal.
+            # Saved cards survive an idle restart. Only a live transfer has
+            # to account for each item on top of the ordinary work checks.
+            if not busy and current >= grant_version("0.1.13-grant.25"):
+                candidate = Handoff((), ())
+            elif busy.get("agent runs"):
+                candidate = handoff(db, busy)
+            # Earlier servers require a gap between commands.
             if candidate and candidate.commands and current < grant_version("0.1.13-grant.19"):
                 candidate = candidate._replace(needs_gap=True)
+        if not busy and not candidate:
+            # Without admission control, catch turns that started and finished
+            # between two samples before starting the ordinary quiet window.
+            recent = db.execute("""
+                SELECT count(*) FROM orchestration_v2_projection_runs WHERE
+                    requested_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')
+                    OR completed_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute')
+            """).fetchone()[0]
+            if recent:
+                busy["recent turns"] = recent
     if candidate:
         sessions = sorted({t["provider_session_id"] for t in candidate.turns})
         hosts = tuple(session_host(group, session) for session in sessions)
@@ -580,14 +590,27 @@ def check(expected, *, allow_handoff=False):
     if candidate and not activity:
         return candidate
     busy.update(activity)
+    if not busy:
+        # Without a guard, check for a concurrent restart right through the
+        # final sample. Only a marker expired per updateHandoff.ts can remain.
+        try:
+            marker = (RT / "desktop-update-restart").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.getuid()
+                    or marker.st_size or marker.st_mode & 0o022 or time.time() - marker.st_mtime < 60):
+                busy["recent or unverified restart marker"] = 1
     return busy
 
 
 def describe(busy):
     if isinstance(busy, Handoff):
+        if not busy.turns:
+            return "idle, eligible for guarded restart (requires server approval)"
         state = "waiting for a tool gap" if busy.needs_gap else "eligible for guarded handoff"
         turns = "turn" if len(busy.turns) == 1 else "turns"
-        return f"{len(busy.turns)} Codex {turns} {state} (still requires a stable window and server approval)"
+        return f"{len(busy.turns)} Codex {turns} {state} (requires server approval)"
     return ", ".join(f"{n} {name}" for name, n in busy.items()) or "quiet"
 
 
@@ -598,11 +621,14 @@ def guarded_claim(identity, candidate, key, inspect, clock):
     require(path, "No private restart socket. Waiting.")
     command = RT / "versions" / target / "t3"
     installed = command.stat()
+    # Allow the same cold start as servicePreflight.ts, before admission pauses.
     result = json.loads(output(command, "__service-preflight", "--database-path", DATA / "statev2.sqlite",
-                               "--launcher-protocol", "4"))
+                               "--launcher-protocol", "4", timeout=180))
     require(isinstance(result, dict) and result.get("status") == "ready" and result.get("version") == target
-            and result.get("launcherProtocol") == 4 and type(result.get("codexHandoff")) is int
-            and result["codexHandoff"] == 1, "Staged runtime did not confirm Codex handoff. Waiting.")
+            and result.get("launcherProtocol") == 4, "Staged runtime is not ready for this launcher. Waiting.")
+    if candidate.turns:
+        require(type(result.get("codexHandoff")) is int and result["codexHandoff"] == 1,
+                "Staged runtime did not confirm Codex handoff. Waiting.")
     require(path == guard_socket(pid), "Restart socket disappeared. Waiting.")
     deadline = clock() + GUARD_BUDGET
 
@@ -631,6 +657,8 @@ def guarded_claim(identity, candidate, key, inspect, clock):
         peer_pid, uid, _ = struct.unpack("iII", creds)
         require((peer_pid, uid) == (int(pid), os.getuid()), "Unexpected restart socket owner.")
         request = {"pid": int(pid), "targetVersion": target, "runIds": [t["run_id"] for t in candidate.turns]}
+        if not candidate.turns:
+            request["idle"] = True
         exchange(json.dumps(request).encode() + b"\n", b"ready\n")
         # Close without committing on any change. Bound both the age of the final
         # snapshot and the entire exchange, including time spent waiting on locks.
@@ -642,10 +670,10 @@ def guarded_claim(identity, candidate, key, inspect, clock):
         remaining()
         record(key, "attempted")
         if exchange(b"commit\n", b"requested\n", b"declined\n") == b"declined\n":
-            # Only an explicit pre-launch refusal allows another quiet window.
+            # Only an explicit pre-launch refusal allows another attempt.
             # An ambiguous disconnect must keep the one-attempt protection.
             record(key, "declined")
-            raise Cancel("Reservation declined at commit. Waiting for a fresh quiet window.")
+            raise Cancel("Reservation declined at commit. Will recheck.")
     remaining()
 
 
@@ -683,40 +711,30 @@ def verify_restart(identity):
 
 
 def watch(identity, *, probe=check, activate=restart, clock=time.monotonic, pause=time.sleep):
-    start = previous = last_state = previous_owners = None
+    start = previous = last_state = None
     while True:
         try:
             busy = probe(identity)
             now = clock()
-            # Commands may change throughout the window. Reserve the complete
-            # last sample so the post-ready check also compares command identities.
             candidate = busy if isinstance(busy, Handoff) else None
-            owners = (candidate.turns, candidate.requests, candidate.hosts) if candidate else None
-            if previous is None or now - previous > 2 * SAMPLE or previous_owners != owners:
+            # Guarded activation rechecks the full sample while admission is
+            # paused. Never use an ordinary restart if that reservation fails.
+            if candidate and not candidate.needs_gap:
+                break
+            if busy or previous is None or now - previous > 2 * SAMPLE:
                 start = None
-            previous_owners = owners
             previous = now
-            if busy and not candidate:
-                start = None
-            elif start is None:
+            if not busy and start is None:
                 start = now
-            stable = start is not None and now - start >= WINDOW
-            if candidate and stable:
-                if not candidate.needs_gap:
-                    break
-                state = "gap"
-            else:
-                state = "handoff" if candidate else "busy" if busy else "quiet"
+            state = "gap" if candidate else "busy" if busy else "quiet"
             if state != last_state:
                 if state == "gap":
                     print("Waiting for a gap between commands.", flush=True)
-                elif candidate:
-                    print(f"Watching {len(candidate.turns)} Codex turns for {WINDOW // 60} stable minutes.", flush=True)
                 else:
                     print("Waiting on " + describe(busy) if busy else f"Starting {WINDOW // 60}-minute quiet window.",
                           flush=True)
                 last_state = state
-            if stable and not candidate:
+            if start is not None and now - start >= WINDOW:
                 # A second snapshot edges the decision as close as possible to the CLI call.
                 if not probe(identity) and clock() - now < 5:
                     break
@@ -789,17 +807,18 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
             def inspect(expected):
                 nonlocal last_reason
                 require(MARKER.exists() and key == generation() and not disposition(key),
-                        "Staging changed or was cancelled. Resetting the quiet window.")
+                        "Staging changed or was cancelled. No restart.")
                 sample = probe(expected) if probe else check(expected, allow_handoff=True)
-                last_reason = None
+                if not isinstance(sample, Handoff):
+                    last_reason = None
                 return sample
 
             def once(expected, candidate=None):
                 # Claim this staging before requesting activation. Even if the service
                 # fails to start or this process dies there must be no restart loop.
                 if candidate:
-                    print(f"Requesting guarded activation of {expected[3]}.", flush=True)
                     guarded_claim(expected, candidate, key, inspect, clock)
+                    print(f"Requested guarded activation of {expected[3]}.", flush=True)
                 else:
                     record(key, "attempted")
                     print(f"Quiet window and final check passed. Activating {expected[3]}.", flush=True)
@@ -839,8 +858,8 @@ def main():
     if args.follow:
         follow()
         return
-    print("Automatic idle restart:", output("systemctl", "--user", "show", "-p", "ActiveState", "--value", UNIT + ".path"),
-          f"({WINDOW // 60} quiet minutes)")
+    print("Automatic restart:", output("systemctl", "--user", "show", "-p", "ActiveState", "--value", UNIT + ".path"),
+          f"(first safe reservation or {WINDOW // 60} quiet minutes without a guard)")
     if not MARKER.exists():
         print("No staged restart pending.")
         return
