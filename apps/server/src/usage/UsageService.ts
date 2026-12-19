@@ -189,15 +189,21 @@ export const make = Effect.gen(function* () {
   // A mount or a directory's on-disk name does not change under a running server.
   // A miss is not cached: the directory may not exist yet.
   const physicalSourceIds = new Map<string, Promise<string | undefined>>();
-  const physicalSourceId = (dir: string) =>
+  const physicalSourceId = (dir: string, hasArchive = false) =>
     Effect.promise(() => {
-      const cached = physicalSourceIds.get(dir);
+      const key = hasArchive ? `archive\0${dir}` : dir;
+      const cached = physicalSourceIds.get(key);
       if (cached !== undefined) return cached;
-      const id = readPhysicalSourceId(dir, hostScope, hostPlatform);
-      physicalSourceIds.set(dir, id);
+      // The configured sessions name identifies both roots even while only the archive exists.
+      const id = readPhysicalSourceId(
+        hasArchive ? { parent: path.dirname(dir), child: path.basename(dir) } : dir,
+        hostScope,
+        hostPlatform,
+      );
+      physicalSourceIds.set(key, id);
       void id.then((resolved) => {
-        if (resolved === undefined && physicalSourceIds.get(dir) === id) {
-          physicalSourceIds.delete(dir);
+        if (resolved === undefined && physicalSourceIds.get(key) === id) {
+          physicalSourceIds.delete(key);
         }
       });
       return id;
@@ -485,6 +491,7 @@ export const make = Effect.gen(function* () {
     );
     sources.push({ provider: "grok", format: grokUsageFormat, directories: grokDirectories });
     for (const { provider, format, directories } of sources) {
+      const rootsWithArchives = new Set(directories.map((entry) => entry.archiveOf));
       for (const { dir: directory, archiveOf, fileName, refreshing } of directories) {
         if (refreshing) {
           const key = `${provider}\0${directory}`;
@@ -520,7 +527,9 @@ export const make = Effect.gen(function* () {
         const key = `${provider}\0${dir}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const sourceId = yield* physicalSourceId(dir);
+        const sourceId = rootsWithArchives.has(directory)
+          ? yield* physicalSourceId(directory, true)
+          : yield* physicalSourceId(dir);
         const primary =
           archiveOf === undefined ? undefined : sourceCache.get(provider + "\0" + archiveOf);
         dirs.push({
@@ -1176,9 +1185,6 @@ export const make = Effect.gen(function* () {
       // Keep the legacy key and Windows/WSL identity, and match the archive across caches.
       if (scan.volumeId) {
         primary.volumeId ||= scan.volumeId;
-        if (primary.files === null && scan.physicalSourceId) {
-          primary.physicalSourceId = scan.physicalSourceId;
-        }
         primary.physicalSourceId ??= physicalSourceIdOf(
           `archive\0${hostId}\0${scan.volumeId}`,
           scan.dir,

@@ -259,16 +259,20 @@ export function physicalSourceIdOf(scope: string, windowsPath: string): string {
  * backed, and servers the desktop app did not start, get none.
  */
 export async function readPhysicalSourceId(
-  dir: string,
+  source: string | { readonly parent: string; readonly child: string },
   scope: string | undefined,
   platform: NodeJS.Platform,
   mountInfoPath = "/proc/self/mountinfo",
 ): Promise<string | undefined> {
   if (scope === undefined || scope.length === 0) return undefined;
   try {
+    const dir = typeof source === "string" ? source : await NodeFSP.realpath(source.parent);
+    const child = typeof source === "string" ? [] : [source.child];
     if (platform === "win32") {
       // The native realpath reports on-disk casing; the JS one keeps the input's.
-      return physicalSourceIdOf(scope, normalizeWindowsPath(await NodeFSP.realpath(dir)));
+      const resolved =
+        typeof source === "string" ? await NodeFSP.realpath(dir) : NodePath.join(dir, source.child);
+      return physicalSourceIdOf(scope, normalizeWindowsPath(resolved));
     }
     if (platform !== "linux") return undefined;
     const mount = windowsMountFor(await NodeFSP.readFile(mountInfoPath, "utf8"), dir);
@@ -279,7 +283,7 @@ export async function readPhysicalSourceId(
     );
     return names === undefined
       ? undefined
-      : physicalSourceIdOf(scope, [mount.windowsRoot, ...names].join("\\"));
+      : physicalSourceIdOf(scope, [mount.windowsRoot, ...names, ...child].join("\\"));
   } catch {
     return undefined;
   }

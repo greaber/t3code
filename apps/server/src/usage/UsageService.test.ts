@@ -1831,11 +1831,11 @@ describe("UsageService", () => {
     }),
   );
 
-  it.effect("counts active and archived rollouts once in a shared managed Codex home", () =>
+  it.effect.each([false, true])("counts archived Codex usage once (desktop %s)", (desktop) =>
     Effect.gen(function* () {
       const { home: temp, settings } = yield* setup;
       const home = yield* Effect.promise(() => NodeFSP.realpath(temp));
-      const { summary, others } = yield* Effect.gen(function* () {
+      const { activeOnly, summary, others } = yield* Effect.gen(function* () {
         const sessions = NodePath.join(home, "shared-codex", "sessions");
         const archive = NodePath.join(home, "shared-codex", "archived_sessions");
         const active = NodePath.join(sessions, "rollout.jsonl");
@@ -1861,7 +1861,8 @@ describe("UsageService", () => {
           await NodeFSP.writeFile(active, rollout("codex", 17));
         });
         const service = yield* UsageService.make;
-        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 17);
+        const activeOnly = yield* service.readSummary(WINDOW);
+        assert.strictEqual(totalOutputTokens(activeOnly), 17);
         yield* Effect.promise(async () => {
           await NodeFSP.mkdir(archive);
           await NodeFSP.copyFile(active, archived);
@@ -1887,14 +1888,18 @@ describe("UsageService", () => {
         yield* Effect.promise(() => NodeFSP.rename(sessions, sessions + "-old"));
         const missing = yield* cold("missing");
         yield* Effect.promise(() => NodeFSP.mkdir(sessions));
-        return { summary, others: [empty, missing, yield* cold("recreated")] };
+        return { activeOnly, summary, others: [empty, missing, yield* cold("recreated")] };
       }).pipe(
         Effect.scoped,
         Effect.provide(
           layerService({
             prefix: "usage-managed-accounts",
             home,
-            environment: { T3CODE_HOST_ID: "shared-host" },
+            platform: desktop ? "win32" : "linux",
+            environment: {
+              T3CODE_HOST_ID: "shared-host",
+              ...(desktop ? { [DESKTOP_HOST_SCOPE_ENV]: "shared-desktop" } : {}),
+            },
             settings: {
               ...settings,
               providerInstances: {
@@ -1928,6 +1933,13 @@ describe("UsageService", () => {
         ),
       );
       assert.strictEqual(totalOutputTokens(summary), 51);
+      if (desktop) {
+        const desktopId = (report: UsageSummary) =>
+          report.sources.find((source) => source.fingerprint.provider === "codex")?.fingerprint
+            .physicalSourceId;
+        assert.isDefined(desktopId(activeOnly));
+        assert.strictEqual(desktopId(summary), desktopId(activeOnly));
+      }
       assert.deepStrictEqual(
         summary.sources
           .filter((source) => source.fingerprint.provider === "codex" && source.status === "ok")
