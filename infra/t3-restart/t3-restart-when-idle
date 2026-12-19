@@ -22,6 +22,7 @@ HOME = Path.home()
 BASE = HOME / ".t3"
 DATA = BASE / "userdata"
 RT = BASE / "runtime"
+CGROUPS = Path("/sys/fs/cgroup")
 UNIT = "t3-restart-when-idle"
 STATE = HOME / ".local" / "state" / UNIT
 MARKER = RT / ".restart-pending"
@@ -77,7 +78,7 @@ def snapshot():
             and Path(f"/proc/{pid}/exe").readlink() == RT / "versions" / current / "t3"
             and Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1] == info["MainPID"],
             "The running server does not match the service.")
-    cgroup = Path("/sys/fs/cgroup") / info["ControlGroup"].lstrip("/")
+    cgroup = CGROUPS / info["ControlGroup"].lstrip("/")
     require(cgroup.name == "t3code.service" and cgroup.is_dir(), "No T3 cgroup.")
     identity = (info["InvocationID"], str(pid), current, version)
     return identity, cgroup, port
@@ -228,11 +229,40 @@ def handoff(db, busy):
             or len({(t["provider_session_id"], t["native_turn_id"]) for t in turns}) != count
             or not all(isinstance(value, str) and value for row in turns for value in row)):
         return None
-    if db.execute("""
-        SELECT 1 FROM orchestration_v2_projection_turn_items i
+    blockers = db.execute("""
+        SELECT i.type, count(*) FROM orchestration_v2_projection_turn_items i
         WHERE i.status IN ('pending','running','waiting') AND (
             i.type IN ('file_change','file_search','web_search','compaction',
-                       'secret_request','link_request','handoff_request','feedback_request')
+                       'secret_request','handoff_request','feedback_request')
+            -- A historical link card can still say waiting after settlement.
+            -- Require the complete, finished chain of ownership.
+            OR (i.type='link_request' AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_threads th
+                JOIN orchestration_v2_projection_runs r ON r.thread_id=th.thread_id
+                JOIN orchestration_v2_projection_run_attempts a
+                  ON a.thread_id=r.thread_id AND a.run_id=r.run_id
+                 AND a.provider_instance_id=r.provider_instance_id AND a.provider_thread_id=r.provider_thread_id
+                JOIN orchestration_v2_projection_provider_turns pt
+                  ON pt.thread_id=a.thread_id AND pt.run_attempt_id=a.attempt_id
+                 AND pt.provider_thread_id=a.provider_thread_id
+                WHERE i.status='waiting' AND json_extract(i.payload_json,'$.linkStatus')='pending'
+                  AND th.thread_id=i.thread_id AND r.run_id=i.run_id
+                  AND pt.provider_thread_id=i.provider_thread_id AND pt.provider_turn_id=i.provider_turn_id
+                  AND r.status='completed' AND a.status='completed' AND pt.status='completed'
+                  AND json_extract(th.payload_json,'$.settledOverride')='settled'
+                  AND julianday(json_extract(th.payload_json,'$.settledAt')) > julianday(i.updated_at)
+                  -- Automatic settlement can use the last run's exact completion time.
+                  AND julianday(json_extract(th.payload_json,'$.settledAt')) >=
+                      max(julianday(r.completed_at), julianday(json_extract(a.payload_json,'$.completedAt')),
+                          julianday(pt.completed_at))
+                  AND (json_extract(th.payload_json,'$.unsettledAt') IS NULL OR
+                       julianday(json_extract(th.payload_json,'$.settledAt')) >
+                       julianday(json_extract(th.payload_json,'$.unsettledAt')))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+                      WHERE q.thread_id=i.thread_id AND q.status='pending'
+                  )
+            ))
             OR (i.type IN ('user_input_request','approval_request') AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runtime_requests q
                 JOIN orchestration_v2_projection_runs r ON r.thread_id=q.thread_id AND r.status='running'
@@ -241,8 +271,14 @@ def handoff(db, busy):
                   AND r.run_id=i.run_id AND r.provider_thread_id=i.provider_thread_id
                   AND (q.kind='user_input')=(i.type='user_input_request')
             ))
-        ) LIMIT 1
-    """).fetchone():
+        ) GROUP BY i.type
+    """).fetchall()
+    if blockers:
+        for kind, total in blockers:
+            label = kind.replace("_", " ")
+            if total != 1:
+                label += "es" if label.endswith("search") else "s"
+            busy["blocking " + label] = total
         return None
     requests = tuple(db.execute("""
         SELECT thread_id, provider_turn_id, json_extract(payload_json,'$.responseCapability.providerSessionId'),
@@ -313,21 +349,95 @@ def session_host(group, session, procfs=Path("/proc")):
     require(len(fields) > 19 and fields[19].isdigit(), "Missing Codex host start time.")
     cgroup = (proc / "cgroup").read_text().strip()
     require(cgroup.startswith("0::/"), "Missing Codex host scope.")
-    scope = Path("/sys/fs/cgroup") / cgroup[4:]
+    scope = CGROUPS / cgroup[4:]
     require(scope.parent == group.parent / "app-t3code.slice" / "app-t3code-agents.slice"
             and continuing_host(proc, (proc / "exe").readlink(), scope),
             "Codex host is outside its durable scope.")
     return Host(scope, pid, fields[19])
 
 
-def agent_children(group, current, hosts=()):
+def warm_preview(server_pid, members, procfs=Path("/proc")):
+    # Chromium can move its main process into its own systemd scope. Prove
+    # ownership and account for the entire tree, including other scopes.
+    def process(pid):
+        proc = procfs / pid
+        fields = (proc / "stat").read_text().rsplit(") ", 1)[-1].split()
+        if len(fields) < 5 or fields[4] != "0":
+            raise ValueError("Unexpected preview process")
+        # Chromium rewrites argv as a single space-separated process title.
+        args = (proc / "cmdline").read_text().replace("\0", " ").split()
+        return fields[1], (proc / "exe").readlink(), args
+
+    try:
+        pids = set(members)
+        if not server_pid or not pids:
+            return False
+        pid = next(iter(pids))
+        seen = set()
+        while pid not in seen:
+            seen.add(pid)
+            parent, exe, args = process(pid)
+            if parent == server_pid:
+                break
+            if pid not in pids or not parent.isdigit() or parent in ("0", "1"):
+                return False
+            pid = parent
+        else:
+            return False
+        if (exe.parent.parent.parent != BASE / "tools/chrome-headless-shell"
+                or exe.name != "chrome-headless-shell"
+                or "--headless" not in args or "--remote-debugging-pipe" not in args
+                or "--single-process" in args or any(a.startswith("--type=") for a in args)):
+            return False
+        profiles = [Path(a.split("=", 1)[1]) for a in args if a.startswith("--user-data-dir=")]
+        if len(profiles) != 1 or profiles[0].parent != DATA / "server-browser/profiles":
+            return False
+        # If Chrome restarts a helper, it inherits the main process's new
+        # scope. Walk the real children and verify every original member too.
+        group = (procfs / pid / "cgroup").read_text().strip()
+        if not group.startswith("0::/"):
+            return False
+        pending = [(pid, server_pid)]
+        tree = set()
+        while pending:
+            member, parent = pending.pop()
+            if member in tree:
+                return False
+            tree.add(member)
+            if member != pid:
+                if member not in pids and (procfs / member / "cgroup").read_text().strip() != group:
+                    return False
+                owner, binary, args = process(member)
+                roles = [arg for arg in args if arg.startswith("--type=")]
+                if owner != parent or binary != exe or len(roles) != 1:
+                    return False
+                if roles[0] == "--type=utility":
+                    if "--utility-sub-type=network.mojom.NetworkService" not in args:
+                        return False
+                elif roles[0] not in ("--type=zygote", "--type=gpu-process"):
+                    return False
+            for task in (procfs / member / "task").iterdir():
+                pending.extend((child, member) for child in (task / "children").read_text().split())
+        # A concurrent exit can omit a surviving child from /proc/.../children.
+        # Account for the browser's own scope independently of that walk.
+        browser_scope = set((CGROUPS / group[4:] / "cgroup.procs").read_text().split())
+        if pid not in browser_scope or tree != pids | browser_scope:
+            return False
+        # A transfer can outlive the page that initiated it.
+        connections = output("ss", "-Hntaup")
+        return tree.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def agent_children(group, current, hosts=(), server_pid=None):
     # The provider CLIs may be kept warm after a turn. A command they left
     # behind can still be killed at shutdown, even if its turn has finished.
     root = group.parent / "app-t3code.slice"
     if not hosts and not root.exists():
-        return 0
+        return {}
     runtime_t3 = RT / "versions" / current / "t3"
-    count = 0
+    count = previews = 0
     carrying = {host.scope: str(host.pid) for host in hosts}
     for members in root.rglob("cgroup.procs"):
         pids = members.read_text().split()
@@ -335,6 +445,10 @@ def agent_children(group, current, hosts=()):
         # servers. Never exempt a sibling scope or the server's own terminals.
         if members.parent in carrying:
             require(carrying.pop(members.parent) in pids, "Codex host changed scopes.")
+            continue
+        if pids and re.fullmatch(r"t3code-preview-browser-[0-9a-f]{8}\.scope", members.parent.name):
+            if not warm_preview(server_pid, pids) or set(members.read_text().split()) != set(pids):
+                previews += 1
             continue
         for pid in pids:
             proc = Path("/proc") / pid
@@ -365,7 +479,12 @@ def agent_children(group, current, hosts=()):
                     continue
             count += 1
     require(not carrying, "Codex scope disappeared.")
-    return count
+    busy = {}
+    if count:
+        busy["agent child processes"] = count
+    if previews:
+        busy["active or unverified preview" if previews == 1 else "active or unverified previews"] = previews
+    return busy
 
 
 def is_warm_codex_app_server(proc, exe):
@@ -380,7 +499,7 @@ def is_warm_codex_app_server(proc, exe):
     )
 
 
-def local_activity(group, port, current, hosts=()):
+def local_activity(group, port, current, hosts=(), server_pid=None):
     # Verify the server is listening, but do not block on idle UI or linked-peer
     # WebSockets (clients reconnect automatically; active work is gated by DB + processes).
     selector = f"( sport = :{port} )"
@@ -419,8 +538,7 @@ def local_activity(group, port, current, hosts=()):
                 break
         if "terminal" in busy:
             break
-    if children := agent_children(group, current, hosts):
-        busy["agent child processes"] = children
+    busy.update(agent_children(group, current, hosts, server_pid))
     return busy
 
 
@@ -456,7 +574,7 @@ def check(expected, *, allow_handoff=False):
         hosts = tuple(session_host(group, session) for session in sessions)
         require(len({h.scope for h in hosts}) == len(hosts), "Shared Codex host scope.")
         candidate = candidate._replace(hosts=hosts)
-    activity = local_activity(group, port, identity[2], candidate.hosts if candidate else ())
+    activity = local_activity(group, port, identity[2], candidate.hosts if candidate else (), identity[1])
     if candidate and not activity:
         return candidate
     busy.update(activity)
@@ -464,6 +582,10 @@ def check(expected, *, allow_handoff=False):
 
 
 def describe(busy):
+    if isinstance(busy, Handoff):
+        state = "waiting for a tool gap" if busy.needs_gap else "eligible for guarded handoff"
+        turns = "turn" if len(busy.turns) == 1 else "turns"
+        return f"{len(busy.turns)} Codex {turns} {state} (still requires a stable window and server approval)"
     return ", ".join(f"{n} {name}" for name, n in busy.items()) or "quiet"
 
 
@@ -731,7 +853,7 @@ def main():
     if held:
         print(f"Automatic restart {held} for this staging.")
     else:
-        print("Current sample:", describe(check(identity)))
+        print("Current sample:", describe(check(identity, allow_handoff=True)))
 
 
 if __name__ == "__main__":

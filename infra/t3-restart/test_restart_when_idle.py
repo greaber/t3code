@@ -75,6 +75,25 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES
 """
 
 
+SETTLED_LINK = """
+INSERT INTO orchestration_v2_projection_threads VALUES
+    ('old','{"settledOverride":"settled","settledAt":"2026-11-21T07:23:26Z"}',NULL,NULL);
+INSERT INTO orchestration_v2_projection_runs
+    (thread_id,run_id,provider_instance_id,provider_thread_id,status,completed_at) VALUES
+    ('old','done','custom','p0','completed','2026-11-21T06:45:18Z');
+INSERT INTO orchestration_v2_projection_run_attempts
+    (thread_id,run_id,attempt_id,provider_instance_id,provider_thread_id,status,payload_json)
+    VALUES ('old','done','attempt','custom','p0','completed','{"completedAt":"2026-11-21T06:45:18Z"}');
+INSERT INTO orchestration_v2_projection_provider_turns
+    (thread_id,provider_thread_id,provider_turn_id,run_attempt_id,status,completed_at)
+    VALUES ('old','p0','past','attempt','completed','2026-11-21T06:45:17Z');
+INSERT INTO orchestration_v2_projection_turn_items
+    (thread_id,run_id,provider_thread_id,provider_turn_id,type,status,updated_at,payload_json,turn_item_id)
+    VALUES ('old','done','p0','past','link_request','waiting','2026-11-21T06:45:13Z',
+            '{"linkStatus":"pending"}','link');
+"""
+
+
 class WatcherTest(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -161,6 +180,83 @@ class WatcherTest(unittest.TestCase):
         self.follow(2 * watcher.WINDOW)
         self.assertEqual([300], self.activated)
         self.preflight.assert_not_called()
+
+    def test_settled_historical_link_does_not_veto_other_threads(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK)
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        self.assertEqual(b"commit\n", self.guarded())
+        self.assertEqual([300], self.verified)
+        self.assertEqual(("waiting",), self.db.execute(
+            "SELECT status FROM orchestration_v2_projection_turn_items WHERE turn_item_id='link'").fetchone())
+
+    def test_auto_settlement_uses_last_completion_time_but_must_follow_link_update(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK + """
+            UPDATE orchestration_v2_projection_threads SET payload_json=json_set(
+                payload_json,'$.settledAt','2026-11-21T06:45:18Z') WHERE thread_id='old';
+            UPDATE orchestration_v2_projection_provider_turns SET completed_at='2026-11-21T06:45:18Z'
+                WHERE thread_id='old';
+        """)
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        self.db.execute("UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-11-21T06:45:18Z'")
+        self.db.commit()
+        self.assertIn("blocking link request", watcher.check(self.identity, allow_handoff=True))
+
+    def test_unsettled_or_ambiguous_link_and_other_requests_still_block(self):
+        for change in (
+            "UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='old'",
+            """UPDATE orchestration_v2_projection_threads SET payload_json=json_set(
+                payload_json,'$.settledOverride','active') WHERE thread_id='old'""",
+            """UPDATE orchestration_v2_projection_threads SET payload_json=json_set(
+                payload_json,'$.unsettledAt','2026-11-22T00:00:00Z') WHERE thread_id='old'""",
+            "UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-11-22T00:00:00Z'",
+            "UPDATE orchestration_v2_projection_turn_items SET run_id=NULL",
+            "UPDATE orchestration_v2_projection_turn_items SET provider_turn_id='missing'",
+            "UPDATE orchestration_v2_projection_run_attempts SET run_id='other' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_run_attempts SET provider_thread_id='other' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_runs SET provider_instance_id='other' WHERE run_id='done'",
+            """UPDATE orchestration_v2_projection_run_attempts SET payload_json=json_set(
+                payload_json,'$.completedAt','2026-11-22') WHERE thread_id='old'""",
+            "UPDATE orchestration_v2_projection_run_attempts SET payload_json='{}' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_runs SET completed_at='2026-11-22' WHERE run_id='done'",
+            "UPDATE orchestration_v2_projection_turn_items SET payload_json='{}'",
+            "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE run_id='done'",
+            "UPDATE orchestration_v2_projection_runs SET status='cancelled' WHERE run_id='done'",
+            "UPDATE orchestration_v2_projection_run_attempts SET status='failed' WHERE thread_id='old'",
+            "UPDATE orchestration_v2_projection_provider_turns SET status='interrupted' WHERE provider_turn_id='past'",
+            "UPDATE orchestration_v2_projection_provider_turns SET status='running' WHERE provider_turn_id='past'",
+            "UPDATE orchestration_v2_projection_turn_items SET status='running'",
+            "UPDATE orchestration_v2_projection_turn_items SET type='secret_request'",
+            "UPDATE orchestration_v2_projection_turn_items SET type='handoff_request'",
+        ):
+            with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(SCHEMA + RUNNING + SETTLED_LINK + change)
+                self.assertIsNone(watcher.handoff(db, watcher.work(db)))
+
+    def test_reopening_link_thread_before_commit_cancels_the_restart(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK)
+
+        def reopen():
+            self.db.execute("UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='old'")
+            self.db.commit()
+
+        self.assertEqual(b"", self.guarded(before_ready=reopen))
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_status_reports_handoff_and_real_link_blocker_without_reserving(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK)
+        with patch("sys.argv", ["t3-restart-when-idle"]):
+            watcher.main()
+            self.assertIn("eligible for guarded handoff", self.log.getvalue())
+            self.db.execute("UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='old'")
+            self.db.commit()
+            watcher.main()
+            self.assertIn("1 blocking link request", self.log.getvalue())
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertEqual(["systemctl", "systemctl"], [c.args[0] for c in self.preflight.call_args_list])
 
     def test_native_command_without_a_live_owner_still_blocks_ordinary_idle(self):
         self.db.executescript(COMMAND)
@@ -555,6 +651,126 @@ class WatcherTest(unittest.TestCase):
                 self.assertFalse(self.verified)
                 self.assertFalse(self.activated)
 
+    def test_only_an_empty_server_owned_preview_browser_can_be_idle(self):
+        proc = self.base / "proc"
+        groups = self.base / "cgroups"
+        self.stack.enter_context(patch.object(watcher, "CGROUPS", groups))
+        moved = groups / "app.slice/app-org.chromium.Chromium-71.scope/cgroup.procs"
+        moved.parent.mkdir(parents=True)
+        moved.write_text("71\n")
+        exe = self.base / "tools/chrome-headless-shell/linux64/158.0.8127.88/chrome-headless-shell"
+        profile = watcher.DATA / "server-browser/profiles/default"
+        flags = f"--remote-debugging-pipe --user-data-dir={profile}"
+        server = "70"
+
+        def process(pid, parent, args, children="", executable=exe):
+            root = proc / pid
+            task = root / "task" / pid
+            task.mkdir(parents=True, exist_ok=True)
+            (task / "children").write_text(children)
+            (root / "exe").unlink(missing_ok=True)
+            (root / "exe").symlink_to(executable)
+            (root / "cgroup").write_text("0::/app.slice/app-org.chromium.Chromium-71.scope\n")
+            (root / "stat").write_text(f"{pid} (chrome-headless) S {parent} 1 1 0")
+            (root / "cmdline").write_bytes(f"{executable} --headless {args}\0".encode())
+
+        process("71", server, flags, "72 73")
+        process("72", "71", "--type=zygote", "74")
+        process("73", "71", "--type=utility --utility-sub-type=network.mojom.NetworkService")
+        process("74", "72", "--type=gpu-process")
+        # Chromium can move just the browser process into its own systemd scope.
+        helpers = {"72", "73", "74"}
+        self.preflight.return_value = ""
+        self.assertTrue(watcher.warm_preview(server, helpers, proc))
+        self.assertTrue(watcher.warm_preview(server, helpers | {"71"}, proc))
+        self.assertFalse(watcher.warm_preview("99", helpers, proc))
+        self.assertFalse(watcher.warm_preview(server, helpers | {"75"}, proc))
+        self.preflight.return_value = 'tcp ESTAB 0 0 local remote users:(("chrome",pid=73,fd=8))'
+        self.assertFalse(watcher.warm_preview(server, helpers, proc))
+        # A relaunched network helper inherits the browser's new scope.
+        original = helpers - {"73"}
+        moved.write_text("71\n73\n")
+        # A concurrent exit can make /proc omit another, still active child.
+        (proc / "71/task/71/children").write_text("72")
+        self.assertFalse(watcher.warm_preview(server, original, proc))
+        (proc / "71/task/71/children").write_text("72 73")
+        self.assertFalse(watcher.warm_preview(server, original, proc))
+        self.preflight.return_value = ""
+        self.assertTrue(watcher.warm_preview(server, original, proc))
+        (proc / "73/cgroup").write_text("0::/app.slice/other.scope\n")
+        self.assertFalse(watcher.warm_preview(server, original, proc))
+        (proc / "73/cgroup").write_text("0::/app.slice/app-org.chromium.Chromium-71.scope\n")
+        moved.write_text("71\n")
+        # An active page on another browser thread must block even outside this scope.
+        extra = proc / "71/task/80"
+        extra.mkdir()
+        (extra / "children").write_text("75")
+        process("75", "71", "--type=renderer")
+        self.assertFalse(watcher.warm_preview(server, helpers, proc))
+        self.assertFalse(watcher.warm_preview(server, helpers | {"75"}, proc))
+        (extra / "children").write_text("")
+        for args in ("--type=renderer", "--type=utility", "--type=unknown", ""):
+            process("74", "72", args)
+            self.assertFalse(watcher.warm_preview(server, helpers, proc))
+        process("74", "72", "--type=gpu-process", executable=self.base / "other")
+        self.assertFalse(watcher.warm_preview(server, helpers, proc))
+        process("74", "72", "--type=gpu-process")
+        for args in (flags + " --single-process", "--user-data-dir=/tmp/unrelated --remote-debugging-pipe",
+                     "--remote-debugging-pipe", f"--user-data-dir={profile}"):
+            process("71", server, args, "72 73")
+            self.assertFalse(watcher.warm_preview(server, helpers, proc))
+
+    def test_preview_scope_must_stay_stable_during_inspection(self):
+        service = self.base / "t3code.service"
+        scope = self.base / "app-t3code.slice/app-t3code-agents.slice/t3code-preview-browser-deadbeef.scope"
+        scope.mkdir(parents=True)
+        members = scope / "cgroup.procs"
+        members.write_text("123\n")
+
+        def join_during_scan(server, pids):
+            members.write_text("123\n456\n")
+            return True
+
+        with patch.object(watcher, "warm_preview", side_effect=join_during_scan):
+            self.assertEqual({"active or unverified preview": 1}, watcher.agent_children(service, self.identity[2]))
+
+    def test_new_preview_activity_at_reservation_blocks_the_commit(self):
+        self.turns()
+        service = self.base / "t3code.service"
+        scope = self.base / "app-t3code.slice/app-t3code-agents.slice/t3code-preview-browser-deadbeef.scope"
+        scope.mkdir(parents=True)
+        (scope / "cgroup.procs").write_text("123\n")
+
+        def activity(group, port, current, hosts, server):
+            self.assertEqual(self.identity[1], server)
+            return watcher.agent_children(service, current, (), server)
+
+        self.activity.side_effect = activity
+        with patch.object(watcher, "warm_preview", return_value=True) as warm:
+            self.assertEqual(b"", self.guarded(before_ready=lambda: setattr(warm, "return_value", False)))
+        self.assertIn("Work changed during reservation", self.log.getvalue())
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_status_shows_preview_and_unresolved_link_together(self):
+        self.turns()
+        self.db.executescript(SETTLED_LINK + """
+            UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='old';
+        """)
+        service = self.base / "t3code.service"
+        scope = self.base / "app-t3code.slice/app-t3code-agents.slice/t3code-preview-browser-deadbeef.scope"
+        scope.mkdir(parents=True)
+        (scope / "cgroup.procs").write_text("123\n")
+        self.activity.side_effect = lambda group, port, current, hosts, server: watcher.agent_children(
+            service, current, (), server)
+        with patch.object(watcher, "warm_preview", return_value=False), patch("sys.argv", ["t3-restart-when-idle"]):
+            watcher.main()
+            self.follow(2 * watcher.WINDOW)
+        sample = next(line for line in self.log.getvalue().splitlines() if line.startswith("Current sample"))
+        self.assertIn("1 blocking link request", sample)
+        self.assertIn("1 active or unverified preview", sample)
+        self.assertFalse(self.activated)
+        self.assertIsNone(watcher.disposition(self.key))
+
     def test_only_verified_durable_scope_can_carry_terminal_workers(self):
         service = self.base / "t3code.service"
         root = self.base / "app-t3code.slice" / "app-t3code-agents.slice"
@@ -563,14 +779,14 @@ class WatcherTest(unittest.TestCase):
         members = scope / "cgroup.procs"
         members.write_text(f"{os.getpid()}\n")
         # Use our test process as a busy member, with its actual executable and stat.
-        self.assertEqual(1, watcher.agent_children(service, self.identity[2]))
+        self.assertEqual({"agent child processes": 1}, watcher.agent_children(service, self.identity[2]))
         host = watcher.Host(scope, os.getpid(), "123")
-        self.assertEqual(0, watcher.agent_children(service, self.identity[2], (host,)))
+        self.assertEqual({}, watcher.agent_children(service, self.identity[2], (host,)))
         for parent in (root, root / "app-t3code-agents-abc123.slice"):
             other = parent / "t3code-codex-01234567.scope"
             other.mkdir(parents=True)
             (other / "cgroup.procs").write_text(f"{os.getpid()}\n")
-            self.assertEqual(1, watcher.agent_children(service, self.identity[2], (host,)))
+            self.assertEqual({"agent child processes": 1}, watcher.agent_children(service, self.identity[2], (host,)))
             (other / "cgroup.procs").unlink()
         members.write_text("")
         with self.assertRaises(watcher.Cancel):

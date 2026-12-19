@@ -108,6 +108,20 @@ tools still have to finish. Ordinary idle restarts still wait for all benchmark 
 to exit. Workers launched before durable hosting was enabled need to finish or reach a
 checkpoint before that first restart.
 
+Running `~/.local/bin/t3-restart-when-idle` without arguments gives a read-only sample of
+the same checks the watcher uses. A handoff candidate still needs five stable minutes
+and a reservation from the running server. The sample can identify a tool that needs
+to finish, an unresolved request, or an active or unrecognized browser preview.
+
+An environment-link card can still say “waiting” after its thread settles. It stops
+blocking handoff only if it predates settlement, the owning run, attempt and turn had
+all finished by then, and the thread has no pending request.
+
+A persistent preview profile can keep Chromium running after the last tab closes.
+For both ordinary idle updates and guarded handoffs, the watcher verifies the browser
+belongs to this server and checks its whole process tree and network activity. An
+open page, a download in progress or an unknown helper still blocks the update.
+
 Check the user journal for
 `t3-restart-when-idle.service`. An explicit refusal starts another five-minute window.
 If the launch outcome is unknown, check the running server and staging before restaging.
