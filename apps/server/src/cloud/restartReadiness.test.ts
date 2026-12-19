@@ -103,20 +103,42 @@ it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
 );
 
 it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
-  "withdraws the idle guard only when readiness is disabled in service.env",
+  "withdraws an obsolete idle guard after reconfiguration but keeps refusing invalid settings",
   async () => {
-    for (const [configuration, disabled] of [
-      ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=1\nOTHER=1\n", false],
+    for (const [configuration, withdraw] of [
+      ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=1\nOTHER=1\n", true],
       ["", false],
+      ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=invalid\n", false],
+      ["T3CODE_DURABLE_CODEX=0\n", true],
       ["T3CODE_DURABLE_CODEX=1\n", true],
       ["T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=0\n", true],
     ] as const) {
       await using fixture = await setup();
       await NodeFSP.writeFile(fixture.environment, configuration);
+      assert.isUndefined(await fixture.connect().read());
+      assert.isTrue((await NodeFSP.stat(fixture.socketPath)).isSocket());
       const channel = fixture.connect({ ...query, runIds: [], idle: true });
       assert.isUndefined(await channel.read());
       assert.deepEqual(fixture.calls, []);
-      if (disabled)
+      if (withdraw)
+        await expect(NodeFSP.stat(fixture.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+      else assert.isTrue((await NodeFSP.stat(fixture.socketPath)).isSocket());
+    }
+  },
+);
+
+it.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "withdraws idle readiness only for an expired restart marker without removing it",
+  async () => {
+    for (const stale of [false, true]) {
+      await using fixture = await setup();
+      await NodeFSP.writeFile(fixture.restartMarker, "", { mode: 0o600 });
+      if (stale) await NodeFSP.utimes(fixture.restartMarker, 1, 1);
+      const channel = fixture.connect({ ...query, runIds: [], idle: true });
+      assert.isUndefined(await channel.read());
+      assert.deepEqual(fixture.calls, []);
+      assert.isTrue((await NodeFSP.stat(fixture.restartMarker)).isFile());
+      if (stale)
         await expect(NodeFSP.stat(fixture.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
       else assert.isTrue((await NodeFSP.stat(fixture.socketPath)).isSocket());
     }

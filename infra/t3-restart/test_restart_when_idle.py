@@ -240,15 +240,46 @@ class WatcherTest(unittest.TestCase):
     def test_idle_saved_cards_on_a_completed_run_survive_the_update(self):
         self.listen()
         self.db.executescript(SETTLED_LINK)
-        for kind in ("feedback", "handoff"):
+        self.db.executescript("UPDATE orchestration_v2_projection_threads SET payload_json='{}'")
+        for kind in ("feedback", "handoff", "link"):
             with self.subTest(kind=kind):
                 self.db.execute("""UPDATE orchestration_v2_projection_turn_items
                     SET type=?, run_id='done', payload_json=?""",
                     (kind + "_request", json.dumps({kind + "Status": "pending"})))
                 self.db.commit()
                 self.assertEqual(watcher.Handoff((), ()), watcher.check(self.identity, allow_handoff=True))
-                self.db.executescript("UPDATE orchestration_v2_projection_turn_items SET run_id='missing'")
-                self.assertIn(f"blocking {kind} request", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript(EXTRAS)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+
+    def test_idle_preflight_does_not_require_live_turn_compatibility(self):
+        self.listen()
+        result = json.loads(self.preflight.return_value)
+        result.pop("codexHandoff")
+        self.preflight.return_value = json.dumps(result)
+        self.assertEqual(b"commit\n", self.guarded(idle=True))
+        self.assertEqual([0], self.verified)
+        self.assertEqual(180, self.preflight.call_args.kwargs["timeout"])
+
+    def test_idle_preflight_still_requires_a_compatible_launcher(self):
+        self.listen()
+        self.preflight.return_value = json.dumps({"status": "ready", "version": self.identity[3],
+                                                  "launcherProtocol": 3, "codexHandoff": 1})
+        self.follow(60)
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.activated)
+        self.assertFalse(self.verified)
+        self.assertEqual(1, self.log.getvalue().count("Staged runtime is not ready"))
+
+    def test_live_preflight_still_requires_compatible_handoff(self):
+        self.turns()
+        result = json.loads(self.preflight.return_value)
+        result["codexHandoff"] = 2
+        self.preflight.return_value = json.dumps(result)
+        self.follow(60)
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.activated)
+        self.assertFalse(self.verified)
+        self.assertEqual(1, self.log.getvalue().count("Staged runtime did not confirm Codex handoff"))
 
     def test_idle_guard_withdrawal_after_refusal_requires_the_full_quiet_window(self):
         self.listen()
@@ -260,14 +291,9 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(self.verified)
         self.preflight.assert_called_once()
 
-    def test_idle_guard_refuses_unsettled_link_and_imminent_schedule(self):
+    def test_idle_guard_refuses_imminent_schedule(self):
         self.listen()
-        self.db.executescript(SETTLED_LINK)
-        self.assertEqual(watcher.Handoff((), ()), watcher.check(self.identity, allow_handoff=True))
-        self.db.executescript("UPDATE orchestration_v2_projection_threads SET payload_json='{}'")
-        self.assertIn("blocking link request", watcher.check(self.identity, allow_handoff=True))
         self.db.executescript("""
-            DELETE FROM orchestration_v2_projection_turn_items;
             INSERT INTO scheduled_tasks VALUES (1, datetime('now','+4 minutes'));
         """)
         self.assertIn("tasks due soon", watcher.check(self.identity, allow_handoff=True))
@@ -405,7 +431,7 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual([30], self.verified)
         self.assertFalse(self.activated)
         self.preflight.assert_called_once_with(self.command, "__service-preflight", "--database-path",
-                                               watcher.DATA / "statev2.sqlite", "--launcher-protocol", "4")
+                                               watcher.DATA / "statev2.sqlite", "--launcher-protocol", "4", timeout=180)
 
     def test_busy_retries_on_next_sample(self):
         self.turns()

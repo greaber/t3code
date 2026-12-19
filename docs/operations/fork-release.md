@@ -117,7 +117,9 @@ may need a retry. Tasks due in the next five minutes still block activation.
 An idle server can grant this reservation starting with a **running** version of
 `0.1.13-grant.25`. An older idle server or a server without a guard still requires
 a minute free of recent turns followed by five quiet minutes and a final check.
-Unanswered feedback and thread-move cards from finished runs survive an idle update.
+Saved feedback, thread-move and environment-link cards survive idle updates.
+Pending runtime requests still block idle activation. Only transferring a live
+turn requires the incoming runtime to support the current Codex handoff format.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had
@@ -133,6 +135,9 @@ Check the user journal for
 sample, normally 30 seconds later.
 If the launch outcome is unknown, check the running server and staging before restaging.
 To return to idle-only updates, remove `T3CODE_RESTART_READINESS` from the private
-service environment file. On the next reservation the running server declines
+service environment file. On the next idle reservation the running server declines
 and withdraws its socket. The watcher then requires the full ordinary idle window.
-Other environment changes invalidate the reservation without authorizing a fallback.
+A change to the launch environment rules out live transfer. If both flags are still
+enabled, the guard withdraws on an idle attempt. An expired restart marker also
+requires the ordinary idle window. A fresh marker or an unverifiable environment
+still blocks activation.

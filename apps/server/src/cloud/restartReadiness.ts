@@ -16,6 +16,7 @@ import {
   parseServiceState,
 } from "./serviceProtocol.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+import { isFreshRestartMarker } from "./updateHandoff.ts";
 
 interface Options {
   readonly baseDir: string;
@@ -89,40 +90,56 @@ export async function listenForRestart(
   const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
   const restartMarker = NodePath.join(runtime, DESKTOP_UPDATE_RESTART_MARKER_FILE);
   const server = NodeNet.createServer();
-  const selected = async (version: string) => {
-    // The launcher needs exclusive creation. Even a stale marker must leave the
-    // normal idle path available without overwriting another restart's intent.
-    const available = await NodeFSP.lstat(restartMarker).then(
-      () => false,
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-    );
-    if (!available) return false;
+  const selected = async (version: string, idle: boolean) => {
     const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
+    if (state?.activeVersion !== version || state.update) return false;
+    const pending = await NodeFSP.readFile(
+      NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE),
+      "utf8",
+    );
+    if (pending.trim() !== version) return false;
+
     const config = await readEnvironment();
-    if (config.identity !== initial.identity || config.contents !== initial.contents) {
-      // Withdraw the stale socket on opt-out. Missing or unreadable configuration
-      // and ordinary refusals must not authorize an idle fallback.
+    const changed = config.identity !== initial.identity || config.contents !== initial.contents;
+    if (changed) {
       const { T3CODE_RESTART_READINESS: readiness, T3CODE_DURABLE_CODEX: durable } =
         NodeUtil.parseEnv(config.contents);
-      if (readiness === "0" || (readiness === undefined && durable === "1")) server.close();
-      return false;
+      if (
+        readiness !== "0" &&
+        durable !== "0" &&
+        !(durable === "1" && (readiness === undefined || readiness === "1"))
+      )
+        return false;
     }
-    return (
-      state?.activeVersion === version &&
-      !state.update &&
-      (
-        await NodeFSP.readFile(NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE), "utf8")
-      ).trim() === version
-    );
+    // The launcher needs exclusive creation. Never overwrite another restart's intent.
+    const marker = await NodeFSP.lstat(restartMarker).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (
+      marker &&
+      (!marker.isFile() ||
+        marker.uid !== dir.uid ||
+        marker.size !== 0 ||
+        marker.mode & 0o022 ||
+        isFreshRestartMarker(marker.mtimeMs, Date.now()))
+    )
+      return false;
+    if (!changed && !marker) return true;
+
+    // Only an idle probe can retire an obsolete guard. Never turn a live
+    // handoff, an in-progress reservation or a work refusal into a fallback.
+    if (idle) server.close();
+    return false;
   };
 
   let current: NodeNet.Socket | undefined;
   let closing = false;
   let committed: { timer: NodeJS.Timeout; release: () => void } | undefined;
   async function handle(socket: NodeNet.Socket, signal: AbortSignal) {
-    const checkSelection = (version: string) =>
+    const checkSelection = (version: string, idle = false) =>
       run(
-        Effect.promise(() => selected(version)),
+        Effect.promise(() => selected(version, idle)),
         { signal },
       );
     let release: (() => void) | undefined;
@@ -145,7 +162,12 @@ export async function listenForRestart(
               throw new Error("Installation in progress");
             },
           });
-          if (closing || socket.destroyed || !(await checkSelection(target)) || signal.aborted)
+          if (
+            closing ||
+            socket.destroyed ||
+            !(await checkSelection(target, request.runIds.length === 0)) ||
+            signal.aborted
+          )
             return;
           // Interrupt the probes inside reserveAll, never the transfer of a successful
           // reservation to this handler. Its finally block owns cancellation from then on.

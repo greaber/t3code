@@ -36,8 +36,8 @@ class Cancel(Exception):
     """The previous observation must no longer count toward the idle window."""
 
 
-def output(*args):
-    return subprocess.check_output(args, timeout=8, text=True, stderr=subprocess.PIPE).strip()
+def output(*args, timeout=8):
+    return subprocess.check_output(args, timeout=timeout, text=True, stderr=subprocess.PIPE).strip()
 
 
 def require(condition, reason):
@@ -170,10 +170,10 @@ class Handoff(NamedTuple):
 def handoff(db, busy):
     # Account for every busy row in the same read transaction as work(). A
     # single attempt may span several native turns, and a session several threads.
-    count = busy.get("agent runs", 0)
-    if busy and (not count or busy.keys() - {"agent runs", "provider turns", "provider background work",
-                                             "pending requests", "unfinished tools"}
-                 or busy.get("provider turns") != count or busy.get("provider background work") != count):
+    count = busy.get("agent runs")
+    if (not count or busy.keys() - {"agent runs", "provider turns", "provider background work",
+                                    "pending requests", "unfinished tools"}
+            or busy.get("provider turns") != count or busy.get("provider background work") != count):
         return None
     cursor = db.cursor()
     cursor.row_factory = sqlite3.Row
@@ -228,15 +228,8 @@ def handoff(db, busy):
     blockers = db.execute("""
         SELECT i.type, count(*) FROM orchestration_v2_projection_turn_items i
         WHERE i.status IN ('pending','running','waiting') AND (
-            i.type IN ('file_change','file_search','web_search','compaction','secret_request')
-            -- When idle, completed runs can leave durable feedback and move
-            -- cards. They remain answerable from their saved state.
-            OR (i.type IN ('handoff_request','feedback_request') AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runs r
-                WHERE ? = 0 AND i.status='waiting'
-                  AND r.thread_id=i.thread_id AND r.run_id=i.run_id
-                  AND r.status IN ('completed','cancelled','interrupted','failed','rolled_back')
-            ))
+            i.type IN ('file_change','file_search','web_search','compaction',
+                       'secret_request','handoff_request','feedback_request')
             -- A historical link card can still say waiting after settlement.
             -- Require the complete, finished chain of ownership.
             OR (i.type='link_request' AND NOT EXISTS (
@@ -275,7 +268,7 @@ def handoff(db, busy):
                   AND (q.kind='user_input')=(i.type='user_input_request')
             ))
         ) GROUP BY i.type
-    """, (count,)).fetchall()
+    """).fetchall()
     if blockers:
         for kind, total in blockers:
             label = kind.replace("_", " ")
@@ -569,11 +562,12 @@ def check(expected, *, allow_handoff=False):
         candidate = None
         if (allow_handoff and guard_socket(identity[1])
                 and (current := grant_version(identity[2])) and current < grant_version(identity[3])):
-            # The outgoing server must support reserving zero runs. Older
-            # servers can still reserve a live handoff, even on their first sample.
-            if busy.get("agent runs") or current >= grant_version("0.1.13-grant.25"):
+            # Saved cards survive an idle restart. Only a live transfer has
+            # to account for each item on top of the ordinary work checks.
+            if not busy and current >= grant_version("0.1.13-grant.25"):
+                candidate = Handoff((), ())
+            elif busy.get("agent runs"):
                 candidate = handoff(db, busy)
-                require(candidate or busy, "Could not confirm idle reservation eligibility.")
             # Earlier servers require a gap between commands.
             if candidate and candidate.commands and current < grant_version("0.1.13-grant.19"):
                 candidate = candidate._replace(needs_gap=True)
@@ -616,11 +610,14 @@ def guarded_claim(identity, candidate, key, inspect, clock):
     require(path, "No private restart socket. Waiting.")
     command = RT / "versions" / target / "t3"
     installed = command.stat()
+    # Allow the same cold start as servicePreflight.ts, before admission pauses.
     result = json.loads(output(command, "__service-preflight", "--database-path", DATA / "statev2.sqlite",
-                               "--launcher-protocol", "4"))
+                               "--launcher-protocol", "4", timeout=180))
     require(isinstance(result, dict) and result.get("status") == "ready" and result.get("version") == target
-            and result.get("launcherProtocol") == 4 and type(result.get("codexHandoff")) is int
-            and result["codexHandoff"] == 1, "Staged runtime did not confirm Codex handoff. Waiting.")
+            and result.get("launcherProtocol") == 4, "Staged runtime is not ready for this launcher. Waiting.")
+    if candidate.turns:
+        require(type(result.get("codexHandoff")) is int and result["codexHandoff"] == 1,
+                "Staged runtime did not confirm Codex handoff. Waiting.")
     require(path == guard_socket(pid), "Restart socket disappeared. Waiting.")
     deadline = clock() + GUARD_BUDGET
 
@@ -801,15 +798,16 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
                 require(MARKER.exists() and key == generation() and not disposition(key),
                         "Staging changed or was cancelled. No restart.")
                 sample = probe(expected) if probe else check(expected, allow_handoff=True)
-                last_reason = None
+                if not isinstance(sample, Handoff):
+                    last_reason = None
                 return sample
 
             def once(expected, candidate=None):
                 # Claim this staging before requesting activation. Even if the service
                 # fails to start or this process dies there must be no restart loop.
                 if candidate:
-                    print(f"Requesting guarded activation of {expected[3]}.", flush=True)
                     guarded_claim(expected, candidate, key, inspect, clock)
+                    print(f"Requested guarded activation of {expected[3]}.", flush=True)
                 else:
                     record(key, "attempted")
                     print(f"Quiet window and final check passed. Activating {expected[3]}.", flush=True)
