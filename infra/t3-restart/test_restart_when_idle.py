@@ -301,6 +301,31 @@ class WatcherTest(unittest.TestCase):
         self.preflight.assert_not_called()
         self.assertFalse(self.activated)
 
+    def test_idle_after_withdrawal_rechecks_restart_intent_on_the_final_sample(self):
+        self.listen()
+        intent = self.base / "desktop-update-restart"
+        samples = 0
+
+        def activity(*args):
+            nonlocal samples
+            if self.now == 330:
+                samples += 1
+                if samples == 2:
+                    intent.touch(mode=0o600)
+            if self.now == 360:
+                os.utime(intent, (1, 1))
+            return {}
+
+        self.activity.side_effect = activity
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            declined = pool.submit(self.exchange, idle=True, ready=b"busy\n", before_ready=self.address.unlink)
+            self.follow(660)
+            self.assertEqual(b"", declined.result())
+        self.assertEqual(2, samples)
+        self.assertEqual([660], self.activated)
+        self.assertEqual(1, intent.stat().st_mtime)
+        self.assertFalse(self.verified)
+
     def test_settled_historical_link_does_not_veto_other_threads(self):
         self.turns()
         self.db.executescript(SETTLED_LINK)

@@ -590,6 +590,17 @@ def check(expected, *, allow_handoff=False):
     if candidate and not activity:
         return candidate
     busy.update(activity)
+    if not busy:
+        # Without a guard, check for a concurrent restart right through the
+        # final sample. Only a marker expired per updateHandoff.ts can remain.
+        try:
+            marker = (RT / "desktop-update-restart").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.getuid()
+                    or marker.st_size or marker.st_mode & 0o022 or time.time() - marker.st_mtime < 60):
+                busy["recent or unverified restart marker"] = 1
     return busy
 
 
