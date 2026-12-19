@@ -74,13 +74,21 @@ export async function listenForRestart(
       );
     return [file.dev, file.ino, file.ctimeNs].join(":");
   };
-  const initial = await stamp();
-  const flags = NodeUtil.parseEnv(await NodeFSP.readFile(environment, "utf8"));
+  const readEnvironment = async () => {
+    // Two edits can share a filesystem timestamp, including a flag changing from 1 to 0.
+    const identity = await stamp();
+    const contents = await NodeFSP.readFile(environment, "utf8");
+    if ((await stamp()) !== identity) throw new Error("service.env changed while reading");
+    return { identity, contents };
+  };
+  const initial = await readEnvironment();
+  const flags = NodeUtil.parseEnv(initial.contents);
   if (flags.T3CODE_DURABLE_CODEX !== "1" || flags.T3CODE_RESTART_READINESS !== "1")
     throw new Error("Service restart reservations are disabled");
   const runtime = NodePath.join(options.baseDir, "runtime");
   const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
   const restartMarker = NodePath.join(runtime, DESKTOP_UPDATE_RESTART_MARKER_FILE);
+  const server = NodeNet.createServer();
   const selected = async (version: string) => {
     // The launcher needs exclusive creation. Even a stale marker must leave the
     // normal idle path available without overwriting another restart's intent.
@@ -90,10 +98,18 @@ export async function listenForRestart(
     );
     if (!available) return false;
     const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
+    const config = await readEnvironment();
+    if (config.identity !== initial.identity || config.contents !== initial.contents) {
+      // Withdraw the stale socket on opt-out. Missing or unreadable configuration
+      // and ordinary refusals must not authorize an idle fallback.
+      const { T3CODE_RESTART_READINESS: readiness, T3CODE_DURABLE_CODEX: durable } =
+        NodeUtil.parseEnv(config.contents);
+      if (readiness === "0" || (readiness === undefined && durable === "1")) server.close();
+      return false;
+    }
     return (
       state?.activeVersion === version &&
       !state.update &&
-      (await stamp()) === initial &&
       (
         await NodeFSP.readFile(NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE), "utf8")
       ).trim() === version
@@ -183,7 +199,7 @@ export async function listenForRestart(
       }
     }
   }
-  const server = NodeNet.createServer((socket) => {
+  server.on("connection", (socket) => {
     socket.on("error", () => socket.destroy());
     if (closing || committed || current) return socket.destroy();
     current = socket;
@@ -213,7 +229,7 @@ export async function listenForRestart(
   });
   return () => {
     closing = true;
-    server.close();
+    if (server.listening) server.close();
     current?.destroy();
     if (committed) {
       // Shutdown consumes the reservation. The provider finalizer parks the hosts.

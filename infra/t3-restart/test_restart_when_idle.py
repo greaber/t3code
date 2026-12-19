@@ -237,6 +237,29 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual([360], self.activated)
         self.preflight.assert_not_called()
 
+    def test_idle_saved_cards_on_a_completed_run_survive_the_update(self):
+        self.listen()
+        self.db.executescript(SETTLED_LINK)
+        for kind in ("feedback", "handoff"):
+            with self.subTest(kind=kind):
+                self.db.execute("""UPDATE orchestration_v2_projection_turn_items
+                    SET type=?, run_id='done', payload_json=?""",
+                    (kind + "_request", json.dumps({kind + "Status": "pending"})))
+                self.db.commit()
+                self.assertEqual(watcher.Handoff((), ()), watcher.check(self.identity, allow_handoff=True))
+                self.db.executescript("UPDATE orchestration_v2_projection_turn_items SET run_id='missing'")
+                self.assertIn(f"blocking {kind} request", watcher.check(self.identity, allow_handoff=True))
+
+    def test_idle_guard_withdrawal_after_refusal_requires_the_full_quiet_window(self):
+        self.listen()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            declined = pool.submit(self.exchange, idle=True, ready=b"busy\n", before_ready=self.address.unlink)
+            self.follow(330)
+            self.assertEqual(b"", declined.result())
+        self.assertEqual([330], self.activated)
+        self.assertFalse(self.verified)
+        self.preflight.assert_called_once()
+
     def test_idle_guard_refuses_unsettled_link_and_imminent_schedule(self):
         self.listen()
         self.db.executescript(SETTLED_LINK)

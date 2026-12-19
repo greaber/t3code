@@ -117,6 +117,7 @@ may need a retry. Tasks due in the next five minutes still block activation.
 An idle server can grant this reservation starting with a **running** version of
 `0.1.13-grant.25`. An older idle server or a server without a guard still requires
 a minute free of recent turns followed by five quiet minutes and a final check.
+Unanswered feedback and thread-move cards from finished runs survive an idle update.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had
@@ -131,4 +132,7 @@ Check the user journal for
 `t3-restart-when-idle.service`. After a refusal the watcher retries on the next
 sample, normally 30 seconds later.
 If the launch outcome is unknown, check the running server and staging before restaging.
-To return to idle-only updates, remove the readiness flag and let the next update activate at idle.
+To return to idle-only updates, remove `T3CODE_RESTART_READINESS` from the private
+service environment file. On the next reservation the running server declines
+and withdraws its socket. The watcher then requires the full ordinary idle window.
+Other environment changes invalidate the reservation without authorizing a fallback.

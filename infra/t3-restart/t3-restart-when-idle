@@ -228,8 +228,15 @@ def handoff(db, busy):
     blockers = db.execute("""
         SELECT i.type, count(*) FROM orchestration_v2_projection_turn_items i
         WHERE i.status IN ('pending','running','waiting') AND (
-            i.type IN ('file_change','file_search','web_search','compaction',
-                       'secret_request','handoff_request','feedback_request')
+            i.type IN ('file_change','file_search','web_search','compaction','secret_request')
+            -- When idle, completed runs can leave durable feedback and move
+            -- cards. They remain answerable from their saved state.
+            OR (i.type IN ('handoff_request','feedback_request') AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE ? = 0 AND i.status='waiting'
+                  AND r.thread_id=i.thread_id AND r.run_id=i.run_id
+                  AND r.status IN ('completed','cancelled','interrupted','failed','rolled_back')
+            ))
             -- A historical link card can still say waiting after settlement.
             -- Require the complete, finished chain of ownership.
             OR (i.type='link_request' AND NOT EXISTS (
@@ -268,7 +275,7 @@ def handoff(db, busy):
                   AND (q.kind='user_input')=(i.type='user_input_request')
             ))
         ) GROUP BY i.type
-    """).fetchall()
+    """, (count,)).fetchall()
     if blockers:
         for kind, total in blockers:
             label = kind.replace("_", " ")
