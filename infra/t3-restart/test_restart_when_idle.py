@@ -720,6 +720,20 @@ class WatcherTest(unittest.TestCase):
             process("71", server, args, "72 73")
             self.assertFalse(watcher.warm_preview(server, helpers, proc))
 
+    def test_preview_scope_must_stay_stable_during_inspection(self):
+        service = self.base / "t3code.service"
+        scope = self.base / "app-t3code.slice/app-t3code-agents.slice/t3code-preview-browser-deadbeef.scope"
+        scope.mkdir(parents=True)
+        members = scope / "cgroup.procs"
+        members.write_text("123\n")
+
+        def join_during_scan(server, pids):
+            members.write_text("123\n456\n")
+            return True
+
+        with patch.object(watcher, "warm_preview", side_effect=join_during_scan):
+            self.assertEqual({"active or unverified preview": 1}, watcher.agent_children(service, self.identity[2]))
+
     def test_new_preview_activity_at_reservation_blocks_the_commit(self):
         self.turns()
         service = self.base / "t3code.service"
