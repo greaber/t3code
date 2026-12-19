@@ -59,6 +59,7 @@ import {
 import {
   DESKTOP_HOST_SCOPE_ENV,
   listTranscriptFiles,
+  physicalSourceIdOf,
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
@@ -1171,6 +1172,18 @@ export const make = Effect.gen(function* () {
         continue;
       }
       primary.usageFiles = primary.usageFiles.concat(scan.usageFiles);
+      // The active directory can disappear or be recreated while the archive survives.
+      // Keep the legacy key and Windows/WSL identity, and match the archive across caches.
+      if (scan.volumeId) {
+        primary.volumeId ||= scan.volumeId;
+        if (primary.files === null && scan.physicalSourceId) {
+          primary.physicalSourceId = scan.physicalSourceId;
+        }
+        primary.physicalSourceId ??= physicalSourceIdOf(
+          `archive\0${hostId}\0${scan.volumeId}`,
+          scan.dir,
+        );
+      }
       primary.files ??= scan.files;
       if (scan.status === "partial") {
         primary.status = "partial";

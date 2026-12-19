@@ -1833,8 +1833,9 @@ describe("UsageService", () => {
 
   it.effect("counts active and archived rollouts once in a shared managed Codex home", () =>
     Effect.gen(function* () {
-      const { home, settings } = yield* setup;
-      const { summary, cold } = yield* Effect.gen(function* () {
+      const { home: temp, settings } = yield* setup;
+      const home = yield* Effect.promise(() => NodeFSP.realpath(temp));
+      const { summary, others } = yield* Effect.gen(function* () {
         const sessions = NodePath.join(home, "shared-codex", "sessions");
         const archive = NodePath.join(home, "shared-codex", "archived_sessions");
         const active = NodePath.join(sessions, "rollout.jsonl");
@@ -1876,12 +1877,17 @@ describe("UsageService", () => {
           await NodeFSP.appendFile(archived, encodeUnknownJsonString(usage(11)) + "\n");
         });
         const summary = yield* service.readSummary(WINDOW);
-        const other = yield* UsageService.make.pipe(
-          Effect.provide(
-            ServerConfig.layerTest(process.cwd(), NodePath.join(home, "other-server")),
-          ),
-        );
-        return { summary, cold: yield* other.readSummary(WINDOW) };
+        const cold = (name: string) =>
+          UsageService.make.pipe(
+            Effect.flatMap((server) => server.readSummary(WINDOW)),
+            Effect.provide(ServerConfig.layerTest(process.cwd(), NodePath.join(home, name))),
+          );
+        const empty = yield* cold("empty");
+        // Keep the old directory around to rule out inode reuse on recreation.
+        yield* Effect.promise(() => NodeFSP.rename(sessions, sessions + "-old"));
+        const missing = yield* cold("missing");
+        yield* Effect.promise(() => NodeFSP.mkdir(sessions));
+        return { summary, others: [empty, missing, yield* cold("recreated")] };
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -1922,22 +1928,24 @@ describe("UsageService", () => {
         ),
       );
       assert.strictEqual(totalOutputTokens(summary), 51);
-      assert.deepStrictEqual(summary.buckets, cold.buckets);
       assert.deepStrictEqual(
         summary.sources
           .filter((source) => source.fingerprint.provider === "codex" && source.status === "ok")
           .map((source) => source.distinctSessions),
         [2],
       );
-      const merged = mergeUsage(
-        [
-          { environmentId: EnvironmentId.make("a"), label: "cached", summary },
-          { environmentId: EnvironmentId.make("b"), label: "cold", summary: cold },
-        ],
-        summary.contractVersion,
-      );
-      assert.strictEqual(merged.outputTokens, 51);
-      assert.strictEqual(merged.sessions, 2);
+      for (const cold of others) {
+        assert.deepStrictEqual(summary.buckets, cold.buckets);
+        const merged = mergeUsage(
+          [
+            { environmentId: EnvironmentId.make("a"), label: "cached", summary },
+            { environmentId: EnvironmentId.make("b"), label: "cold", summary: cold },
+          ],
+          summary.contractVersion,
+        );
+        assert.strictEqual(merged.outputTokens, 51);
+        assert.strictEqual(merged.sessions, 2);
+      }
     }),
   );
 
