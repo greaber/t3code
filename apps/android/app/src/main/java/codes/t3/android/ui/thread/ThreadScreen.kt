@@ -493,7 +493,7 @@ internal fun ThreadScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text(if (thread?.settledOverride == "settled") "Move to Active" else "Settle") },
+                                text = { Text(if (thread?.settledOverride == "settled") "Move to Inbox" else "Settle") },
                                 leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp)) },
                                 onClick = {
                                     headerMenuExpanded = false
