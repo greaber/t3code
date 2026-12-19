@@ -19,6 +19,11 @@ export function makeFakeCodexAppServers() {
     polled: Deferred.makeUnsafe<void>(),
     holdAccount: false,
     signedIn: false,
+    chatGpt: false,
+    credentialStore: "file",
+    redirectedHome: false,
+    holdConfig: false,
+    configRequested: Deferred.makeUnsafe<void>(),
     accountReads: 0,
     accountRequested: Deferred.makeUnsafe<void>(),
   };
@@ -77,7 +82,9 @@ export function makeFakeCodexAppServers() {
               if (frame.id === undefined) return Effect.void;
               if (frame.method === "initialize") {
                 return respond(frame.id, {
-                  codexHome: "/codex-home",
+                  codexHome: startupWork.redirectedHome
+                    ? "/private-cli-home"
+                    : helper.codexHome || "/codex-home",
                   platformFamily: "unix",
                   platformOs: "linux",
                   userAgent: "codex/0.0.0",
@@ -88,12 +95,32 @@ export function makeFakeCodexAppServers() {
                 return startupWork.holdAccount
                   ? Deferred.succeed(startupWork.accountRequested, undefined)
                   : respond(frame.id, {
-                      account: startupWork.signedIn ? { type: "apiKey" } : null,
+                      account: startupWork.chatGpt
+                        ? { type: "chatgpt", email: "test@example.com", planType: "pro" }
+                        : startupWork.signedIn
+                          ? { type: "apiKey" }
+                          : null,
                       requiresOpenaiAuth: true,
                     });
               }
               if (frame.method === "config/read")
-                return respond(frame.id, { config: {}, origins: {} });
+                return startupWork.holdConfig
+                  ? Deferred.succeed(startupWork.configRequested, undefined)
+                  : respond(frame.id, {
+                      config: { cli_auth_credentials_store: startupWork.credentialStore },
+                      origins: {},
+                    });
+              if (frame.method === "account/rateLimits/read")
+                return respond(frame.id, {
+                  rateLimits: {
+                    limitId: "codex",
+                    planType: "pro",
+                    primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: 2e9 },
+                  },
+                  rateLimitsByLimitId: null,
+                  rateLimitResetCredits: null,
+                  accountId: null,
+                });
               if (frame.method === "model/list") return respond(frame.id, { data: [] });
               helper.requests.push(frame.params);
               return respond(frame.id, {
