@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeTimers from "node:timers";
 import * as NodeUtil from "node:util";
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { RestartHold } from "../orchestration-v2/RestartAdmission.ts";
 import {
@@ -90,7 +91,7 @@ export async function listenForRestart(
   const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
   const restartMarker = NodePath.join(runtime, DESKTOP_UPDATE_RESTART_MARKER_FILE);
   const server = NodeNet.createServer();
-  const selected = async (version: string, idle: boolean) => {
+  const selected = async (version: string, idle: boolean, now: number) => {
     const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
     if (state?.activeVersion !== version || state.update) return false;
     const pending = await NodeFSP.readFile(
@@ -122,7 +123,7 @@ export async function listenForRestart(
         marker.uid !== dir.uid ||
         marker.size !== 0 ||
         marker.mode & 0o022 ||
-        isFreshRestartMarker(marker.mtimeMs, Date.now()))
+        isFreshRestartMarker(marker.mtimeMs, now))
     )
       return false;
     if (!changed && !marker) return true;
@@ -139,7 +140,9 @@ export async function listenForRestart(
   async function handle(socket: NodeNet.Socket, signal: AbortSignal) {
     const checkSelection = (version: string, idle = false) =>
       run(
-        Effect.promise(() => selected(version, idle)),
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          Effect.promise(() => selected(version, idle, now)),
+        ),
         { signal },
       );
     let release: (() => void) | undefined;
