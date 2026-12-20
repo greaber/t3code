@@ -1617,11 +1617,13 @@ it.effect(
 );
 
 it.effect.each([
-  { status: "completed", expected: "removed" },
-  { status: "cancelled", expected: "failed" },
+  { path: "direct", status: "completed", expected: "removed" },
+  { path: "direct", status: "cancelled", expected: "failed" },
+  { path: "continuation", status: "cancelled", expected: "failed" },
+  { path: "steer", status: "cancelled", expected: "succeeded" },
 ] as const)(
-  "a one-time run dispatched before a restart records its $status turn after it",
-  ({ status, expected }) =>
+  "a one-time run dispatched before a restart records its $status turn after it ($path)",
+  ({ path, status, expected }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
       const projectId = ProjectId.make("project:test");
@@ -1642,13 +1644,15 @@ it.effect.each([
                   Effect.gen(function* () {
                     const run = {
                       id: "run:1",
-                      status: yield* Ref.get(turn),
+                      status: path === "continuation" ? "interrupted" : yield* Ref.get(turn),
                       rootNodeId: "node:root",
                     };
                     const userMessageId = yield* Ref.get(sent);
                     return {
                       runs: [{ ...run, userMessageId }],
-                      messages: [{ id: userMessageId, runId: run.id }],
+                      messages: [
+                        { id: userMessageId, runId: path === "steer" ? "run:older" : run.id },
+                      ],
                       turnItems: [],
                     } as never;
                   }),
@@ -1662,7 +1666,11 @@ it.effect.each([
                       );
                     return {
                       threadId: input.threadId,
-                      run: { id: "run:1", status: current, rootNodeId: "node:root" },
+                      run: {
+                        id: path === "continuation" ? "run:2" : "run:1",
+                        status: current,
+                        rootNodeId: "node:root",
+                      },
                       timedOut: false,
                     } as never;
                   }),
@@ -1705,6 +1713,7 @@ it.effect.each([
         yield* TestClock.adjust("1 minute");
         const tasks = (yield* service.list()).tasks;
         if (expected === "removed") assert.lengthOf(tasks, 0);
+        else if (expected === "succeeded") assert.equal(tasks[0]?.lastRunStatus, "succeeded");
         else {
           assert.equal(tasks[0]?.lastRunStatus, "failed");
           assert.equal(tasks[0]?.lastRunError, "The run was cancelled.");

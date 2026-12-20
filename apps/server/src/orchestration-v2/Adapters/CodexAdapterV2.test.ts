@@ -10073,7 +10073,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const nativeThreadId = "resuming-thread";
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
-      const renamed = yield* Deferred.make<void>();
+      const renaming = yield* Deferred.make<void>();
+      const finishRename = yield* Deferred.make<void>();
+      const reverted = yield* Deferred.make<void>();
+      const rename = (id: number, name: string): Array<CodexReplay.CodexAppServerReplayEntry> => [
+        {
+          type: "expect_outbound",
+          label: "rename",
+          frame: { id, method: "thread/name/set", params: { threadId: "sibling", name } },
+        },
+        { type: "emit_inbound", label: "rename", frame: { id, result: {} } },
+      ];
       const names: unknown[] = [];
       const harness = yield* makeCodexReplayHarness(
         makeCodexReplayTranscript({
@@ -10084,11 +10094,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               nativeTurnId: "unused",
               prompt: "unused",
             }).slice(0, 5),
+            ...rename(3, "Original"),
             {
               type: "expect_outbound",
               label: "resume",
               frame: {
-                id: 3,
+                id: 4,
                 method: "thread/resume",
                 params: {
                   threadId: nativeThreadId,
@@ -10102,18 +10113,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             {
               type: "emit_inbound",
               label: "resume",
-              frame: { id: 3, result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } } },
+              frame: { id: 4, result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } } },
             },
-            {
-              type: "expect_outbound",
-              label: "rename",
-              frame: {
-                id: 4,
-                method: "thread/name/set",
-                params: { threadId: "sibling", name: "Latest" },
-              },
-            },
-            { type: "emit_inbound", label: "rename", frame: { id: 4, result: {} } },
+            ...rename(5, "Latest"),
+            ...rename(6, "Original"),
           ],
         }),
         () => Effect.void,
@@ -10124,9 +10127,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             );
           if (method !== "thread/name/set") return Effect.void;
           names.push(params);
-          return Deferred.succeed(renamed, undefined).pipe(Effect.asVoid);
+          if (names.length === 2)
+            return Deferred.succeed(renaming, undefined).pipe(
+              Effect.andThen(Deferred.await(finishRename)),
+            );
+          if (names.length === 3) return Deferred.succeed(reverted, undefined).pipe(Effect.asVoid);
+          return Effect.void;
         },
       );
+      const title = (name: string) =>
+        harness.runtime.applyThreadTitle!({
+          providerThread: {
+            ...harness.providerThread,
+            nativeThreadRef: { ...harness.providerThread.nativeThreadRef!, nativeId: "sibling" },
+          },
+          title: name,
+        });
+      const original = { threadId: "sibling", name: "Original" };
+      const latest = { threadId: "sibling", name: "Latest" };
+      yield* title("Original");
       const resuming = yield* harness.runtime
         .resumeThread({
           providerThread: harness.providerThread,
@@ -10135,20 +10154,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         })
         .pipe(Effect.forkChild);
       yield* Deferred.await(entered);
-      for (const title of ["First", "Latest"]) {
-        yield* harness.runtime.applyThreadTitle!({
-          providerThread: {
-            ...harness.providerThread,
-            nativeThreadRef: { ...harness.providerThread.nativeThreadRef!, nativeId: "sibling" },
-          },
-          title,
-        });
-      }
-      assert.deepEqual(names, []);
+      yield* title("First");
+      yield* title("Latest");
+      assert.deepEqual(names, [original]);
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(resuming);
-      yield* Deferred.await(renamed);
-      assert.deepEqual(names, [{ threadId: "sibling", name: "Latest" }]);
+      yield* Deferred.await(renaming);
+      assert.deepEqual(names, [original, latest]);
+      // Reverting while the detached write is in flight must win over its reply.
+      yield* title("Original");
+      assert.deepEqual(names, [original, latest]);
+      yield* Deferred.succeed(finishRename, undefined);
+      yield* Deferred.await(reverted);
+      assert.deepEqual(names, [original, latest, original]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

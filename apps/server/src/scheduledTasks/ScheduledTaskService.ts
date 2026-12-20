@@ -1025,10 +1025,11 @@ export const layer = Layer.effect(
           turnItemStatuses: ["failed"],
         },
       );
-      // A queued message promoted to a steer cancels its run and joins the active one.
+      // A steer moves the message off the dispatched run. A restart can instead
+      // cancel a later continuation while the message still belongs to the original.
       if (
         run.status === "cancelled" &&
-        messages.find((message) => message.id === messageId)?.runId !== run.id
+        messages.find((message) => message.id === messageId)?.runId !== dispatched.id
       )
         return yield* finished;
       const error =
