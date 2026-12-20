@@ -58,7 +58,7 @@ interface UploadJob {
   /** Original owner; completion resolves the current owner because uploads can outlive draft moves. */
   readonly draftTarget?: ComposerThreadTarget;
   readonly previous?: ReadyAttachmentUpload;
-  /** Draft-owned; delete only through releasePersistedAttachmentUpload, never queue cancel/retry. */
+  /** Draft-owned until discarded or replaced by a successful upload. */
   readonly persistedAttachmentId?: string;
 }
 
@@ -202,7 +202,12 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
     return yield* failUpload(job, msg("This connection cannot upload attachments."));
   }
   let file = job.image.file;
-  if (job.persistedAttachmentId) {
+  const unverifiedId =
+    job.persistedAttachmentId &&
+    !readEnvironmentScope(job.environmentId, AuthOrchestrationReadScope)
+      ? job.persistedAttachmentId
+      : undefined;
+  if (job.persistedAttachmentId && !unverifiedId) {
     const verification = yield* verifyPersistedAttachmentUpload({
       registry: appAtomRegistry,
       createAssetUrl: assetEnvironment.createUrl,
@@ -312,6 +317,9 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
       attachmentId: result.attachmentId,
     });
     stampDraftFileUpload(job, result.attachmentId);
+    if (unverifiedId && unverifiedId !== result.attachmentId) {
+      deletePendingUpload(job.environmentId, unverifiedId);
+    }
     if (job.previous) {
       deletePendingUpload(job.previous.environmentId, job.previous.attachmentId);
     }

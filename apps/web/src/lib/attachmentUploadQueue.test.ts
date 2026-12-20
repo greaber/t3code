@@ -283,48 +283,75 @@ describe("attachmentUploadQueue", () => {
     expect(TestXmlHttpRequest.requests).toHaveLength(3);
   });
 
-  it("re-uploads an expired voice recording from its saved bytes after a reload", async () => {
-    const draftId = DraftId.make("draft-expired-recording");
-    const bytes = new File([new Uint8Array([1, 2, 3])], "recording-1.wav", { type: "audio/wav" });
-    const file: ComposerFileAttachment = {
-      type: "file",
-      id: "recording",
-      name: bytes.name,
-      mimeType: bytes.type,
-      sizeBytes: bytes.size,
-      file: null,
-      uploadedAttachmentId: "pending-expired-wav",
-      uploadEnvironmentId: firstEnvironment,
-    };
-    mocks.readVoiceRecording.mockResolvedValue(bytes);
-    mocks.executeAtomQuery.mockResolvedValueOnce({
-      _tag: "Failure",
-      error: { _tag: "AssetAttachmentNotFoundError" },
-    });
-    useComposerDraftStore.getState().addFiles(draftId, [file]);
+  it.each(["expired", "unreadable"])(
+    "re-uploads a saved voice recording on reload when the previous upload is %s",
+    async (prior) => {
+      const draftId = DraftId.make("draft-expired-recording");
+      const bytes = new File([new Uint8Array([1, 2, 3])], "recording-1.wav", { type: "audio/wav" });
+      const file: ComposerFileAttachment = {
+        type: "file",
+        id: "recording",
+        name: bytes.name,
+        mimeType: bytes.type,
+        sizeBytes: bytes.size,
+        file: null,
+        uploadedAttachmentId: "pending-expired-wav",
+        uploadEnvironmentId: firstEnvironment,
+      };
+      mocks.readVoiceRecording.mockResolvedValue(bytes);
+      if (prior === "unreadable") {
+        mocks.readEnvironmentScope.mockImplementation(
+          (_environmentId, scope) => scope !== "orchestration:read",
+        );
+      } else {
+        mocks.executeAtomQuery.mockResolvedValueOnce({
+          _tag: "Failure",
+          error: { _tag: "AssetAttachmentNotFoundError" },
+        });
+      }
+      useComposerDraftStore.getState().addFiles(draftId, [file]);
 
-    try {
-      startAttachmentUpload({ environmentId: firstEnvironment, image: file, draftTarget: draftId });
-      await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
-      const settled = awaitAttachmentUploads([file.id]);
-      TestXmlHttpRequest.requests[0]!.complete();
-      await settled;
+      try {
+        expect(readAttachmentUpload(file.id)).toBeUndefined();
+        startAttachmentUpload({
+          environmentId: firstEnvironment,
+          image: file,
+          draftTarget: draftId,
+        });
+        await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
+        expect(mocks.executeAtomQuery).toHaveBeenCalledTimes(prior === "unreadable" ? 0 : 1);
+        expect(mocks.readVoiceRecording).toHaveBeenCalledWith(file);
+        expect(mocks.runAtomCommand.mock.calls.some(([, cmd]) => cmd === mocks.removeUpload)).toBe(
+          false,
+        );
+        const settled = awaitAttachmentUploads([file.id]);
+        TestXmlHttpRequest.requests[0]!.complete();
+        await settled;
 
-      expect(readAttachmentUpload(file.id)).toMatchObject({
-        status: "ready",
-        attachmentId: "pending-environment-1-recording-1.wav",
-      });
-      expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
-        {
-          id: file.id,
-          uploadedAttachmentId: "pending-environment-1-recording-1.wav",
-          uploadEnvironmentId: firstEnvironment,
-        },
-      ]);
-    } finally {
-      useComposerDraftStore.getState().clearComposerContent(draftId);
-    }
-  });
+        if (prior === "unreadable") {
+          expect(mocks.runAtomCommand).toHaveBeenCalledWith(
+            expect.anything(),
+            mocks.removeUpload,
+            { environmentId: firstEnvironment, input: { attachmentId: file.uploadedAttachmentId } },
+            expect.anything(),
+          );
+        }
+        expect(readAttachmentUpload(file.id)).toMatchObject({
+          status: "ready",
+          attachmentId: "pending-environment-1-recording-1.wav",
+        });
+        expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
+          {
+            id: file.id,
+            uploadedAttachmentId: "pending-environment-1-recording-1.wav",
+            uploadEnvironmentId: firstEnvironment,
+          },
+        ]);
+      } finally {
+        useComposerDraftStore.getState().clearComposerContent(draftId);
+      }
+    },
+  );
 
   it("reuploads local file bytes after its persisted upload is known to be missing", async () => {
     const file = {
