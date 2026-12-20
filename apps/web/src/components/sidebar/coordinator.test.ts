@@ -80,59 +80,75 @@ describe("coordinator", () => {
       updatedAt: projection.updatedAt,
     };
     const nodeId = NodeId.make("task");
-    const report = coordinatorReport(
-      {
-        ...projection,
-        messages: [
-          ask,
-          {
-            ...ask,
-            id: MessageId.make("worker"),
-            text: "internal",
-            senderThreadId: fixture.threadId,
-          },
-        ],
-        turnItems: fixture.visibleTurnItems.map(({ item }) => item),
-        plans: [
-          {
-            id: PlanId.make("plan"),
-            threadId: fixture.threadId,
-            runId: fixture.runId,
-            nodeId,
-            status: "active",
-            kind: "todo_list",
-            steps: [
-              { id: "one", text: "Change code", status: "completed" },
-              { id: "two", text: "Verify", status: "running" },
-            ],
-          },
-        ],
-        subagents: [
-          {
-            id: nodeId,
-            threadId: fixture.threadId,
-            runId: fixture.runId,
-            parentNodeId: nodeId,
-            origin: "app_owned",
-            createdBy: "agent",
-            driver: ProviderDriverKind.make("codex"),
-            providerInstanceId: ProviderInstanceId.make("codex"),
-            providerThreadId: null,
-            childThreadId: null,
-            nativeTaskRef: null,
-            prompt: "worker prompt",
-            title: "Worker",
-            model: null,
-            status: "failed",
-            result: "worker details",
-            startedAt: null,
-            completedAt: null,
-            updatedAt: projection.updatedAt,
-          },
-        ],
+    const withTasks: typeof projection = {
+      ...projection,
+      messages: [
+        ask,
+        {
+          ...ask,
+          id: MessageId.make("worker"),
+          text: "internal",
+          senderThreadId: fixture.threadId,
+        },
+      ],
+      turnItems: fixture.visibleTurnItems.map(({ item }) => item),
+      plans: [
+        {
+          id: PlanId.make("plan"),
+          threadId: fixture.threadId,
+          runId: fixture.runId,
+          nodeId,
+          status: "active",
+          kind: "todo_list",
+          steps: [
+            { id: "one", text: "Change code", status: "completed" },
+            { id: "two", text: "Verify", status: "running" },
+          ],
+        },
+      ],
+      subagents: [
+        {
+          id: nodeId,
+          threadId: fixture.threadId,
+          runId: fixture.runId,
+          parentNodeId: nodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "worker prompt",
+          title: "Worker",
+          model: null,
+          status: "failed",
+          result: "worker details",
+          startedAt: null,
+          completedAt: null,
+          updatedAt: projection.updatedAt,
+        },
+      ],
+    };
+    const report = coordinatorReport(withTasks, fixture.runId);
+    const wake = {
+      ...ask,
+      runId,
+      createdBy: "agent" as const,
+      delegatedCompletion: {
+        parentRunId: fixture.runId,
+        generation: 1,
+        taskIds: [nodeId],
       },
-      fixture.runId,
-    );
+    };
+    expect(coordinatorReport({ ...withTasks, messages: [wake] }, runId)).toMatchObject({
+      totalTasks: 1,
+      failedTasks: 1,
+      update: undefined,
+    });
+    expect(
+      coordinatorReport({ ...withTasks, messages: [wake] }, fixture.historyRunId).totalTasks,
+    ).toBe(0);
     expect(report).toMatchObject({
       ask: "Ship the change",
       update: "Checking the tests",

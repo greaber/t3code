@@ -244,6 +244,28 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     ),
   );
 
+  it.effect(
+    "captures edits hidden from status by assume-unchanged without changing the user index",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const handoff = yield* HandoffGit.HandoffGit;
+          const { laptop, outDir } = yield* repos;
+          const clean = yield* handoff.prepare({ cwd: laptop, handoffId: "clean", outDir });
+          yield* sh(laptop, ["update-index", "--assume-unchanged", "app.ts"]);
+          yield* fs.writeFileString(path.join(laptop, "app.ts"), "hidden edit\n");
+          assert.deepEqual(yield* status(laptop), []);
+          const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited", outDir });
+          const pack = yield* handoff.pack({ cwd: laptop, handoffId: "move", outDir });
+          assert.equal(yield* sh(laptop, ["show", pack.snapshot + ":app.ts"]), "hidden edit");
+          assert.notEqual(edited.fingerprint, clean.fingerprint);
+          assert.equal(yield* sh(laptop, ["ls-files", "-v", "app.ts"]), "h app.ts");
+        }),
+      ),
+  );
+
   it.effect("restores a mirrored bundle by its snapshot without the original handoff ID", () =>
     Effect.scoped(
       Effect.gen(function* () {

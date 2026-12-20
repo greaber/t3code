@@ -58,9 +58,16 @@ export function coordinatorReport(
   );
   const steps = plan?.kind === "todo_list" ? plan.steps : [];
   const active = steps.find((step) => step.status === "running");
+  // A completion can start a new run while the worker still belongs to the one that delegated it.
+  const taskRuns = new Set([runId]);
+  for (const message of projection.messages) {
+    if (message.runId === runId && message.delegatedCompletion) {
+      taskRuns.add(message.delegatedCompletion.parentRunId);
+    }
+  }
   const tasks = projection.subagents.filter(
     (agent) =>
-      agent.runId === runId ||
+      taskRuns.has(agent.runId) ||
       agent.status === "pending" ||
       agent.status === "running" ||
       agent.status === "waiting",

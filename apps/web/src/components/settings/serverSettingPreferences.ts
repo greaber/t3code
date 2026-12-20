@@ -294,6 +294,7 @@ function differenceReason(
   target: ServerSettingPreferenceTarget,
   preferences: ServerSettingPreferences,
   differing: readonly ServerSettingPreferenceKey[],
+  modelUnavailable: boolean,
 ): string {
   if (differing.some((key) => isPreferenceLocked(target.managedPolicy, key))) {
     return m(msg("managed there"));
@@ -306,12 +307,7 @@ function differenceReason(
   ) {
     return m(msg("can't store Never, update T3 Code there"));
   }
-  if (
-    differing.includes("defaultModelSelection") &&
-    !acceptsDefaultModel(preferences.defaultModelSelection, target.settings, target.providers)
-  ) {
-    return m(msg("model or options unavailable"));
-  }
+  if (modelUnavailable) return m(msg("model or options unavailable"));
   return target.failure === undefined
     ? m(msg("not applied yet"))
     : m(msg("not saved: {reason}", { reason: target.failure }));
@@ -325,10 +321,15 @@ export function serverSettingPreferenceDifferences(
 ) {
   const followed = keys.filter(isServerSettingPreferenceKey);
   return targets.flatMap((target) => {
+    const modelUnavailable =
+      followed.includes("defaultModelSelection") &&
+      preferences.defaultModelSelection != null &&
+      !acceptsDefaultModel(preferences.defaultModelSelection, target.settings, target.providers);
     const differing = followed.filter(
       (key) =>
         preferences[key] !== undefined &&
-        !Equal.equals(serverValue(target.settings, key), preferredValue(preferences, key)),
+        ((key === "defaultModelSelection" && modelUnavailable) ||
+          !Equal.equals(serverValue(target.settings, key), preferredValue(preferences, key))),
     );
     return differing.length === 0
       ? []
@@ -336,7 +337,7 @@ export function serverSettingPreferenceDifferences(
           {
             environmentId: target.environmentId,
             label: target.label,
-            reason: differenceReason(target, preferences, differing),
+            reason: differenceReason(target, preferences, differing, modelUnavailable),
           },
         ];
   });

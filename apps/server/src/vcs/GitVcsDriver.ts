@@ -48,6 +48,7 @@ import {
   PATCH_RENDER_PREFIX_ARGS,
   splitNullSeparatedGitStdoutPaths,
 } from "./GitVcsDriverCore.ts";
+import { gitIndexHidesEdits } from "./gitIndexFlags.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointCaptureIndex from "./checkpointCaptureIndex.ts";
 import * as VcsDriver from "./VcsDriver.ts";
@@ -1239,30 +1240,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       Effect.orElseSucceed(() => null),
     );
     if (indexStat !== null && unflaggedIndexes.get(cwd) === indexStat) return false;
-    let flagged = false;
-    let recordStart = true;
-    yield* vcsProcess.run({
-      operation: "GitVcsDriver.checkpoints.resolveCleanHead",
-      command: "git",
+    const flagged = yield* gitIndexHidesEdits(
+      vcsProcess,
       cwd,
-      args: ["ls-files", "-v", "-z"],
-      maxOutputBytes: 1,
-      outputMode: "truncate",
-      // Only each record's leading tag matters; scan NUL-delimited records.
-      onStdoutChunk: (chunk) => {
-        let start = 0;
-        while (start < chunk.length && !flagged) {
-          if (recordStart) {
-            const tag = chunk[start]!;
-            flagged = (tag >= 97 && tag <= 122) || tag === 83;
-          }
-          const end = chunk.indexOf(0, start);
-          recordStart = end !== -1;
-          if (!recordStart) break;
-          start = end + 1;
-        }
-      },
-    });
+      "GitVcsDriver.checkpoints.resolveCleanHead",
+    );
     if (flagged) unflaggedIndexes.delete(cwd);
     else if (indexStat !== null) unflaggedIndexes.set(cwd, indexStat);
     return flagged;

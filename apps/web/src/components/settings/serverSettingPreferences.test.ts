@@ -285,9 +285,21 @@ describe("deciding when to write preferences", () => {
             failure: undefined,
             providers: [],
           },
+          {
+            environmentId: laptop,
+            label: "Laptop",
+            settings: settings({ defaultModelSelection: selection }),
+            providers: [{ ...provider, driver: ProviderDriverKind.make("other") }],
+            managedPolicy: undefined,
+            canWrite: true,
+            failure: undefined,
+          },
         ],
       ),
-    ).toMatchObject([{ reason: "model or options unavailable" }]);
+    ).toMatchObject([
+      { reason: "model or options unavailable" },
+      { label: "Laptop", reason: "model or options unavailable" },
+    ]);
     expect(decide(attempts, [target()], recorded!)).toEqual([{ snoozePresets }]);
     const connected = (snapshot: ServerProvider) =>
       target({ settings: settings({ snoozePresets }), providers: [snapshot] });

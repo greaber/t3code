@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { gitIndexHidesEdits } from "../../vcs/gitIndexFlags.ts";
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
@@ -275,6 +276,8 @@ const make = Effect.gen(function* () {
       const tree = yield* Effect.gen(function* () {
         const status = yield* git(input.cwd, [
           "--no-optional-locks",
+          "-c",
+          "core.fsmonitor=false",
           "status",
           "--porcelain=v1",
           "--untracked-files=normal",
@@ -282,6 +285,9 @@ const make = Effect.gen(function* () {
         if (
           status.stdout === "" &&
           !status.stdoutTruncated &&
+          !(yield* gitIndexHidesEdits(processes, input.cwd, "HandoffGit").pipe(
+            Effect.mapError((cause) => new HandoffGitStepError({ step: "ls-files", cause })),
+          )) &&
           (yield* out(input.cwd, ["rev-parse", "HEAD"])) === tip
         ) {
           return yield* out(input.cwd, ["rev-parse", `${tip}^{tree}`]);
