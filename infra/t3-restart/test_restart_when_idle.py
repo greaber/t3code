@@ -765,6 +765,14 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(self.verified)
         self.assertFalse(self.activated)
 
+    def test_late_explicit_refusal_permits_a_later_attempt(self):
+        self.turns()
+        self.assertEqual(b"commit\n", self.guarded(accepted=b"declined\n",
+                                                   before_ack=lambda: setattr(self, "now", 6)))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+        self.assertFalse(self.activated)
+
     def test_lost_commit_ack_never_retries_this_staging(self):
         self.turns()
         self.assertEqual(b"commit\n", self.guarded(1000, accepted=b""))

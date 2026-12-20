@@ -128,10 +128,10 @@ and provider turns after activation.
 Use the watcher for that first upgrade. On older Linux services with durable
 Codex sessions, the app checks for active turns but cannot reserve the idle
 window. While turns are active, the check blocks both Update and prefetch.
-It can also block staging in shells that inherited the service’s launcher
-context. With the watcher active and `version` set to the target release,
-stage from such a shell with
-`env -u T3_SERVICE_LAUNCHER_CONTEXT t3 update "$version" </dev/null`.
+Agent commands carry a thread ID and can still stage the release. With the
+watcher active and `version` set to the target release, run
+`t3 update "$version" </dev/null`. If an unmarked shell inherited the service’s
+launcher context, use `env -u T3_SERVICE_LAUNCHER_CONTEXT t3 update "$version" </dev/null`.
 With input from `/dev/null` and no `--yes`, the CLI defers the restart to
 the watcher. Verify the idle reservation in the journal before resuming work.
 

@@ -51,6 +51,8 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
         result.status === "ready" &&
         (yield* HostProcess.Platform) === "linux" &&
         environment.T3CODE_DURABLE_CODEX === "1" &&
+        // A CLI in an agent thread can inherit the serving process's launcher context.
+        !environment.T3CODE_THREAD_ID?.trim() &&
         source !== undefined
       ) {
         const context = decodeServiceLauncherContext(source);

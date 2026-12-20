@@ -654,7 +654,8 @@ def guarded_claim(identity, candidate, key, inspect, clock):
                 reply += part
                 require(part and any(line.startswith(reply) for line in expected),
                         "Server declined guarded restart.")
-            remaining()
+            if reply != b"declined\n":
+                remaining()
             return reply
 
         peer.settimeout(2)
