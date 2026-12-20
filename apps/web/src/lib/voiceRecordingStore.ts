@@ -5,12 +5,13 @@ import { referencedPromptStashFileIds } from "../promptStashStore";
 // key them by the draft attachment id, which survives reloads, moves and stashing.
 const DATABASE_NAME = "t3code:voice-recordings";
 const STORE_NAME = "recordings";
-// Another tab may have saved a recording its draft has not persisted yet.
-const PRUNE_MIN_AGE_MS = 60 * 60 * 1000;
+// Taking a stash entry precedes the debounced draft write in the restoring tab.
+// Start the grace period when a reference disappears, even for an old recording.
+const UNREFERENCED_GRACE_MS = 60 * 60 * 1000;
 
 interface StoredRecording {
   readonly file: File;
-  readonly savedAt: number;
+  readonly unreferencedSince?: number;
 }
 
 let database: Promise<IDBDatabase> | undefined;
@@ -53,10 +54,11 @@ async function withStore<A>(
   return request?.result;
 }
 
-async function pruneRecordings(now: number): Promise<void> {
+async function pruneRecordings(savedId: string, now: number): Promise<void> {
   const keep = referencedComposerDraftFileIds();
   const stashed = referencedPromptStashFileIds();
   if (!keep || !stashed) return;
+  keep.add(savedId);
   for (const id of stashed) keep.add(id);
   await withStore("readwrite", (store) => {
     const request = store.openCursor();
@@ -64,7 +66,11 @@ async function pruneRecordings(now: number): Promise<void> {
       const cursor = request.result;
       if (!cursor) return;
       const entry = cursor.value as StoredRecording;
-      if (!keep.has(String(cursor.key)) && now - entry.savedAt > PRUNE_MIN_AGE_MS) {
+      if (keep.has(String(cursor.key))) {
+        if (entry.unreferencedSince !== undefined) cursor.update({ file: entry.file });
+      } else if (entry.unreferencedSince === undefined) {
+        cursor.update({ file: entry.file, unreferencedSince: now });
+      } else if (now - entry.unreferencedSince > UNREFERENCED_GRACE_MS) {
         cursor.delete();
       }
       cursor.continue();
@@ -72,12 +78,11 @@ async function pruneRecordings(now: number): Promise<void> {
   });
 }
 
-export function saveVoiceRecording(id: string, file: File): void {
+export async function saveVoiceRecording(id: string, file: File): Promise<void> {
   if (typeof indexedDB === "undefined") return;
-  const now = Date.now();
-  const entry: StoredRecording = { file, savedAt: now };
-  void withStore("readwrite", (store) => store.put(entry, id))
-    .then(() => pruneRecordings(now))
+  const entry: StoredRecording = { file };
+  await withStore("readwrite", (store) => store.put(entry, id))
+    .then(() => pruneRecordings(id, Date.now()))
     .catch(() => undefined);
 }
 
