@@ -211,8 +211,27 @@ class WatcherTest(unittest.TestCase):
             self.marker.unlink()
         with patch("subprocess.run") as send:
             self.assertEqual(b"commit\n", self.guarded(before_ack=cancel))
-            send.assert_not_called()
+            send.assert_called_once()
+            notice = send.call_args.args[0][-1]
+            self.assertIn("original turns unconfirmed", notice)
+            self.assertNotIn("successfully", notice)
         self.assertIn("Could not confirm all original turns", self.log.getvalue())
+
+    def test_unavailable_turn_database_warns_the_coordinator_after_activation(self):
+        self.turns()
+        watcher.record(self.key, "notify", "thread")
+        def unavailable():
+            self.marker.unlink()
+            self.stack.enter_context(patch("sqlite3.connect", side_effect=sqlite3.OperationalError("private")))
+        with patch("subprocess.run") as send:
+            self.assertEqual(b"commit\n", self.guarded(before_ack=unavailable))
+            self.assertEqual(self.verified, [0])
+            send.assert_called_once()
+            notice = send.call_args.args[0][-1]
+            self.assertIn("original turns unconfirmed", notice)
+            self.assertIn("Check recovery before resuming", notice)
+            self.assertNotIn("private", notice)
+            self.assertEqual("attempted", watcher.disposition(self.key))
 
     def test_notice_follows_verified_idle_activation_only(self):
         self.listen()
@@ -290,7 +309,7 @@ class WatcherTest(unittest.TestCase):
         with self.assertRaises(watcher.Cancel):
             watcher.record(key, "notify", "--help")
 
-    def test_failed_activation_and_failed_delivery_never_retry(self):
+    def test_failed_activation_never_sends_or_retries(self):
         watcher.record(self.key, "notify", "thread")
         def fail(_):
             self.marker.unlink()

@@ -132,10 +132,12 @@ staging and before ending its turn. For example, with the version and thread ID
 in shell variables, run
 `~/.local/bin/t3-restart-when-idle --notify-thread "$version" "$thread_id"`.
 After verification the watcher queues a fixed status message through `t3 thread send`.
-The coordinator can then verify the host and release the pause. Cancelling or
+If the server is back but the original turns cannot be confirmed, the notice
+warns the coordinator to check recovery before resuming work. Cancelling or
 replacing the staging invalidates the registration. If Linux cannot confirm
 that the original marker was removed without replacement, the watcher suppresses
-the notice. Check the journal for suppression or delivery failures. An ambiguous send is never retried automatically.
+the notice. Check the journal for suppression or delivery failures. An ambiguous
+send is never retried automatically.
 
 To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
 Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.

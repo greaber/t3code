@@ -869,12 +869,12 @@ def original_consumed(fd):
     return False
 
 
-def report_activation(key, identity, candidate, events):
-    target = identity[3]
-    if candidate and candidate.turns:
+def confirmed_turns(turns):
+    try:
         with contextlib.closing(sqlite3.connect((DATA / "statev2.sqlite").as_uri() + "?mode=ro",
                                                uri=True, timeout=1)) as db:
-            for turn in candidate.turns:
+            db.execute("BEGIN")
+            for turn in turns:
                 if not db.execute("""
                     SELECT 1 FROM orchestration_v2_projection_runs r
                     JOIN orchestration_v2_projection_run_attempts a ON a.run_id=r.run_id
@@ -883,9 +883,21 @@ def report_activation(key, identity, candidate, events):
                         AND r.status IN ('running','completed') AND a.status IN ('running','completed')
                         AND t.status IN ('running','completed')
                 """, (turn["run_id"], turn["attempt_id"], turn["provider_turn_id"])).fetchone():
-                    print("Could not confirm all original turns after restart. Check recovery.", flush=True)
-                    return
+                    return False
+            return True
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def report_activation(key, identity, candidate, events):
+    target = identity[3]
+    outcome = "activated successfully."
+    if candidate and candidate.turns:
+        if confirmed_turns(candidate.turns):
             print(f"Confirmed {len(candidate.turns)} original provider turns.", flush=True)
+        else:
+            print("Could not confirm all original turns after restart. Check recovery.", flush=True)
+            outcome = "activated with original turns unconfirmed. Check recovery before resuming paused work."
 
     # A claim is attempted at most once, even when delivery times out. Never
     # resume work for a different staging, including a re-install of this version.
@@ -894,7 +906,7 @@ def report_activation(key, identity, candidate, events):
         if not original_consumed(events):
             print("Cannot confirm the original staging. Activation notice suppressed.", flush=True)
             return
-        message = f"[T3 Code automated update. No additional approval.] T3 {target} activated successfully."
+        message = f"[T3 Code automated update. No additional approval.] T3 {target} {outcome}"
         subprocess.run([RT / "versions" / target / "t3", "thread", "send", "--base-dir", BASE,
                         "--json", thread, message], check=True, timeout=30, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

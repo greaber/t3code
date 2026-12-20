@@ -380,6 +380,58 @@ it.layer(layerTest)("CodexDriver", (it) => {
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn)),
   );
 
+  it.effect.each([
+    { durable: true, explicit: false, expected: undefined },
+    { durable: true, explicit: true, expected: "configured" },
+    { durable: false, explicit: false, expected: "ambient" },
+  ])(
+    "passes the Claude SDK marker to Codex only when appropriate ($durable, $explicit)",
+    ({ durable, explicit, expected }) =>
+      Effect.gen(function* () {
+        const tempDir = (yield* ServerConfig.ServerConfig).stateDir;
+        const name = "CLAUDE_AGENT_SDK_VERSION";
+        const launches: Array<
+          Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
+        > = [];
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-launch-env"),
+          displayName: "Codex test",
+          enabled: false,
+          environment: explicit ? [{ name, value: "configured", sensitive: false }] : [],
+          config: { ...CodexDriver.defaultConfig(), homePath: tempDir },
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            [name]: "ambient",
+            T3CODE_DURABLE_CODEX: durable ? "1" : "0",
+            LANG: "C.UTF-8",
+          }),
+          Effect.provideService(CodexAdapterV2.CodexAppServerClientFactory, {
+            open: (launch) =>
+              Effect.sync(() => launches.push(launch)).pipe(
+                Effect.andThen(Effect.die("The fixture stops after recording the launch")),
+              ),
+          }),
+        );
+        yield* instance.orchestrationAdapter
+          .openSession({
+            threadId: ThreadId.make("launch-env-thread"),
+            providerSessionId: ProviderSessionId.make("launch-env-session"),
+            modelSelection: { instanceId: instance.instanceId, model: "gpt-6.3-astra" },
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: tempDir,
+            }),
+          })
+          .pipe(Effect.scoped, Effect.exit);
+        expect(launches).toHaveLength(1);
+        expect(launches[0]!.durable !== undefined).toBe(durable);
+        expect(launches[0]!.environment[name]).toBe(expected);
+        expect(launches[0]!.environment.LANG).toBe("C.UTF-8");
+      }),
+  );
+
   it.effect("points a shadow home's bundled marketplace at the shadow CODEX_HOME", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
