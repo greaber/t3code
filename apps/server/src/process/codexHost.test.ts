@@ -16,6 +16,7 @@ import { vi } from "vite-plus/test";
 
 import {
   canParkCodexSnapshot,
+  describeConnectionFailure,
   hasParkedCodexHost,
   hostKey,
   hostPaths,
@@ -413,6 +414,14 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
         env: await env("different", NodePath.dirname(test.input.stateDir)),
       }),
     ).rejects.toThrow();
+  });
+
+  it("keeps arbitrary host error text out of provider diagnostics", () => {
+    const reason = "Codex host launch settings changed";
+    expect(describeConnectionFailure(new Error(reason))).toBe(reason);
+    for (const cause of [new Error(reason + ": private value"), new Error("/private/path"), {}]) {
+      expect(describeConnectionFailure(cause)).toBe("Could not connect to the private Codex host");
+    }
   });
 
   it("survives a different Claude probe order but respects explicit launch settings", async () => {

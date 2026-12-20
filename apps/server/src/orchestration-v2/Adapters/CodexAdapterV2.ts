@@ -2549,12 +2549,7 @@ export const layerAppServerClientFactory: Layer.Layer<
                         }),
                       ),
                   }),
-                catch: (cause) =>
-                  toProtocolError(
-                    cause instanceof CodexHost.CodexHostConnectionError
-                      ? cause.message
-                      : "Could not connect to the private Codex host",
-                  ),
+                catch: (cause) => toProtocolError(CodexHost.describeConnectionFailure(cause)),
               }).pipe(
                 Effect.tapError((failure) =>
                   Effect.logWarning("Private Codex host connection failed", {
