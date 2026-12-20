@@ -182,6 +182,13 @@ class LiveHandoff(unittest.TestCase):
                             proc.wait()
                             raise
 
+            def app_preflight(previous_version):
+                context = json.dumps(dict(protocol=4, childVersion=previous_version, stagedRestart=True))
+                return json.loads(subprocess.check_output(
+                    [cli, "__service-preflight", "--database-path", data / "statev2.sqlite",
+                     "--launcher-protocol", "4"],
+                    cwd=repo, env={**env, "T3_SERVICE_LAUNCHER_CONTEXT": context}, timeout=15))
+
             with ThreadingHTTPServer(("127.0.0.1", 0), Responses) as mock:
                 origin = f"http://127.0.0.1:{mock.server_port}"
                 threading.Thread(target=mock.serve_forever, daemon=True).start()
@@ -218,6 +225,10 @@ class LiveHandoff(unittest.TestCase):
                         self.assertEqual(len({r[3] for r in original}), 2)
                         for row in original:
                             self.assertTrue(all(row[:5]))
+                        # Old app updates run the incoming executable before the old
+                        # launcher starts its trial. They do not use the watcher.
+                        legacy = app_preflight("0.1.13-grant.26")
+                        compatible = app_preflight(version)
                         (runtime / "desktop-update-restart").touch()
                     with server() as second:
                         self.assertEqual(turns(), original)
@@ -226,6 +237,10 @@ class LiveHandoff(unittest.TestCase):
                         wait_for_write(data, second, lambda: turns() == expected, 20)
                         self.assertEqual(turns(), expected)
                         self.assertEqual(len(commands), 2)
+                        self.assertEqual(legacy["status"], "blocked")
+                        self.assertIn("idle", legacy["reason"])
+                        self.assertEqual(compatible["status"], "ready")
+                        self.assertEqual(app_preflight("0.1.13-grant.26")["status"], "ready")
                         self.assertCountEqual([thread for thread, _ in replies], [r[3] for r in original])
                         for thread, (before, result, after) in replies:
                             self.assertIn(version, before)

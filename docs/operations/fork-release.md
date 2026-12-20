@@ -122,6 +122,8 @@ Pending runtime requests still block idle activation. Only transferring a live
 turn requires the incoming runtime to support the current Codex handoff format. The
 first upgrade from an earlier release to `0.1.13-grant.27` or later waits for idle.
 Older Codex hosts can include the Claude SDK probe in their launch identity.
+Use the watcher for that transition. The app’s Update action checks for active
+turns during preflight, but the outgoing app cannot reserve the idle window.
 For compatible live updates the watcher also checks the original runs, attempts
 and provider turns after activation.
 
@@ -131,8 +133,9 @@ in shell variables, run
 `~/.local/bin/t3-restart-when-idle --notify-thread "$version" "$thread_id"`.
 After verification the watcher queues a fixed status message through `t3 thread send`.
 The coordinator can then verify the host and release the pause. Cancelling or
-replacing the staging invalidates the registration. The journal reports delivery
-failures. An ambiguous send is never retried automatically.
+replacing the staging invalidates the registration. If Linux cannot confirm
+that the original marker was removed without replacement, the watcher suppresses
+the notice. Check the journal for suppression or delivery failures. An ambiguous send is never retried automatically.
 
 To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
 Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.

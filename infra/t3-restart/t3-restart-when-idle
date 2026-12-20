@@ -2,6 +2,7 @@
 """Report T3 update readiness. A user systemd path unit watches each staged update."""
 import argparse
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -825,7 +826,50 @@ def record(key, action, thread=None):
         tmp.replace(STATE / "last")
 
 
-def report_activation(key, identity, candidate):
+@contextlib.contextmanager
+def staging_events():
+    # The launcher unlinks the marker. Observe the directory before the final
+    # generation check so a replacement that is also consumed cannot go unseen.
+    libc = ctypes.CDLL(None)
+    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        # IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM/TO | IN_CREATE | IN_DELETE | IN_MOVE_SELF
+        mask = 0x002 | 0x004 | 0x040 | 0x080 | 0x100 | 0x200 | 0x800
+        if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(MARKER.parent), mask) < 0:
+            yield None
+        else:
+            yield fd
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def original_consumed(fd):
+    if fd is None:
+        return False
+    header = struct.Struct("iIII")
+    deleted = False
+    # Bound verification and fail closed on overflow or loss of the watch.
+    for _ in range(4):
+        try:
+            events = os.read(fd, 65536)
+        except BlockingIOError:
+            return deleted
+        offset = 0
+        while offset < len(events):
+            _, mask, _, size = header.unpack_from(events, offset)
+            offset += header.size
+            if not size:
+                return False
+            if events[offset:offset + size].rstrip(b"\0") == os.fsencode(MARKER.name):
+                if deleted or mask != 0x200:  # IN_DELETE
+                    return False
+                deleted = True
+            offset += size
+    return False
+
+
+def report_activation(key, identity, candidate, events):
     target = identity[3]
     if candidate and candidate.turns:
         with contextlib.closing(sqlite3.connect((DATA / "statev2.sqlite").as_uri() + "?mode=ro",
@@ -847,6 +891,9 @@ def report_activation(key, identity, candidate):
     # resume work for a different staging, including a re-install of this version.
     thread = notification(key)
     if thread and not MARKER.exists() and disposition(key) == "attempted":
+        if not original_consumed(events):
+            print("Cannot confirm the original staging. Activation notice suppressed.", flush=True)
+            return
         message = f"[T3 Code automated update. No additional approval.] T3 {target} activated successfully."
         subprocess.run([RT / "versions" / target / "t3", "thread", "send", "--base-dir", BASE,
                         "--json", thread, message], check=True, timeout=30, stdin=subprocess.DEVNULL,
@@ -877,6 +924,10 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
                 return sample
 
             def once(expected, candidate=None):
+                with staging_events() as events:
+                    attempt(expected, candidate, events)
+
+            def attempt(expected, candidate, events):
                 # Claim this staging before requesting activation. Even if the service
                 # fails to start or this process dies there must be no restart loop.
                 if candidate:
@@ -899,7 +950,7 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
                           "No retry for this staging.", flush=True)
                     return
                 try:
-                    report_activation(key, expected, candidate)
+                    report_activation(key, expected, candidate, events)
                 except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
                     print(f"Activated, but follow-up failed ({type(exc).__name__}). Check manually.", flush=True)
 

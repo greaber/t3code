@@ -229,6 +229,50 @@ class WatcherTest(unittest.TestCase):
             self.assertIn("No additional approval", args[-1])
             self.assertIn("Activation notice sent", self.log.getvalue())
 
+    def test_same_version_replaced_and_consumed_during_restart_suppresses_notice(self):
+        self.listen()
+        for replace in (True, False):
+            with self.subTest(replace=replace):
+                self.marker.write_text(self.identity[3])
+                self.key = watcher.generation()
+                watcher.record(self.key, "notify", "previous")
+                self.now = 0
+                self.verified.clear()
+
+                def restage():
+                    new = self.marker.with_suffix(".new") if replace else self.marker
+                    new.write_text(self.identity[3])
+                    if replace:
+                        new.replace(self.marker)
+                    self.marker.unlink()
+
+                with patch("subprocess.run") as send:
+                    self.assertEqual(b"commit\n", self.guarded(idle=True, before_ack=restage))
+                    self.assertEqual(self.verified, [0])
+                    send.assert_not_called()
+                self.assertEqual(watcher.disposition(self.key), "attempted")
+
+    def test_unavailable_staging_watch_suppresses_only_the_notice(self):
+        self.listen()
+        watcher.record(self.key, "notify", "waiting")
+        with patch("ctypes.CDLL") as libc, patch("subprocess.run") as send:
+            libc.return_value.inotify_init1.return_value = -1
+            self.assertEqual(b"commit\n", self.guarded(idle=True, before_ack=self.marker.unlink))
+            self.assertEqual(self.verified, [0])
+            self.assertEqual(watcher.disposition(self.key), "attempted")
+            self.assertIn("notice suppressed", self.log.getvalue())
+            send.assert_not_called()
+
+    def test_ordinary_idle_activation_with_unrelated_runtime_writes_delivers_notice(self):
+        watcher.record(self.key, "notify", "waiting")
+        def restart(_):
+            (self.base / "other").write_text("active")
+            self.marker.unlink()
+        with patch("subprocess.run") as send:
+            watcher.follow(probe=lambda _: {}, activate=restart, clock=lambda: self.now,
+                           pause=lambda seconds: setattr(self, "now", self.now + seconds))
+            send.assert_called_once()
+
     def test_cancel_or_restage_invalidates_notice(self):
         watcher.record(self.key, "notify", "waiting")
         with self.assertRaises(watcher.Cancel):
