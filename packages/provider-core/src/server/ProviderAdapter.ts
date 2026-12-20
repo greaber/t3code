@@ -793,6 +793,7 @@ export interface RunningProviderTurn {
 }
 
 export interface ReservableProviderTurn extends RunningProviderTurn {
+  readonly isItemCompleted: (nativeItemId: string) => Effect.Effect<boolean>;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly modelSelection: ModelSelection;
 }
@@ -806,7 +807,10 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly prefersDelegatedTaskReferences?: boolean;
   readonly restartReservation?: {
     readonly reserve: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
-    readonly confirm: (turns: readonly ReservableProviderTurn[]) => Effect.Effect<boolean>;
+    readonly confirm: (
+      turns: readonly ReservableProviderTurn[],
+      sessionCount: number,
+    ) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
   };
   readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;

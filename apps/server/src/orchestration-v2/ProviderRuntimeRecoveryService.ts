@@ -289,7 +289,7 @@ export const make = Effect.gen(function* () {
               if (!next) return false;
               prepared.push(next);
             }
-            return yield* reservation.confirm(prepared);
+            return yield* reservation.confirm(prepared, groups.size);
           }),
           cancel: reservation.cancel,
         });

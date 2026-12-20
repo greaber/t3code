@@ -3621,11 +3621,15 @@ effectIt.effect("reserves and rejoins a live turn without loading its output or 
       });
     }
     // Adoption needs the completed native ID, but must never decode the command body.
+    const itemId = IdAllocator.derive.turnItemFromProviderItem({
+      driver: providerThread.driver,
+      nativeItemId: "finished",
+    });
     yield* sql`
       INSERT INTO orchestration_v2_projection_turn_items (
         turn_item_id, thread_id, run_id, provider_turn_id, ordinal, type, status, updated_at, payload_json
       ) VALUES (
-        'item:rejoin', ${threadId}, ${run.id}, ${providerTurn.id}, 1, 'command_execution',
+        ${itemId}, ${threadId}, ${run.id}, ${providerTurn.id}, 1, 'command_execution',
         'completed', ${DateTime.formatIso(updatedAt)}, '{"nativeItemRef":{"nativeId":"finished"}}'
       )
     `;
@@ -3650,6 +3654,13 @@ effectIt.effect("reserves and rejoins a live turn without loading its output or 
       ).toBe(true);
     }
     expect(lookups).toHaveLength(6);
+    expect(yield* trace(reservation!.isItemCompleted("finished"))).toBe(true);
+    expect(yield* reservation!.isItemCompleted("uncommitted")).toBe(false);
+    const itemPlan = yield* sql.unsafe<{ detail: string }>(
+      `EXPLAIN QUERY PLAN ${queries.at(-1)!.query}`,
+      [threadId, providerTurn.id, itemId],
+    );
+    expect(itemPlan.some(({ detail }) => detail.includes("(turn_item_id=?)"))).toBe(true);
     expect(yield* service.rejoin!(target, Effect.succeed(true))).toBe(true);
     const input = harness.startRootRun.mock.calls[0]![0];
     expect(input.message.text).toBe(projection.messages[0]!.text);
