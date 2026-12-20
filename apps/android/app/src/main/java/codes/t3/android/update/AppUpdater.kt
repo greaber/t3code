@@ -6,7 +6,10 @@ import androidx.core.content.FileProvider
 import codes.t3.android.BuildConfig
 import codes.t3.android.protocol.T3AuthClient
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,24 +62,11 @@ class AppUpdater(
     private val httpClient: OkHttpClient,
     private val repoSlug: String = "greaber/t3code",
 ) {
-    private val json = T3AuthClient.DefaultJson
-
     private val downloads by lazy { ApkDownloads(File(context.cacheDir, "updates"), httpClient) }
     internal val checks = ReleaseChecks(fetch = ::fetchRelease)
 
     private suspend fun fetchRelease(): AppReleaseInfo? = withContext(Dispatchers.IO) {
-        val url = "https://api.github.com/repos/$repoSlug/releases?per_page=30"
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "T3-Android/${BuildConfig.VERSION_NAME}")
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw java.io.IOException("Update check failed (${resp.code})")
-            val body = resp.body?.string().orEmpty()
-            latestRelease(json.parseToJsonElement(body).jsonArray, BuildConfig.VERSION_NAME)
-        }
+        fetchAndroidRelease(httpClient, repoSlug)
     }
 
     suspend fun downloadAndInstall(
@@ -95,6 +85,35 @@ class AppUpdater(
     }
 
     companion object {
+        internal suspend fun fetchAndroidRelease(
+            httpClient: OkHttpClient,
+            repoSlug: String,
+        ): AppReleaseInfo? {
+            val current = BuildConfig.VERSION_NAME
+            var best: AppReleaseInfo? = null
+            // GitHub orders by release creation time. A backport can precede a newer version.
+            for (page in 1..10) {
+                currentCoroutineContext().ensureActive()
+                val request = Request.Builder()
+                    .url("https://api.github.com/repos/$repoSlug/releases?per_page=100&page=$page")
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "T3-Android/$current")
+                    .build()
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("Update check failed (${response.code})")
+                    val body = response.body?.string().orEmpty()
+                    val releases = T3AuthClient.DefaultJson.parseToJsonElement(body).jsonArray
+                    val candidate = latestRelease(releases, current)
+                    val previous = best
+                    if (candidate != null && (previous == null || isVersionNewer(candidate.versionName, previous.versionName))) {
+                        best = candidate
+                    }
+                    if (response.headers("Link").none { it.contains("rel=\"next\"") }) return best
+                }
+            }
+            throw IOException("Update check exceeded the release page limit")
+        }
+
         private val androidTag = Regex("""android-v?([0-9]+[.][0-9]+[.][0-9]+)""")
 
         internal fun latestRelease(releases: JsonArray, current: String): AppReleaseInfo? {
