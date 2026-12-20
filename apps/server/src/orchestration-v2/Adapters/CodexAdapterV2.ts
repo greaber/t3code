@@ -2549,8 +2549,15 @@ export const layerAppServerClientFactory: Layer.Layer<
                         }),
                       ),
                   }),
-                catch: () => toProtocolError("Could not connect to the private Codex host"),
-              }),
+                catch: (cause) => toProtocolError(CodexHost.describeConnectionFailure(cause)),
+              }).pipe(
+                Effect.tapError((failure) =>
+                  Effect.logWarning("Private Codex host connection failed", {
+                    operation: adopt ? "adopt" : "start",
+                    reason: failure.detail,
+                  }),
+                ),
+              ),
               (connection) => Effect.promise(() => connection.close()).pipe(Effect.ignoreCause),
             );
             const intake = yield* Latch.make(true);
@@ -2644,14 +2651,19 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     launchArgs: codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs),
   } satisfies CodexSettings;
 
+  const durable =
+    (yield* HostProcess.Platform) === "linux" &&
+    hostEnvironment.T3CODE_DURABLE_CODEX === "1" &&
+    hooks.resolveRuntime === undefined;
+
   return yield* makeCodexAdapterV2({
     instanceId,
     settings,
-    environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
-    durable:
-      (yield* HostProcess.Platform) === "linux" &&
-      hostEnvironment.T3CODE_DURABLE_CODEX === "1" &&
-      hooks.resolveRuntime === undefined,
+    environment: yield* mergeProviderInstanceEnvironment(
+      environment,
+      durable ? CodexHost.inheritedCodexEnvironment(hostEnvironment) : hostEnvironment,
+    ),
+    durable,
     clientFactory,
     digest,
     fileSystem,

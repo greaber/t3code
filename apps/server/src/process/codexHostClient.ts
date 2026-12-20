@@ -81,7 +81,7 @@ function socketPaths(key: string) {
 function checkSocketRoot() {
   const tmp = NodeFS.lstatSync("/tmp");
   if (!tmp.isDirectory() || tmp.uid !== 0 || !(tmp.mode & 0o1000)) {
-    throw new Error("Unsafe Codex host socket root.");
+    throw new Error(failure.control);
   }
 }
 
@@ -93,7 +93,7 @@ export function hostPaths(key: string) {
 function privateDirectory(path: string) {
   const dir = NodeFS.lstatSync(path, { throwIfNoEntry: false });
   if (dir && (!dir.isDirectory() || dir.uid !== process.geteuid?.() || (dir.mode & 0o077) !== 0)) {
-    throw new Error("Unsafe Codex host directory.");
+    throw new Error(failure.control);
   }
   return dir;
 }
@@ -278,7 +278,7 @@ async function launch(input: HostInput, config: HostBootstrap) {
       child.stdout.destroy();
       child.kill();
       child.unref();
-      reject(new Error("Codex host failed to start or is already running."));
+      reject(new Error(failure.start));
     };
     const timer = NodeTimers.setTimeout(failed, 10_000);
     child.once("error", failed);
@@ -298,9 +298,37 @@ async function launch(input: HostInput, config: HostBootstrap) {
   });
 }
 
+// The Claude SDK sets this on its first query, often between Codex startup and
+// adoption. Strip it before applying explicit provider settings, never from the identity alone.
+export function inheritedCodexEnvironment(host: NodeJS.ProcessEnv) {
+  const { CLAUDE_AGENT_SDK_VERSION: _sdk, ...environment } = host;
+  return environment;
+}
+
+// Only fixed diagnostics can cross the adapter log boundary. Never relay arbitrary
+// helper frames, launch arguments, paths or environment values.
+const failure = {
+  start: "Codex host failed to start or is already running",
+  control: "Codex host control socket missing or unsafe",
+  disconnect: "Codex host disconnected",
+  timeout: "Codex host timed out",
+  identity: "Codex host launch settings changed",
+  native: "Codex native socket changed or unavailable",
+  refused: "Codex host refused the handshake",
+  snapshot: "Codex host snapshot could not be decoded",
+};
+
+export function describeConnectionFailure(cause: unknown) {
+  const message = cause instanceof Error ? cause.message : undefined;
+  return (
+    Object.values(failure).find((reason) => reason === message) ??
+    "Could not connect to the private Codex host"
+  );
+}
+
 function connect(paths: HostPaths) {
   if (!privateDirectory(paths.directory) || !ownedSocket(paths.control)) {
-    throw new Error("Unsafe Codex host socket.");
+    throw new Error(failure.control);
   }
   const socket = NodeNet.createConnection(paths.control);
   const pending: Array<{
@@ -308,7 +336,7 @@ function connect(paths: HostPaths) {
     resolve(value: unknown): void;
     reject(reason: Error): void;
   }> = [];
-  const disconnected = new Error("Codex host disconnected.");
+  let disconnected = new Error(failure.disconnect);
   socket.on("close", () => {
     for (const waiter of pending.splice(0)) waiter.reject(disconnected);
   });
@@ -318,7 +346,10 @@ function connect(paths: HostPaths) {
     if (!waiter.probe && !pending.some((item) => !item.probe)) socket.setTimeout(0);
     waiter.resolve(frame);
   });
-  socket.on("timeout", () => socket.destroy());
+  socket.on("timeout", () => {
+    disconnected = new Error(failure.timeout);
+    socket.destroy();
+  });
   const request = (command: HostRequest) =>
     new Promise<unknown>((resolve, reject) => {
       if (socket.destroyed) return reject(disconnected);
@@ -434,13 +465,16 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
     const response = await request(
       input.adopt ? { type: "adopt", identity } : { type: "start", nonce },
     );
-    if (
-      typeof response !== "object" ||
-      response === null ||
-      !("metadata" in response) ||
-      !ownedSocket(paths.native)
-    ) {
-      throw new Error("Codex host unavailable or incompatible.");
+    if (response === "identity-changed") throw new Error(failure.identity);
+    if (response === "socket-changed") throw new Error(failure.native);
+    if (typeof response !== "object" || response === null || !("metadata" in response))
+      throw new Error(failure.refused);
+    if (!ownedSocket(paths.native)) throw new Error(failure.native);
+    let metadata: unknown;
+    try {
+      metadata = unpackSnapshot(response.metadata);
+    } catch {
+      throw new Error(failure.snapshot);
     }
     // Older helpers destroy the controller socket on an unknown command.
     const canReserve = "restartReservation" in response && response.restartReservation === true;
@@ -450,7 +484,7 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
     let cancelling: Promise<boolean> | undefined;
     return {
       socketPath: paths.native,
-      metadata: unpackSnapshot(response.metadata),
+      metadata,
       async register(input) {
         const result = await request({ type: "register", input });
         if (

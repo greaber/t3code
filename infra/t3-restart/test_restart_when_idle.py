@@ -104,7 +104,7 @@ class WatcherTest(unittest.TestCase):
         self.db = sqlite3.connect(data / "statev2.sqlite", check_same_thread=False)
         self.addCleanup(self.db.close)
         self.db.executescript(SCHEMA)
-        self.identity = ("a" * 32, str(os.getpid()), "1.0.0-grant.1", "1.0.0-grant.2")
+        self.identity = ("a" * 32, str(os.getpid()), "0.1.13-grant.25", "0.1.13-grant.26")
         self.marker = self.base / ".restart-pending"
         self.marker.write_text(self.identity[3])
         self.command = self.base / "versions" / self.identity[3] / "t3"
@@ -179,6 +179,186 @@ class WatcherTest(unittest.TestCase):
             result = pool.submit(self.exchange, **options)
             self.follow(until, step)
             return result.result()
+
+    def test_transition_to_new_launch_identity_requires_idle(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.26", "0.1.13-grant.27")
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.assertEqual(2, watcher.check(self.identity, allow_handoff=True)["agent runs"])
+        self.assertFalse(self.host.called)
+
+    def test_matching_new_runtime_verifies_both_original_turns(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.27", "0.1.13-grant.28")
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.marker.write_text(self.identity[3])
+        self.key = watcher.generation()
+        command = self.base / "versions" / self.identity[3] / "t3"
+        command.parent.mkdir()
+        command.touch()
+        self.preflight.return_value = json.dumps({
+            "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 2,
+        })
+        watcher.record(self.key, "notify", "coordinator")
+        with patch("subprocess.run") as send:
+            self.assertEqual(b"commit\n", self.guarded(before_ack=self.marker.unlink))
+            send.assert_called_once()
+            self.assertIn("activated successfully", send.call_args.args[0][-1])
+        self.assertIn("Confirmed 2 original provider turns", self.log.getvalue())
+
+    def test_replaced_turn_does_not_count_as_successful_handoff(self):
+        self.turns()
+        watcher.record(self.key, "notify", "thread")
+        def cancel():
+            self.db.execute("UPDATE orchestration_v2_projection_runs SET status='cancelled' WHERE run_id='r1'")
+            self.db.commit()
+            self.marker.unlink()
+        with patch("subprocess.run") as send:
+            self.assertEqual(b"commit\n", self.guarded(before_ack=cancel))
+            send.assert_called_once()
+            notice = send.call_args.args[0][-1]
+            self.assertIn("original turns unconfirmed", notice)
+            self.assertNotIn("successfully", notice)
+        self.assertIn("Could not confirm all original turns", self.log.getvalue())
+
+    def test_unavailable_turn_database_warns_the_coordinator_after_activation(self):
+        self.turns()
+        watcher.record(self.key, "notify", "thread")
+        def unavailable():
+            self.marker.unlink()
+            self.stack.enter_context(patch("sqlite3.connect", side_effect=sqlite3.OperationalError("private")))
+        with patch("subprocess.run") as send:
+            self.assertEqual(b"commit\n", self.guarded(before_ack=unavailable))
+            self.assertEqual(self.verified, [0])
+            send.assert_called_once()
+            notice = send.call_args.args[0][-1]
+            self.assertIn("original turns unconfirmed", notice)
+            self.assertIn("Check recovery before resuming", notice)
+            self.assertNotIn("private", notice)
+            self.assertEqual("attempted", watcher.disposition(self.key))
+
+    def test_notice_rejects_unsendable_threads_without_locking_out_a_correction(self):
+        self.db.executemany("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?)", [
+            ("archived", "{}", None, "then"),
+            ("deleted", "{}", "then", None),
+            ("moving", '{"handoff":{"state":"departing"}}', None, None),
+            ("moved", '{"handoff":{"state":"departed"}}', None, None),
+            ("native", '{"creationSource":"provider","lineage":{"relationshipToParent":"subagent"}}', None, None),
+            ("local", '{"creationSource":"mcp"}', None, None),
+        ])
+        self.db.commit()
+        for thread in ("absent", "archived", "deleted", "moving", "moved", "native"):
+            with self.subTest(thread=thread), patch("sys.stderr", new_callable=io.StringIO), \
+                    patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], thread]):
+                with self.assertRaises(SystemExit) as exc:
+                    watcher.main()
+                self.assertEqual(2, exc.exception.code)
+                self.assertIsNone(watcher.notification(self.key))
+        with patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], "local"]):
+            watcher.main()
+        self.assertEqual("local", watcher.notification(self.key))
+
+    def test_notice_follows_verified_idle_activation_only(self):
+        self.listen()
+        thread = "thread:project:mcp%3A123:456"
+        self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'{}',NULL,NULL)", (thread,))
+        self.db.commit()
+        with patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], thread]):
+            watcher.main()
+        with patch("subprocess.run") as send:
+            send.side_effect = lambda *a, **kw: self.assertEqual([0], self.verified)
+            self.guarded(idle=True, before_ack=self.marker.unlink)
+            send.assert_called_once()
+            args = send.call_args.args[0]
+            self.assertEqual([self.command, "thread", "send", "--base-dir", self.base, "--json", thread], args[:-1])
+            self.assertIn(self.identity[3], args[-1])
+            self.assertIn("No additional approval", args[-1])
+            self.assertIn("Activation notice sent", self.log.getvalue())
+
+    def test_same_version_replaced_and_consumed_during_restart_suppresses_notice(self):
+        self.listen()
+        for replace in (True, False):
+            with self.subTest(replace=replace):
+                self.marker.write_text(self.identity[3])
+                self.key = watcher.generation()
+                watcher.record(self.key, "notify", "previous")
+                self.now = 0
+                self.verified.clear()
+
+                def restage():
+                    new = self.marker.with_suffix(".new") if replace else self.marker
+                    new.write_text(self.identity[3])
+                    if replace:
+                        new.replace(self.marker)
+                    self.marker.unlink()
+
+                with patch("subprocess.run") as send:
+                    self.assertEqual(b"commit\n", self.guarded(idle=True, before_ack=restage))
+                    self.assertEqual(self.verified, [0])
+                    send.assert_not_called()
+                self.assertEqual(watcher.disposition(self.key), "attempted")
+
+    def test_unavailable_staging_watch_suppresses_only_the_notice(self):
+        self.listen()
+        watcher.record(self.key, "notify", "waiting")
+        with patch("ctypes.CDLL") as libc, patch("subprocess.run") as send:
+            libc.return_value.inotify_init1.return_value = -1
+            self.assertEqual(b"commit\n", self.guarded(idle=True, before_ack=self.marker.unlink))
+            self.assertEqual(self.verified, [0])
+            self.assertEqual(watcher.disposition(self.key), "attempted")
+            self.assertIn("notice suppressed", self.log.getvalue())
+            send.assert_not_called()
+
+    def test_ordinary_idle_activation_with_unrelated_runtime_writes_delivers_notice(self):
+        watcher.record(self.key, "notify", "waiting")
+        def restart(_):
+            (self.base / "other").write_text("active")
+            self.marker.unlink()
+        with patch("subprocess.run") as send:
+            watcher.follow(probe=lambda _: {}, activate=restart, clock=lambda: self.now,
+                           pause=lambda seconds: setattr(self, "now", self.now + seconds))
+            send.assert_called_once()
+
+    def test_cancel_or_restage_invalidates_notice(self):
+        watcher.record(self.key, "notify", "waiting")
+        with self.assertRaises(watcher.Cancel):
+            watcher.record(self.key, "notify", "other")
+        watcher.record(self.key, "skipped")
+        watcher.record(self.key, "arm")
+        self.assertIsNone(watcher.notification(self.key))
+        watcher.record(self.key, "notify", "waiting")
+        new = self.marker.with_suffix(".new")
+        new.write_text(self.identity[3])
+        new.replace(self.marker)
+        key = watcher.generation()
+        self.assertNotEqual(self.key, key)
+        self.assertIsNone(watcher.notification(key))
+        with self.assertRaises(watcher.Cancel):
+            watcher.record(key, "notify", "--help")
+
+    def test_failed_activation_never_sends_or_retries(self):
+        watcher.record(self.key, "notify", "thread")
+        def fail(_):
+            self.activated.append(self.now)
+            raise RuntimeError("failed verification")
+        def pause(seconds):
+            self.now += seconds
+            if self.now >= 3 * watcher.WINDOW:
+                self.marker.unlink()
+        with patch("subprocess.run") as send:
+            watcher.follow(probe=lambda _: {}, activate=fail, clock=lambda: self.now, pause=pause)
+            send.assert_not_called()
+            self.assertEqual([watcher.WINDOW], self.activated)
+            self.assertEqual("attempted", watcher.disposition(self.key))
+
+    def test_notice_timeout_leaves_the_update_claimed(self):
+        self.listen()
+        watcher.record(self.key, "notify", "thread")
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("send", 30)) as send:
+            self.guarded(idle=True, before_ack=self.marker.unlink)
+            send.assert_called_once()
+        self.assertEqual("attempted", watcher.disposition(self.key))
+        self.assertIn("Activated, but follow-up failed", self.log.getvalue())
 
     def test_idle_without_socket_still_rechecks_and_claims_once(self):
         self.follow(2 * watcher.WINDOW)
@@ -509,8 +689,10 @@ class WatcherTest(unittest.TestCase):
 
     def test_downgrade_only_uses_idle_path(self):
         self.turns()
-        self.identity = (*self.identity[:2], "1.0.0-grant.10", self.identity[3])
+        self.identity = (*self.identity[:2], "1.0.0-grant.10", "1.0.0-grant.2")
+        self.marker.write_text(self.identity[3])
         self.snapshot.return_value = (self.identity, None, 1)
+        self.assertEqual(2, watcher.check(self.identity, allow_handoff=True)["agent runs"])
         self.follow(330)
         self.assertFalse(self.activated)
         self.preflight.assert_not_called()
@@ -583,9 +765,18 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(self.verified)
         self.assertFalse(self.activated)
 
+    def test_late_explicit_refusal_permits_a_later_attempt(self):
+        self.turns()
+        self.assertEqual(b"commit\n", self.guarded(accepted=b"declined\n",
+                                                   before_ack=lambda: setattr(self, "now", 6)))
+        self.assertIsNone(watcher.disposition(self.key))
+        self.assertFalse(self.verified)
+        self.assertFalse(self.activated)
+
     def test_lost_commit_ack_never_retries_this_staging(self):
         self.turns()
         self.assertEqual(b"commit\n", self.guarded(1000, accepted=b""))
+        self.assertEqual([0], self.verified)
         self.assertEqual("attempted", watcher.disposition(self.key))
         self.assertFalse(self.activated)
         self.preflight.assert_called_once()
@@ -593,7 +784,30 @@ class WatcherTest(unittest.TestCase):
     def test_stale_ack_does_not_restart(self):
         self.turns()
         self.assertEqual(b"commit\n", self.guarded(before_ack=lambda: setattr(self, "now", 31)))
+        self.assertEqual([31], self.verified)
+        self.assertEqual("attempted", watcher.disposition(self.key))
         self.assertFalse(self.activated)
+
+    def test_notice_after_verified_activation_even_if_commit_ack_is_late_or_lost(self):
+        self.listen()
+        for ack, delay in ((b"", 0), (b"requested\n", 6)):
+            with self.subTest(ack=ack):
+                self.marker.write_text(self.identity[3])
+                self.key = watcher.generation()
+                watcher.record(self.key, "notify", "coordinator")
+                self.now = 0
+                self.verified.clear()
+
+                def activated():
+                    self.now = delay
+                    self.marker.unlink()
+
+                with patch("subprocess.run") as send:
+                    self.assertEqual(b"commit\n", self.guarded(idle=True, accepted=ack, before_ack=activated))
+                    self.assertEqual([delay], self.verified)
+                    send.assert_called_once()
+                self.assertEqual("attempted", watcher.disposition(self.key))
+                self.assertFalse(self.activated)
 
     def test_refused_connection_and_preflight_timeout_do_not_claim(self):
         self.turns()

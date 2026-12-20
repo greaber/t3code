@@ -119,7 +119,41 @@ An idle server can grant this reservation starting with a **running** version of
 a minute free of recent turns followed by five quiet minutes and a final check.
 Saved feedback, thread-move and environment-link cards survive idle updates.
 Pending runtime requests still block idle activation. Only transferring a live
-turn requires the incoming runtime to support the current Codex handoff format.
+turn requires the incoming runtime to support the current Codex handoff format. The
+first upgrade from an earlier release to `0.1.13-grant.27` or later waits for idle.
+Older Codex hosts can include the Claude SDK probe in their launch identity.
+For compatible live updates the watcher also checks the original runs, attempts
+and provider turns after activation.
+
+Use the watcher for that first upgrade. On older Linux services with durable
+Codex sessions, the app checks for active turns but cannot reserve the idle
+window. While turns are active, the check blocks both Update and prefetch.
+Agent commands carry a thread ID and can still stage the release. With the
+watcher active and `version` set to the target release, run
+`t3 update "$version" </dev/null`. If an unmarked shell inherited the service’s
+launcher context, use `env -u T3_SERVICE_LAUNCHER_CONTEXT t3 update "$version" </dev/null`.
+With input from `/dev/null` and no `--yes`, the CLI defers the restart to
+the watcher. Verify the idle reservation in the journal before resuming work.
+
+When pausing work for an update, a local coordinator can register once after
+staging and before ending its turn. For example, with the version and thread ID
+in shell variables, run
+`~/.local/bin/t3-restart-when-idle --notify-thread "$version" "$thread_id"`.
+Registration checks that the thread is local and can receive messages. If the
+check fails, correct the ID and try again. After verification the watcher
+queues a fixed status message through `t3 thread send`.
+If the server is back but the original turns cannot be confirmed, the notice
+warns the coordinator to check recovery before resuming work. Cancelling or
+replacing the staging invalidates the registration. If Linux cannot confirm
+that the original marker was removed without replacement, the watcher suppresses
+the notice. Check the journal for suppression or delivery failures. An ambiguous
+send is never retried automatically.
+
+To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
+Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.
+Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It starts two real turns
+with a local Responses stub, temporary home and private launcher. It checks
+original command results and MCP calls on both sides of the restart.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had
