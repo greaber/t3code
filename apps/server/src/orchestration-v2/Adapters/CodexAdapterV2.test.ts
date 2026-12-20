@@ -1965,6 +1965,8 @@ describe("CodexAdapterV2 session initialize", () => {
     "overlapping commands",
     "open reasoning",
     "delayed MCP app",
+    "open patches",
+    "live completion",
     "saved handle",
     "richer replay",
     "early output",
@@ -1994,7 +1996,21 @@ describe("CodexAdapterV2 session initialize", () => {
         processId: "17",
         commandActions: [],
       };
-      const long = scenario === "long history";
+      const liveCompletion = scenario === "live completion";
+      const long = scenario === "long history" || liveCompletion;
+      const patches = scenario === "open patches";
+      const patch = {
+        type: "fileChange",
+        id: "original-patch",
+        status: "inProgress",
+        changes: [
+          {
+            path: "/workspace/example",
+            kind: { type: "update", move_path: null },
+            diff: "-old\n+new\n",
+          },
+        ],
+      };
       const shared = scenario === "shared deadline";
       const stale = scenario === "stale boundary" || shared;
       const uncommitted = scenario === "uncommitted boundary";
@@ -2017,27 +2033,20 @@ describe("CodexAdapterV2 session initialize", () => {
       const appDone = yield* Deferred.make<void>();
       const saved = { ...command, id: "saved", processId: "15" };
       const done = { ...saved, status: "completed", exitCode: 0 };
-      const start = (
-        item: (Omit<typeof command, "processId"> & { processId: string | null }) | typeof app,
-      ) => ({
+      const start = (item: object) => ({
         type: "emit_inbound" as const,
         frame: {
           method: "item/started",
           params: { threadId: nativeThreadId, turnId: "retry", startedAtMs: 1782622441000, item },
         },
       });
-      const complete = {
+      const complete = (item: object) => ({
         type: "emit_inbound" as const,
         frame: {
           method: "item/completed",
-          params: {
-            threadId: nativeThreadId,
-            turnId: "retry",
-            completedAtMs: 1782622441001,
-            item: done,
-          },
+          params: { threadId: nativeThreadId, turnId: "retry", completedAtMs: 1782622441001, item },
         },
-      };
+      });
       let watcher: PortScanner.AgentCommandStopWatcher | undefined;
       const previewStarted = yield* Deferred.make<void>();
       const session = yield* openReplaySession(
@@ -2129,19 +2138,9 @@ describe("CodexAdapterV2 session initialize", () => {
                   },
                 ]
               : []),
-            ...(capture
-              ? [
-                  start(app),
-                  {
-                    ...complete,
-                    frame: {
-                      ...complete.frame,
-                      params: { ...complete.frame.params, item: appResult },
-                    },
-                  },
-                ]
-              : []),
-            ...(boundary ? [start(saved), complete] : []),
+            ...(capture ? [start(app), complete(appResult)] : []),
+            ...(patches ? [start(patch)] : []),
+            ...(boundary ? [start(saved), complete(done)] : []),
             ...(!overlapCommands
               ? [start(scenario === "richer replay" ? { ...command, processId: null } : command)]
               : []),
@@ -2297,6 +2296,7 @@ describe("CodexAdapterV2 session initialize", () => {
                 aggregatedOutput: overlap ? "before restart\nnew output\n" : "before restart\n",
               };
       const replay: CodexReplay.CodexAppServerReplayEntry[] = [];
+      if (liveCompletion) replay.push(complete({ ...command, status: "completed", exitCode: 0 }));
       if (scenario === "richer replay" || early)
         replay.push({
           type: "emit_inbound",
@@ -2463,7 +2463,10 @@ describe("CodexAdapterV2 session initialize", () => {
                         : [
                             ...(recovered || commentary ? [{ turnId: "retry", item: next }] : []),
                             ...(commentary ? [{ turnId: "retry", item: note }] : []),
-                            { turnId: "retry", item: history },
+                            ...(patches
+                              ? [{ turnId: "retry", item: { ...patch, id: "new-patch" } }]
+                              : []),
+                            ...(!liveCompletion ? [{ turnId: "retry", item: history }] : []),
                             ...(long || stale ? [{ turnId: "retry", item: done }] : []),
                           ],
                 },
@@ -2485,6 +2488,13 @@ describe("CodexAdapterV2 session initialize", () => {
         return;
       }
       yield* rejoin;
+      if (liveCompletion) {
+        const idle = { ...turn, runningCommandIds: [] };
+        assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([idle]));
+        assert.isTrue(yield* resumed.runtime.parkForRestart!([idle]));
+        assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, []);
+        return;
+      }
       if (reasoning || capture) {
         const observed = yield* resumed.events.pipe(
           Stream.filter(
@@ -2559,6 +2569,12 @@ describe("CodexAdapterV2 session initialize", () => {
       assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([turn]));
       assert.isTrue(yield* resumed.runtime.parkForRestart!([turn]));
       if (long) assert.include(parked[0], { historyAnchor: saved.id });
+      if (patches)
+        assert.sameMembers((parked[0] as { openHistoryItems: string[] }).openHistoryItems, [
+          patch.id,
+          "new-patch",
+          command.id,
+        ]);
       assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, [
         { id: command.id, processId: "17" },
       ]);
