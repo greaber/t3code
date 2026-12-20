@@ -1,6 +1,7 @@
 import type { ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
@@ -21,7 +23,6 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
 import * as HandoffGit from "./handoff/HandoffGit.ts";
 
@@ -67,7 +68,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const repoIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const git = yield* HandoffGit.HandoffGit;
-  const vcs = yield* VcsProcess.VcsProcess;
+  const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const httpClient = yield* HttpClient.HttpClient;
   const crypto = yield* Digest.Digest;
@@ -118,34 +119,40 @@ const make = Effect.gen(function* () {
         ),
       )
       .pipe(Effect.timeout(HUB_TIMEOUT));
-    return put.status === 200;
+    yield* HttpClientResponse.filterStatusOk(put);
+    return true;
   });
 
-  const gitFingerprint = Effect.fn("ClusterBackupService.gitFingerprint")(
-    function* (cwd: string) {
-      const head = yield* vcs.run({
-        operation: "ClusterBackup.head",
-        command: "git",
-        cwd,
-        args: ["rev-parse", "--verify", "HEAD"],
-        timeoutMs: 10_000,
-        allowNonZeroExit: true,
-      });
-      if (head.exitCode !== 0) return null;
-      const status = yield* vcs.run({
-        operation: "ClusterBackup.status",
-        command: "git",
-        cwd,
-        args: ["status", "--porcelain=v1", "--untracked-files=normal"],
-        timeoutMs: 15_000,
-        allowNonZeroExit: true,
-      });
-      if (status.exitCode !== 0) return null;
-      const combined = `${head.stdout.trim()}\n${status.stdout}`;
-      return yield* sha256Hex(new TextEncoder().encode(combined));
-    },
-    Effect.orElseSucceed(() => null),
-  );
+  const prepareBundle = Effect.fn("ClusterBackupService.prepareBundle")(function* (
+    cwd: string,
+    hubOrigin: string,
+  ) {
+    const outDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-cluster-backup-" });
+    const handoffId = `mirror-${yield* random.uuidV4()}`;
+    const prepared = yield* git.prepare({ cwd, handoffId, outDir });
+    const upload = yield* Effect.cached(
+      Effect.gen(function* () {
+        const packed = yield* prepared.pack;
+        const bytes = yield* fileSystem.readFile(packed.bundlePath);
+        const bundleSha256 = yield* sha256Hex(bytes);
+        yield* uploadBlobIfMissing(
+          hubOrigin,
+          bundleSha256,
+          bytes,
+          "application/x-git-bundle",
+          "git_bundle",
+        );
+        return {
+          branch: packed.branch,
+          tip: packed.tip,
+          snapshot: packed.snapshot,
+          bundleSha256,
+          bundleBytes: packed.bundleBytes,
+        };
+      }),
+    );
+    return { fingerprint: prepared.fingerprint, upload };
+  });
 
   const syncOnce: ClusterBackupService["Service"]["syncOnce"] = Effect.fn(
     "ClusterBackupService.syncOnce",
@@ -169,6 +176,8 @@ const make = Effect.gen(function* () {
       .toSorted((a, b) => Number(b.updatedAt) - Number(a.updatedAt))
       .slice(0, MAX_THREADS_PER_SWEEP);
 
+    // A project checkout can back many threads. Capture it only once per sweep.
+    const checkouts = new Map<string, Effect.Success<ReturnType<typeof prepareBundle>> | null>();
     let bundlesUploaded = 0;
     let attachmentsUploaded = 0;
 
@@ -179,23 +188,15 @@ const make = Effect.gen(function* () {
       );
       const cwd = thread.worktreePath ?? project?.workspaceRoot;
       if (cwd !== undefined) {
-        const fp = yield* gitFingerprint(cwd);
-        if (fp !== null && lastFingerprintByThread.get(thread.id) !== fp) {
+        let checkout = checkouts.get(cwd);
+        if (checkout === undefined) {
+          checkout = yield* prepareBundle(cwd, hubOrigin).pipe(Effect.orElseSucceed(() => null));
+          checkouts.set(cwd, checkout);
+        }
+        if (checkout !== null && lastFingerprintByThread.get(thread.id) !== checkout.fingerprint) {
+          const { fingerprint, upload } = checkout;
           const uploaded = yield* Effect.gen(function* () {
-            const tempDir = yield* fileSystem.makeTempDirectoryScoped({
-              prefix: "t3-cluster-backup-",
-            });
-            const handoffId = `mirror-${fp.slice(0, 12)}`;
-            const packed = yield* git.pack({ cwd, handoffId, outDir: tempDir });
-            const bundleBytes = yield* fileSystem.readFile(packed.bundlePath);
-            const bundleSha = yield* sha256Hex(bundleBytes);
-            yield* uploadBlobIfMissing(
-              hubOrigin,
-              bundleSha,
-              bundleBytes,
-              "application/x-git-bundle",
-              "git_bundle",
-            );
+            const bundle = yield* upload;
             const repoKey =
               project === undefined
                 ? null
@@ -207,33 +208,23 @@ const make = Effect.gen(function* () {
                 ).pipe(
                   HttpClientRequest.setBody(
                     HttpBody.jsonUnsafe({
-                      branch: packed.branch,
-                      tip: packed.tip,
-                      snapshot: packed.snapshot,
+                      ...bundle,
                       repoCanonicalKey: repoKey,
-                      bundleSha256: bundleSha,
-                      bundleBytes: packed.bundleBytes,
                     }),
                   ),
                 ),
               )
               .pipe(Effect.timeout(HUB_TIMEOUT));
             if (metaResp.status === 200) {
-              lastFingerprintByThread.set(thread.id, fp);
+              lastFingerprintByThread.set(thread.id, fingerprint);
               return true;
             }
             return false;
           }).pipe(
-            Effect.scoped,
             Effect.catchTags({
-              HandoffNotARepositoryError: () =>
-                Effect.sync(() => {
-                  lastFingerprintByThread.set(thread.id, fp);
-                  return false;
-                }),
               HandoffTooLargeError: () =>
                 Effect.sync(() => {
-                  lastFingerprintByThread.set(thread.id, fp);
+                  lastFingerprintByThread.set(thread.id, fingerprint);
                   return false;
                 }),
             }),
@@ -292,7 +283,7 @@ const make = Effect.gen(function* () {
     }
 
     return { bundlesUploaded, attachmentsUploaded };
-  });
+  }, Effect.scoped);
 
   const start_: ClusterBackupService["Service"]["start_"] = () =>
     Effect.suspend(() => {

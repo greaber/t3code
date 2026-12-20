@@ -28,6 +28,26 @@ describe("ClusterBackupService", () => {
   it.effect("uploads changed WIP git bundles once and deduplicates unchanged sweeps", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const git = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-git-" });
+      const run = (...args: string[]) =>
+        git.run({ cwd, command: "git", operation: "ClusterBackupService.test", args });
+      yield* run("init", "--quiet", "--initial-branch=main");
+      const tracked = path.join(cwd, "main.ts");
+      yield* fs.writeFileString(tracked, "one");
+      yield* run("add", "main.ts");
+      yield* run(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+      );
+      yield* fs.writeFileString(tracked, "two");
       const blobPuts: Array<string> = [];
       const bundleMetaPuts: Array<string> = [];
       const existingBlobs = new Set<string>();
@@ -110,7 +130,7 @@ describe("ClusterBackupService", () => {
                     runtimeMode: "auto" as const,
                     interactionMode: "default" as const,
                     branch: "grant/feature",
-                    worktreePath: "/tmp/wt",
+                    worktreePath: cwd,
                     lineage: {
                       rootThreadId: threadId,
                       parentThreadId: null,
@@ -152,7 +172,7 @@ describe("ClusterBackupService", () => {
               Effect.succeedSome({
                 id: projectId,
                 title: "t3code",
-                workspaceRoot: "/d/repos/t3code",
+                workspaceRoot: cwd,
                 defaultModelSelection: null,
                 scripts: [],
                 createdAt: DateTime.formatIso(now),
@@ -177,41 +197,8 @@ describe("ClusterBackupService", () => {
               }),
           }),
         ),
-        Layer.provide(
-          Layer.mock(VcsProcess.VcsProcess)({
-            run: (input) =>
-              Effect.succeed({
-                exitCode: 0 as VcsProcess.VcsProcessOutput["exitCode"],
-                stdout: input.args.includes("HEAD")
-                  ? "1111111111111111111111111111111111111111\n"
-                  : " M file.ts\n",
-                stderr: "",
-                stdoutTruncated: false,
-                stderrTruncated: false,
-              }),
-          }),
-        ),
-        Layer.provide(
-          Layer.mock(HandoffGit.HandoffGit)({
-            pack: ({ outDir, handoffId }) =>
-              Effect.gen(function* () {
-                const fs = yield* FileSystem.FileSystem;
-                const p = yield* Path.Path;
-                const bundlePath = p.join(outDir, `${handoffId}.bundle`);
-                yield* fs.writeFile(bundlePath, new Uint8Array([9, 8, 7, 6])).pipe(Effect.orDie);
-                return {
-                  bundlePath,
-                  bundleBytes: 4,
-                  branch: "grant/feature",
-                  tip: "1111111111111111111111111111111111111111",
-                  snapshot: "2222222222222222222222222222222222222222",
-                  baseRemoteUrl: null,
-                };
-              }).pipe(Effect.provide(NodeServices.layer)),
-          }),
-        ),
+        Layer.provide(HandoffGit.layer),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, fakeHttp)),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
       vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
@@ -219,20 +206,42 @@ describe("ClusterBackupService", () => {
         const res = yield* ClusterBackupService.ClusterBackupService.pipe(
           Effect.flatMap((svc) =>
             Effect.gen(function* () {
-              const first = yield* svc.syncOnce();
-              const second = yield* svc.syncOnce();
-              return { first, second };
+              const sync = () =>
+                svc.syncOnce().pipe(Effect.map((result) => result.bundlesUploaded));
+              const first = yield* sync();
+              const unchanged = yield* sync();
+              yield* fs.writeFileString(tracked, "six");
+              const edited = yield* sync();
+              yield* fs.makeDirectory(path.join(cwd, "new"));
+              const untracked = path.join(cwd, "new", "file");
+              yield* fs.writeFileString(untracked, "one");
+              const added = yield* sync();
+              yield* fs.writeFileString(untracked, "two");
+              const rewritten = yield* sync();
+              return { first, unchanged, edited, added, rewritten, final: yield* sync() };
             }),
           ),
           Effect.provide(testLayer),
         );
-        expect(res.first.bundlesUploaded).toBe(1);
-        expect(res.second.bundlesUploaded).toBe(0);
-        expect(blobPuts).toHaveLength(1);
-        expect(bundleMetaPuts).toHaveLength(1);
+        expect(res).toEqual({
+          first: 1,
+          unchanged: 0,
+          edited: 1,
+          added: 1,
+          rewritten: 1,
+          final: 0,
+        });
+        expect(new Set(blobPuts).size).toBe(4);
+        expect(bundleMetaPuts).toHaveLength(4);
       } finally {
         vi.unstubAllEnvs();
       }
-    }),
+    }).pipe(
+      Effect.provide(
+        VcsProcess.layer.pipe(
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
   );
 });

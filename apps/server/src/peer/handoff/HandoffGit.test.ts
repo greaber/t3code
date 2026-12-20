@@ -244,6 +244,34 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     ),
   );
 
+  it.effect("restores a mirrored bundle by its snapshot without the original handoff ID", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, outDir, root } = yield* repos;
+        const worktreePath = path.join(root, "resumed");
+        yield* workOnLaptop(laptop);
+        const packed = yield* handoff.pack({
+          cwd: laptop,
+          handoffId: "mirror-0123456789ab",
+          outDir,
+        });
+        yield* handoff.apply({
+          ...packed,
+          repoRoot: box,
+          worktreePath,
+          handoffId: null,
+        });
+        assert.equal(
+          yield* fs.readFileString(path.join(worktreePath, "app.ts")),
+          "export const version = 3;\n",
+        );
+      }),
+    ),
+  );
+
   it.effect("preserves a branch ending in a nonbreaking space, even when already checked out", () =>
     Effect.scoped(
       Effect.gen(function* () {

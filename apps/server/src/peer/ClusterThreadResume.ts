@@ -375,7 +375,7 @@ const make = Effect.gen(function* () {
               .apply({
                 repoRoot: localProject.workspaceRoot,
                 worktreePath,
-                handoffId: meta.snapshot.slice(0, 16),
+                handoffId: null,
                 bundlePath: bundleFile,
                 branch: meta.branch,
                 tip: meta.tip,
