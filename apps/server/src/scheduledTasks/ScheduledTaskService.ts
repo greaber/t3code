@@ -1289,10 +1289,10 @@ export const layer = Layer.effect(
 
         if (
           trigger === "scheduled" &&
-          Exit.isFailure(result) &&
-          Cause.hasInterruptsOnly(result.cause)
+          result._tag === "Failure" &&
+          Cause.hasInterruptsOnly<unknown>(result.cause)
         ) {
-          return yield* Effect.failCause(result.cause);
+          return yield* Effect.interrupt;
         }
         const runSucceeded = result._tag === "Success";
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);

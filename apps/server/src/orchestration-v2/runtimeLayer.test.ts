@@ -8608,6 +8608,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* orchestrator.dispatch({
           type: "thread.unsnooze",
           commandId: CommandId.make("restart-unsnooze"),
+          reason: "user",
           threadId,
         });
         yield* orchestrator.dispatch(command);
