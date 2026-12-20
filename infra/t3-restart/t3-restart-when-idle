@@ -674,12 +674,17 @@ def guarded_claim(identity, candidate, key, inspect, clock):
                 "The staged runtime changed. No restart.")
         remaining()
         record(key, "attempted")
-        if exchange(b"commit\n", b"requested\n", b"declined\n") == b"declined\n":
+        try:
+            reply = exchange(b"commit\n", b"requested\n", b"declined\n")
+        except (Cancel, OSError):
+            # The launcher dispatch precedes the acknowledgement. Keep the claim
+            # and check the new process even if the socket closed or timed out.
+            return False
+        if reply == b"declined\n":
             # Only an explicit pre-launch refusal allows another attempt.
-            # An ambiguous disconnect must keep the one-attempt protection.
             record(key, "declined")
             raise Cancel("Reservation declined at commit. Will recheck.")
-    remaining()
+    return True
 
 
 def restart(identity):
@@ -875,13 +880,15 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
                 # Claim this staging before requesting activation. Even if the service
                 # fails to start or this process dies there must be no restart loop.
                 if candidate:
-                    guarded_claim(expected, candidate, key, inspect, clock)
-                    print(f"Requested guarded activation of {expected[3]}.", flush=True)
+                    if guarded_claim(expected, candidate, key, inspect, clock):
+                        print(f"Requested guarded activation of {expected[3]}.", flush=True)
+                    else:
+                        print("Commit acknowledgement uncertain. Verifying without retrying.", flush=True)
                 else:
                     record(key, "attempted")
                     print(f"Quiet window and final check passed. Activating {expected[3]}.", flush=True)
                 try:
-                    # The exact serving process has requested its own replacement.
+                    # A guarded commit may already have reached the launcher.
                     # Never issue an unconditional stop after the reservation expires.
                     if candidate:
                         verify(expected)

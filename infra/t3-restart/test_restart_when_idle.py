@@ -595,8 +595,10 @@ class WatcherTest(unittest.TestCase):
 
     def test_downgrade_only_uses_idle_path(self):
         self.turns()
-        self.identity = (*self.identity[:2], "1.0.0-grant.10", self.identity[3])
+        self.identity = (*self.identity[:2], "1.0.0-grant.10", "1.0.0-grant.2")
+        self.marker.write_text(self.identity[3])
         self.snapshot.return_value = (self.identity, None, 1)
+        self.assertEqual(2, watcher.check(self.identity, allow_handoff=True)["agent runs"])
         self.follow(330)
         self.assertFalse(self.activated)
         self.preflight.assert_not_called()
@@ -672,6 +674,7 @@ class WatcherTest(unittest.TestCase):
     def test_lost_commit_ack_never_retries_this_staging(self):
         self.turns()
         self.assertEqual(b"commit\n", self.guarded(1000, accepted=b""))
+        self.assertEqual([0], self.verified)
         self.assertEqual("attempted", watcher.disposition(self.key))
         self.assertFalse(self.activated)
         self.preflight.assert_called_once()
@@ -679,7 +682,30 @@ class WatcherTest(unittest.TestCase):
     def test_stale_ack_does_not_restart(self):
         self.turns()
         self.assertEqual(b"commit\n", self.guarded(before_ack=lambda: setattr(self, "now", 31)))
+        self.assertEqual([31], self.verified)
+        self.assertEqual("attempted", watcher.disposition(self.key))
         self.assertFalse(self.activated)
+
+    def test_notice_after_verified_activation_even_if_commit_ack_is_late_or_lost(self):
+        self.listen()
+        for ack, delay in ((b"", 0), (b"requested\n", 6)):
+            with self.subTest(ack=ack):
+                self.marker.write_text(self.identity[3])
+                self.key = watcher.generation()
+                watcher.record(self.key, "notify", "coordinator")
+                self.now = 0
+                self.verified.clear()
+
+                def activated():
+                    self.now = delay
+                    self.marker.unlink()
+
+                with patch("subprocess.run") as send:
+                    self.assertEqual(b"commit\n", self.guarded(idle=True, accepted=ack, before_ack=activated))
+                    self.assertEqual([delay], self.verified)
+                    send.assert_called_once()
+                self.assertEqual("attempted", watcher.disposition(self.key))
+                self.assertFalse(self.activated)
 
     def test_refused_connection_and_preflight_timeout_do_not_claim(self):
         self.turns()
