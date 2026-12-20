@@ -805,7 +805,10 @@ export interface RejoiningProviderTurn extends RunningProviderTurn {
 export interface ProviderAdapterV2SessionRuntime {
   readonly restartReservation?: {
     readonly reserve: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
-    readonly confirm: (turns: readonly ReservableProviderTurn[]) => Effect.Effect<boolean>;
+    readonly confirm: (
+      turns: readonly ReservableProviderTurn[],
+      sessionCount: number,
+    ) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
   };
   readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;

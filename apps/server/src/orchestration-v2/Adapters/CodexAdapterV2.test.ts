@@ -1961,7 +1961,10 @@ describe("CodexAdapterV2 session initialize", () => {
     "long history",
     "uncommitted boundary",
     "stale boundary",
+    "shared deadline",
     "overlapping commands",
+    "open reasoning",
+    "delayed MCP app",
     "saved handle",
     "richer replay",
     "early output",
@@ -1992,13 +1995,31 @@ describe("CodexAdapterV2 session initialize", () => {
         commandActions: [],
       };
       const long = scenario === "long history";
-      const stale = scenario === "stale boundary";
+      const shared = scenario === "shared deadline";
+      const stale = scenario === "stale boundary" || shared;
       const uncommitted = scenario === "uncommitted boundary";
       const overlapCommands = scenario === "overlapping commands";
-      const boundary = long || stale || uncommitted || overlapCommands;
+      const reasoning = scenario === "open reasoning";
+      const capture = scenario === "delayed MCP app";
+      const unfinished = overlapCommands || reasoning || capture;
+      const boundary = long || stale || uncommitted || unfinished;
+      const app = {
+        id: "app",
+        type: "mcpToolCall",
+        server: "weather",
+        tool: "forecast",
+        arguments: {},
+        mcpAppResourceUri: "ui://weather/app",
+        status: "inProgress",
+      };
+      const appResult = { ...app, status: "completed", result: { content: [] } };
+      const savedDone = yield* Deferred.make<void>();
+      const appDone = yield* Deferred.make<void>();
       const saved = { ...command, id: "saved", processId: "15" };
       const done = { ...saved, status: "completed", exitCode: 0 };
-      const start = (item: Omit<typeof command, "processId"> & { processId: string | null }) => ({
+      const start = (
+        item: (Omit<typeof command, "processId"> & { processId: string | null }) | typeof app,
+      ) => ({
         type: "emit_inbound" as const,
         frame: {
           method: "item/started",
@@ -2091,16 +2112,70 @@ describe("CodexAdapterV2 session initialize", () => {
               },
             },
             ...(overlapCommands ? [start(command)] : []),
+            ...(reasoning
+              ? [
+                  {
+                    type: "emit_inbound" as const,
+                    frame: {
+                      method: "item/reasoning/summaryTextDelta",
+                      params: {
+                        threadId: nativeThreadId,
+                        turnId: "retry",
+                        itemId: "thought",
+                        summaryIndex: 0,
+                        delta: "partial",
+                      },
+                    },
+                  },
+                ]
+              : []),
+            ...(capture
+              ? [
+                  start(app),
+                  {
+                    ...complete,
+                    frame: {
+                      ...complete.frame,
+                      params: { ...complete.frame.params, item: appResult },
+                    },
+                  },
+                ]
+              : []),
             ...(boundary ? [start(saved), complete] : []),
             ...(!overlapCommands
               ? [start(scenario === "richer replay" ? { ...command, processId: null } : command)]
               : []),
+            ...(capture
+              ? [
+                  {
+                    type: "expect_outbound" as const,
+                    frame: {
+                      id: 5,
+                      method: "mcpServer/resource/read",
+                      params: {
+                        threadId: nativeThreadId,
+                        server: app.server,
+                        uri: app.mcpAppResourceUri,
+                      },
+                    },
+                  },
+                  {
+                    type: "emit_inbound" as const,
+                    label: "app-ready",
+                    frame: { id: 5, result: { contents: [] } },
+                  },
+                ]
+              : []),
           ]),
         }),
         (entry) =>
-          entry.label === "first-failed" && scenario === "old preview stop"
-            ? Deferred.await(previewStarted).pipe(Effect.andThen(() => watcher!.onStop("preview")))
-            : Effect.void,
+          entry.label === "app-ready"
+            ? Deferred.await(savedDone)
+            : entry.label === "first-failed" && scenario === "old preview stop"
+              ? Deferred.await(previewStarted).pipe(
+                  Effect.andThen(() => watcher!.onStop("preview")),
+                )
+              : Effect.void,
         undefined,
         parked,
         (value) =>
@@ -2119,7 +2194,6 @@ describe("CodexAdapterV2 session initialize", () => {
       const retryScheduled = yield* Deferred.make<number>();
       const active = yield* Deferred.make<OrchestrationV2ProviderTurn>();
       const started = yield* Deferred.make<void>();
-      const savedDone = yield* Deferred.make<void>();
       yield* session.events.pipe(
         Stream.runForEach((event) => {
           if (
@@ -2130,6 +2204,11 @@ describe("CodexAdapterV2 session initialize", () => {
           if (event.type === "turn_item.updated") {
             if (event.turnItem.type === "error" && event.turnItem.retry?.retryDelayMs != null)
               return Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs);
+            if (
+              event.turnItem.nativeItemRef?.nativeId === app.id &&
+              event.turnItem.status === "completed"
+            )
+              return Deferred.succeed(appDone, undefined);
             if (event.turnItem.nativeItemRef?.nativeId === saved.id)
               return event.turnItem.status === "completed"
                 ? Deferred.succeed(savedDone, undefined)
@@ -2149,6 +2228,7 @@ describe("CodexAdapterV2 session initialize", () => {
       const providerTurn = yield* Deferred.await(active);
       yield* Deferred.await(started);
       if (boundary) yield* Deferred.await(savedDone);
+      if (capture) yield* Deferred.await(appDone);
       const reservation = session.runtime.restartReservation;
       assert.isDefined(reservation);
       const turn = {
@@ -2172,31 +2252,33 @@ describe("CodexAdapterV2 session initialize", () => {
         modelSelection: input.modelSelection,
         isItemCompleted: (id: string) => Effect.succeed(id === saved.id),
       };
-      if (boundary && !overlapCommands)
+      if (boundary && !unfinished)
         assert.isFalse(
-          yield* reservation.confirm([
-            { ...prepared, isItemCompleted: () => Effect.succeed(false) },
-          ]),
+          yield* reservation.confirm(
+            [{ ...prepared, isItemCompleted: () => Effect.succeed(false) }],
+            1,
+          ),
         );
-      assert.isTrue(yield* reservation.confirm([prepared]));
+      assert.isTrue(yield* reservation.confirm([prepared], 1));
       assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
       const completedItems = new Set<string>();
       if (boundary) {
         const snapshot = parked[0] as { historyAnchor?: string };
-        assert.equal(snapshot.historyAnchor, overlapCommands ? undefined : saved.id);
+        assert.equal(snapshot.historyAnchor, unfinished ? undefined : saved.id);
         if (!uncommitted) completedItems.add(saved.id);
       }
       if (long || stale) {
-        // More than 448 full 64-item pages. Following the older cursor would
-        // exceed the startup budget on the affected server.
+        // Either more than half the shared allowance, or more than 448 full
+        // pages, enough to exceed the startup deadline on the affected server.
+        const count = shared ? 2048 : 30_000;
         const { positions } = parked[0] as {
           positions: { id: string; ordinal: number; startedAt: number }[];
         };
-        for (const pos of positions) pos.ordinal += 30_000;
+        for (const pos of positions) pos.ordinal += count;
         positions.splice(
           stale ? 1 : 0,
           0,
-          ...Array.from({ length: 30_000 }, (_, i) => {
+          ...Array.from({ length: count }, (_, i) => {
             const id = "old-" + i;
             completedItems.add(id);
             return { id, ordinal: 201 + i, startedAt: 1782622440000 };
@@ -2252,7 +2334,7 @@ describe("CodexAdapterV2 session initialize", () => {
               },
             },
           });
-      const older = scenario === "live retry" || overlapCommands || uncommitted;
+      const older = scenario === "live retry" || unfinished || uncommitted;
       if (older)
         replay.push(
           {
@@ -2262,7 +2344,9 @@ describe("CodexAdapterV2 session initialize", () => {
               result: {
                 nextCursor: "older",
                 data: [
-                  ...(uncommitted ? [{ turnId: "retry", item: history }] : []),
+                  ...(uncommitted || capture || reasoning
+                    ? [{ turnId: "retry", item: history }]
+                    : []),
                   { turnId: "retry", item: boundary ? done : command },
                 ],
               },
@@ -2360,15 +2444,28 @@ describe("CodexAdapterV2 session initialize", () => {
                 id: older ? 7 : 6,
                 result: {
                   nextCursor: long ? "saved-prefix" : null,
-                  data:
-                    scenario === "missing" || scenario === "live retry" || uncommitted
-                      ? []
-                      : [
-                          ...(recovered || commentary ? [{ turnId: "retry", item: next }] : []),
-                          ...(commentary ? [{ turnId: "retry", item: note }] : []),
-                          { turnId: "retry", item: history },
-                          ...(long || stale ? [{ turnId: "retry", item: done }] : []),
-                        ],
+                  data: reasoning
+                    ? [
+                        {
+                          turnId: "retry",
+                          item: {
+                            type: "reasoning",
+                            id: "thought",
+                            summary: ["final summary"],
+                            content: [],
+                          },
+                        },
+                      ]
+                    : capture
+                      ? [{ turnId: "retry", item: { ...appResult, mcpAppResourceUri: undefined } }]
+                      : scenario === "missing" || scenario === "live retry" || uncommitted
+                        ? []
+                        : [
+                            ...(recovered || commentary ? [{ turnId: "retry", item: next }] : []),
+                            ...(commentary ? [{ turnId: "retry", item: note }] : []),
+                            { turnId: "retry", item: history },
+                            ...(long || stale ? [{ turnId: "retry", item: done }] : []),
+                          ],
                 },
               },
             },
@@ -2388,6 +2485,27 @@ describe("CodexAdapterV2 session initialize", () => {
         return;
       }
       yield* rejoin;
+      if (reasoning || capture) {
+        const observed = yield* resumed.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.status === "completed" &&
+              (reasoning
+                ? event.turnItem.type === "reasoning" && event.turnItem.text === "final summary"
+                : event.turnItem.nativeItemRef?.nativeId === app.id),
+          ),
+          Stream.runHead,
+        );
+        assert.isTrue(Option.isSome(observed));
+      }
+      if (shared) {
+        const again = resumed.runtime.restartReservation!;
+        assert.isTrue(yield* again.reserve([turn]));
+        assert.isTrue(yield* again.confirm([prepared], 1));
+        assert.isFalse(yield* again.confirm([prepared], 2));
+        return;
+      }
       if (recovered || commentary) {
         const updated = { ...turn, runningCommandIds: [command.id, next.id] };
         if (recovered) yield* TestClock.adjust("11 minutes");
