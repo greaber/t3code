@@ -104,7 +104,7 @@ class WatcherTest(unittest.TestCase):
         self.db = sqlite3.connect(data / "statev2.sqlite", check_same_thread=False)
         self.addCleanup(self.db.close)
         self.db.executescript(SCHEMA)
-        self.identity = ("a" * 32, str(os.getpid()), "1.0.0-grant.1", "1.0.0-grant.2")
+        self.identity = ("a" * 32, str(os.getpid()), "0.1.13-grant.25", "0.1.13-grant.26")
         self.marker = self.base / ".restart-pending"
         self.marker.write_text(self.identity[3])
         self.command = self.base / "versions" / self.identity[3] / "t3"
@@ -179,6 +179,92 @@ class WatcherTest(unittest.TestCase):
             result = pool.submit(self.exchange, **options)
             self.follow(until, step)
             return result.result()
+
+    def test_transition_to_new_launch_identity_requires_idle(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.26", "0.1.13-grant.27")
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.assertEqual(2, watcher.check(self.identity, allow_handoff=True)["agent runs"])
+        self.assertFalse(self.host.called)
+
+    def test_matching_new_runtime_verifies_both_original_turns(self):
+        self.turns()
+        self.identity = (*self.identity[:2], "0.1.13-grant.27", "0.1.13-grant.28")
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.marker.write_text(self.identity[3])
+        self.key = watcher.generation()
+        command = self.base / "versions" / self.identity[3] / "t3"
+        command.parent.mkdir()
+        command.touch()
+        self.preflight.return_value = json.dumps({
+            "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 2,
+        })
+        self.assertEqual(b"commit\n", self.guarded())
+        self.assertIn("Confirmed 2 original provider turns", self.log.getvalue())
+
+    def test_replaced_turn_does_not_count_as_successful_handoff(self):
+        self.turns()
+        watcher.record(self.key, "notify", "thread")
+        def cancel():
+            self.db.execute("UPDATE orchestration_v2_projection_runs SET status='cancelled' WHERE run_id='r1'")
+            self.db.commit()
+            self.marker.unlink()
+        with patch("subprocess.run") as send:
+            self.assertEqual(b"commit\n", self.guarded(before_ack=cancel))
+            send.assert_not_called()
+        self.assertIn("Could not confirm all original turns", self.log.getvalue())
+
+    def test_notice_follows_verified_idle_activation_only(self):
+        self.listen()
+        thread = "thread:project:mcp%3A123:456"
+        with patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], thread]):
+            watcher.main()
+        with patch("subprocess.run") as send:
+            send.side_effect = lambda *a, **kw: self.assertEqual([0], self.verified)
+            self.guarded(idle=True, before_ack=self.marker.unlink)
+            send.assert_called_once()
+            args = send.call_args.args[0]
+            self.assertEqual([self.command, "thread", "send", "--base-dir", self.base, "--json", thread], args[:-1])
+            self.assertIn(self.identity[3], args[-1])
+            self.assertIn("No additional approval", args[-1])
+            self.assertIn("Activation notice sent", self.log.getvalue())
+
+    def test_cancel_or_restage_invalidates_notice(self):
+        watcher.record(self.key, "notify", "waiting")
+        with self.assertRaises(watcher.Cancel):
+            watcher.record(self.key, "notify", "other")
+        watcher.record(self.key, "skipped")
+        watcher.record(self.key, "arm")
+        self.assertIsNone(watcher.notification(self.key))
+        watcher.record(self.key, "notify", "waiting")
+        new = self.marker.with_suffix(".new")
+        new.write_text(self.identity[3])
+        new.replace(self.marker)
+        key = watcher.generation()
+        self.assertNotEqual(self.key, key)
+        self.assertIsNone(watcher.notification(key))
+        with self.assertRaises(watcher.Cancel):
+            watcher.record(key, "notify", "--help")
+
+    def test_failed_activation_and_failed_delivery_never_retry(self):
+        watcher.record(self.key, "notify", "thread")
+        def fail(_):
+            self.marker.unlink()
+            raise RuntimeError("failed verification")
+        with patch("subprocess.run") as send:
+            watcher.follow(probe=lambda _: {}, activate=fail, clock=lambda: self.now,
+                           pause=lambda seconds: setattr(self, "now", self.now + seconds))
+            send.assert_not_called()
+            self.assertEqual("attempted", watcher.disposition(self.key))
+
+    def test_notice_timeout_leaves_the_update_claimed(self):
+        self.listen()
+        watcher.record(self.key, "notify", "thread")
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("send", 30)) as send:
+            self.guarded(idle=True, before_ack=self.marker.unlink)
+            send.assert_called_once()
+        self.assertEqual("attempted", watcher.disposition(self.key))
+        self.assertIn("Activated, but follow-up failed", self.log.getvalue())
 
     def test_idle_without_socket_still_rechecks_and_claims_once(self):
         self.follow(2 * watcher.WINDOW)

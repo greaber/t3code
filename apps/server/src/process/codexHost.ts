@@ -66,7 +66,7 @@ export async function runCodexHost(
   let parked: { metadata: unknown } | undefined;
   let nativeInode: number | undefined;
   let stopping = false;
-  let retiring = false;
+  let stopReply: boolean | "identity-changed" | "socket-changed" = false;
   let deadline = NodeTimers.setTimeout(stop, 10_000);
   const server = NodeNet.createServer((socket) => {
     socket.unref();
@@ -98,7 +98,7 @@ export async function runCodexHost(
       void removeHostDirectory(paths, nativeInode)
         .finally(() => lock.close())
         .then(
-          () => controller?.end(retiring ? "true\n" : "false\n"),
+          () => controller?.end(JSON.stringify(stopReply) + "\n"),
           () => controller?.destroy(),
         );
     };
@@ -160,7 +160,7 @@ export async function runCodexHost(
     }
     if (command.type === "retire" && !controller && parked) {
       controller = socket.setTimeout(0);
-      retiring = true;
+      stopReply = true;
       return stop();
     }
     if (command.type === "start" && !controller && !child && command.nonce === config.nonce) {
@@ -176,7 +176,10 @@ export async function runCodexHost(
     }
     if (command.type === "adopt" && !controller && parked) {
       controller = socket.setTimeout(0);
-      if (command.identity !== config.identity || !ownsNativeSocket()) return stop();
+      if (command.identity !== config.identity || !ownsNativeSocket()) {
+        stopReply = command.identity !== config.identity ? "identity-changed" : "socket-changed";
+        return stop();
+      }
       NodeTimers.clearTimeout(deadline);
       socket.write(handshake(parked.metadata));
       parked = undefined;

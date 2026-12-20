@@ -119,7 +119,26 @@ An idle server can grant this reservation starting with a **running** version of
 a minute free of recent turns followed by five quiet minutes and a final check.
 Saved feedback, thread-move and environment-link cards survive idle updates.
 Pending runtime requests still block idle activation. Only transferring a live
-turn requires the incoming runtime to support the current Codex handoff format.
+turn requires the incoming runtime to support the current Codex handoff format. The
+first upgrade from an earlier release to `0.1.13-grant.27` or later waits for idle.
+Older Codex hosts can include the Claude SDK probe in their launch identity.
+For compatible live updates the watcher also checks the original runs, attempts
+and provider turns after activation.
+
+When pausing work for an update, a local coordinator can register once after
+staging and before ending its turn. For example, with the version and thread ID
+in shell variables, run
+`~/.local/bin/t3-restart-when-idle --notify-thread "$version" "$thread_id"`.
+After verification the watcher queues a fixed status message through `t3 thread send`.
+The coordinator can then verify the host and release the pause. Cancelling or
+replacing the staging invalidates the registration. The journal reports delivery
+failures. An ambiguous send is never retried automatically.
+
+To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
+Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.
+Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It starts two real turns
+with a local Responses stub, temporary home and private launcher. It checks
+original command results and MCP calls on both sides of the restart.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had

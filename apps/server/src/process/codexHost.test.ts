@@ -19,6 +19,7 @@ import {
   hasParkedCodexHost,
   hostKey,
   hostPaths,
+  inheritedCodexEnvironment,
   lockHost,
   openCodexHost,
   readFrames,
@@ -414,12 +415,31 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     ).rejects.toThrow();
   });
 
+  it("survives a different Claude probe order but respects explicit launch settings", async () => {
+    await using test = await fixture();
+    const ambient = { ...test.input.env, CLAUDE_AGENT_SDK_VERSION: "probe" };
+    const host = await test.open({ env: inheritedCodexEnvironment(ambient) });
+    const original = await identify(host);
+    expect(await host.park({})).toBe(true);
+    await host.close();
+    const next = await test.open({ adopt: true, env: inheritedCodexEnvironment(test.input.env) });
+    expect(await identify(next)).toEqual(original);
+    expect(await next.park({})).toBe(true);
+    await next.close();
+    // An override applied after filtering must still change the identity.
+    await expect(test.open({ adopt: true, env: ambient })).rejects.toMatchObject({
+      message: "Codex host launch settings changed",
+    });
+  });
+
   it("rejects a changed provider environment and retires the parked process before returning", async () => {
     await using test = await fixture();
     const host = await test.open();
     expect(await host.park({})).toBe(true);
     await host.close();
-    await expect(test.open({ adopt: true, env: { TEST_VALUE: "changed" } })).rejects.toThrow();
+    await expect(test.open({ adopt: true, env: { TEST_VALUE: "changed" } })).rejects.toMatchObject({
+      message: "Codex host launch settings changed",
+    });
     expect(await test.parked()).toBe(false);
     await expect(NodeFSP.stat(host.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
   });

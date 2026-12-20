@@ -50,6 +50,11 @@ def grant_version(version):
     return tuple(map(int, match.groups())) if match else None
 
 
+def handoff_format(version):
+    # Older hosts may have captured the Claude SDK probe in their launch identity.
+    return 2 if grant_version(version) >= grant_version("0.1.13-grant.27") else 1
+
+
 def snapshot():
     info = dict(line.split("=", 1) for line in output(
         "systemctl", "--user", "show", "t3code.service",
@@ -566,7 +571,7 @@ def check(expected, *, allow_handoff=False):
             # to account for each item on top of the ordinary work checks.
             if not busy and current >= grant_version("0.1.13-grant.25"):
                 candidate = Handoff((), ())
-            elif busy.get("agent runs"):
+            elif busy.get("agent runs") and handoff_format(identity[2]) == handoff_format(identity[3]):
                 candidate = handoff(db, busy)
             # Earlier servers require a gap between commands.
             if candidate and candidate.commands and current < grant_version("0.1.13-grant.19"):
@@ -627,7 +632,7 @@ def guarded_claim(identity, candidate, key, inspect, clock):
     require(isinstance(result, dict) and result.get("status") == "ready" and result.get("version") == target
             and result.get("launcherProtocol") == 4, "Staged runtime is not ready for this launcher. Waiting.")
     if candidate.turns:
-        require(type(result.get("codexHandoff")) is int and result["codexHandoff"] == 1,
+        require(type(result.get("codexHandoff")) is int and result["codexHandoff"] == handoff_format(identity[2]),
                 "Staged runtime did not confirm Codex handoff. Waiting.")
     require(path == guard_socket(pid), "Restart socket disappeared. Waiting.")
     deadline = clock() + GUARD_BUDGET
@@ -770,7 +775,22 @@ def disposition(key):
     return record[1] if record[0] == key else None
 
 
-def record(key, action):
+THREAD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9%._:-]*")
+
+
+def notification(key):
+    try:
+        staging, thread = (STATE / "notify").read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    if staging != key:
+        return None
+    if not THREAD_ID.fullmatch(thread):
+        raise ValueError("Invalid notification thread")
+    return thread
+
+
+def record(key, action, thread=None):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -786,9 +806,47 @@ def record(key, action):
                 (STATE / "last").unlink()
             return
         require(not prior, f"This update was already {prior}.")
+        if action == "notify":
+            require(THREAD_ID.fullmatch(thread), "Invalid thread id.")
+            require(notification(key) in (None, thread), "Another thread is already waiting.")
+            tmp = STATE / "notify.tmp"
+            tmp.write_text(f"{key}\n{thread}\n")
+            tmp.replace(STATE / "notify")
+            return
+        if action == "skipped":
+            (STATE / "notify").unlink(missing_ok=True)
         tmp = STATE / "last.tmp"
         tmp.write_text(f"{key}\n{action}\n")
         tmp.replace(STATE / "last")
+
+
+def report_activation(key, identity, candidate):
+    target = identity[3]
+    if candidate and candidate.turns:
+        with contextlib.closing(sqlite3.connect((DATA / "statev2.sqlite").as_uri() + "?mode=ro",
+                                               uri=True, timeout=1)) as db:
+            for turn in candidate.turns:
+                if not db.execute("""
+                    SELECT 1 FROM orchestration_v2_projection_runs r
+                    JOIN orchestration_v2_projection_run_attempts a ON a.run_id=r.run_id
+                    JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id=a.attempt_id
+                    WHERE r.run_id=? AND a.attempt_id=? AND t.provider_turn_id=?
+                        AND r.status IN ('running','completed') AND a.status IN ('running','completed')
+                        AND t.status IN ('running','completed')
+                """, (turn["run_id"], turn["attempt_id"], turn["provider_turn_id"])).fetchone():
+                    print("Could not confirm all original turns after restart. Check recovery.", flush=True)
+                    return
+            print(f"Confirmed {len(candidate.turns)} original provider turns.", flush=True)
+
+    # A claim is attempted at most once, even when delivery times out. Never
+    # resume work for a different staging, including a re-install of this version.
+    thread = notification(key)
+    if thread and not MARKER.exists() and disposition(key) == "attempted":
+        message = f"[T3 Code automated update. No additional approval.] T3 {target} activated successfully."
+        subprocess.run([RT / "versions" / target / "t3", "thread", "send", "--base-dir", BASE,
+                        "--json", thread, message], check=True, timeout=30, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("Activation notice sent.", flush=True)
 
 
 def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.monotonic, pause=time.sleep):
@@ -832,6 +890,11 @@ def follow(*, probe=None, activate=restart, verify=verify_restart, clock=time.mo
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     print(f"Restart or verification failed ({type(exc).__name__}). Check service status. "
                           "No retry for this staging.", flush=True)
+                    return
+                try:
+                    report_activation(key, expected, candidate)
+                except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
+                    print(f"Activated, but follow-up failed ({type(exc).__name__}). Check manually.", flush=True)
 
             watch(identity, probe=inspect, activate=once, clock=clock, pause=pause)
         except Cancel as exc:
@@ -853,10 +916,23 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--arm", action="store_true", help="resume a skipped staged update")
     mode.add_argument("--cancel", action="store_true", help="skip the current staging only")
+    mode.add_argument("--notify-thread", nargs=2, metavar=("VERSION", "THREAD"),
+                      help="notify a local coordinator after this staging activates")
     mode.add_argument("--follow", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.follow:
         follow()
+        return
+    if args.notify_thread:
+        version, thread = args.notify_thread
+        try:
+            key = generation()
+            require(grant_version(version) and key.startswith(version + ":"), "Different staged version.")
+            require(snapshot()[0][3] == version, "The staged version changed.")
+            record(key, "notify", thread)
+        except (Cancel, FileNotFoundError) as exc:
+            parser.error(str(exc) if isinstance(exc, Cancel) else "No staged restart pending.")
+        print(f"Activation notice armed for this staging of {version}.")
         return
     print("Automatic restart:", output("systemctl", "--user", "show", "-p", "ActiveState", "--value", UNIT + ".path"),
           f"(first safe reservation or {WINDOW // 60} quiet minutes without a guard)")
@@ -870,6 +946,8 @@ def main():
         return
     identity = snapshot()[0]
     print(f"Running {identity[2]}, staged {identity[3]}.")
+    if notification(key):
+        print("Activation notice armed for this staging.")
     held = disposition(key)
     if held:
         print(f"Automatic restart {held} for this staging.")
