@@ -546,6 +546,7 @@ export class EnvironmentAuth extends Context.Service<
       ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
     readonly createPairingLink: (input?: {
+      readonly callerSessionId?: AuthSessionId;
       readonly ttl?: Duration.Duration;
       readonly label?: string;
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
@@ -556,7 +557,9 @@ export class EnvironmentAuth extends Context.Service<
       readonly requiresConnectApproval?: boolean;
     }) => Effect.Effect<
       IssuedPairingLink,
-      ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
+      | ServerAuthInvalidCredentialError
+      | ServerAuthInternalError
+      | ManagedLimits.ManagedPolicyRefusedError
     >;
     /**
      * The one-time credential T3 Connect hands a device. With approval required, an untrusted
@@ -590,9 +593,12 @@ export class EnvironmentAuth extends Context.Service<
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
     readonly issuePairingCredential: (
       input?: AuthCreatePairingCredentialInput,
+      callerSessionId?: AuthSessionId,
     ) => Effect.Effect<
       AuthPairingCredentialResult,
-      ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
+      | ServerAuthInvalidCredentialError
+      | ServerAuthInternalError
+      | ManagedLimits.ManagedPolicyRefusedError
     >;
     readonly issueStartupPairingCredential: () => Effect.Effect<
       AuthPairingCredentialResult,
@@ -1248,9 +1254,9 @@ export const make = Effect.gen(function* () {
     Effect.mapError((cause) => new ServerAuthPairingLinkCreationError({ cause })),
   );
 
-  const createPairingLink: EnvironmentAuth["Service"]["createPairingLink"] = Effect.fn(
-    "EnvironmentAuth.createPairingLink",
-  )(function* (input) {
+  const createPairingLinkLocked = Effect.fnUntraced(function* (
+    input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0],
+  ) {
     // The startup link is for a browser on this machine; every other link lets a device pair.
     if (input?.purpose !== "startup" && !ManagedLimits.allowsRemoteClients(managedPolicy)) {
       return yield* ManagedLimits.refuseRemoteClients(
@@ -1260,6 +1266,16 @@ export const make = Effect.gen(function* () {
     }
     return yield* issuePairingLink(input);
   });
+
+  const createPairingLink: EnvironmentAuth["Service"]["createPairingLink"] = Effect.fn(
+    "EnvironmentAuth.createPairingLink",
+  )(function* (input) {
+    // Verify under the same lock as revocation, after any wait to issue the link.
+    if (input?.callerSessionId !== undefined) {
+      yield* sessions.verifyActive(input.callerSessionId).pipe(mapSessionVerificationErrors);
+    }
+    return yield* createPairingLinkLocked(input);
+  }, connectTrustLock.withPermits(1));
 
   const listPairingLinks: EnvironmentAuth["Service"]["listPairingLinks"] = (input) =>
     bootstrapCredentials.listActive().pipe(
@@ -1320,7 +1336,7 @@ export const make = Effect.gen(function* () {
         return { credential: pending.value.credential, expiresAt: pending.value.expiresAt };
       }
     }
-    const issued = yield* createPairingLink({
+    const issued = yield* createPairingLinkLocked({
       scopes: AuthStandardClientScopes,
       subject: CLOUD_CONNECT_SUBJECT,
       // Long enough for someone to notice the request and approve it.
@@ -1421,6 +1437,7 @@ export const make = Effect.gen(function* () {
   const revokeSession: EnvironmentAuth["Service"]["revokeSession"] = (sessionId) =>
     sessions.revoke(sessionId).pipe(
       Effect.mapError((cause) => new ServerAuthSessionRevocationError({ cause })),
+      connectTrustLock.withPermits(1),
       Effect.withSpan("EnvironmentAuth.revokeSession"),
     );
 
@@ -1430,8 +1447,12 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("EnvironmentAuth.revokeOtherSessionsExcept"),
     );
 
-  const issuePairingCredential: EnvironmentAuth["Service"]["issuePairingCredential"] = (input) =>
+  const issuePairingCredential: EnvironmentAuth["Service"]["issuePairingCredential"] = (
+    input,
+    callerSessionId,
+  ) =>
     createPairingLink({
+      ...(callerSessionId !== undefined ? { callerSessionId } : {}),
       scopes: input?.access
         ? mcpClientScopes(input.access)
         : (input?.scopes ?? AuthStandardClientScopes),

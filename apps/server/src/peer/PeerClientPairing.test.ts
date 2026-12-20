@@ -13,7 +13,9 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -226,6 +228,32 @@ it.effect("only a full-access link's own session reaches the box's pairing route
       expect(yield* b.auth.listPairingLinks()).toEqual([]);
 
       expect(yield* askBox(b, linkToken)).toBe(200);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a link revoked after authentication gets no client pairing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const token = yield* linkTokenOf(a);
+      const authenticated = yield* Deferred.make<EnvironmentAuth.McpClientSession>();
+      const resume = yield* Deferred.make<void>();
+      const authenticate = b.auth.authenticateMcpClient;
+      using _auth = vi.spyOn(b.auth, "authenticateMcpClient").mockImplementation((request) =>
+        authenticate(request).pipe(
+          Effect.tap((caller) => Deferred.succeed(authenticated, caller)),
+          Effect.tap(() => Deferred.await(resume)),
+        ),
+      );
+      const reply = yield* Effect.forkChild(askBox(b, token));
+      const caller = yield* Deferred.await(authenticated);
+      yield* b.auth.revokeSession(caller.sessionId);
+      yield* Deferred.succeed(resume, undefined);
+      expect(yield* Fiber.join(reply)).toBe(401);
+      expect(yield* b.auth.listPairingLinks()).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
