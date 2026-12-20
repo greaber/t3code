@@ -78,6 +78,12 @@ original item and process handle. If it finished during the outage, recover its 
 from paged history. A single multi-day turn can exceed a socket frame. Settled transport
 retries must carry their earlier turn IDs and remaining retry budget across updates.
 
+Reading every page of a long turn can exhaust the shared startup deadline and lose the live
+process. A completed tool can bound the scan only when earlier items had finished, its completion
+is durable and the same native turn confirms it. Account for every outstanding command even if
+the live stream and the saved history disagree. Defer automatic handoff if too many items would
+need replay.
+
 Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
 child work, managed authentication or a disabled continuation preference can prevent handoff.
 Those cases retain ordinary shutdown recovery. After a failed claim, T3 reconciles the affected
