@@ -298,7 +298,7 @@ const make = Effect.gen(function* () {
         ),
       );
       return {
-        fingerprint: JSON.stringify([input.cwd, branch, tip, tree]),
+        fingerprint: [input.cwd, branch, tip, tree].join("\0"),
         pack: packTree(input, branch, tip, tree),
       };
     },
