@@ -6,7 +6,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import { gitIndexHidesEdits } from "../../vcs/gitIndexFlags.ts";
+import * as CheckpointCaptureIndex from "../../vcs/checkpointCaptureIndex.ts";
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
@@ -36,7 +36,7 @@ interface PackInput {
 
 interface PreparedPack {
   readonly fingerprint: string;
-  readonly pack: Effect.Effect<HandoffPackage, HandoffGitError>;
+  readonly pack: (outDir: string) => Effect.Effect<HandoffPackage, HandoffGitError>;
 }
 
 /** `cwd` has no commit to hand off. */
@@ -125,7 +125,9 @@ export class HandoffGit extends Context.Service<
     /** Packages `cwd`'s branch and working tree into a bundle in `outDir`. */
     readonly pack: (input: PackInput) => Effect.Effect<HandoffPackage, HandoffGitError>;
     /** Capture once so the mirror compares exactly the tree it will send. */
-    readonly prepare: (input: PackInput) => Effect.Effect<PreparedPack, HandoffGitError>;
+    readonly prepare: (
+      input: Omit<PackInput, "outDir">,
+    ) => Effect.Effect<PreparedPack, HandoffGitError>;
     /**
      * Applies a package in `repoRoot`: a new worktree at `worktreePath` on its
      * branch, with the working tree as it was. Nothing is left behind on failure.
@@ -193,7 +195,7 @@ const make = Effect.gen(function* () {
         Effect.mapError(
           (cause) =>
             new HandoffGitStepError({
-              step: (args[0] === "-c" ? args[2] : args[0]) ?? "git",
+              step: args.find((arg, i) => i % 2 === 0 && arg !== "-c") ?? "git",
               cause,
             }),
         ),
@@ -258,6 +260,12 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const captureIndexes = CheckpointCaptureIndex.make(
+    (input) => processes.run({ ...input, command: "git", timeoutMs: 120_000 }),
+    fileSystem,
+    path,
+  );
+
   const prepare: HandoffGit["Service"]["prepare"] = Effect.fn("HandoffGit.prepare")(
     function* (input) {
       const head = yield* git(input.cwd, ["rev-parse", "--verify", "HEAD"], {
@@ -270,42 +278,48 @@ const make = Effect.gen(function* () {
       });
       const branch = branchName.exitCode === 0 ? branchNameFromHeadRef(branchName.stdout) : null;
       const gitDir = yield* out(input.cwd, ["rev-parse", "--path-format=absolute", "--git-dir"]);
-      const indexPath = path.join(gitDir, `t3-handoff-index-${input.handoffId}`);
-      // The working tree as a commit on top of the tip, in a private index so
-      // the user's staging is untouched. Ignored files stay behind.
-      const tree = yield* Effect.gen(function* () {
-        const status = yield* git(input.cwd, [
-          "--no-optional-locks",
-          "-c",
-          "core.fsmonitor=false",
-          "status",
-          "--porcelain=v1",
-          "--untracked-files=normal",
-        ]);
-        if (
-          status.stdout === "" &&
-          !status.stdoutTruncated &&
-          !(yield* gitIndexHidesEdits(processes, input.cwd, "HandoffGit").pipe(
-            Effect.mapError((cause) => new HandoffGitStepError({ step: "ls-files", cause })),
-          )) &&
-          (yield* out(input.cwd, ["rev-parse", "HEAD"])) === tip
-        ) {
-          return yield* out(input.cwd, ["rev-parse", `${tip}^{tree}`]);
-        }
-        const env = { GIT_INDEX_FILE: indexPath };
-        yield* git(input.cwd, ["read-tree", tip], { env });
-        yield* git(input.cwd, ["add", "--all", "--", ":/"], { env });
-        return (yield* git(input.cwd, ["write-tree"], { env })).stdout.trim();
-      }).pipe(
-        Effect.ensuring(
-          Effect.forEach([indexPath, `${indexPath}.lock`], (file) =>
-            fileSystem.remove(file, { force: true }).pipe(Effect.ignore),
-          ),
-        ),
+      const cwd = (yield* git(input.cwd, ["rev-parse", "--show-toplevel"])).stdout.replace(
+        /\r?\n$/,
+        "",
       );
+      const indexPath = path.join(gitDir, `t3-handoff-index-${input.handoffId}`);
+      const env = { GIT_INDEX_FILE: indexPath };
+      const indexConfig = CheckpointCaptureIndex.indexConfig;
+      const cleanup = Effect.forEach(
+        [indexPath, `${indexPath}.lock`],
+        (file) => fileSystem.remove(file, { force: true }).pipe(Effect.ignore),
+        { discard: true },
+      );
+      const tree = yield* Effect.gen(function* () {
+        const sparse = yield* git(cwd, ["config", "--bool", "core.sparseCheckout"], {
+          allowNonZeroExit: true,
+        });
+        const sparseCheckout = sparse.stdout.trim() === "true";
+        const seeded = yield* captureIndexes.seed({
+          operation: "HandoffGit",
+          vcsProcess: processes,
+          cwd,
+          indexPath: path.join(gitDir, "index"),
+          tempIndexPath: indexPath,
+          commitEnv: env,
+          sparseCheckout,
+          head: tip,
+        });
+        if (!seeded) {
+          if (sparseCheckout)
+            return yield* new HandoffGitStepError({
+              step: "read-tree",
+              detail: "Could not safely capture the sparse checkout.",
+            });
+          yield* cleanup;
+          yield* git(cwd, [...indexConfig, "read-tree", tip], { env });
+        }
+        yield* git(cwd, [...indexConfig, "add", "--all", "--", ":/"], { env });
+        return (yield* git(cwd, [...indexConfig, "write-tree"], { env })).stdout.trim();
+      }).pipe(Effect.ensuring(cleanup));
       return {
         fingerprint: [input.cwd, branch, tip, tree].join("\0"),
-        pack: packTree(input, branch, tip, tree),
+        pack: (outDir: string) => packTree({ ...input, outDir }, branch, tip, tree),
       };
     },
   );
@@ -365,7 +379,7 @@ const make = Effect.gen(function* () {
   });
 
   const pack: HandoffGit["Service"]["pack"] = Effect.fn("HandoffGit.pack")(function* (input) {
-    return yield* (yield* prepare(input)).pack;
+    return yield* (yield* prepare(input)).pack(input.outDir);
   });
 
   // One apply at a time: two racing for a path would each see it free, and the loser's

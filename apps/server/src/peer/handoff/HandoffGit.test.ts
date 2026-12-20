@@ -244,26 +244,54 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     ),
   );
 
-  it.effect(
-    "captures edits hidden from status by assume-unchanged without changing the user index",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const handoff = yield* HandoffGit.HandoffGit;
-          const { laptop, outDir } = yield* repos;
-          const clean = yield* handoff.prepare({ cwd: laptop, handoffId: "clean", outDir });
-          yield* sh(laptop, ["update-index", "--assume-unchanged", "app.ts"]);
-          yield* fs.writeFileString(path.join(laptop, "app.ts"), "hidden edit\n");
-          assert.deepEqual(yield* status(laptop), []);
-          const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited", outDir });
-          const pack = yield* handoff.pack({ cwd: laptop, handoffId: "move", outDir });
-          assert.equal(yield* sh(laptop, ["show", pack.snapshot + ":app.ts"]), "hidden edit");
-          assert.notEqual(edited.fingerprint, clean.fingerprint);
-          assert.equal(yield* sh(laptop, ["ls-files", "-v", "app.ts"]), "h app.ts");
-        }),
-      ),
+  it.effect("a dirty mirror does not run clean filters on unchanged tracked files", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop } = yield* repos;
+        const log = path.join(laptop, ".git", "filter-log");
+        yield* sh(laptop, ["config", "filter.audit.clean", "echo read >> .git/filter-log && cat"]);
+        yield* fs.writeFileString(path.join(laptop, ".gitattributes"), "old.ts filter=audit\n");
+        yield* fs.writeFileString(path.join(laptop, "old.ts"), "untouched\n");
+        // Keep the tracked entry outside Git's racy timestamp window.
+        yield* fs.utimes(path.join(laptop, "old.ts"), 1000000000, 1000000000);
+        yield* sh(laptop, ["add", "."]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "set filter"]);
+        assert.isTrue(yield* fs.exists(log));
+        yield* fs.remove(log);
+        yield* fs.writeFileString(path.join(laptop, "app.ts"), "dirty\n");
+        yield* handoff.prepare({ cwd: laptop, handoffId: "mirror-1" });
+        yield* handoff.prepare({ cwd: laptop, handoffId: "mirror-2" });
+        assert.isFalse(yield* fs.exists(log));
+      }),
+    ),
+  );
+
+  it.effect.each([
+    { flag: "assume-unchanged", tag: "h" },
+    { flag: "skip-worktree", tag: "S" },
+  ])("hands off edits hidden by $flag without changing the user index", ({ flag, tag }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, root, outDir } = yield* repos;
+        const clean = yield* handoff.prepare({ cwd: laptop, handoffId: "clean" });
+        yield* sh(laptop, ["update-index", "--" + flag, "app.ts"]);
+        yield* fs.writeFileString(path.join(laptop, "app.ts"), "hidden edit\n");
+        assert.deepEqual(yield* status(laptop), []);
+        const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited" });
+        assert.notEqual(edited.fingerprint, clean.fingerprint);
+        const packed = yield* handoff.pack({ cwd: laptop, handoffId: "move", outDir });
+        const worktreePath = path.join(root, "resumed");
+        yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: "move" });
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "app.ts")), "hidden edit\n");
+        assert.equal(yield* sh(laptop, ["ls-files", "-v", "app.ts"]), tag + " app.ts");
+      }),
+    ),
   );
 
   it.effect("restores a mirrored bundle by its snapshot without the original handoff ID", () =>

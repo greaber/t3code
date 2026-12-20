@@ -1,4 +1,5 @@
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import {
   resolveThreadConnectionStatus,
@@ -6,34 +7,58 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import type { OrchestrationV2ThreadProjection, RunId } from "@t3tools/contracts";
 
-export function coordinatorSection(thread: EnvironmentThreadShell) {
-  if (
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput ||
-    thread.pendingSubagentRequest != null ||
-    (thread.pendingGuestMessageCount ?? 0) > 0 ||
-    (thread.hasActionableProposedPlan &&
-      thread.interactionMode === "plan" &&
-      !isThreadWorking(thread))
-  )
-    return "decisions";
-  if (resolveThreadConnectionStatus(thread) === "offline") return "blocked";
-  if (isThreadWorking(thread)) return "working";
+export function coordinatorStatus(thread: EnvironmentThreadShell) {
+  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") return "approval";
+  if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input")
+    return "question";
+  if ((thread.pendingGuestMessageCount ?? 0) > 0) return "guest";
+  const working = isThreadWorking(thread);
+  if (thread.hasActionableProposedPlan && thread.interactionMode === "plan" && !working)
+    return "plan";
+  if (resolveThreadConnectionStatus(thread) === "offline") return "offline";
+  if (working) return "working";
   switch (thread.latestRun?.status) {
     case "failed":
     case "interrupted":
+    case "completed":
+      return thread.latestRun.status;
+    default:
+      return null;
+  }
+}
+
+export function coordinatorSection(status: ReturnType<typeof coordinatorStatus>) {
+  switch (status) {
+    case "approval":
+    case "question":
+    case "guest":
+    case "plan":
+      return "decisions";
+    case "offline":
+    case "failed":
+    case "interrupted":
       return "blocked";
+    case "working":
+      return "working";
     case "completed":
       return "results";
-    default:
+    case null:
       return null;
   }
 }
 
 export function coordinatorReport(
   projection: OrchestrationV2ThreadProjection,
-  runId: RunId | null,
+  latestRunId: RunId | null,
 ) {
+  const runId = resolveActiveThreadRun(projection)?.id ?? latestRunId;
+  const undelivered = new Set(
+    projection.runs
+      .filter(
+        (run) => run.status === "queued" || (run.status === "cancelled" && run.startedAt === null),
+      )
+      .map((run) => run.userMessageId),
+  );
   const requests = derivePendingThreadRequests(projection);
   const question = requests.userInputs[0]?.questions[0]?.question;
   const approval = requests.approvals[0];
@@ -41,6 +66,7 @@ export function coordinatorReport(
     (message) =>
       message.role === "user" &&
       message.createdBy === "user" &&
+      !undelivered.has(message.id) &&
       !message.senderThreadId &&
       !message.linkedSender &&
       !message.notification &&
@@ -54,7 +80,10 @@ export function coordinatorReport(
       item.runId === runId && item.type === "assistant_message" && item.text.trim().length > 0,
   );
   const plan = projection.plans.findLast(
-    (item) => item.runId === runId && item.status !== "superseded",
+    (item) => item.runId === runId && item.kind === "todo_list" && item.status !== "superseded",
+  );
+  const proposal = projection.plans.findLast(
+    (item) => item.kind === "proposed_plan" && item.status === "active",
   );
   const steps = plan?.kind === "todo_list" ? plan.steps : [];
   const active = steps.find((step) => step.status === "running");
@@ -77,7 +106,7 @@ export function coordinatorReport(
     approval: approval?.detail ?? approval?.reason,
     ask: ask?.text,
     update: latest?.type === "assistant_message" ? latest.text : undefined,
-    proposedPlan: plan?.kind === "proposed_plan" ? plan.markdown : undefined,
+    proposedPlan: proposal?.kind === "proposed_plan" ? proposal.markdown : undefined,
     step: active?.text,
     completedSteps: steps.filter((step) => step.status === "completed").length,
     totalSteps: steps.length,

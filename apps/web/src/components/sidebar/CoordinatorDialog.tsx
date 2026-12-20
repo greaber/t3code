@@ -29,7 +29,7 @@ import {
 } from "~/components/ui/dialog";
 import { useChildThreadInputs, useHiddenThreadKeys } from "~/state/entities";
 import { useEnvironmentThread } from "~/state/threads";
-import { coordinatorReport, coordinatorSection } from "./coordinator";
+import { coordinatorReport, coordinatorSection, coordinatorStatus } from "./coordinator";
 import { SidebarHeaderIconButton } from "./SidebarThreadHeader";
 
 interface CoordinatorProps {
@@ -122,7 +122,7 @@ function Report({
           ) : null}
         </p>
       ) : null}
-      {report?.proposedPlan && thread.hasActionableProposedPlan ? (
+      {report?.proposedPlan && coordinatorStatus(thread) === "plan" ? (
         <p className="line-clamp-6 whitespace-pre-wrap">{report.proposedPlan}</p>
       ) : null}
       {report?.update ? <p className="whitespace-pre-wrap">{report.update}</p> : null}
@@ -144,36 +144,50 @@ function CoordinatorList({
 }: CoordinatorProps) {
   const gt = useGT();
   const [selected, setSelected] = useState<string | null>(null);
+  const reasons = {
+    approval: gt("Approval required"),
+    question: gt("Question"),
+    guest: gt("Guest message"),
+    plan: gt("Review plan"),
+    offline: gt("Offline"),
+    interrupted: gt("Interrupted"),
+    failed: gt("Failed"),
+    working: null,
+    completed: null,
+  };
+  type Row = { thread: EnvironmentThreadShell; reason: string | null };
   const sections = {
     decisions: {
       title: gt("Needs your input"),
       icon: CircleHelpIcon,
       color: "text-primary",
-      rows: [] as EnvironmentThreadShell[],
+      rows: [] as Row[],
     },
     blocked: {
       title: gt("Blocked"),
       icon: CircleAlertIcon,
       color: "text-destructive",
-      rows: [] as EnvironmentThreadShell[],
+      rows: [] as Row[],
     },
     working: {
       title: gt("In progress"),
       icon: TimerIcon,
       color: "text-muted-foreground",
-      rows: [] as EnvironmentThreadShell[],
+      rows: [] as Row[],
     },
     results: {
       title: gt("Results"),
       icon: CheckCircle2Icon,
       color: "text-muted-foreground",
-      rows: [] as EnvironmentThreadShell[],
+      rows: [] as Row[],
     },
   };
   for (const list of [pinned, working, active]) {
     for (const thread of list) {
-      const section = coordinatorSection(thread);
-      if (section) sections[section].rows.push(thread);
+      const status = coordinatorStatus(thread);
+      if (!status) continue;
+      const section = coordinatorSection(status);
+      if (section) sections[section].rows.push({ thread, reason: reasons[status] });
     }
   }
   const visible = Object.values(sections).filter((section) => section.rows.length);
@@ -191,27 +205,11 @@ function CoordinatorList({
         <span className="tabular-nums">{rows.length}</span>
       </h3>
       <div className="divide-y rounded-lg border">
-        {rows.map((thread) => {
+        {rows.map(({ thread, reason }) => {
           const key = threadKey(threadRef(thread));
           const expanded = key === selected;
           const project = projectNames.get(`${thread.environmentId}:${thread.projectId}`);
           const environment = environmentNames.get(thread.environmentId);
-          const reason =
-            thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval"
-              ? gt("Approval required")
-              : thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input"
-                ? gt("Question")
-                : (thread.pendingGuestMessageCount ?? 0) > 0
-                  ? gt("Guest message")
-                  : thread.hasActionableProposedPlan && thread.interactionMode === "plan"
-                    ? gt("Review plan")
-                    : resolveThreadConnectionStatus(thread) === "offline"
-                      ? gt("Offline")
-                      : thread.latestRun?.status === "interrupted"
-                        ? gt("Interrupted")
-                        : thread.latestRun?.status === "failed"
-                          ? gt("Failed")
-                          : null;
           return (
             <div key={key}>
               <button

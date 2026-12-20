@@ -1,7 +1,7 @@
 import { SettingsGroup } from "./SettingsGroup";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import {
-  readEnvironmentProviders,
+  type useEnvironmentProviders,
   usePrimaryEnvironmentId,
   usePrimaryEnvironment,
 } from "../../state/environments";
@@ -12,6 +12,7 @@ import {
   DEFAULT_IDLE_COMPACTION,
   DEFAULT_SERVER_SETTINGS,
   isManagedSettingPath,
+  type ClientSettings,
   type ServerSettings,
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
@@ -342,6 +343,7 @@ export function SettingsRow({
   mixed: mixedOverride,
   managed,
   preferenceStatus = true,
+  modelContext,
   children,
   className,
   ...rowProps
@@ -363,6 +365,10 @@ export function SettingsRow({
   managed?: string | undefined;
   /** False on a row that repeats another row's setting, so its all-environments status shows once. */
   preferenceStatus?: boolean;
+  modelContext?: {
+    readonly providers: ReturnType<typeof useEnvironmentProviders>;
+    readonly clientSettings: ClientSettings;
+  };
   children?: ReactNode;
 }) {
   const gt = useGT();
@@ -580,9 +586,7 @@ export function SettingsRow({
                     environmentId: environment.environmentId,
                     label: environment.label,
                     settings: environment.serverConfig.settings,
-                    providers: preferenceKeys.includes("defaultModelSelection")
-                      ? readEnvironmentProviders(environment.environmentId)
-                      : undefined,
+                    providers: modelContext?.providers.get(environment.environmentId),
                     managedPolicy: environment.serverConfig.managedPolicy,
                     canWrite: writableIds.has(environment.environmentId),
                     failure: preferenceFailures.get(environment.environmentId),
@@ -590,6 +594,7 @@ export function SettingsRow({
                 ]
               : [],
           ),
+          modelContext?.clientSettings,
         );
   const renderedPreferenceStatus =
     preferenceStatus &&

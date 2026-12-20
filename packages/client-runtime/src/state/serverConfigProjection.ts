@@ -11,6 +11,7 @@ export interface ServerConfigProjection {
   readonly config: ServerConfig;
   readonly latestEvent: ServerConfigStreamEvent;
   readonly source: "cache" | "live";
+  readonly sessionId?: symbol;
 }
 
 /**

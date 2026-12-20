@@ -5,6 +5,7 @@ import {
   requiredScopesForServerSettingsPatch,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
+import { isServerConfigFromSession } from "@t3tools/client-runtime/state/server";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -35,6 +36,18 @@ const connectedAtom = Atom.make((get) =>
       },
     );
     const config = get(serverEnvironment.configValueAtom(environmentId));
+    const session = AsyncResult.getOrElse(
+      get(environmentSession.transportSessionAtom(environmentId)),
+      () => Option.none(),
+    );
+    const projection = AsyncResult.getOrElse(
+      get(serverEnvironment.configProjection({ environmentId, input: {} })),
+      () => null,
+    );
+    const current =
+      Option.isSome(session) &&
+      projection !== null &&
+      isServerConfigFromSession(projection, session.value);
     return generation === null || config === null
       ? []
       : [
@@ -42,7 +55,7 @@ const connectedAtom = Atom.make((get) =>
             environmentId,
             generation,
             settings: config.settings,
-            providers: get(providersIgnoringCheckedAtAtom(environmentId)),
+            providers: current ? get(providersIgnoringCheckedAtAtom(environmentId)) : undefined,
             managedPolicy: config.managedPolicy,
             serverVersion: config.environment.serverVersion,
             sessionReady:
@@ -86,11 +99,13 @@ export const canWriteServerSettings = (environmentId: EnvironmentId, patch: Serv
 function applyServerSettingPreferences(): void {
   if (!isClientSettingsHydrated()) return;
   const connected = appAtomRegistry.get(connectedAtom);
+  const client = getClientSettings();
   const writes = nextPreferenceWrites(
     attempts,
     connected,
-    getClientSettings().serverSettingPreferences,
+    client.serverSettingPreferences,
     canWriteServerSettings,
+    client,
   );
   for (const { environmentId, patch, patchKey } of writes) {
     const target = connected.find((candidate) => candidate.environmentId === environmentId)!;

@@ -113,7 +113,7 @@ function toAppModelOption(
 }
 
 export function readInstanceModelPreferences(
-  settings: UnifiedSettings,
+  settings: Pick<UnifiedSettings, "desktopHiddenModels" | "providerModelPreferences">,
   instanceId: ProviderInstanceId,
   driver: ProviderDriverKind,
 ): { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> } {

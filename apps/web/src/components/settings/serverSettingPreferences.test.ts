@@ -8,6 +8,7 @@ import {
   type ManagedPolicySummary,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -251,11 +252,53 @@ describe("deciding when to write preferences", () => {
         },
       ],
     };
+    const desktop = { ...DEFAULT_CLIENT_SETTINGS, desktopHiddenModels: { codex: [] } };
+    const hidden = settings({
+      providerModelPreferences: { [instanceId]: { hiddenModels: ["example"], modelOrder: [] } },
+    });
+    const modelPreference = { defaultModelSelection: { driver: provider.driver, selection } };
+    const modelPatch = { defaultModelSelection: selection };
+    const reconnect = (client: typeof DEFAULT_CLIENT_SETTINGS) =>
+      nextPreferenceWrites(
+        new Map(),
+        [target({ settings: hidden, providers: [provider] })],
+        modelPreference,
+        () => true,
+        client,
+      ).map((write) => write.patch);
+    expect(reconnect(DEFAULT_CLIENT_SETTINGS)).toEqual([]);
+    expect.soft(reconnect(desktop)).toEqual([modelPatch]);
+    expect
+      .soft(
+        planServerSettingPreferencesPatch(modelPreference, settings(), undefined, [provider], {
+          ...desktop,
+          desktopHiddenModels: { codex: ["example"] },
+        }),
+      )
+      .toEqual({});
+    expect
+      .soft(
+        recordServerSettingPreferences({}, { kind: "all" }, modelPatch, {
+          sourceProviders: [{ ...provider, models: [] }],
+          sourceSettings: settings(),
+          clientSettings: desktop,
+        }),
+      )
+      .toBeNull();
+    expect
+      .soft(
+        recordServerSettingPreferences({}, { kind: "all" }, modelPatch, {
+          sourceProviders: [provider],
+          sourceSettings: hidden,
+          clientSettings: desktop,
+        }),
+      )
+      .toEqual(modelPreference);
     const recorded = recordServerSettingPreferences(
       {},
       { kind: "all" },
       { defaultModelSelection: selection, snoozePresets },
-      { sourceProviders: [provider] },
+      { sourceProviders: [provider], sourceSettings: settings() },
     );
     expect(decodePreferences(recorded)).toEqual(recorded);
     const patch = { defaultModelSelection: selection, snoozePresets };
@@ -338,6 +381,10 @@ describe("deciding when to write preferences", () => {
       { defaultModelSelection: selection },
     ]);
     expect(decide(attempts, [connected(provider)], recorded!)).toEqual([]);
+    const reconnected = { ...connected(provider), generation: 2 };
+    expect(decide(attempts, [{ ...reconnected, providers: undefined }], recorded!)).toEqual([]);
+    expect(decide(attempts, [{ ...reconnected, providers: [] }], recorded!)).toEqual([]);
+    expect(decide(attempts, [reconnected], recorded!)).toEqual([modelPatch]);
     const reset = recordServerSettingPreferences(
       recorded!,
       { kind: "all" },

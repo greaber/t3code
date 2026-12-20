@@ -1,3 +1,4 @@
+import * as NodeBuffer from "node:buffer";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -8,6 +9,24 @@ import * as Schema from "effect/Schema";
 
 import type * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+
+const FLAGGED_INDEX_ENTRIES_MAX_BYTES = 1024 * 1024;
+
+// Scratch split-index writes can expire sharedindex files still used by the real index.
+export const indexConfig = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "sparse.expectFilesOutsideOfPatterns=false",
+  "-c",
+  "core.splitIndex=false",
+  "-c",
+  "splitIndex.sharedIndexExpire=never",
+  // ignorestat marks entries update-index or add writes assume-unchanged, so a kept index
+  // would hide later edits of them from add -A.
+  "-c",
+  "core.ignorestat=false",
+];
 
 /**
  * Each checkpoint scope keeps the scratch index of its last capture, so the next capture's
@@ -109,6 +128,137 @@ export const make = (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
 ) => {
+  // Seed a scratch index for handoff or checkpoint capture without trusting staged contents.
+  const seed = Effect.fn("GitCaptureIndex.seed")(
+    function* (input: {
+      readonly operation: string;
+      readonly vcsProcess: VcsProcess.VcsProcess["Service"];
+      readonly cwd: string;
+      readonly indexPath: string | undefined;
+      readonly tempIndexPath: string;
+      readonly commitEnv: NodeJS.ProcessEnv;
+      readonly sparseCheckout: boolean;
+      readonly head: string;
+    }) {
+      const { operation, vcsProcess, indexPath, tempIndexPath, commitEnv, sparseCheckout } = input;
+      const userIndexPath =
+        indexPath ??
+        (yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        })).stdout.trim();
+      const { mtime } = yield* fileSystem.stat(userIndexPath);
+      if (Option.isNone(mtime)) return false;
+      // Stay below the source timestamp even if Date rounded up, preserving Git's racy check.
+      const indexTime = Math.floor((mtime.value.getTime() - 1) / 1000);
+      if (indexTime <= 0) return false;
+      yield* fileSystem.copyFile(userIndexPath, tempIndexPath);
+      yield* execute({
+        operation,
+        cwd: input.cwd,
+        args: [...indexConfig, "read-tree", "--reset", input.head],
+        env: commitEnv,
+      });
+      // read-tree can rewrite the index, so restore its racy timestamp afterward.
+      yield* fileSystem.utimes(tempIndexPath, indexTime, indexTime);
+      // Manually flagged entries hide edits from add -A, so they are re-added below
+      // with no stat cache. Every other entry keeps its stat data and is not rehashed.
+      let fallback = false;
+      let flaggedBytes = 0;
+      let recordStart = true;
+      let collect: "flagged" | "skipped" | undefined;
+      let record: Uint8Array[] = [];
+      const flagged: string[] = [];
+      const skipped: string[] = [];
+      yield* vcsProcess.run({
+        operation,
+        command: "git",
+        cwd: input.cwd,
+        args: [...indexConfig, "ls-files", "--full-name", "--sparse", "--stage", "-v", "-z"],
+        env: commitEnv,
+        maxOutputBytes: 4_096,
+        outputMode: "truncate",
+        // Only tags and flagged or skip-worktree records matter; scan NUL-delimited records.
+        onStdoutChunk: (chunk) => {
+          let start = 0;
+          while (start < chunk.length && !fallback) {
+            const end = chunk.indexOf(0, start);
+            if (recordStart) {
+              const tag = chunk[start]!;
+              record = [];
+              // Sparse skip-worktree bits are expected; only in-cone ones are manual.
+              collect =
+                tag === 83 && sparseCheckout
+                  ? "skipped"
+                  : (tag >= 97 && tag <= 122) || tag === 83
+                    ? "flagged"
+                    : undefined;
+              // index-info cannot keep skip-worktree while dropping assume-unchanged.
+              if (tag === 115 && sparseCheckout) fallback = true;
+            }
+            if (collect !== undefined && !fallback) {
+              const piece = chunk.subarray(start, end === -1 ? undefined : end);
+              record.push(Buffer.from(piece));
+              if (
+                collect === "flagged" &&
+                (flaggedBytes += piece.length) > FLAGGED_INDEX_ENTRIES_MAX_BYTES
+              )
+                fallback = true;
+              if (end !== -1 && !fallback) {
+                const full = Buffer.concat(record);
+                record = [];
+                // Sparse directory entries stay collapsed.
+                if (collect === "flagged" || full.at(-1) !== 47) {
+                  // Drop the "<tag> " prefix, leaving index-info's "<mode> <oid> <stage>\t<path>".
+                  const entry = full.subarray(2);
+                  if (!NodeBuffer.isUtf8(entry)) fallback = true;
+                  else (collect === "flagged" ? flagged : skipped).push(entry.toString("utf8"));
+                }
+              }
+            }
+            recordStart = end !== -1;
+            if (!recordStart) break;
+            start = end + 1;
+          }
+        },
+      });
+      if (fallback) return false;
+      if (skipped.length > 0) {
+        const paths = skipped.map((entry) => entry.slice(entry.indexOf("\t") + 1));
+        const stdin = paths.join("\0") + "\0";
+        // check-rules echoes a subset of its input, so the input size bounds its output.
+        const rules = yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: [...indexConfig, "sparse-checkout", "check-rules", "-z"],
+          stdin,
+          env: commitEnv,
+          maxOutputBytes: Buffer.byteLength(stdin),
+          outputMode: "error",
+        });
+        const selected = new Set(rules.stdout.split("\0"));
+        skipped.forEach((entry, index) => {
+          if (selected.has(paths[index]!)) flagged.push(entry);
+        });
+      }
+      if (flagged.length > 0) {
+        // Flagged gitlinks keep the fresh-index behaviour rather than a guessed one.
+        if (flagged.some((entry) => entry.startsWith("160000 "))) return false;
+        yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: [...indexConfig, "update-index", "-z", "--index-info"],
+          stdin: flagged.join("\0") + "\0",
+          env: commitEnv,
+        });
+        yield* fileSystem.utimes(tempIndexPath, indexTime, indexTime);
+      }
+      return true;
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
   const locate = (input: {
     readonly gitCommonDir: string;
     readonly checkpointRef: string;
@@ -449,5 +599,5 @@ export const make = (
       ),
   );
 
-  return { locate, fingerprint, claim, attributesChanged, save };
+  return { seed, locate, fingerprint, claim, attributesChanged, save };
 };

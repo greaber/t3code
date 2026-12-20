@@ -7,10 +7,9 @@ import {
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
-import * as Equal from "effect/Equal";
 import { T, useGT, useMessages } from "gt-react";
 
-import { useClientSettings } from "../../hooks/useSettings";
+import { mergeEnvironmentSettings, useClientSettings } from "../../hooks/useSettings";
 import {
   defaultModelSelectionsAreMixed,
   getCustomModelOptionsByInstance,
@@ -29,6 +28,7 @@ import { toastManager } from "../ui/toast";
 import { Switch } from "../ui/switch";
 import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
 import type { ProjectSettingsCategory } from "./ProjectSettingsPanel";
+import { acceptsDefaultModel } from "./serverSettingPreferences";
 import { useSearchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
@@ -78,24 +78,41 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     },
     m,
   );
-  const selection = presentation.selection;
-  const modelOptions = getCustomModelOptionsByInstance(
-    settings,
-    providers,
-    selection?.instanceId,
-    selection?.model,
-  );
-  const activeEntry = entries.find((entry) => entry.instanceId === selection?.instanceId);
   const preferred =
     scope.kind === "all"
       ? clientSettings.serverSettingPreferences.defaultModelSelection
       : undefined;
-  const showingPreferred =
-    preferred != null &&
-    preferred.driver === activeEntry?.driverKind &&
-    Equal.equals(preferred.selection, settings.defaultModelSelection);
-  const mixedModel =
-    !showingPreferred &&
+  const compatible =
+    preferred != null
+      ? targets.find((candidate) =>
+          acceptsDefaultModel(
+            preferred,
+            candidate.settings,
+            providersByEnvironment.get(candidate.environmentId),
+            clientSettings,
+          ),
+        )
+      : undefined;
+  const modelTarget = compatible ?? target;
+  const modelProviders = compatible
+    ? (providersByEnvironment.get(compatible.environmentId) ?? EMPTY_SERVER_PROVIDERS)
+    : providers;
+  const modelSettings = compatible
+    ? mergeEnvironmentSettings(compatible.settings, clientSettings)
+    : settings;
+  const modelEntries = compatible
+    ? providerInstanceEntriesFor(modelProviders, modelSettings, null)
+    : entries;
+  const selection = preferred?.selection ?? presentation.selection;
+  const modelOptions = getCustomModelOptionsByInstance(
+    modelSettings,
+    modelProviders,
+    selection?.instanceId,
+    selection?.model,
+  );
+  const activeEntry = modelEntries.find((entry) => entry.instanceId === selection?.instanceId);
+  const differentDefaults =
+    preferred == null &&
     defaultModelSelectionsAreMixed(
       clientSettings,
       targets.map((candidate) => ({
@@ -104,11 +121,23 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
         providers: providersByEnvironment.get(candidate.environmentId) ?? EMPTY_SERVER_PROVIDERS,
       })),
     );
-  const automaticModel =
+  const allAutomatic =
     targets.length > 0 &&
     targets.every((candidate) => candidate.settings.defaultModelSelection === null);
+  const automaticModel = preferred === null || (preferred === undefined && allAutomatic);
+  const mixedModel = preferred === undefined && differentDefaults;
+  const triggerLabel =
+    preferred === null && (!allAutomatic || differentDefaults)
+      ? gt("Automatic")
+      : preferred && !compatible
+        ? preferred.selection.model
+        : mixedModel
+          ? automaticModel
+            ? gt("Automatic (mixed)")
+            : gt("Mixed", { $context: "values differ across targets" })
+          : undefined;
   const mixedFallback = useScopedSettingsMixed(["fallbackModelSelection"]);
-  const fallbackSelection = settings.fallbackModelSelection ?? selection;
+  const fallbackSelection = settings.fallbackModelSelection ?? presentation.selection;
   const fallbackEntry = entries.find((entry) => entry.instanceId === fallbackSelection?.instanceId);
   const fallbackModelOptions = getCustomModelOptionsByInstance(
     settings,
@@ -130,13 +159,31 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     : null;
 
   const modelDisabledReason = useScopedModelDisabledReason(settings, entries);
-  const defaultDisabledReason = scope.kind === "all" ? () => null : modelDisabledReason;
-  const effortDisabledReason = selection
-    ? defaultDisabledReason(selection.instanceId, selection.model)
-    : null;
-
+  const disabledForSelection = (value: ModelSelection) => {
+    if (scope.kind !== "all") return modelDisabledReason(value.instanceId, value.model);
+    const provider = modelProviders.find((item) => item.instanceId === value.instanceId);
+    return provider &&
+      modelTarget &&
+      acceptsDefaultModel(
+        { driver: provider.driver, selection: value },
+        modelTarget.settings,
+        modelProviders,
+        clientSettings,
+      )
+      ? null
+      : gt("model or options unavailable");
+  };
+  const defaultDisabledReason: typeof modelDisabledReason = (instanceId, model) =>
+    disabledForSelection(createModelSelection(instanceId, model));
+  const effortDisabledReason =
+    preferred != null && !compatible
+      ? gt("model or options unavailable")
+      : selection
+        ? disabledForSelection(selection)
+        : null;
+  const providerNote = preferred === undefined ? presentation.providerNote : null;
   const setModel = (value: ModelSelection | null) => {
-    const reason = value ? defaultDisabledReason(value.instanceId, value.model) : null;
+    const reason = value ? disabledForSelection(value) : null;
     if (reason) {
       toastManager.add({
         type: "error",
@@ -145,13 +192,14 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       });
       return;
     }
-    updateSettings({ defaultModelSelection: value });
+    updateSettings({ defaultModelSelection: value }, { modelSourceId: modelTarget?.environmentId });
   };
 
   const modelRow = (
     <SettingsRow
       serverScoped
       settingKeys={["defaultModelSelection"]}
+      modelContext={{ providers: providersByEnvironment, clientSettings }}
       mixed={mixedModel}
       id="default-model"
       title={gt("Model")}
@@ -169,10 +217,11 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                 "Automatic defaults differ. Select one environment or choose a shared model to edit effort.",
               )
             : gt("Defaults differ. Select one environment or choose a shared model to edit effort.")
-          : (presentation.providerNote ?? effortDisabledReason)
+          : (providerNote ?? (preferred === null ? null : effortDisabledReason))
       }
       resetAction={
-        settings.defaultModelSelection !== null || preferred != null ? (
+        preferred != null ||
+        (preferred === undefined && (mixedModel || settings.defaultModelSelection !== null)) ? (
           <SettingResetButton
             ariaLabel={gt("Reset default model to default")}
             onClick={() => setModel(null)}
@@ -183,33 +232,27 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
         selection ? (
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
             <ProviderModelPicker
-              environmentId={representative?.environmentId ?? null}
+              environmentId={modelTarget?.environmentId ?? null}
               activeInstanceId={selection.instanceId}
               model={selection.model}
               lockedProvider={null}
-              instanceEntries={entries}
+              instanceEntries={modelEntries}
               modelOptionsByInstance={modelOptions}
               triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-              {...(mixedModel
-                ? {
-                    triggerLabel: automaticModel
-                      ? gt("Automatic (mixed)")
-                      : gt("Mixed", { $context: "values differ across targets" }),
-                  }
-                : {})}
+              {...(triggerLabel === undefined ? {} : { triggerLabel })}
               getModelDisabledReason={defaultDisabledReason}
               onOpenProviderSetup={(instanceId) => {
-                if (representative)
+                if (modelTarget)
                   void navigate({
                     to: "/settings/providers",
-                    search: { environmentId: representative.environmentId, instanceId },
+                    search: { environmentId: modelTarget.environmentId, instanceId },
                   });
               }}
               onInstanceModelChange={(instanceId, model) =>
-                setModel(pickModelSelection(mixedModel ? null : selection, instanceId, model))
+                setModel(pickModelSelection(triggerLabel ? null : selection, instanceId, model))
               }
             />
-            {!mixedModel && !presentation.providerNote && !effortDisabledReason && activeEntry ? (
+            {!triggerLabel && !providerNote && !effortDisabledReason && activeEntry ? (
               <TraitsPicker
                 provider={activeEntry.driverKind}
                 models={activeEntry.models}
@@ -225,9 +268,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
           </div>
         ) : (
           <span className="text-sm text-muted-foreground">
-            {mixedModel
-              ? gt("Mixed", { $context: "values differ across targets" })
-              : gt("No providers available")}
+            {triggerLabel ?? gt("No providers available")}
           </span>
         )
       }

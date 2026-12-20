@@ -12,9 +12,11 @@ import {
   makeThreadFixture,
   makeThreadProjectionFixture,
 } from "~/test-fixtures";
-import { coordinatorReport, coordinatorSection } from "./coordinator";
+import { coordinatorReport, coordinatorSection, coordinatorStatus } from "./coordinator";
 
 describe("coordinator", () => {
+  const section = (thread: Parameters<typeof coordinatorStatus>[0]) =>
+    coordinatorSection(coordinatorStatus(thread));
   const runId = RunId.make("run");
   const finished = makeThreadFixture({
     runtime: null,
@@ -39,27 +41,35 @@ describe("coordinator", () => {
     },
   };
   it("raises decisions ahead of work, including requests from linked workers", () => {
-    expect(coordinatorSection(working)).toBe("working");
-    expect(coordinatorSection({ ...working, hasPendingUserInput: true })).toBe("decisions");
-    expect(coordinatorSection({ ...working, pendingSubagentRequest: "approval" })).toBe(
+    expect(section(working)).toBe("working");
+    expect(
+      coordinatorStatus({ ...working, hasActionableProposedPlan: true, interactionMode: "plan" }),
+    ).toBe("working");
+    expect(
+      coordinatorStatus({
+        ...finished,
+        latestRun: { ...finished.latestRun!, status: "failed" },
+        remoteWorking: true,
+      }),
+    ).toBe("working");
+    expect(section({ ...working, hasPendingUserInput: true })).toBe("decisions");
+    expect(section({ ...working, pendingSubagentRequest: "approval" })).toBe("decisions");
+    expect(section({ ...finished, hasActionableProposedPlan: true, interactionMode: "plan" })).toBe(
       "decisions",
     );
-    expect(
-      coordinatorSection({ ...finished, hasActionableProposedPlan: true, interactionMode: "plan" }),
-    ).toBe("decisions");
-    expect(coordinatorSection({ ...finished, pendingGuestMessageCount: 1 })).toBe("decisions");
-    expect(coordinatorSection({ ...finished, remoteWorking: true })).toBe("working");
+    expect(section({ ...finished, pendingGuestMessageCount: 1 })).toBe("decisions");
+    expect(section({ ...finished, remoteWorking: true })).toBe("working");
   });
 
   it("keeps offline runs and failures separate from completed work and omits drafts", () => {
-    expect(coordinatorSection({ ...working, connectionPhase: "offline" })).toBe("blocked");
+    expect(section({ ...working, connectionPhase: "offline" })).toBe("blocked");
     for (const status of ["failed", "interrupted"] as const) {
-      expect(
-        coordinatorSection({ ...finished, latestRun: { ...finished.latestRun!, status } }),
-      ).toBe("blocked");
+      expect(section({ ...finished, latestRun: { ...finished.latestRun!, status } })).toBe(
+        "blocked",
+      );
     }
-    expect(coordinatorSection(finished)).toBe("results");
-    expect(coordinatorSection(makeThreadFixture())).toBeNull();
+    expect(section(finished)).toBe("results");
+    expect(section(makeThreadFixture())).toBeNull();
   });
 
   it("shows the person's request and current coordinator update without tool output, worker replies or stale answers", () => {
@@ -130,6 +140,62 @@ describe("coordinator", () => {
         },
       ],
     };
+    const active: (typeof projection.runs)[number] = {
+      id: fixture.runId,
+      threadId: fixture.threadId,
+      ordinal: 1,
+      providerInstanceId: projection.thread.providerInstanceId,
+      modelSelection: projection.thread.modelSelection,
+      providerThreadId: null,
+      userMessageId: ask.id,
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "waiting",
+      requestedAt: projection.updatedAt,
+      startedAt: projection.updatedAt,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const queued = { ...ask, id: MessageId.make("later"), runId, text: "Queued follow-up" };
+    const proposal = {
+      id: PlanId.make("proposal"),
+      threadId: fixture.threadId,
+      runId: fixture.historyRunId,
+      nodeId,
+      status: "active" as const,
+      kind: "proposed_plan" as const,
+      markdown: "Proposed fix",
+    };
+    const queue: typeof projection = {
+      ...withTasks,
+      runs: [
+        active,
+        {
+          ...active,
+          id: runId,
+          ordinal: 2,
+          userMessageId: queued.id,
+          status: "queued",
+          startedAt: null,
+        },
+      ],
+      messages: [...withTasks.messages, queued],
+      plans: [proposal, ...withTasks.plans],
+    };
+    expect(coordinatorReport(queue, runId)).toMatchObject({
+      ask: "Ship the change",
+      update: "Checking the tests",
+      step: "Verify",
+      failedTasks: 1,
+      proposedPlan: "Proposed fix",
+    });
+    expect(
+      coordinatorReport(
+        { ...queue, plans: [...withTasks.plans, { ...proposal, runId: fixture.runId }] },
+        fixture.runId,
+      ),
+    ).toMatchObject({ step: "Verify", proposedPlan: "Proposed fix" });
     const report = coordinatorReport(withTasks, fixture.runId);
     const wake = {
       ...ask,

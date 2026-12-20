@@ -127,12 +127,12 @@ const make = Effect.gen(function* () {
     cwd: string,
     hubOrigin: string,
   ) {
-    const outDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-cluster-backup-" });
     const handoffId = `mirror-${yield* random.uuidV4()}`;
-    const prepared = yield* git.prepare({ cwd, handoffId, outDir });
+    const prepared = yield* git.prepare({ cwd, handoffId });
     const upload = yield* Effect.cached(
       Effect.gen(function* () {
-        const packed = yield* prepared.pack;
+        const outDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-cluster-backup-" });
+        const packed = yield* prepared.pack(outDir);
         const bytes = yield* fileSystem.readFile(packed.bundlePath);
         const bundleSha256 = yield* sha256Hex(bytes);
         yield* uploadBlobIfMissing(
@@ -149,7 +149,7 @@ const make = Effect.gen(function* () {
           bundleSha256,
           bundleBytes: packed.bundleBytes,
         };
-      }),
+      }).pipe(Effect.scoped),
     );
     return { fingerprint: prepared.fingerprint, upload };
   });
@@ -180,6 +180,7 @@ const make = Effect.gen(function* () {
     const checkouts = new Map<string, Effect.Success<ReturnType<typeof prepareBundle>> | null>();
     let bundlesUploaded = 0;
     let attachmentsUploaded = 0;
+    const attemptedAttachments = new Set<string>();
 
     for (const thread of recentThreads) {
       const project = yield* projects.getById(thread.projectId).pipe(
@@ -240,15 +241,15 @@ const make = Effect.gen(function* () {
         }
       }
 
-      if (attachmentsUploaded < MAX_ATTACHMENTS_PER_SWEEP) {
+      if (attemptedAttachments.size < MAX_ATTACHMENTS_PER_SWEEP) {
         const records = yield* threads
           .getThreadRecords(thread.id, ["messages"], { recentMessageLimit: 50 })
           .pipe(Effect.orElseSucceed(() => null));
         if (records !== null) {
           for (const msg of records.messages) {
             for (const att of msg.attachments) {
-              if (attachmentsUploaded >= MAX_ATTACHMENTS_PER_SWEEP) break;
-              if (uploadedAttachments.has(att.id)) continue;
+              if (attemptedAttachments.size >= MAX_ATTACHMENTS_PER_SWEEP) break;
+              if (uploadedAttachments.has(att.id) || attemptedAttachments.has(att.id)) continue;
               const attPath = resolveAttachmentPathById({
                 attachmentsDir: config.attachmentsDir,
                 attachmentId: att.id,
@@ -263,6 +264,7 @@ const make = Effect.gen(function* () {
                   uploadedAttachments.add(att.id);
                   return false;
                 }
+                attemptedAttachments.add(att.id);
                 const bytes = yield* fileSystem.readFile(attPath);
                 const sha = yield* sha256Hex(bytes);
                 const uploaded = yield* uploadBlobIfMissing(
@@ -283,7 +285,7 @@ const make = Effect.gen(function* () {
     }
 
     return { bundlesUploaded, attachmentsUploaded };
-  }, Effect.scoped);
+  });
 
   const start_: ClusterBackupService["Service"]["start_"] = () =>
     Effect.suspend(() => {

@@ -14,7 +14,7 @@ import org.junit.Test
 class ReleaseChecksTest {
     private val release = AppReleaseInfo("android-v1.2.3", "1.2.3", "", "", 10, true)
 
-    @Test fun laterPagesCanContainTheOnlyUpdateEvenIfThereAreOlderAndroidBuilds() = runTest {
+    @Test fun paginationChoosesTheHighestVersionAcrossPagesAndBoundsTheSearch() = runTest {
         MockWebServer().use { server ->
             server.start()
             val client = OkHttpClient.Builder().addInterceptor { chain ->
@@ -28,13 +28,21 @@ class ReleaseChecksTest {
             )
             server.enqueue(MockResponse().setBody("""[{"tag_name":"v1"}]""").addHeader("Link", next(2)))
             server.enqueue(apk("0.0.1", "old").addHeader("Link", next(3)))
-            server.enqueue(apk("1.2.3", "new"))
+            server.enqueue(apk("1.2.3", "new").addHeader("Link", next(4)))
+            server.enqueue(apk("1.1.1", "backport"))
             assertEquals("new", AppUpdater.fetchAndroidRelease(client, "example/app")?.apkUrl)
-            assertEquals(3, server.requestCount)
-            for (page in 1..3) {
+            assertEquals(4, server.requestCount)
+            for (page in 1..4) {
                 val url = checkNotNull(server.takeRequest().requestUrl)
                 assertEquals(page.toString(), url.queryParameter("page"))
             }
+            for (page in 1..10) {
+                server.enqueue(apk("1.2.3", "new").addHeader("Link", next(page + 1)))
+            }
+            server.enqueue(MockResponse().setBody("[]"))
+            val failure = runCatching { AppUpdater.fetchAndroidRelease(client, "example/app") }.exceptionOrNull()
+            assertEquals(IOException::class.java, failure?.javaClass)
+            assertEquals(14, server.requestCount)
         }
     }
 

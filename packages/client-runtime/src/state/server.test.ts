@@ -52,6 +52,7 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
   applyServerWelcomeEvent,
+  isServerConfigFromSession,
   createServerEnvironmentAtoms,
   type FetchedMachineCatalog,
   makeEnvironmentServerWelcomeState,
@@ -1512,10 +1513,11 @@ describe("server state projection", () => {
         const client = {
           [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
         } as unknown as WsRpcProtocolClient;
+        const connection = session(client);
         const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
           target: TARGET,
           state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
-          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          session: yield* SubscriptionRef.make(Option.some(connection)),
           prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
           connect: Effect.void,
           disconnect: Effect.void,
@@ -1543,7 +1545,9 @@ describe("server state projection", () => {
               Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
               Effect.provideService(Persistence.EnvironmentCacheStore, cache),
             );
-            expect(Option.getOrThrow(yield* SubscriptionRef.get(state)).config).toBe(CONFIG);
+            const cached = Option.getOrThrow(yield* SubscriptionRef.get(state));
+            expect(cached.config).toBe(CONFIG);
+            expect(isServerConfigFromSession(cached, connection)).toBe(false);
 
             const live = changed
               ? { ...CONFIG, keybindingsConfigPath: "/live/keybindings.json" }
@@ -1558,7 +1562,24 @@ describe("server state projection", () => {
               ),
               Stream.runHead,
             );
-            expect(Option.getOrThrow(Option.getOrThrow(projected)).config).toEqual(live);
+            const fromFirst = Option.getOrThrow(Option.getOrThrow(projected));
+            expect(fromFirst.config).toEqual(live);
+            expect(isServerConfigFromSession(fromFirst, connection)).toBe(true);
+            const refreshedEvents = yield* Queue.unbounded<ServerConfigStreamEvent>();
+            const nextSession = session({
+              [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(refreshedEvents),
+            } as unknown as WsRpcProtocolClient);
+            expect(isServerConfigFromSession(fromFirst, nextSession)).toBe(false);
+            yield* SubscriptionRef.set(supervisor.session, Option.some(nextSession));
+            yield* Queue.offer(refreshedEvents, snapshotEvent(live));
+            const refreshed = yield* SubscriptionRef.changes(state).pipe(
+              Stream.filter(
+                (value) =>
+                  Option.isSome(value) && isServerConfigFromSession(value.value, nextSession),
+              ),
+              Stream.runHead,
+            );
+            expect(Option.getOrThrow(Option.getOrThrow(refreshed)).config).toEqual(live);
           }),
         );
 

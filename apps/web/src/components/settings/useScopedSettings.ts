@@ -164,17 +164,25 @@ export function useUpdateScopedSettings() {
       readonly onFailed?: () => void;
       /** Update only all-environment settings already applied everywhere, as Restore defaults does. */
       readonly onlyExistingPreferences?: boolean;
+      readonly modelSourceId?: EnvironmentId | undefined;
     },
   ) => {
-    const preferences = getClientSettings().serverSettingPreferences;
+    const client = getClientSettings();
+    const preferences = client.serverSettingPreferences;
     // A setting applied everywhere is changed under All environments, not on one environment.
     const patch =
       scope.kind === "environment" ? withoutPreferredFields(requested, preferences) : requested;
+    const modelSourceId = options?.modelSourceId ?? target?.environmentId;
     const recordOptions = {
       onlyExisting: options?.onlyExistingPreferences === true,
+      clientSettings: client,
       sourceProviders:
-        scope.kind === "all" && patch.defaultModelSelection && target
-          ? readEnvironmentProviders(target.environmentId)
+        scope.kind === "all" && patch.defaultModelSelection && modelSourceId
+          ? readEnvironmentProviders(modelSourceId)
+          : undefined,
+      sourceSettings:
+        scope.kind === "all" && patch.defaultModelSelection && modelSourceId
+          ? (readSettings(modelSourceId) ?? undefined)
           : undefined,
     };
     const recorded = recordServerSettingPreferences(preferences, scope, patch, recordOptions);
@@ -193,6 +201,7 @@ export function useUpdateScopedSettings() {
                     recorded?.defaultModelSelection,
                     settings,
                     readEnvironmentProviders(environmentId),
+                    getClientSettings(),
                   )
                 );
               },
