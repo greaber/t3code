@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
   readEnvironmentScope: vi.fn(),
   readPreparedConnection: vi.fn(),
+  readVoiceRecording: vi.fn(),
   // Verification and minting run as Effects; tests steer them with the settled results above.
   settledEffect: (
     Effect: typeof import("effect/Effect"),
@@ -77,6 +78,11 @@ vi.mock("../state/attachments", async () => {
 vi.mock("../state/session", () => ({
   readEnvironmentScope: mocks.readEnvironmentScope,
   readPreparedConnection: mocks.readPreparedConnection,
+}));
+
+vi.mock("./voiceRecordingStore", () => ({
+  forgetVoiceRecording: vi.fn(),
+  readVoiceRecording: mocks.readVoiceRecording,
 }));
 
 import {
@@ -203,6 +209,7 @@ describe("attachmentUploadQueue", () => {
     mocks.runAtomCommand.mockReset();
     mocks.readEnvironmentScope.mockReset().mockReturnValue(true);
     mocks.readPreparedConnection.mockReset();
+    mocks.readVoiceRecording.mockReset().mockResolvedValue(null);
     mocks.readPreparedConnection.mockReturnValue({ httpBaseUrl: "https://environment.test/" });
     mocks.runAtomCommand.mockImplementation(
       async (
@@ -274,6 +281,49 @@ describe("attachmentUploadQueue", () => {
       getUploadedAttachments({ environmentId: firstEnvironment, images })?.map((image) => image.id),
     ).toEqual(["pending-test-3", "pending-test-2"]);
     expect(TestXmlHttpRequest.requests).toHaveLength(3);
+  });
+
+  it("re-uploads an expired voice recording from its saved bytes after a reload", async () => {
+    const draftId = DraftId.make("draft-expired-recording");
+    const bytes = new File([new Uint8Array([1, 2, 3])], "recording-1.wav", { type: "audio/wav" });
+    const file: ComposerFileAttachment = {
+      type: "file",
+      id: "recording",
+      name: bytes.name,
+      mimeType: bytes.type,
+      sizeBytes: bytes.size,
+      file: null,
+      uploadedAttachmentId: "pending-expired-wav",
+      uploadEnvironmentId: firstEnvironment,
+    };
+    mocks.readVoiceRecording.mockResolvedValue(bytes);
+    mocks.executeAtomQuery.mockResolvedValueOnce({
+      _tag: "Failure",
+      error: { _tag: "AssetAttachmentNotFoundError" },
+    });
+    useComposerDraftStore.getState().addFiles(draftId, [file]);
+
+    try {
+      startAttachmentUpload({ environmentId: firstEnvironment, image: file, draftTarget: draftId });
+      await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
+      const settled = awaitAttachmentUploads([file.id]);
+      TestXmlHttpRequest.requests[0]!.complete();
+      await settled;
+
+      expect(readAttachmentUpload(file.id)).toMatchObject({
+        status: "ready",
+        attachmentId: "pending-environment-1-recording-1.wav",
+      });
+      expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
+        {
+          id: file.id,
+          uploadedAttachmentId: "pending-environment-1-recording-1.wav",
+          uploadEnvironmentId: firstEnvironment,
+        },
+      ]);
+    } finally {
+      useComposerDraftStore.getState().clearComposerContent(draftId);
+    }
   });
 
   it("reuploads local file bytes after its persisted upload is known to be missing", async () => {

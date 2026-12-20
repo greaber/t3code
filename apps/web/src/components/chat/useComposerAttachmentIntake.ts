@@ -39,6 +39,7 @@ import {
   formatAttachmentSize,
 } from "@t3tools/client-runtime/state/attachments";
 import { fileContextReference, imageContextReference } from "~/lib/composerContextRecords";
+import { saveVoiceRecording } from "~/lib/voiceRecordingStore";
 import { isMacPlatform, randomUUID } from "~/lib/utils";
 import {
   nextPastedTextFileName,
@@ -134,6 +135,7 @@ export function useComposerAttachmentIntake(input: {
       readonly source?: ChatFileAttachment["source"];
       readonly selection?: { start: number; end: number };
       readonly skipImageInlineChip?: boolean;
+      readonly voiceRecording?: boolean;
     },
   ): Promise<{ readonly inserted: boolean; readonly staged: number }> => {
     const notStaged = { inserted: false, staged: 0 };
@@ -247,6 +249,11 @@ export function useComposerAttachmentIntake(input: {
     let stagedCount = 0;
     if (acceptedFiles.length > 0) {
       const { addedIds, committedIds } = addComposerFilesToDraft(acceptedFiles);
+      if (options?.voiceRecording) {
+        for (const { id, file } of acceptedFiles) {
+          if (file && committedIds.includes(id)) saveVoiceRecording(id, file);
+        }
+      }
       const storedIds = new Set(addedIds);
       const storedFiles = acceptedFiles.filter((file) => storedIds.has(file.id));
       stagedCount = committedIds.length;

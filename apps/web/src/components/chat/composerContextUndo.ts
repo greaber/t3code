@@ -31,6 +31,7 @@ export interface RetainedAttachmentContextPayloads {
 }
 
 export interface RetainedContextPayloads extends RetainedAttachmentContextPayloads {
+  recordings: Map<string, Promise<File | null>>;
   terminals: Map<string, TerminalContextDraft>;
   reviewComments: Map<string, ReviewCommentContext>;
   threads: Map<string, ThreadContextRecord>;
@@ -39,6 +40,7 @@ export interface RetainedContextPayloads extends RetainedAttachmentContextPayloa
 
 function createRetainedContextPayloads(): RetainedContextPayloads {
   return {
+    recordings: new Map(),
     terminals: new Map(),
     reviewComments: new Map(),
     threads: new Map(),
