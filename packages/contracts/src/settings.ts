@@ -441,6 +441,11 @@ export type AgentInstructions = typeof AgentInstructions.Type;
  * when the setting is changed for all environments; an absent key is not applied.
  */
 export const ServerSettingPreferences = Schema.Struct({
+  snoozePresets: Schema.optionalKey(SnoozePresetSettings),
+  // An instance ID can identify a different driver on another machine.
+  defaultModelSelection: Schema.optionalKey(
+    Schema.NullOr(Schema.Struct({ driver: ProviderDriverKind, selection: ModelSelection })),
+  ),
   agentInstructions: Schema.optionalKey(AgentInstructions),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),

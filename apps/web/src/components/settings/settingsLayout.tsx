@@ -1,6 +1,10 @@
 import { SettingsGroup } from "./SettingsGroup";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
-import { usePrimaryEnvironmentId, usePrimaryEnvironment } from "../../state/environments";
+import {
+  readEnvironmentProviders,
+  usePrimaryEnvironmentId,
+  usePrimaryEnvironment,
+} from "../../state/environments";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useServerConfigs } from "../../state/entities";
 import { InfoIcon, Undo2Icon } from "lucide-react";
@@ -576,6 +580,9 @@ export function SettingsRow({
                     environmentId: environment.environmentId,
                     label: environment.label,
                     settings: environment.serverConfig.settings,
+                    providers: preferenceKeys.includes("defaultModelSelection")
+                      ? readEnvironmentProviders(environment.environmentId)
+                      : undefined,
                     managedPolicy: environment.serverConfig.managedPolicy,
                     canWrite: writableIds.has(environment.environmentId),
                     failure: preferenceFailures.get(environment.environmentId),

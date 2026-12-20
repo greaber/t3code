@@ -7,6 +7,7 @@ import {
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
+import * as Equal from "effect/Equal";
 import { T, useGT, useMessages } from "gt-react";
 
 import { useClientSettings } from "../../hooks/useSettings";
@@ -85,14 +86,24 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     selection?.model,
   );
   const activeEntry = entries.find((entry) => entry.instanceId === selection?.instanceId);
-  const mixedModel = defaultModelSelectionsAreMixed(
-    clientSettings,
-    targets.map((candidate) => ({
-      projectId: candidate.projectId,
-      settings: candidate.settings,
-      providers: providersByEnvironment.get(candidate.environmentId) ?? EMPTY_SERVER_PROVIDERS,
-    })),
-  );
+  const preferred =
+    scope.kind === "all"
+      ? clientSettings.serverSettingPreferences.defaultModelSelection
+      : undefined;
+  const showingPreferred =
+    preferred != null &&
+    preferred.driver === activeEntry?.driverKind &&
+    Equal.equals(preferred.selection, settings.defaultModelSelection);
+  const mixedModel =
+    !showingPreferred &&
+    defaultModelSelectionsAreMixed(
+      clientSettings,
+      targets.map((candidate) => ({
+        projectId: candidate.projectId,
+        settings: candidate.settings,
+        providers: providersByEnvironment.get(candidate.environmentId) ?? EMPTY_SERVER_PROVIDERS,
+      })),
+    );
   const automaticModel =
     targets.length > 0 &&
     targets.every((candidate) => candidate.settings.defaultModelSelection === null);
@@ -119,12 +130,13 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     : null;
 
   const modelDisabledReason = useScopedModelDisabledReason(settings, entries);
+  const defaultDisabledReason = scope.kind === "all" ? () => null : modelDisabledReason;
   const effortDisabledReason = selection
-    ? modelDisabledReason(selection.instanceId, selection.model)
+    ? defaultDisabledReason(selection.instanceId, selection.model)
     : null;
 
   const setModel = (value: ModelSelection | null) => {
-    const reason = value ? modelDisabledReason(value.instanceId, value.model) : null;
+    const reason = value ? defaultDisabledReason(value.instanceId, value.model) : null;
     if (reason) {
       toastManager.add({
         type: "error",
@@ -160,7 +172,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
           : (presentation.providerNote ?? effortDisabledReason)
       }
       resetAction={
-        settings.defaultModelSelection !== null ? (
+        settings.defaultModelSelection !== null || preferred != null ? (
           <SettingResetButton
             ariaLabel={gt("Reset default model to default")}
             onClick={() => setModel(null)}
@@ -185,7 +197,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                       : gt("Mixed", { $context: "values differ across targets" }),
                   }
                 : {})}
-              getModelDisabledReason={modelDisabledReason}
+              getModelDisabledReason={defaultDisabledReason}
               onOpenProviderSetup={(instanceId) => {
                 if (representative)
                   void navigate({

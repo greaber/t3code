@@ -19,7 +19,7 @@ import {
 } from "~/hooks/useSettings";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { readEnvironment } from "~/state/environments";
-import { serverEnvironment } from "~/state/server";
+import { providersIgnoringCheckedAtAtom, serverEnvironment } from "~/state/server";
 import { environmentSession, readEnvironmentScope } from "~/state/session";
 import { toastManager } from "../ui/toast";
 import { persistScopedSettingsPatch } from "./scopedSettings";
@@ -42,6 +42,7 @@ const connectedAtom = Atom.make((get) =>
             environmentId,
             generation,
             settings: config.settings,
+            providers: get(providersIgnoringCheckedAtAtom(environmentId)),
             managedPolicy: config.managedPolicy,
             serverVersion: config.environment.serverVersion,
             sessionReady:

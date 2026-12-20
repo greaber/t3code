@@ -25,7 +25,7 @@ import {
 } from "../../hooks/useSettings";
 import { m } from "../../i18n/messages";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { readEnvironment } from "../../state/environments";
+import { readEnvironment, readEnvironmentProviders } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { toastManager } from "../ui/toast";
@@ -43,6 +43,7 @@ import {
   type ScopedSettingsPatch,
 } from "./scopedSettings";
 import {
+  acceptsDefaultModel,
   recordServerSettingPreferences,
   skipBlockedPreferenceWrites,
   withoutPreferredFields,
@@ -154,7 +155,7 @@ function useRunScopedPlan() {
 }
 
 export function useUpdateScopedSettings() {
-  const { scope, environments, deviceOnly } = useSettingsScope();
+  const { scope, environments, target, deviceOnly } = useSettingsScope();
   const run = useRunScopedPlan();
   /** `onFailed` runs when any target rejects or drops the patch, so a draft can fall back. */
   return (
@@ -169,12 +170,32 @@ export function useUpdateScopedSettings() {
     // A setting applied everywhere is changed under All environments, not on one environment.
     const patch =
       scope.kind === "environment" ? withoutPreferredFields(requested, preferences) : requested;
+    const recordOptions = {
+      onlyExisting: options?.onlyExistingPreferences === true,
+      sourceProviders:
+        scope.kind === "all" && patch.defaultModelSelection && target
+          ? readEnvironmentProviders(target.environmentId)
+          : undefined,
+    };
+    const recorded = recordServerSettingPreferences(preferences, scope, patch, recordOptions);
     const planner: Parameters<typeof writeScopedSettings>[1] = (current) => {
       const planned = planScopedSettingsPatch(scope, current, patch, { deviceOnly });
       return scope.kind === "all"
         ? {
             ...planned,
             serverWrites: skipBlockedPreferenceWrites(planned.serverWrites, {
+              acceptsModel: (environmentId) => {
+                const settings = current.find((item) => item.environmentId === environmentId)
+                  ?.serverConfig?.settings;
+                return (
+                  settings !== undefined &&
+                  acceptsDefaultModel(
+                    recorded?.defaultModelSelection,
+                    settings,
+                    readEnvironmentProviders(environmentId),
+                  )
+                );
+              },
               policyOf: (environmentId) =>
                 environments.find((environment) => environment.environmentId === environmentId)
                   ?.serverConfig?.managedPolicy,
@@ -184,11 +205,7 @@ export function useUpdateScopedSettings() {
         : planned;
     };
     const plan = planner(environments);
-    const recordOptions = { onlyExisting: options?.onlyExistingPreferences === true };
-    if (
-      plan.unavailableReason === null &&
-      recordServerSettingPreferences(preferences, scope, patch, recordOptions)
-    ) {
+    if (plan.unavailableReason === null && recorded) {
       updateServerSettingPreferences(
         (current) =>
           recordServerSettingPreferences(current, scope, patch, recordOptions) ?? current,
