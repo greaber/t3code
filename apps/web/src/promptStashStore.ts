@@ -126,9 +126,12 @@ function persistEntries(entries: ReadonlyArray<PromptStashEntry>): PersistResult
   return persistSerialized(serializeEntries(entries));
 }
 
-function readStoredEntries(): ReadonlyArray<PromptStashEntry> | null {
+function readStoredEntries(
+  missing: ReadonlyArray<PromptStashEntry> | null = null,
+): ReadonlyArray<PromptStashEntry> | null {
   try {
     const raw = baseStashStorage.getItem(PROMPT_STASH_STORAGE_KEY);
+    if (raw === null) return missing;
     if (typeof raw !== "string" || raw.length === 0) return null;
     const parsed: unknown = JSON.parse(raw);
     const state = (parsed as { state?: unknown } | null)?.state;
@@ -137,6 +140,16 @@ function readStoredEntries(): ReadonlyArray<PromptStashEntry> | null {
   } catch {
     return null;
   }
+}
+
+export function referencedPromptStashFileIds(): Set<string> | null {
+  const stored = readStoredEntries([]);
+  if (!stored) return null;
+  const ids = new Set<string>();
+  for (const entry of [...usePromptStashStore.getState().entries, ...stored]) {
+    for (const file of entry.files ?? []) ids.add(file.id);
+  }
+  return ids;
 }
 
 function readPersistedEntries(): ReadonlyArray<PromptStashEntry> | null {

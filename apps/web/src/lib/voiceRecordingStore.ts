@@ -1,5 +1,5 @@
 import { referencedComposerDraftFileIds } from "../composerDraftStore";
-import { usePromptStashStore } from "../promptStashStore";
+import { referencedPromptStashFileIds } from "../promptStashStore";
 
 // A voice note has no original file to reattach. Keep the bytes out of localStorage and
 // key them by the draft attachment id, which survives reloads, moves and stashing.
@@ -16,8 +16,9 @@ interface StoredRecording {
 let database: Promise<IDBDatabase> | undefined;
 
 function openDatabase() {
-  return (database ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DATABASE_NAME, 1);
+  if (database) return database;
+  const request = indexedDB.open(DATABASE_NAME, 1);
+  return (database = new Promise<IDBDatabase>((resolve, reject) => {
     request.addEventListener("upgradeneeded", () => {
       request.result.createObjectStore(STORE_NAME);
     });
@@ -54,10 +55,9 @@ async function withStore<A>(
 
 async function pruneRecordings(now: number): Promise<void> {
   const keep = referencedComposerDraftFileIds();
-  if (!keep) return;
-  for (const entry of usePromptStashStore.getState().entries) {
-    for (const file of entry.files ?? []) keep.add(file.id);
-  }
+  const stashed = referencedPromptStashFileIds();
+  if (!keep || !stashed) return;
+  for (const id of stashed) keep.add(id);
   await withStore("readwrite", (store) => {
     const request = store.openCursor();
     request.addEventListener("success", () => {

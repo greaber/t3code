@@ -405,6 +405,42 @@ describe("attachmentUploadQueue", () => {
     },
   );
 
+  it("re-uploads a saved recording when the upload cannot be read back", async () => {
+    const bytes = new File(["voice"], "recording-2.wav", { type: "audio/wav" });
+    const file = {
+      ...makeFile("operate-only-voice"),
+      name: bytes.name,
+      sizeBytes: bytes.size,
+      mimeType: bytes.type,
+      file: null,
+    };
+    mocks.readVoiceRecording.mockResolvedValue(bytes);
+    mocks.readEnvironmentScope.mockImplementation(
+      (_environmentId, scope) => scope !== "orchestration:read",
+    );
+    useAttachmentUploadStore.setState({
+      uploadsByImageId: {
+        [file.id]: {
+          status: "ready",
+          environmentId: firstEnvironment,
+          attachmentId: "pending-original-voice",
+        },
+      },
+    });
+    const refreshing = refreshExpiredAttachmentUploads({
+      environmentId: firstEnvironment,
+      images: [file],
+    });
+    await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
+    TestXmlHttpRequest.requests[0]!.complete();
+    await refreshing;
+    expect(readAttachmentUpload(file.id)).toMatchObject({
+      status: "ready",
+      attachmentId: "pending-environment-1-recording-2.wav",
+    });
+    expect(mocks.executeAtomQuery).not.toHaveBeenCalled();
+  });
+
   it("reuploads local bytes for a connection without read permission", async () => {
     const image = makeImage("operate-only");
     useAttachmentUploadStore.setState({

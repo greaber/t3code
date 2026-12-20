@@ -417,6 +417,9 @@ export function useComposerStash(input: {
       // A non-durable take can resurrect the stash entry after a reload;
       // deleting these uploads would leave it pointing at nothing.
       if (durable) {
+        for (const id of unrestoredFileIds) {
+          if (!existingFileIds.has(id)) forgetVoiceRecording(id);
+        }
         for (const file of duplicateFiles) {
           releasePersistedAttachmentUpload({
             id: file.id,

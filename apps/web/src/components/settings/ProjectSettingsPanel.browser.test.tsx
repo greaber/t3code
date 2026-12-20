@@ -107,10 +107,15 @@ vi.mock(import("~/localApi"), async (original) => ({
   ...(await original()),
   readLocalApi: (() => ({ dialogs: { confirm: state.confirm } })) as never,
 }));
-vi.mock(import("~/lib/composerDraftUploads"), async (original) => ({
-  ...(await original()),
-  releaseProjectDraftUploads: state.releaseUploads,
-}));
+vi.mock(import("~/lib/composerDraftUploads"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    releaseProjectDraftUploads: state.releaseUploads.mockImplementation(
+      actual.releaseProjectDraftUploads,
+    ),
+  };
+});
 // These sections have separate data sources and their own tests.
 vi.mock(import("./ProjectDefaultsSettings"), async (original) => ({
   ...(await original()),
@@ -128,6 +133,11 @@ vi.mock(import("../files/projectFilesQueryState"), async (original) => ({
 
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  saveVoiceRecording,
+  readVoiceRecording,
+  forgetVoiceRecording,
+} from "../../lib/voiceRecordingStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
@@ -437,6 +447,17 @@ describe("project settings permissions", () => {
       loadBalancedEnvironmentId: null,
     });
     drafts.setPrompt(draftId, "keep this prompt");
+    const file = new File(["voice"], "recording-1700000000000.wav", { type: "audio/wav" });
+    const ref = {
+      id: "moving-recording",
+      name: file.name,
+      sizeBytes: file.size,
+      mimeType: file.type,
+    };
+    drafts.addFiles(draftId, [{ ...ref, type: "file", file }]);
+    saveVoiceRecording(ref.id, file);
+    using _cleanup = { [Symbol.dispose]: () => forgetVoiceRecording(ref.id) };
+    expect(await readVoiceRecording(ref)).not.toBeNull();
     await using screen = await mountPanel();
 
     await userEvent.click(removeCheckout(screen, "/work/remote"));
@@ -449,6 +470,8 @@ describe("project settings permissions", () => {
     expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
       "keep this prompt",
     );
+    expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files[0]?.id).toBe(ref.id);
+    expect(await readVoiceRecording(ref)).not.toBeNull();
   });
 
   it("rechecks every removal target after confirmation before deleting or clearing drafts", async () => {

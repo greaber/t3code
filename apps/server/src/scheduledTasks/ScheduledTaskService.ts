@@ -1567,7 +1567,8 @@ export const layer = Layer.effect(
     }>`
       SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id
       FROM scheduled_tasks
-      WHERE pending_outcome_message_id IS NOT NULL AND last_run_at IS NOT NULL
+      WHERE pending_outcome_message_id IS NOT NULL AND pending_outcome_thread_id IS NOT NULL
+        AND last_run_at IS NOT NULL
     `.pipe(
       Effect.flatMap((rows) =>
         Effect.forEach(

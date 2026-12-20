@@ -407,11 +407,12 @@ function ProjectDetail({
       }
       const projectRef = scopeProjectRef(member.environmentId, member.id);
       await waitForProjectRemoval(projectRef);
+      const projectDraftThread = draftStore.getDraftThreadByProjectRef(projectRef);
       releaseProjectDraftUploads(
         projectRef,
         memberThreads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+        remainingMember ? projectDraftThread?.draftId : undefined,
       );
-      const projectDraftThread = draftStore.getDraftThreadByProjectRef(projectRef);
       if (projectDraftThread && remainingMember) {
         draftStore.setDraftThreadContext(projectDraftThread.draftId, {
           projectRef: scopeProjectRef(remainingMember.environmentId, remainingMember.id),

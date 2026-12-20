@@ -570,40 +570,27 @@ export async function refreshExpiredAttachmentUploads(input: {
     input.images.map(async (image) => {
       const upload = readAttachmentUpload(image.id);
       if (upload?.status !== "ready" || upload.environmentId !== input.environmentId) return;
-      if (!canVerify) {
-        if (image.file) {
-          startAttachmentUpload({
+      const verification = canVerify
+        ? await verifyStashedAttachmentUpload({
             environmentId: input.environmentId,
-            image,
-            force: true,
-            ...(input.draftTarget !== undefined ? { draftTarget: input.draftTarget } : {}),
-          });
-        } else {
-          setUploadState(image.id, {
+            attachmentId: upload.attachmentId,
+          }).catch((error: unknown): PersistedAttachmentVerification => ({
             status: "failed",
-            environmentId: input.environmentId,
-            previous: upload,
-            ...uploadFailureReason(
-              msg("Uploaded attachment could not be verified. Attach the file again."),
-            ),
-          });
-        }
-        return;
-      }
-      const verification = await verifyStashedAttachmentUpload({
-        environmentId: input.environmentId,
-        attachmentId: upload.attachmentId,
-      }).catch((error: unknown): PersistedAttachmentVerification => ({ status: "failed", error }));
+            error,
+          }))
+        : { status: "unchecked" as const };
       // The user may have removed or replaced the attachment while verification was in flight.
       if (readAttachmentUpload(image.id) !== upload) return;
       if (verification.status === "verified") return;
+      const retryWithBytes =
+        verification.status === "missing" || verification.status === "unchecked";
       const recovered =
-        verification.status === "missing" && !image.file && image.type === "file"
+        retryWithBytes && !image.file && image.type === "file"
           ? await readVoiceRecording(image)
           : null;
       if (readAttachmentUpload(image.id) !== upload) return;
-      if (verification.status === "missing" && (image.file || recovered)) {
-        clearUploadState(image.id);
+      if (retryWithBytes && (image.file || recovered)) {
+        if (verification.status === "missing") clearUploadState(image.id);
         startAttachmentUpload({
           environmentId: input.environmentId,
           image: recovered && image.type === "file" ? { ...image, file: recovered } : image,
@@ -617,9 +604,11 @@ export async function refreshExpiredAttachmentUploads(input: {
         environmentId: input.environmentId,
         previous: upload,
         ...uploadFailureReason(
-          verification.status === "missing"
-            ? msg("Uploaded attachment expired. Remove it and attach it again.")
-            : msg("Uploaded attachment could not be verified. Retry when the server reconnects."),
+          verification.status === "unchecked"
+            ? msg("Uploaded attachment could not be verified. Attach the file again.")
+            : verification.status === "missing"
+              ? msg("Uploaded attachment expired. Remove it and attach it again.")
+              : msg("Uploaded attachment could not be verified. Retry when the server reconnects."),
         ),
       });
     }),
@@ -655,6 +644,12 @@ export function releaseDraftAttachment(
 ): void {
   if (attachment.type === "file" && attachment.mimeType === "audio/wav")
     forgetVoiceRecording(attachment.id);
+  releaseDraftAttachmentUpload(attachment);
+}
+
+export function releaseDraftAttachmentUpload(
+  attachment: ComposerImageAttachment | ComposerFileAttachment,
+): void {
   if (
     attachment.type === "file" &&
     attachment.uploadedAttachmentId !== undefined &&
