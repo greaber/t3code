@@ -176,12 +176,9 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const defaultDisabledReason: typeof modelDisabledReason = (instanceId, model) =>
     disabledForSelection(createModelSelection(instanceId, model));
   const effortDisabledReason =
-    preferred != null && !compatible
-      ? gt("model or options unavailable")
-      : selection
-        ? disabledForSelection(selection)
-        : null;
-  const providerNote = preferred === undefined ? presentation.providerNote : null;
+    selection && preferred === undefined
+      ? (presentation.providerNote ?? disabledForSelection(selection))
+      : null;
   const setModel = (value: ModelSelection | null) => {
     const reason = value ? disabledForSelection(value) : null;
     if (reason) {
@@ -217,7 +214,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                 "Automatic defaults differ. Select one environment or choose a shared model to edit effort.",
               )
             : gt("Defaults differ. Select one environment or choose a shared model to edit effort.")
-          : (providerNote ?? (preferred === null ? null : effortDisabledReason))
+          : effortDisabledReason
       }
       resetAction={
         preferred != null ||
@@ -252,7 +249,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                 setModel(pickModelSelection(triggerLabel ? null : selection, instanceId, model))
               }
             />
-            {!triggerLabel && !providerNote && !effortDisabledReason && activeEntry ? (
+            {!triggerLabel && !effortDisabledReason && activeEntry ? (
               <TraitsPicker
                 provider={activeEntry.driverKind}
                 models={activeEntry.models}
