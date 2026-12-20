@@ -1,9 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off - read-only check in the staged preflight process.
 import * as NodeSqlite from "node:sqlite";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
 
 import { runServicePreflight } from "../cloud/servicePreflight.ts";
@@ -12,6 +12,8 @@ import {
   decodeServiceLauncherContext,
   SERVICE_LAUNCHER_CONTEXT_ENV,
 } from "../cloud/serviceProtocol.ts";
+
+const encodeResult = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 // The old app updater calls the incoming executable, but ignores codexHandoff.
 // Refuse a live transition here, before the old launcher stops the serving child.
@@ -56,23 +58,19 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
           (!context || compareExactServiceVersions(context.childVersion, "0.1.13-grant.27") < 0) &&
           !idleForLegacyUpdate(databasePath)
         ) {
-          return yield* Console.log(
-            JSON.stringify({
-              status: "blocked",
-              version: result.version,
-              reason: "This update changes how Codex reconnects. Retry when the server is idle.",
-            }),
-          );
+          return {
+            status: "blocked",
+            version: result.version,
+            reason: "This update changes how Codex reconnects. Retry when the server is idle.",
+          };
         }
       }
-      yield* Console.log(
-        JSON.stringify({
-          ...result,
-          // Bump when a parked host, Codex launch identity or turn snapshot from
-          // earlier releases can no longer be adopted without restarting the turn.
-          codexHandoff: 2,
-        }),
-      );
-    }),
+      return {
+        ...result,
+        // Bump when a parked host, Codex launch identity or turn snapshot from
+        // earlier releases can no longer be adopted without restarting the turn.
+        codexHandoff: 2,
+      };
+    }).pipe(Effect.flatMap(encodeResult), Effect.flatMap(Console.log)),
   ),
 );
