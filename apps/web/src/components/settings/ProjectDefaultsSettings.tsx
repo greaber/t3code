@@ -180,7 +180,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const defaultDisabledReason: typeof modelDisabledReason = (instanceId, model) =>
     disabledForSelection(createModelSelection(instanceId, model));
   const effortDisabledReason =
-    selection && preferred === undefined
+    selection && preferred == null
       ? (presentation.providerNote ?? disabledForSelection(selection))
       : null;
   const setModel = (value: ModelSelection | null) => {

@@ -3,6 +3,7 @@ import { m } from "~/i18n/messages";
 import {
   type EnvironmentId,
   requiredScopesForServerSettingsPatch,
+  type ServerProvider,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import { isServerConfigFromSession } from "@t3tools/client-runtime/state/server";
@@ -73,7 +74,14 @@ export const preferenceProvidersAtom = Atom.make(
         providers ? [[environmentId, providers] as const] : [],
       ),
     ),
-).pipe(Atom.withLabel("web-settings:preference-providers"));
+).pipe(
+  Atom.withEquality<ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>>(
+    (before, after) =>
+      before.size === after.size &&
+      [...before].every(([id, providers]) => after.get(id) === providers),
+  ),
+  Atom.withLabel("web-settings:preference-providers"),
+);
 
 const attempts: PreferenceSyncAttempts = new Map();
 const reportedFailures = new Set<string>();

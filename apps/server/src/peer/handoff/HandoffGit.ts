@@ -314,8 +314,27 @@ const make = Effect.gen(function* () {
           yield* cleanup;
           yield* git(cwd, [...indexConfig, "read-tree", tip], { env });
         }
-        yield* git(cwd, [...indexConfig, "add", "--all", "--", ":/"], { env });
-        return (yield* git(cwd, [...indexConfig, "write-tree"], { env })).stdout.trim();
+        const add = [...indexConfig, "add", ...(sparseCheckout ? ["--sparse"] : [])];
+        yield* git(cwd, [...add, "--all", "--", ":/"], { env });
+        const writeTree = () =>
+          git(cwd, [...indexConfig, "write-tree"], { env }).pipe(
+            Effect.map((result) => result.stdout.trim()),
+          );
+        const captured = yield* writeTree();
+        // Unchanged files can need new blobs under the snapshot's conversion rules.
+        if (
+          seeded &&
+          (yield* captureIndexes
+            .attributesChanged({ cwd, previousTree: tip, tree: captured, env })
+            .pipe(
+              Effect.mapError((cause) => new HandoffGitStepError({ step: "diff-tree", cause })),
+            ))
+        ) {
+          // --sparse with --renormalize also tries to read intentionally omitted paths.
+          yield* git(cwd, [...indexConfig, "add", "--renormalize", "--", ":/"], { env });
+          return yield* writeTree();
+        }
+        return captured;
       }).pipe(Effect.ensuring(cleanup));
       return {
         fingerprint: [input.cwd, branch, tip, tree].join("\0"),

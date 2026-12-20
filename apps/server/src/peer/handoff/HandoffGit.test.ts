@@ -244,6 +244,72 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     ),
   );
 
+  it.effect(
+    "restores the original bytes when a new attribute changes an unchanged file's encoding",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const handoff = yield* HandoffGit.HandoffGit;
+          const { laptop, box, root, outDir } = yield* repos;
+          yield* sh(laptop, ["checkout", "--quiet", "-b", "attributes"]);
+          const bytes = Buffer.from("Write-Output 'ok'\n", "utf16le");
+          const script = path.join(laptop, "script.ps1");
+          yield* fs.writeFile(script, bytes);
+          yield* fs.utimes(script, 1000000000, 1000000000);
+          yield* sh(laptop, ["add", "script.ps1"]);
+          yield* sh(laptop, ["commit", "--quiet", "-m", "Store raw script"]);
+          yield* fs.writeFileString(
+            path.join(laptop, ".gitattributes"),
+            "*.ps1 working-tree-encoding=UTF-16LE\n",
+          );
+          const packed = yield* handoff.pack({ cwd: laptop, handoffId: "attributes", outDir });
+          const worktreePath = path.join(root, "resumed");
+          yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: null });
+          assert.deepEqual(
+            Buffer.from(yield* fs.readFile(path.join(worktreePath, "script.ps1"))),
+            bytes,
+          );
+        }),
+      ),
+  );
+
+  it.effect("captures files written outside the sparse cone and keeps omitted files intact", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, root, outDir } = yield* repos;
+        yield* sh(laptop, ["checkout", "--quiet", "-b", "sparse"]);
+        const outside = path.join(laptop, "outside");
+        yield* fs.makeDirectory(outside);
+        yield* fs.writeFileString(path.join(outside, "edit.ts"), "old");
+        yield* fs.writeFileString(path.join(outside, "omitted.ts"), "original");
+        yield* sh(laptop, ["add", "outside"]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "Outside the cone"]);
+        yield* sh(laptop, ["sparse-checkout", "set", "--cone", "inside"]);
+        assert.isFalse(yield* fs.exists(outside));
+        const before = yield* handoff.prepare({ cwd: laptop, handoffId: "before" });
+        yield* fs.makeDirectory(outside);
+        yield* fs.writeFileString(path.join(outside, "edit.ts"), "changed");
+        const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited" });
+        assert.notEqual(edited.fingerprint, before.fingerprint);
+        yield* fs.writeFileString(path.join(outside, "new.ts"), "new");
+        yield* fs.writeFileString(path.join(laptop, ".gitattributes"), "*.ts text\n");
+        const packed = yield* handoff.pack({ cwd: laptop, handoffId: "sparse", outDir });
+        const worktreePath = path.join(root, "resumed");
+        yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: "sparse" });
+        const read = (file: string) => fs.readFileString(path.join(worktreePath, "outside", file));
+        assert.equal(yield* read("edit.ts"), "changed");
+        assert.equal(yield* read("omitted.ts"), "original");
+        assert.equal(yield* read("new.ts"), "new");
+        assert.isFalse(yield* fs.exists(path.join(outside, "omitted.ts")));
+      }),
+    ),
+  );
+
   it.effect("a dirty mirror does not run clean filters on unchanged tracked files", () =>
     Effect.scoped(
       Effect.gen(function* () {
