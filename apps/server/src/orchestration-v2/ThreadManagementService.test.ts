@@ -497,92 +497,111 @@ it.effect(
     }),
 );
 
-it.effect("waitForThread can wait past an ended run for the thread's delegated work", () =>
-  Effect.gen(function* () {
-    const projectId = ProjectId.make("project:thread-management:wait-delegated");
-    const threadId = ThreadId.make("thread:thread-management:wait-delegated");
-    const runId = RunId.make("run:thread-management:wait-delegated");
-    const wakeRunId = RunId.make("run:thread-management:wait-delegated:wake");
-    const subscribed = yield* Deferred.make<void>();
-    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
-    const at = (seconds: number) => DateTime.makeUnsafe(seconds * 1_000);
-    const run = (id: RunId, ordinal: number, status: OrchestrationV2Run["status"], end: number) =>
-      ({
-        id,
-        ordinal,
-        status,
-        startedAt: at(end - 1),
-        completedAt: status === "running" ? null : at(end),
-      }) as unknown as OrchestrationV2Run;
-    // The run ended, but a task it delegated still runs and will wake the thread.
-    let runs = [run(runId, 1, "completed", 1)];
-    let subagents = [{ status: "running" }];
-    const stored = (sequence: number, event: object) =>
-      ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
-          delegatedTaskResultPending: () => Effect.succeed(false),
-          streamStoredEventsFrom: (input) =>
-            input?.eventType === "subagent.updated"
-              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(events)),
-                )
-              : Stream.never,
-          getThreadRecords: () =>
-            Effect.sync(
-              () =>
-                ({
-                  thread: { id: threadId, projectId, deletedAt: null },
-                  runs,
-                  messages: [],
-                  subagents,
-                  providerThreads: [],
-                }) as unknown as OrchestrationV2ThreadProjection,
-            ),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
-    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
-      Effect.provide(layerTest),
-    );
-    // Without the option, the ended run is the answer, as before.
-    expect(
-      yield* service.waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 }),
-    ).toMatchObject({ timedOut: false, run: { id: runId } });
-    expect(
-      yield* service.waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 }),
-    ).not.toHaveProperty("resultRun");
+it.effect.each([false, true])(
+  "waitForThread waits for delegated work after an ended run (declined restart: %s)",
+  (delayed) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:thread-management:wait-delegated");
+      const threadId = ThreadId.make("thread:thread-management:wait-delegated");
+      const runId = RunId.make("run:thread-management:wait-delegated");
+      const wakeRunId = RunId.make("run:thread-management:wait-delegated:wake");
+      const checking = yield* Deferred.make<void>();
+      const declined = yield* Deferred.make<void>();
+      let pending = delayed;
+      const subscribed = yield* Deferred.make<void>();
+      const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+      const at = (seconds: number) => DateTime.makeUnsafe(seconds * 1_000);
+      const run = (id: RunId, ordinal: number, status: OrchestrationV2Run["status"], end: number) =>
+        ({
+          id,
+          ordinal,
+          status,
+          startedAt: at(end - 1),
+          completedAt: status === "running" ? null : at(end),
+        }) as unknown as OrchestrationV2Run;
+      // The run ended, but a task it delegated still runs and will wake the thread.
+      let runs = [run(runId, 1, "completed", 1)];
+      let subagents = [{ status: "running" }];
+      const stored = (sequence: number, event: object) =>
+        ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            restartContinuationPending: () => Effect.succeed(false),
+            delegatedTaskResultPending: (_threadId, _taskId, onPending) =>
+              Effect.gen(function* () {
+                if (!pending) return false;
+                onPending?.(runs[1]!);
+                yield* Deferred.succeed(checking, undefined);
+                return true;
+              }),
+            awaitRestartContinuation: (source) =>
+              source.id === wakeRunId ? Deferred.await(declined) : Effect.never,
+            streamStoredEventsFrom: (input) =>
+              input?.eventType === "subagent.updated"
+                ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                    Stream.drain,
+                    Stream.concat(Stream.fromQueue(events)),
+                  )
+                : Stream.never,
+            getThreadRecords: () =>
+              Effect.sync(
+                () =>
+                  ({
+                    thread: { id: threadId, projectId, deletedAt: null },
+                    runs,
+                    messages: [],
+                    subagents,
+                    providerThreads: [],
+                  }) as unknown as OrchestrationV2ThreadProjection,
+              ),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+      // Without the option, the ended run is the answer, as before.
+      expect(
+        yield* service.waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 }),
+      ).toMatchObject({ timedOut: false, run: { id: runId } });
+      expect(
+        yield* service.waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 }),
+      ).not.toHaveProperty("resultRun");
 
-    const fiber = yield* service
-      .waitForThread({
-        projectId,
-        threadId,
-        runId,
-        timeoutMs: 60 * 60 * 1_000,
-        untilDelegatedWorkSettled: true,
-      })
-      .pipe(Effect.forkChild);
-    // A wait that returns early fails below instead of hanging here.
-    yield* Effect.raceFirst(Deferred.await(subscribed), Fiber.await(fiber));
-    // The task finishes; its delivery wakes the thread, whose next run answers.
-    subagents = [{ status: "completed" }];
-    runs = [...runs, run(wakeRunId, 2, "completed", 3)];
-    yield* Queue.offer(events, stored(1, { type: "subagent.updated", payload: {} }));
-    const result = yield* Fiber.join(fiber);
+      const fiber = yield* service
+        .waitForThread({
+          projectId,
+          threadId,
+          runId,
+          timeoutMs: 60 * 60 * 1_000,
+          untilDelegatedWorkSettled: true,
+        })
+        .pipe(Effect.forkChild);
+      // A wait that returns early fails below instead of hanging here.
+      yield* Effect.raceFirst(Deferred.await(subscribed), Fiber.await(fiber));
+      // The task finishes; its delivery wakes the thread, whose next run answers.
+      subagents = [{ status: "completed" }];
+      runs = [...runs, run(wakeRunId, 2, "completed", 3)];
+      yield* Queue.offer(events, stored(1, { type: "subagent.updated", payload: {} }));
+      if (delayed) {
+        yield* Deferred.await(checking);
+        pending = false;
+        yield* Deferred.succeed(declined, undefined);
+        // No new thread event or timeout follows. Only the continuation can wake this wait.
+      }
+      const result = yield* Fiber.join(fiber);
 
-    expect(result).toMatchObject({
-      timedOut: false,
-      run: { id: runId, status: "completed" },
-      resultRun: { id: wakeRunId, status: "completed" },
-    });
-  }),
+      expect(result).toMatchObject({
+        timedOut: false,
+        run: { id: runId, status: "completed" },
+        resultRun: { id: wakeRunId, status: "completed" },
+      });
+    }),
 );
 
 it.effect(

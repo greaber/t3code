@@ -8593,6 +8593,23 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           dispatchMode: { type: "start_immediately" as const },
           restartContinuationOfRunId: original.id,
         };
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make("restart-snooze"),
+          threadId,
+          snoozedUntil: "2099-07-25T09:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          ...command,
+          commandId: CommandId.make("restart-during-snooze"),
+          messageId: MessageId.make("restart-during-snooze"),
+        });
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+        yield* orchestrator.dispatch({
+          type: "thread.unsnooze",
+          commandId: CommandId.make("restart-unsnooze"),
+          threadId,
+        });
         yield* orchestrator.dispatch(command);
         yield* orchestrator.dispatch(command);
         const admitted = yield* orchestrator.getThreadProjection(threadId);
