@@ -453,6 +453,26 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     await expect(NodeFSP.stat(host.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("reports a replaced native socket even when cleanup must leave it intact", async () => {
+    await using test = await fixture();
+    const host = await test.open();
+    expect(await host.park({})).toBe(true);
+    await host.close();
+    try {
+      await NodeFSP.rename(host.socketPath, host.socketPath + ".moved");
+      await using listener = NodeNet.createServer((socket) => socket.destroy());
+      listener.listen(host.socketPath);
+      await NodeEvents.EventEmitter.once(listener, "listening");
+      const inode = (await NodeFSP.lstat(host.socketPath)).ino;
+      await expect(test.open({ adopt: true })).rejects.toMatchObject({
+        message: "Codex native socket changed or unavailable",
+      });
+      expect((await NodeFSP.lstat(host.socketPath)).ino).toBe(inode);
+    } finally {
+      await NodeFSP.rm(test.paths.directory, { recursive: true, force: true });
+    }
+  });
+
   it("reserves only for the current controller with its original native socket", async () => {
     await using test = await fixture();
     const host = await test.open({ wrap: withCgroups() });

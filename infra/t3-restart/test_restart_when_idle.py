@@ -199,7 +199,11 @@ class WatcherTest(unittest.TestCase):
         self.preflight.return_value = json.dumps({
             "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 2,
         })
-        self.assertEqual(b"commit\n", self.guarded())
+        watcher.record(self.key, "notify", "coordinator")
+        with patch("subprocess.run") as send:
+            self.assertEqual(b"commit\n", self.guarded(before_ack=self.marker.unlink))
+            send.assert_called_once()
+            self.assertIn("activated successfully", send.call_args.args[0][-1])
         self.assertIn("Confirmed 2 original provider turns", self.log.getvalue())
 
     def test_replaced_turn_does_not_count_as_successful_handoff(self):
@@ -233,9 +237,32 @@ class WatcherTest(unittest.TestCase):
             self.assertNotIn("private", notice)
             self.assertEqual("attempted", watcher.disposition(self.key))
 
+    def test_notice_rejects_unsendable_threads_without_locking_out_a_correction(self):
+        self.db.executemany("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?)", [
+            ("archived", "{}", None, "then"),
+            ("deleted", "{}", "then", None),
+            ("moving", '{"handoff":{"state":"departing"}}', None, None),
+            ("moved", '{"handoff":{"state":"departed"}}', None, None),
+            ("native", '{"creationSource":"provider","lineage":{"relationshipToParent":"subagent"}}', None, None),
+            ("local", '{"creationSource":"mcp"}', None, None),
+        ])
+        self.db.commit()
+        for thread in ("absent", "archived", "deleted", "moving", "moved", "native"):
+            with self.subTest(thread=thread), patch("sys.stderr", new_callable=io.StringIO), \
+                    patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], thread]):
+                with self.assertRaises(SystemExit) as exc:
+                    watcher.main()
+                self.assertEqual(2, exc.exception.code)
+                self.assertIsNone(watcher.notification(self.key))
+        with patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], "local"]):
+            watcher.main()
+        self.assertEqual("local", watcher.notification(self.key))
+
     def test_notice_follows_verified_idle_activation_only(self):
         self.listen()
         thread = "thread:project:mcp%3A123:456"
+        self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'{}',NULL,NULL)", (thread,))
+        self.db.commit()
         with patch("sys.argv", ["watcher", "--notify-thread", self.identity[3], thread]):
             watcher.main()
         with patch("subprocess.run") as send:
@@ -312,12 +339,16 @@ class WatcherTest(unittest.TestCase):
     def test_failed_activation_never_sends_or_retries(self):
         watcher.record(self.key, "notify", "thread")
         def fail(_):
-            self.marker.unlink()
+            self.activated.append(self.now)
             raise RuntimeError("failed verification")
+        def pause(seconds):
+            self.now += seconds
+            if self.now >= 3 * watcher.WINDOW:
+                self.marker.unlink()
         with patch("subprocess.run") as send:
-            watcher.follow(probe=lambda _: {}, activate=fail, clock=lambda: self.now,
-                           pause=lambda seconds: setattr(self, "now", self.now + seconds))
+            watcher.follow(probe=lambda _: {}, activate=fail, clock=lambda: self.now, pause=pause)
             send.assert_not_called()
+            self.assertEqual([watcher.WINDOW], self.activated)
             self.assertEqual("attempted", watcher.disposition(self.key))
 
     def test_notice_timeout_leaves_the_update_claimed(self):

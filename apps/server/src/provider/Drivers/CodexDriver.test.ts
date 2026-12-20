@@ -390,6 +390,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
       Effect.gen(function* () {
         const tempDir = (yield* ServerConfig.ServerConfig).stateDir;
         const name = "CLAUDE_AGENT_SDK_VERSION";
+        const host = {
+          [name]: "ambient",
+          T3CODE_DURABLE_CODEX: durable ? "1" : "0",
+          LANG: "C.UTF-8",
+        };
         const launches: Array<
           Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
         > = [];
@@ -401,11 +406,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           config: { ...CodexDriver.defaultConfig(), homePath: tempDir },
         }).pipe(
           Effect.provideService(HostProcess.Platform, "linux"),
-          Effect.provideService(HostProcess.Environment, {
-            [name]: "ambient",
-            T3CODE_DURABLE_CODEX: durable ? "1" : "0",
-            LANG: "C.UTF-8",
-          }),
+          Effect.provideService(HostProcess.Environment, host),
           Effect.provideService(CodexAdapterV2.CodexAppServerClientFactory, {
             open: (launch) =>
               Effect.sync(() => launches.push(launch)).pipe(
@@ -413,6 +414,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
               ),
           }),
         );
+        if (durable) host[name] = "later-probe";
         yield* instance.orchestrationAdapter
           .openSession({
             threadId: ThreadId.make("launch-env-thread"),

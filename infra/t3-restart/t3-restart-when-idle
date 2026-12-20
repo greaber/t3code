@@ -784,6 +784,23 @@ def disposition(key):
 THREAD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9%._:-]*")
 
 
+def require_local_thread(thread):
+    require(THREAD_ID.fullmatch(thread), "Invalid thread id.")
+    try:
+        with contextlib.closing(sqlite3.connect((DATA / "statev2.sqlite").as_uri() + "?mode=ro",
+                                               uri=True, timeout=1)) as db:
+            row = db.execute("""
+                SELECT 1 FROM orchestration_v2_projection_threads
+                WHERE thread_id=? AND deleted_at IS NULL AND archived_at IS NULL
+                  AND COALESCE(json_extract(payload_json,'$.handoff.state'), '') NOT IN ('departing','departed')
+                  AND NOT (json_extract(payload_json,'$.creationSource') IS 'provider'
+                       AND json_extract(payload_json,'$.lineage.relationshipToParent') IS 'subagent')
+            """, (thread,)).fetchone()
+    except sqlite3.Error:
+        raise Cancel("Cannot verify the local notification thread. Try again.") from None
+    require(row, "Choose an unarchived local thread that can receive messages.")
+
+
 def notification(key):
     try:
         staging, thread = (STATE / "notify").read_text().splitlines()
@@ -999,6 +1016,7 @@ def main():
             key = generation()
             require(grant_version(version) and key.startswith(version + ":"), "Different staged version.")
             require(snapshot()[0][3] == version, "The staged version changed.")
+            require_local_thread(thread)
             record(key, "notify", thread)
         except (Cancel, FileNotFoundError) as exc:
             parser.error(str(exc) if isinstance(exc, Cancel) else "No staged restart pending.")

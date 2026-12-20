@@ -131,7 +131,9 @@ When pausing work for an update, a local coordinator can register once after
 staging and before ending its turn. For example, with the version and thread ID
 in shell variables, run
 `~/.local/bin/t3-restart-when-idle --notify-thread "$version" "$thread_id"`.
-After verification the watcher queues a fixed status message through `t3 thread send`.
+Registration checks that the thread is local and can receive messages. If the
+check fails, correct the ID and try again. After verification the watcher
+queues a fixed status message through `t3 thread send`.
 If the server is back but the original turns cannot be confirmed, the notice
 warns the coordinator to check recovery before resuming work. Cancelling or
 replacing the staging invalidates the registration. If Linux cannot confirm

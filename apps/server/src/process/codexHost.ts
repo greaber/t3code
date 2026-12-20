@@ -99,7 +99,11 @@ export async function runCodexHost(
         .finally(() => lock.close())
         .then(
           () => controller?.end(JSON.stringify(stopReply) + "\n"),
-          () => controller?.destroy(),
+          () => {
+            // A replacement socket prevents cleanup. Still report why adoption was refused.
+            if (typeof stopReply === "string") controller?.end(JSON.stringify(stopReply) + "\n");
+            else controller?.destroy();
+          },
         );
     };
     if (!child) return finish();
