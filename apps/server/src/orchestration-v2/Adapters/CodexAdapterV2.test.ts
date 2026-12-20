@@ -10068,6 +10068,99 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  it.effect("defers only the latest title while a sibling resumes in Codex", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "resuming-thread";
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const renamed = yield* Deferred.make<void>();
+      const names: unknown[] = [];
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "slow-resume-sibling-title",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused",
+              prompt: "unused",
+            }).slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "resume",
+              frame: {
+                id: 3,
+                method: "thread/resume",
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "resume",
+              frame: { id: 3, result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } } },
+            },
+            {
+              type: "expect_outbound",
+              label: "rename",
+              frame: {
+                id: 4,
+                method: "thread/name/set",
+                params: { threadId: "sibling", name: "Latest" },
+              },
+            },
+            { type: "emit_inbound", label: "rename", frame: { id: 4, result: {} } },
+          ],
+        }),
+        () => Effect.void,
+        (method, params) => {
+          if (method === "thread/resume")
+            return Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+            );
+          if (method !== "thread/name/set") return Effect.void;
+          names.push(params);
+          return Deferred.succeed(renamed, undefined).pipe(Effect.asVoid);
+        },
+      );
+      const resuming = yield* harness.runtime
+        .resumeThread({
+          providerThread: harness.providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      for (const title of ["First", "Latest"]) {
+        yield* harness.runtime.applyThreadTitle!({
+          providerThread: {
+            ...harness.providerThread,
+            nativeThreadRef: { ...harness.providerThread.nativeThreadRef!, nativeId: "sibling" },
+          },
+          title,
+        });
+      }
+      assert.deepEqual(names, []);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(resuming);
+      yield* Deferred.await(renamed);
+      assert.deepEqual(names, [{ threadId: "sibling", name: "Latest" }]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("reports a thread another Codex client is writing to as in use", () =>
     Effect.gen(function* () {
       const nativeThreadId = "thread-open-elsewhere";

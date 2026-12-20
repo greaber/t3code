@@ -1743,9 +1743,9 @@ it.effect(
 );
 
 // regression: #15571 an interrupted session start did not clean up
-it.effect(
-  "ProviderSessionManagerV2 keeps a shared session busy when a stopped start still ends its turn",
-  () =>
+it.effect.each(["shared", "replaced"] as const)(
+  "ProviderSessionManagerV2 keeps a %s session busy when a stopped start still ends its turn",
+  (mode) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       // Like OpenCode2, a stopped start can still emit turn.terminal later.
@@ -1768,7 +1768,7 @@ it.effect(
             yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
           ],
         });
-        const runtime = yield* manager.open({
+        let runtime = yield* manager.open({
           threadId: threadA,
           providerSessionId,
           modelSelection,
@@ -1817,6 +1817,22 @@ it.effect(
         yield* Ref.set(holdStart, true);
         const startingA = yield* startTurn(threadA).pipe(Effect.forkChild);
         yield* Deferred.await(startHeld);
+        if (mode === "replaced") {
+          yield* manager.close(providerSessionId);
+          runtime = yield* manager.open({
+            threadId: threadA,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          });
+          yield* Ref.set(holdStart, false);
+          yield* startTurn(threadA);
+          yield* Fiber.interrupt(startingA);
+          yield* TestClock.adjust("2 seconds");
+          assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
+          assert.equal((yield* Ref.get(state)).closeCount, 1);
+          return;
+        }
         yield* Fiber.interrupt(startingA);
 
         const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
