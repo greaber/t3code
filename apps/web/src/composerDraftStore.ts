@@ -4737,6 +4737,22 @@ composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.
 
 export const useComposerDraftStore = composerDraftStore;
 
+export function referencedComposerDraftFileIds(): Set<string> | null {
+  // Other tabs merge their drafts into storage without replacing this tab's in-memory drafts.
+  const stored = readStoredComposerDraftState();
+  if (!stored?.draftsByThreadKey) return null;
+  const ids = new Set<string>();
+  for (const drafts of [
+    composerDraftStore.getState().draftsByThreadKey,
+    stored.draftsByThreadKey,
+  ]) {
+    for (const draft of Object.values(drafts)) {
+      for (const file of draft.files ?? []) ids.add(file.id);
+    }
+  }
+  return ids;
+}
+
 export function subscribeComposerDraftModelReconciliation(input: {
   readonly registry: AtomRegistry.AtomRegistry;
   readonly threadRefsAtom: Atom.Atom<ReadonlyArray<ScopedThreadRef>>;

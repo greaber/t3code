@@ -1,4 +1,4 @@
-import { useComposerDraftStore } from "../composerDraftStore";
+import { referencedComposerDraftFileIds } from "../composerDraftStore";
 import { usePromptStashStore } from "../promptStashStore";
 
 // A voice note has no original file to reattach. Keep the bytes out of localStorage and
@@ -52,19 +52,12 @@ async function withStore<A>(
   return request?.result;
 }
 
-function referencedRecordingIds(): Set<string> {
-  const ids = new Set<string>();
-  for (const draft of Object.values(useComposerDraftStore.getState().draftsByThreadKey)) {
-    for (const file of draft.files) ids.add(file.id);
-  }
-  for (const entry of usePromptStashStore.getState().entries) {
-    for (const file of entry.files ?? []) ids.add(file.id);
-  }
-  return ids;
-}
-
 async function pruneRecordings(now: number): Promise<void> {
-  const keep = referencedRecordingIds();
+  const keep = referencedComposerDraftFileIds();
+  if (!keep) return;
+  for (const entry of usePromptStashStore.getState().entries) {
+    for (const file of entry.files ?? []) keep.add(file.id);
+  }
   await withStore("readwrite", (store) => {
     const request = store.openCursor();
     request.addEventListener("success", () => {
