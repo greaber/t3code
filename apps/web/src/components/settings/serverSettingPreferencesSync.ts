@@ -65,6 +65,16 @@ const connectedAtom = Atom.make((get) =>
   }),
 ).pipe(Atom.withLabel("web-server-setting-preferences-connected"));
 
+// The picker and queued saves must use the same live catalog as automatic reconnect writes.
+export const preferenceProvidersAtom = Atom.make(
+  (get) =>
+    new Map(
+      get(connectedAtom).flatMap(({ environmentId, providers }) =>
+        providers ? [[environmentId, providers] as const] : [],
+      ),
+    ),
+).pipe(Atom.withLabel("web-settings:preference-providers"));
+
 const attempts: PreferenceSyncAttempts = new Map();
 const reportedFailures = new Set<string>();
 let failures: ReadonlyMap<EnvironmentId, string> = new Map();

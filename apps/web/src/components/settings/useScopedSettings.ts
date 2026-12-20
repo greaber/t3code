@@ -25,7 +25,7 @@ import {
 } from "../../hooks/useSettings";
 import { m } from "../../i18n/messages";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { readEnvironment, readEnvironmentProviders } from "../../state/environments";
+import { readEnvironment } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { toastManager } from "../ui/toast";
@@ -48,7 +48,7 @@ import {
   skipBlockedPreferenceWrites,
   withoutPreferredFields,
 } from "./serverSettingPreferences";
-import { canWriteServerSettings } from "./serverSettingPreferencesSync";
+import { canWriteServerSettings, preferenceProvidersAtom } from "./serverSettingPreferencesSync";
 
 const readSettings = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.serverConfig?.settings ?? null;
@@ -126,6 +126,7 @@ function useRunScopedPlan() {
         return result;
       },
       persistClientSettingsPatch,
+      settle,
     ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount }) => {
       if (failedEnvironments.length === 0) return;
       onFailed?.();
@@ -178,7 +179,7 @@ export function useUpdateScopedSettings() {
       clientSettings: client,
       sourceProviders:
         scope.kind === "all" && patch.defaultModelSelection && modelSourceId
-          ? readEnvironmentProviders(modelSourceId)
+          ? appAtomRegistry.get(preferenceProvidersAtom).get(modelSourceId)
           : undefined,
       sourceSettings:
         scope.kind === "all" && patch.defaultModelSelection && modelSourceId
@@ -200,7 +201,7 @@ export function useUpdateScopedSettings() {
                   acceptsDefaultModel(
                     recorded?.defaultModelSelection,
                     settings,
-                    readEnvironmentProviders(environmentId),
+                    appAtomRegistry.get(preferenceProvidersAtom).get(environmentId),
                     getClientSettings(),
                   )
                 );

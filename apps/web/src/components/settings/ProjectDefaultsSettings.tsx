@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -29,6 +30,7 @@ import { Switch } from "../ui/switch";
 import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
 import type { ProjectSettingsCategory } from "./ProjectSettingsPanel";
 import { acceptsDefaultModel } from "./serverSettingPreferences";
+import { preferenceProvidersAtom } from "./serverSettingPreferencesSync";
 import { useSearchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
@@ -60,7 +62,9 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const updateSettings = useUpdateScopedSettings();
   const navigate = useNavigate();
   const { environments } = useEnvironments();
-  const providersByEnvironment = useEnvironmentProviders();
+  const environmentProviders = useEnvironmentProviders();
+  const preferenceProviders = useAtomValue(preferenceProvidersAtom);
+  const providersByEnvironment = scope.kind === "all" ? preferenceProviders : environmentProviders;
   const representative = target
     ? environments.find((environment) => environment.environmentId === target.environmentId)
     : undefined;
