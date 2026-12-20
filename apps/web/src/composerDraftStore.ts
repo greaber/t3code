@@ -736,6 +736,7 @@ interface ComposerDraftStoreState {
     options?: { allowDuplicates?: boolean; appendReference?: boolean },
   ) => { addedIds: string[]; committedIds: string[] };
   removeFile: (threadRef: ComposerThreadTarget, fileId: string) => void;
+  restoreFileBytes: (threadRef: ComposerThreadTarget, fileId: string, file: File) => void;
   setFileUpload: (
     threadRef: ComposerThreadTarget,
     fileId: string,
@@ -3942,6 +3943,36 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },
+        restoreFileBytes: (threadRef, fileId, file) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) {
+            return;
+          }
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            const existing = current?.files.find((entry) => entry.id === fileId);
+            if (
+              !current ||
+              !existing ||
+              !composerFileNeedsReattach(existing) ||
+              existing.name !== file.name ||
+              existing.sizeBytes !== file.size
+            ) {
+              return state;
+            }
+            return {
+              draftsByThreadKey: {
+                ...state.draftsByThreadKey,
+                [threadKey]: {
+                  ...current,
+                  files: current.files.map((entry) =>
+                    entry.id === fileId ? { ...entry, file } : entry,
+                  ),
+                },
+              },
+            };
+          });
+        },
         setFileUpload: (threadRef, fileId, environmentId, attachmentId) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0) {
@@ -4705,6 +4736,22 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
 
 export const useComposerDraftStore = composerDraftStore;
+
+export function referencedComposerDraftFileIds(): Set<string> | null {
+  // Other tabs merge their drafts into storage without replacing this tab's in-memory drafts.
+  const stored = readStoredComposerDraftState();
+  if (!stored?.draftsByThreadKey) return null;
+  const ids = new Set<string>();
+  for (const drafts of [
+    composerDraftStore.getState().draftsByThreadKey,
+    stored.draftsByThreadKey,
+  ]) {
+    for (const draft of Object.values(drafts)) {
+      for (const file of draft.files ?? []) ids.add(file.id);
+    }
+  }
+  return ids;
+}
 
 export function subscribeComposerDraftModelReconciliation(input: {
   readonly registry: AtomRegistry.AtomRegistry;

@@ -1,3 +1,8 @@
+import {
+  forgetVoiceRecording,
+  readVoiceRecording,
+  saveVoiceRecording,
+} from "../../lib/voiceRecordingStore";
 import { copySnapshot } from "./copySnapshot";
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
@@ -958,6 +963,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const replaceComposerDraftImageFile = useComposerDraftStore((store) => store.replaceImageFile);
   const addComposerDraftFiles = useComposerDraftStore((store) => store.addFiles);
   const removeComposerDraftFile = useComposerDraftStore((store) => store.removeFile);
+  const restoreComposerDraftFileBytes = useComposerDraftStore((store) => store.restoreFileBytes);
   const insertComposerDraftTerminalContext = useComposerDraftStore(
     (store) => store.insertTerminalContext,
   );
@@ -980,10 +986,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const setComposerDraftReplyTo = useComposerDraftStore((store) => store.setReplyTo);
   const navigate = useNavigate();
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts or releases server attachment uploads as upload capability, limits and draft attachments change
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores saved voice recordings from IndexedDB and starts or releases server attachment uploads as upload capability, limits and draft attachments change
   useEffect(() => {
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+    };
+    // In-app recordings keep their bytes in IndexedDB, so a reload restores them instead of asking to reattach.
+    for (const file of composerFiles.filter(composerFileNeedsReattach)) {
+      void readVoiceRecording(file).then((recovered) => {
+        if (!cancelled && recovered) {
+          restoreComposerDraftFileBytes(attachmentDraftTarget, file.id, recovered);
+        }
+      });
+    }
     if (!attachmentUploadsCapabilityKnown) {
-      return;
+      return cancel;
     }
     if (!supportsAttachmentUploads) {
       // Reconnect or version skew can hide upload support; retain hydrated uploads.
@@ -993,9 +1011,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ])) {
         releaseAttachmentUpload(attachment.id);
       }
-      return;
+      return cancel;
     }
-    if (!canOperateThread) return;
+    if (!canOperateThread) return cancel;
     const invalidFiles =
       maxFileAttachmentBytes === null
         ? composerFiles
@@ -1018,6 +1036,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         draftTarget: attachmentDraftTarget,
       });
     }
+    return cancel;
   }, [
     attachmentUploadsCapabilityKnown,
     attachmentDraftTarget,
@@ -1026,6 +1045,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerImages,
     environmentId,
     maxFileAttachmentBytes,
+    restoreComposerDraftFileBytes,
     supportsAttachmentUploads,
   ]);
 
@@ -1952,10 +1972,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
     }
     for (const fileId of attachmentChanges.filesToRemove) {
+      const file = composerFiles.find((candidate) => candidate.id === fileId);
+      if (file?.mimeType === "audio/wav") {
+        // Keep Undo in memory without leaving deleted recordings on disk.
+        if (!retained.recordings.has(fileId))
+          retained.recordings.set(fileId, readVoiceRecording(file));
+        forgetVoiceRecording(fileId);
+      }
       removeComposerDraftFile(attachmentDraftTarget, fileId);
     }
     if (attachmentChanges.filesToRestore.length > 0) {
-      addComposerDraftFiles(attachmentDraftTarget, attachmentChanges.filesToRestore);
+      const { committedIds } = addComposerDraftFiles(
+        attachmentDraftTarget,
+        attachmentChanges.filesToRestore,
+      );
+      for (const id of committedIds) {
+        void retained.recordings.get(id)?.then((file) => {
+          if (
+            !file ||
+            !getComposerDraft(attachmentDraftTarget)?.files.some((item) => item.id === id)
+          )
+            return;
+          saveVoiceRecording(id, file);
+          restoreComposerDraftFileBytes(attachmentDraftTarget, id, file);
+        });
+      }
     }
     for (const attachmentId of attachmentChanges.queuedAttachmentIdsToRemove) {
       onRemoveEditingQueuedAttachment(attachmentId);
@@ -2089,7 +2130,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     canRecordAudio: acceptsAudio,
     attachAudio: canAttachAudio
       ? async (wav) => {
-          const { staged } = await stageComposerAttachments([voiceNoteFile(wav)]);
+          const { staged } = await stageComposerAttachments([voiceNoteFile(wav)], {
+            voiceRecording: true,
+          });
           if (!staged) throw new Error(gt("Could not finish voice recording."));
         }
       : undefined,
@@ -2131,12 +2174,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               throw new Error(gt("Could not finish voice recording."));
             }
             const file = voiceNoteFile(wav);
+            const id = randomUUID();
             const { committedIds } = addComposerDraftFiles(
               live,
               [
                 {
                   type: "file",
-                  id: randomUUID(),
+                  id,
                   name: file.name,
                   mimeType: file.type,
                   sizeBytes: file.size,
@@ -2145,7 +2189,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               ],
               { appendReference: true },
             );
-            if (committedIds.length === 0) throw new Error(gt("Could not finish voice recording."));
+            if (!committedIds.includes(id))
+              throw new Error(gt("Could not finish voice recording."));
+            saveVoiceRecording(id, file);
           },
           // The route, not the draft target: a queued-message edit has a draft id but no route.
           open: () =>

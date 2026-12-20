@@ -3140,17 +3140,57 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // `codex resume` and the Codex app list the native name. A failed rename, including on a
         // Codex without thread/name/set, is forgotten so the next turn sends it again.
         const appliedThreadNames = new Map<string, string>();
+        // A rename in Codex waits on every resume and queues later turn starts behind it.
+        // Keep only the latest title per thread until all sibling resumes have returned.
+        let nativeResumesInFlight = 0;
+        const deferredThreadNames = new Map<string, string>();
+        const renamingThreads = new Set<string>();
+        const flushThreadName = (threadId: string): Effect.Effect<void> =>
+          Effect.suspend(() => {
+            const name = deferredThreadNames.get(threadId);
+            if (name === undefined || nativeResumesInFlight > 0 || renamingThreads.has(threadId))
+              return Effect.void;
+            deferredThreadNames.delete(threadId);
+            if (appliedThreadNames.get(threadId) === name) return Effect.void;
+
+            // A deferred write can outlive the outbox entry. Even a revert to the
+            // previously confirmed title has to wait for this write to settle.
+            renamingThreads.add(threadId);
+            return client.request("thread/name/set", { threadId, name }).pipe(
+              Effect.timeout("10 seconds"),
+              Effect.onExit((exit) =>
+                Effect.suspend(() => {
+                  renamingThreads.delete(threadId);
+                  if (Exit.isSuccess(exit)) appliedThreadNames.set(threadId, name);
+                  else appliedThreadNames.delete(threadId);
+                  return deferredThreadNames.has(threadId)
+                    ? flushThreadName(threadId).pipe(Effect.forkIn(scope), Effect.asVoid)
+                    : Effect.void;
+                }),
+              ),
+              Effect.ignore,
+            );
+          });
         const applyThreadName = Effect.fn("CodexAdapterV2.applyThreadName")(function* (
           threadId: string,
           name: string,
         ) {
-          if (appliedThreadNames.get(threadId) === name) return;
-          const renamed = yield* client
-            .request("thread/name/set", { threadId, name })
-            .pipe(Effect.timeout("10 seconds"), Effect.isSuccess);
-          if (renamed) appliedThreadNames.set(threadId, name);
-          else appliedThreadNames.delete(threadId);
+          deferredThreadNames.set(threadId, name);
+          yield* flushThreadName(threadId);
         });
+        const duringNativeResume = <A, E, R>(request: Effect.Effect<A, E, R>) =>
+          Effect.acquireUseRelease(
+            Effect.sync(() => nativeResumesInFlight++),
+            () => request,
+            () =>
+              Effect.suspend(() => {
+                nativeResumesInFlight--;
+                if (nativeResumesInFlight > 0 || deferredThreadNames.size === 0) return Effect.void;
+                return Effect.forEach([...deferredThreadNames.keys()], flushThreadName, {
+                  discard: true,
+                }).pipe(Effect.forkIn(scope), Effect.asVoid);
+              }),
+          );
         /** Bind answers to the request's approval set so mode changes invalidate late answers. */
         const endSessionApprovalsOnModeChange = (context: ActiveCodexTurnContext) => {
           const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
@@ -4853,7 +4893,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           threadId: input.nativeThreadId,
                           excludeTurns: true,
                         })
-                        .pipe(Effect.flatMap(decodeCodexChildModel)),
+                        .pipe(duringNativeResume, Effect.flatMap(decodeCodexChildModel)),
                   ),
                   Effect.timeout("5 seconds"),
                   Effect.flatMap((response) =>
@@ -9500,7 +9540,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           stdioMcpServers: ReadonlyArray<string>,
           params: Record<string, unknown>,
         ) {
-          const resume = client.raw.request("thread/resume", { threadId, ...params });
+          const resume = client.raw
+            .request("thread/resume", { threadId, ...params })
+            .pipe(duringNativeResume);
           return yield* resume.pipe(
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
@@ -10389,7 +10431,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             yield* readMcpSession(turnInput.threadId);
             const { thread } = yield* client
               .request("thread/resume", { threadId: nativeThreadId, excludeTurns: true })
-              .pipe(withAppServerDeadline("thread/resume"));
+              .pipe(duringNativeResume, withAppServerDeadline("thread/resume"));
             const page = yield* client
               .request("thread/turns/list", {
                 threadId: nativeThreadId,

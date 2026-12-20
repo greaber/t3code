@@ -30,7 +30,12 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
-import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { composerFileNeedsReattach, DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  forgetVoiceRecording,
+  readVoiceRecording,
+  saveVoiceRecording,
+} from "~/lib/voiceRecordingStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -1594,4 +1599,65 @@ it("picking /clear while editing a queued message does not arm a fresh session",
   await expect
     .element(page.getByText("Your next message starts a fresh session"))
     .not.toBeInTheDocument();
+});
+
+it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", async () => {
+  const thread = threadWithHistory("thread-voice-reload", 1);
+  const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const recording = new File([new Uint8Array(32_044)], "recording-1700000000000.wav", {
+    type: "audio/wav",
+  });
+  const ref = { id: "voice-reload-1", name: recording.name, sizeBytes: recording.size };
+  saveVoiceRecording(ref.id, recording);
+  using _cleanup = { [Symbol.dispose]: () => forgetVoiceRecording("voice-reload-1") };
+  await vi.waitFor(async () => expect(await readVoiceRecording(ref)).not.toBeNull());
+  expect(await readVoiceRecording({ ...ref, id: "another-draft" })).toBeNull();
+
+  useComposerDraftStore.getState().addFiles(
+    threadRef,
+    [
+      {
+        type: "file",
+        id: "voice-reload-1",
+        name: recording.name,
+        mimeType: "audio/wav",
+        sizeBytes: recording.size,
+        file: recording,
+      },
+    ],
+    { appendReference: true },
+  );
+  window.dispatchEvent(new Event("beforeunload"));
+  await useComposerDraftStore.persist.rehydrate();
+  const hydrated = useComposerDraftStore.getState().getComposerDraft(threadRef)?.files[0];
+  expect(hydrated && composerFileNeedsReattach(hydrated)).toBe(true);
+
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  using _uploads = acceptAttachmentUploads();
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+
+  await vi.waitFor(() => {
+    const recovered = useComposerDraftStore.getState().getComposerDraft(threadRef)?.files[0];
+    expect(recovered?.file).toBeInstanceOf(File);
+    expect(recovered?.uploadedAttachmentId).toBe("upload-1");
+  });
+  await expect.element(page.getByText("Attach again")).not.toBeInTheDocument();
+
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+  await vi.waitFor(async () => expect(await readVoiceRecording(ref)).toBeNull());
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
+  await vi.waitFor(async () => expect(await readVoiceRecording(ref)).toBeInstanceOf(File));
 });

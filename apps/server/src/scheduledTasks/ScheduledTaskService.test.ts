@@ -271,6 +271,263 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const restartLayer = (launch: ThreadLaunchService.ThreadLaunchService["Service"]["launch"]) =>
+  Layer.provideMerge(
+    ScheduledTaskService.layer,
+    Layer.mergeAll(
+      ManagedPolicy.layerTest(),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+        launch,
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/projects",
+        isScratchProject: () => Effect.succeed(false),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      NodeCrypto.layer,
+      Scheduler.layer,
+    ),
+  );
+
+const captureRestartDispatches = Effect.fnUntraced(function* () {
+  const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* Layer.build(
+        restartLayer((input) =>
+          Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
+            Effect.as({
+              threadId: ThreadId.make("thread:restart"),
+              resumed: false,
+            } as never),
+          ),
+        ),
+      );
+      yield* TestClock.adjust("6 seconds");
+    }),
+  );
+  return yield* Ref.get(launches);
+});
+
+const restartAfterInterruptedRun = (accepted: boolean, schedule: "once" | "interval" = "once") =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const runAt = "2026-09-09T12:00:00.000Z";
+    const startedAt = "2026-09-09T12:00:01.000Z";
+    yield* insertRow(
+      sql,
+      {
+        id: "once-interrupted",
+        next: runAt,
+        enabled: 1,
+        status: "running",
+        scheduleJson:
+          schedule === "once"
+            ? `{"type":"once","runAt":"${runAt}"}`
+            : '{"type":"interval","everyMs":3600000}',
+      },
+      runAt,
+    );
+    yield* sql`UPDATE scheduled_tasks SET last_run_at = ${startedAt} WHERE task_id = 'once-interrupted'`;
+    if (accepted) {
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (${`scheduled-task:once-interrupted:${Date.parse(startedAt)}:scheduled`}, 'thread',
+          'thread:once', 'thread.create', ${startedAt}, 1, 'accepted', NULL)
+      `;
+    }
+
+    yield* TestClock.setTime(Date.parse(startedAt) + 60_000);
+    const launches = yield* captureRestartDispatches();
+
+    const [row] = yield* sql<{
+      last_run_status: string;
+      next_run_at: string | null;
+    }>`SELECT last_run_status, next_run_at FROM scheduled_tasks WHERE task_id = 'once-interrupted'`;
+    return { launches, row };
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
+it.effect("a one-time run a restart interrupted before dispatch still sends its prompt", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedRun(false);
+    assert.deepEqual(launches, ["Run task"]);
+    assert.notEqual(row?.last_run_status, "failed");
+  }),
+);
+
+it.effect("a one-time run a restart interrupted after dispatch is not sent again", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedRun(true);
+    assert.deepEqual(launches, []);
+    assert.equal(row?.next_run_at, null);
+  }),
+);
+
+it.effect("an interval run a restart interrupted before dispatch still sends its prompt", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedRun(false, "interval");
+    assert.deepEqual(launches, ["Run task"]);
+    assert.notEqual(row?.last_run_status, "failed");
+  }),
+);
+
+it.effect("a restart does not resend an interval run with an accepted receipt", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedRun(true, "interval");
+    assert.deepEqual(launches, []);
+    assert.isNotNull(row?.next_run_at);
+  }),
+);
+
+it.effect("a server stop before a one-time run is dispatched still sends it after restart", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const runAt = "2026-09-09T12:00:00.000Z";
+    yield* insertRow(
+      sql,
+      {
+        id: "once-stopped",
+        next: runAt,
+        enabled: 1,
+        status: "never",
+        scheduleJson: `{"type":"once","runAt":"${runAt}"}`,
+      },
+      runAt,
+    );
+    yield* TestClock.setTime(Date.parse(runAt));
+    const dispatching = yield* Deferred.make<void>();
+    // Closing the layer is what SIGTERM does to the server.
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Layer.build(
+          restartLayer(() =>
+            Deferred.succeed(dispatching, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+        );
+        yield* TestClock.adjust("6 seconds");
+        yield* Deferred.await(dispatching);
+      }),
+    );
+
+    const launches = yield* captureRestartDispatches();
+    assert.deepEqual(launches, ["Run task"]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+const restartAfterInterruptedFixedTimeRun = (options: {
+  readonly accepted: boolean;
+  readonly slotAlreadyCompleted?: boolean;
+  readonly manualBeforeSlot?: boolean;
+}) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const at = (hour: number, minute: number, day: number, second = 0) =>
+      DateTime.makeZonedUnsafe(
+        { year: 2026, month: 9, day, hour, minute, second, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+    const slot = at(9, 0, 9);
+    const nextSlot = at(9, 0, 10);
+    const startedAt = options.manualBeforeSlot
+      ? at(8, 59, 9, 30)
+      : options.slotAlreadyCompleted
+        ? at(9, 2, 9)
+        : at(9, 0, 9, 1);
+    const slotIso = DateTime.formatIso(DateTime.toUtc(slot));
+    const nextSlotIso = DateTime.formatIso(DateTime.toUtc(nextSlot));
+    const startedAtIso = DateTime.formatIso(DateTime.toUtc(startedAt));
+    const initialRunCount = options.slotAlreadyCompleted ? 1 : 0;
+    yield* insertRow(
+      sql,
+      {
+        id: "fixed-interrupted",
+        next: options.slotAlreadyCompleted ? nextSlotIso : slotIso,
+        enabled: 1,
+        status: "running",
+        scheduleJson: '{"type":"fixed_time","timeOfDay":"09:00"}',
+      },
+      slotIso,
+    );
+    yield* sql`
+      UPDATE scheduled_tasks
+      SET last_run_at = ${startedAtIso}, run_count = ${initialRunCount}
+      WHERE task_id = 'fixed-interrupted'
+    `;
+    if (options.accepted) {
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (${`scheduled-task:fixed-interrupted:${DateTime.toEpochMillis(startedAt)}:${options.manualBeforeSlot ? "manual" : "scheduled"}`}, 'thread',
+          'thread:fixed', 'thread.create', ${startedAtIso}, 1, 'accepted', NULL)
+      `;
+    }
+
+    yield* TestClock.setTime(DateTime.toEpochMillis(startedAt) + 60_000);
+    const launches = yield* captureRestartDispatches();
+
+    const [row] = yield* sql<{
+      last_run_status: string;
+      next_run_at: string | null;
+      run_count: number;
+    }>`SELECT last_run_status, next_run_at, run_count FROM scheduled_tasks WHERE task_id = 'fixed-interrupted'`;
+    return { launches, row, nextSlotIso };
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
+it.effect(
+  "a due fixed-time run interrupted before dispatch still sends its prompt after restart",
+  () =>
+    Effect.gen(function* () {
+      const { launches, row, nextSlotIso } = yield* restartAfterInterruptedFixedTimeRun({
+        accepted: false,
+      });
+      assert.deepEqual(launches, ["Run task"]);
+      assert.equal(row?.last_run_status, "succeeded");
+      assert.equal(row?.next_run_at, nextSlotIso);
+      assert.equal(row?.run_count, 1);
+    }),
+);
+
+it.effect("a manual launch before a daily slot does not consume that slot on restart", () =>
+  Effect.gen(function* () {
+    const { launches, row, nextSlotIso } = yield* restartAfterInterruptedFixedTimeRun({
+      accepted: true,
+      manualBeforeSlot: true,
+    });
+    assert.deepEqual(launches, ["Run task"]);
+    assert.equal(row?.next_run_at, nextSlotIso);
+    assert.equal(row?.run_count, 2);
+  }),
+);
+
+it.effect("a fixed-time run a restart interrupted after dispatch is not sent again", () =>
+  Effect.gen(function* () {
+    const { launches, row, nextSlotIso } = yield* restartAfterInterruptedFixedTimeRun({
+      accepted: true,
+    });
+    assert.deepEqual(launches, []);
+    assert.equal(row?.last_run_status, "failed");
+    assert.equal(row?.next_run_at, nextSlotIso);
+    assert.equal(row?.run_count, 1);
+  }),
+);
+
+it.effect(
+  "a fixed-time manual run interrupted before dispatch does not re-fire an already-completed slot",
+  () =>
+    Effect.gen(function* () {
+      const { launches, row, nextSlotIso } = yield* restartAfterInterruptedFixedTimeRun({
+        accepted: false,
+        slotAlreadyCompleted: true,
+      });
+      assert.deepEqual(launches, []);
+      assert.equal(row?.last_run_status, "failed");
+      assert.equal(row?.next_run_at, nextSlotIso);
+      assert.equal(row?.run_count, 2);
+    }),
+);
+
 it.effect(
   "treats a next_run_at corrupted before the dispatch re-read as not due instead of defecting the poll",
   () =>
@@ -1356,5 +1613,111 @@ it.effect(
         yield* service.runNow({ id: ScheduledTaskId.make("task:tracked") });
         assert.deepEqual(yield* Ref.get(strategies), [{ type: "root" }, tracked]);
       }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { path: "direct", status: "completed", expected: "removed" },
+  { path: "direct", status: "cancelled", expected: "failed" },
+  { path: "continuation", status: "cancelled", expected: "failed" },
+  { path: "steer", status: "cancelled", expected: "succeeded" },
+] as const)(
+  "a one-time run dispatched before a restart records its $status turn after it ($path)",
+  ({ path, status, expected }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const sent = yield* Ref.make("");
+      const turn = yield* Ref.make<"running" | typeof status>("running");
+      const watched = yield* Deferred.make<void>();
+      const makeLayer = () =>
+        ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                sendToThread: (input) =>
+                  Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
+                getThreadShell: () => Effect.succeed(threadShell(projectId)),
+                getProjectThreadRecords: () =>
+                  Effect.gen(function* () {
+                    const run = {
+                      id: "run:1",
+                      status: path === "continuation" ? "interrupted" : yield* Ref.get(turn),
+                      rootNodeId: "node:root",
+                    };
+                    const userMessageId = yield* Ref.get(sent);
+                    return {
+                      runs: [{ ...run, userMessageId }],
+                      messages: [
+                        { id: userMessageId, runId: path === "steer" ? "run:older" : run.id },
+                      ],
+                      turnItems: [],
+                    } as never;
+                  }),
+                waitForThread: (input) =>
+                  Effect.gen(function* () {
+                    const current = yield* Ref.get(turn);
+                    // The first server stops while the turn is still going.
+                    if (current === "running")
+                      return yield* Deferred.succeed(watched, undefined).pipe(
+                        Effect.andThen(Effect.never),
+                      );
+                    return {
+                      threadId: input.threadId,
+                      run: {
+                        id: path === "continuation" ? "run:2" : "run:1",
+                        status: current,
+                        rootNodeId: "node:root",
+                      },
+                      timedOut: false,
+                    } as never;
+                  }),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              NodeCrypto.layer,
+              Scheduler.layer,
+            ),
+          ),
+        );
+      const id = ScheduledTaskId.make("task:once");
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* service.upsert({
+          id,
+          title: "Release notes",
+          prompt: "Draft the release notes",
+          enabled: true,
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          projectId,
+          threadId: ThreadId.make("thread:once"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* TestClock.adjust("2 minutes");
+        yield* Deferred.await(watched);
+        const [task] = (yield* service.list()).tasks;
+        assert.equal(task?.lastRunStatus, "succeeded");
+      }).pipe(Effect.provide(makeLayer()));
+
+      yield* Ref.set(turn, status);
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* TestClock.adjust("1 minute");
+        const tasks = (yield* service.list()).tasks;
+        if (expected === "removed") assert.lengthOf(tasks, 0);
+        else if (expected === "succeeded") assert.equal(tasks[0]?.lastRunStatus, "succeeded");
+        else {
+          assert.equal(tasks[0]?.lastRunStatus, "failed");
+          assert.equal(tasks[0]?.lastRunError, "The run was cancelled.");
+        }
+      }).pipe(Effect.provide(makeLayer()));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

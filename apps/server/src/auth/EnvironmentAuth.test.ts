@@ -917,9 +917,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           const unspentApproval = yield* serverAuth.issuePairingCredential({
             access: "read-only",
           });
+          // A request authenticated before revocation can still be waiting for issuance.
+          const queued = serverAuth.issuePairingCredential(
+            { label: "queued" },
+            clientSession.sessionId,
+          );
           const revokedCount = yield* serverAuth.revokeOtherClientSessions(
             administrativeSession.sessionId,
           );
+          expect(yield* Effect.flip(queued)).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+          expect(
+            (yield* serverAuth.listPairingLinks()).some((link) => link.label === "queued"),
+          ).toBe(false);
           const clientsAfterRevoke = yield* serverAuth.listClientSessions(
             administrativeSession.sessionId,
           );

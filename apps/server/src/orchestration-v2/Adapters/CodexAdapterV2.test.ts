@@ -10068,6 +10068,117 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  it.effect("defers only the latest title while a sibling resumes in Codex", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "resuming-thread";
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const renaming = yield* Deferred.make<void>();
+      const finishRename = yield* Deferred.make<void>();
+      const reverted = yield* Deferred.make<void>();
+      const rename = (id: number, name: string): Array<CodexReplay.CodexAppServerReplayEntry> => [
+        {
+          type: "expect_outbound",
+          label: "rename",
+          frame: { id, method: "thread/name/set", params: { threadId: "sibling", name } },
+        },
+        { type: "emit_inbound", label: "rename", frame: { id, result: {} } },
+      ];
+      const names: unknown[] = [];
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "slow-resume-sibling-title",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused",
+              prompt: "unused",
+            }).slice(0, 5),
+            ...rename(3, "Original"),
+            {
+              type: "expect_outbound",
+              label: "resume",
+              frame: {
+                id: 4,
+                method: "thread/resume",
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "resume",
+              frame: { id: 4, result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } } },
+            },
+            ...rename(5, "Latest"),
+            ...rename(6, "Original"),
+          ],
+        }),
+        () => Effect.void,
+        (method, params) => {
+          if (method === "thread/resume")
+            return Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+            );
+          if (method !== "thread/name/set") return Effect.void;
+          names.push(params);
+          if (names.length === 2)
+            return Deferred.succeed(renaming, undefined).pipe(
+              Effect.andThen(Deferred.await(finishRename)),
+            );
+          if (names.length === 3) return Deferred.succeed(reverted, undefined).pipe(Effect.asVoid);
+          return Effect.void;
+        },
+      );
+      const title = (name: string) =>
+        harness.runtime.applyThreadTitle!({
+          providerThread: {
+            ...harness.providerThread,
+            nativeThreadRef: { ...harness.providerThread.nativeThreadRef!, nativeId: "sibling" },
+          },
+          title: name,
+        });
+      const original = { threadId: "sibling", name: "Original" };
+      const latest = { threadId: "sibling", name: "Latest" };
+      yield* title("Original");
+      const resuming = yield* harness.runtime
+        .resumeThread({
+          providerThread: harness.providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* title("First");
+      yield* title("Latest");
+      assert.deepEqual(names, [original]);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(resuming);
+      yield* Deferred.await(renaming);
+      assert.deepEqual(names, [original, latest]);
+      // Reverting while the detached write is in flight must win over its reply.
+      yield* title("Original");
+      assert.deepEqual(names, [original, latest]);
+      yield* Deferred.succeed(finishRename, undefined);
+      yield* Deferred.await(reverted);
+      assert.deepEqual(names, [original, latest, original]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("reports a thread another Codex client is writing to as in use", () =>
     Effect.gen(function* () {
       const nativeThreadId = "thread-open-elsewhere";

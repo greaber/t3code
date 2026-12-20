@@ -34,6 +34,7 @@ import {
 } from "../composerDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentCatalog } from "../connection/catalog";
+import { forgetVoiceRecording, readVoiceRecording } from "./voiceRecordingStore";
 import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
@@ -57,7 +58,7 @@ interface UploadJob {
   /** Original owner; completion resolves the current owner because uploads can outlive draft moves. */
   readonly draftTarget?: ComposerThreadTarget;
   readonly previous?: ReadyAttachmentUpload;
-  /** Draft-owned; delete only through releasePersistedAttachmentUpload, never queue cancel/retry. */
+  /** Draft-owned until discarded or replaced by a successful upload. */
   readonly persistedAttachmentId?: string;
 }
 
@@ -200,7 +201,13 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
   if (!canOperate(job.environmentId)) {
     return yield* failUpload(job, msg("This connection cannot upload attachments."));
   }
-  if (job.persistedAttachmentId) {
+  let file = job.image.file;
+  const unverifiedId =
+    job.persistedAttachmentId &&
+    !readEnvironmentScope(job.environmentId, AuthOrchestrationReadScope)
+      ? job.persistedAttachmentId
+      : undefined;
+  if (job.persistedAttachmentId && !unverifiedId) {
     const verification = yield* verifyPersistedAttachmentUpload({
       registry: appAtomRegistry,
       createAssetUrl: assetEnvironment.createUrl,
@@ -216,7 +223,10 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
       stampDraftFileUpload(job, job.persistedAttachmentId);
       return job.persistedAttachmentId;
     }
-    if (verification.status === "missing" && !job.image.file && job.image.type === "file") {
+    if (verification.status === "missing" && !file && job.image.type === "file") {
+      file = yield* Effect.promise(() => readVoiceRecording(job.image));
+    }
+    if (verification.status === "missing" && !file && job.image.type === "file") {
       const draftTarget = resolveCurrentFileDraftTarget(job);
       if (
         draftTarget !== undefined &&
@@ -234,7 +244,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
         return yield* attachmentUploadError(new Error(m(msg("Uploaded file expired."))));
       }
     }
-    if (verification.status === "failed" || !job.image.file) {
+    if (verification.status === "failed" || !file) {
       // Failed-state ids get deleted on retry/release; exclude persisted ids after transient verification failure.
       return yield* failUpload(
         job,
@@ -252,7 +262,9 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
           (supportedMimeType) => supportedMimeType === job.image.mimeType.toLowerCase(),
         );
   if (!mimeType) return yield* failUpload(job, msg("Unsupported image type"));
-  const file = job.image.file;
+  if (!file && job.image.type === "file") {
+    file = yield* Effect.promise(() => readVoiceRecording(job.image));
+  }
   if (!file) return yield* failUpload(job, msg("Original file is no longer available"));
   if (!canOperate(job.environmentId)) {
     return yield* failUpload(job, msg("This connection cannot upload attachments."));
@@ -305,6 +317,9 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
       attachmentId: result.attachmentId,
     });
     stampDraftFileUpload(job, result.attachmentId);
+    if (unverifiedId && unverifiedId !== result.attachmentId) {
+      deletePendingUpload(job.environmentId, unverifiedId);
+    }
     if (job.previous) {
       deletePendingUpload(job.previous.environmentId, job.previous.attachmentId);
     }
@@ -563,38 +578,30 @@ export async function refreshExpiredAttachmentUploads(input: {
     input.images.map(async (image) => {
       const upload = readAttachmentUpload(image.id);
       if (upload?.status !== "ready" || upload.environmentId !== input.environmentId) return;
-      if (!canVerify) {
-        if (image.file) {
-          startAttachmentUpload({
+      const verification = canVerify
+        ? await verifyStashedAttachmentUpload({
             environmentId: input.environmentId,
-            image,
-            force: true,
-            ...(input.draftTarget !== undefined ? { draftTarget: input.draftTarget } : {}),
-          });
-        } else {
-          setUploadState(image.id, {
+            attachmentId: upload.attachmentId,
+          }).catch((error: unknown): PersistedAttachmentVerification => ({
             status: "failed",
-            environmentId: input.environmentId,
-            previous: upload,
-            ...uploadFailureReason(
-              msg("Uploaded attachment could not be verified. Attach the file again."),
-            ),
-          });
-        }
-        return;
-      }
-      const verification = await verifyStashedAttachmentUpload({
-        environmentId: input.environmentId,
-        attachmentId: upload.attachmentId,
-      }).catch((error: unknown): PersistedAttachmentVerification => ({ status: "failed", error }));
+            error,
+          }))
+        : { status: "unchecked" as const };
       // The user may have removed or replaced the attachment while verification was in flight.
       if (readAttachmentUpload(image.id) !== upload) return;
       if (verification.status === "verified") return;
-      if (verification.status === "missing" && image.file) {
-        clearUploadState(image.id);
+      const retryWithBytes =
+        verification.status === "missing" || verification.status === "unchecked";
+      const recovered =
+        retryWithBytes && !image.file && image.type === "file"
+          ? await readVoiceRecording(image)
+          : null;
+      if (readAttachmentUpload(image.id) !== upload) return;
+      if (retryWithBytes && (image.file || recovered)) {
+        if (verification.status === "missing") clearUploadState(image.id);
         startAttachmentUpload({
           environmentId: input.environmentId,
-          image,
+          image: recovered && image.type === "file" ? { ...image, file: recovered } : image,
           force: true,
           ...(input.draftTarget !== undefined ? { draftTarget: input.draftTarget } : {}),
         });
@@ -605,9 +612,11 @@ export async function refreshExpiredAttachmentUploads(input: {
         environmentId: input.environmentId,
         previous: upload,
         ...uploadFailureReason(
-          verification.status === "missing"
-            ? msg("Uploaded attachment expired. Remove it and attach it again.")
-            : msg("Uploaded attachment could not be verified. Retry when the server reconnects."),
+          verification.status === "unchecked"
+            ? msg("Uploaded attachment could not be verified. Attach the file again.")
+            : verification.status === "missing"
+              ? msg("Uploaded attachment expired. Remove it and attach it again.")
+              : msg("Uploaded attachment could not be verified. Retry when the server reconnects."),
         ),
       });
     }),
@@ -639,6 +648,14 @@ export function getUploadedAttachments(input: {
 
 /** In-memory queue releases miss uploads after reload; every draft discard must use this path. */
 export function releaseDraftAttachment(
+  attachment: ComposerImageAttachment | ComposerFileAttachment,
+): void {
+  if (attachment.type === "file" && attachment.mimeType === "audio/wav")
+    forgetVoiceRecording(attachment.id);
+  releaseDraftAttachmentUpload(attachment);
+}
+
+export function releaseDraftAttachmentUpload(
   attachment: ComposerImageAttachment | ComposerFileAttachment,
 ): void {
   if (
