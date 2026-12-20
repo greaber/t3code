@@ -98,6 +98,8 @@ it.effect.each(
     const steerEntered = yield* Deferred.make<void>();
     const rejectSteer = yield* Deferred.make<void>();
     let steerCalls = 0;
+    let steerText = "";
+    const references = timing === "after delivery" || timing === "without native steering";
     const capabilities = {
       ...CodexProviderCapabilitiesV2,
       turns: {
@@ -118,6 +120,7 @@ it.effect.each(
           return {
             instanceId,
             driver,
+            prefersDelegatedTaskReferences: references,
             providerSessionId: input.providerSessionId,
             providerSession: {
               id: input.providerSessionId,
@@ -177,6 +180,7 @@ it.effect.each(
             steerTurn: (turn) =>
               Effect.gen(function* () {
                 steerCalls += 1;
+                steerText = turn.message.text;
                 if (timing === "after a cancelled steer") return "cancelled" as const;
                 if (timing === "after delivery" || timing === "during continuation") return;
                 yield* Deferred.succeed(steerEntered, undefined);
@@ -489,6 +493,8 @@ it.effect.each(
         assert.equal(steerCalls, 1);
         assert.equal(started.length, 1);
         if (mailbox) {
+          assert.include(steerText, `task_status {"taskId":"${taskId}"}`);
+          assert.notInclude(steerText, "done");
           const delivered = yield* orchestrator.getThreadProjection(threadId);
           assert.equal(delivered.subagents[0]?.completionDelivery?.state, "delivered");
           assert.equal(delivered.subagents[0]?.completionDelivery?.observedByRunId, null);
@@ -523,6 +529,12 @@ it.effect.each(
       if (mailbox) {
         assert.isTrue(received.startsWith(automatedUpdate));
         assert.include(received, String(taskId));
+        if (references) {
+          assert.include(received, `task_status {"taskId":"${taskId}"}`);
+          assert.notInclude(received, "done");
+        } else {
+          assert.include(received, "done");
+        }
       } else {
         assert.equal(received, `${question ? automatedUpdate : ""}fix the popover`);
       }

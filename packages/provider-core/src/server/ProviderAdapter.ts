@@ -802,6 +802,8 @@ export interface RejoiningProviderTurn extends RunningProviderTurn {
 }
 
 export interface ProviderAdapterV2SessionRuntime {
+  /** Retrieve delegated reports with task_status instead of putting child output in user input. */
+  readonly prefersDelegatedTaskReferences?: boolean;
   readonly restartReservation?: {
     readonly reserve: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
     readonly confirm: (turns: readonly ReservableProviderTurn[]) => Effect.Effect<boolean>;

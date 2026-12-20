@@ -10571,6 +10571,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
 
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+          prefersDelegatedTaskReferences: true,
           ...(host ? { parkForRestart, rejoinTurn } : {}),
           ...(restartReservation ? { restartReservation } : {}),
           instanceId: adapterOptions.instanceId,
