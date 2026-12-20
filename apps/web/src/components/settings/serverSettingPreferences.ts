@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 
+import { readInstanceCustomModels } from "../../modelSelection";
 import {
   deriveProviderInstanceEntries,
   isProviderInstancePickerReady,
@@ -65,14 +66,22 @@ export function acceptsDefaultModel(
   const provider = providers?.find(
     (item) => item.instanceId === instanceId && item.driver === driver,
   );
+  const configured = settings.providerInstances[instanceId];
   if (
     !provider ||
+    (configured !== undefined && configured.driver !== driver) ||
     !resolveProjectProviderInstanceEnabled(settings, null, instanceId) ||
     !isProviderInstancePickerReady(deriveProviderInstanceEntries([provider])[0]!)
   )
     return false;
   const advertised = provider.models.find((item) => item.slug === model);
   if (!advertised || settings.providerModelPreferences?.[instanceId]?.hiddenModels?.includes(model))
+    return false;
+  // A provider snapshot can still list custom models removed from the current settings.
+  if (
+    advertised.isCustom &&
+    !readInstanceCustomModels(settings, instanceId, driver).some((item) => item.slug === model)
+  )
     return false;
   if (
     advertised.subProvider &&

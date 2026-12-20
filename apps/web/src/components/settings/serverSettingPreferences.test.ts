@@ -313,6 +313,27 @@ describe("deciding when to write preferences", () => {
     ]) {
       expect(decide(attempts, [connected(other)], recorded!)).toEqual([]);
     }
+    const whenRefreshing = (driver: string, customModels: readonly string[], isCustom: boolean) =>
+      planServerSettingPreferencesPatch(
+        recorded!,
+        settings({
+          snoozePresets,
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make(driver),
+              enabled: true,
+              config: { customModels },
+            },
+          },
+        }),
+        undefined,
+        [{ ...provider, models: provider.models.map((item) => ({ ...item, isCustom })) }],
+      );
+    expect.soft(whenRefreshing("other", [], false)).toEqual({});
+    expect.soft(whenRefreshing("codex", [], true)).toEqual({});
+    expect
+      .soft(whenRefreshing("codex", ["example"], true))
+      .toEqual({ defaultModelSelection: selection });
     expect(decide(attempts, [connected(provider)], recorded!)).toEqual([
       { defaultModelSelection: selection },
     ]);
