@@ -274,6 +274,7 @@ import {
   useComboboxFilter,
 } from "./ui/combobox";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
+import { CoordinatorDialog } from "./sidebar/CoordinatorDialog";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { TooltipScrollDismissArea } from "./ui/tooltip";
@@ -3169,6 +3170,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           <SidebarGroup className="z-[1]">
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
+              coordinator={
+                <CoordinatorDialog
+                  pinned={pinnedThreads}
+                  active={activeThreads}
+                  working={workingThreads}
+                  projectNames={projectDisplayNameByKey}
+                  environmentNames={environmentLabelById}
+                  onOpenThread={navigateToThread}
+                />
+              }
               projectScope={
                 <Combobox
                   items={projectScopeItems}
