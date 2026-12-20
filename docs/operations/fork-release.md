@@ -122,10 +122,18 @@ Pending runtime requests still block idle activation. Only transferring a live
 turn requires the incoming runtime to support the current Codex handoff format. The
 first upgrade from an earlier release to `0.1.13-grant.27` or later waits for idle.
 Older Codex hosts can include the Claude SDK probe in their launch identity.
-Use the watcher for that transition. The app’s Update action checks for active
-turns during preflight, but the outgoing app cannot reserve the idle window.
 For compatible live updates the watcher also checks the original runs, attempts
 and provider turns after activation.
+
+Use the watcher for that first upgrade. On older Linux services with durable
+Codex sessions, the app checks for active turns but cannot reserve the idle
+window. While turns are active, the check blocks both Update and prefetch.
+It can also block staging in shells that inherited the service’s launcher
+context. With the watcher active and `version` set to the target release,
+stage from such a shell with
+`env -u T3_SERVICE_LAUNCHER_CONTEXT t3 update "$version" </dev/null`.
+With input from `/dev/null` and no `--yes`, the CLI defers the restart to
+the watcher. Verify the idle reservation in the journal before resuming work.
 
 When pausing work for an update, a local coordinator can register once after
 staging and before ending its turn. For example, with the version and thread ID
