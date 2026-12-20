@@ -832,6 +832,7 @@ export interface ProjectionStoreV2Shape {
   readonly getCompletedNativeItemIds: (
     threadId: ThreadId,
     providerTurnId: ProviderTurnId,
+    itemId?: TurnItemId,
   ) => Effect.Effect<ReadonlySet<string>, ProjectionStoreV2Error>;
   readonly getPendingNativeUserInputs: (
     threadId: ThreadId,
@@ -6401,11 +6402,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getCompletedNativeItemIds: ProjectionStoreV2Shape["getCompletedNativeItemIds"] = (
       threadId,
       providerTurnId,
+      itemId,
     ) =>
       sql<{ nativeId: string | null }>`
       SELECT json_extract(payload_json, '$.nativeItemRef.nativeId') AS nativeId
       FROM orchestration_v2_projection_turn_items AS item
       WHERE thread_id = ${threadId} AND provider_turn_id = ${providerTurnId}
+        ${itemId === undefined ? sql`` : sql`AND turn_item_id = ${itemId}`}
         AND type <> 'approval_request'
         AND (
           status IN ('completed','failed','cancelled','interrupted')

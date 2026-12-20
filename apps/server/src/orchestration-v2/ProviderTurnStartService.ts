@@ -3117,7 +3117,25 @@ export const layer: Layer.Layer<
       rejoinContext(target).pipe(
         Effect.map(
           (ctx) =>
-            ctx && { ...target, runtimePolicy: ctx.policy, modelSelection: ctx.run.modelSelection },
+            ctx && {
+              ...target,
+              runtimePolicy: ctx.policy,
+              modelSelection: ctx.run.modelSelection,
+              isItemCompleted: (nativeItemId: string) =>
+                projectionStore
+                  .getCompletedNativeItemIds(
+                    target.threadId,
+                    target.providerTurn.id,
+                    idAllocator.derive.turnItemFromProviderItem({
+                      driver: target.providerThread.driver,
+                      nativeItemId,
+                    }),
+                  )
+                  .pipe(
+                    Effect.map((ids) => ids.has(nativeItemId)),
+                    Effect.orElseSucceed(() => false),
+                  ),
+            },
         ),
         Effect.orElseSucceed(() => undefined),
       );

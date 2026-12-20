@@ -1958,6 +1958,10 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const recoveryCases = [
     "normal",
+    "long history",
+    "uncommitted boundary",
+    "stale boundary",
+    "overlapping commands",
     "saved handle",
     "richer replay",
     "early output",
@@ -1986,6 +1990,32 @@ describe("CodexAdapterV2 session initialize", () => {
         status: "inProgress",
         processId: "17",
         commandActions: [],
+      };
+      const long = scenario === "long history";
+      const stale = scenario === "stale boundary";
+      const uncommitted = scenario === "uncommitted boundary";
+      const overlapCommands = scenario === "overlapping commands";
+      const boundary = long || stale || uncommitted || overlapCommands;
+      const saved = { ...command, id: "saved", processId: "15" };
+      const done = { ...saved, status: "completed", exitCode: 0 };
+      const start = (item: Omit<typeof command, "processId"> & { processId: string | null }) => ({
+        type: "emit_inbound" as const,
+        frame: {
+          method: "item/started",
+          params: { threadId: nativeThreadId, turnId: "retry", startedAtMs: 1782622441000, item },
+        },
+      });
+      const complete = {
+        type: "emit_inbound" as const,
+        frame: {
+          method: "item/completed",
+          params: {
+            threadId: nativeThreadId,
+            turnId: "retry",
+            completedAtMs: 1782622441001,
+            item: done,
+          },
+        },
       };
       let watcher: PortScanner.AgentCommandStopWatcher | undefined;
       const previewStarted = yield* Deferred.make<void>();
@@ -2060,18 +2090,11 @@ describe("CodexAdapterV2 session initialize", () => {
                 params: { threadId: nativeThreadId, turn: retry },
               },
             },
-            {
-              type: "emit_inbound",
-              frame: {
-                method: "item/started",
-                params: {
-                  threadId: nativeThreadId,
-                  turnId: "retry",
-                  startedAtMs: 1782622441000,
-                  item: scenario === "richer replay" ? { ...command, processId: null } : command,
-                },
-              },
-            },
+            ...(overlapCommands ? [start(command)] : []),
+            ...(boundary ? [start(saved), complete] : []),
+            ...(!overlapCommands
+              ? [start(scenario === "richer replay" ? { ...command, processId: null } : command)]
+              : []),
           ]),
         }),
         (entry) =>
@@ -2096,6 +2119,7 @@ describe("CodexAdapterV2 session initialize", () => {
       const retryScheduled = yield* Deferred.make<number>();
       const active = yield* Deferred.make<OrchestrationV2ProviderTurn>();
       const started = yield* Deferred.make<void>();
+      const savedDone = yield* Deferred.make<void>();
       yield* session.events.pipe(
         Stream.runForEach((event) => {
           if (
@@ -2106,6 +2130,10 @@ describe("CodexAdapterV2 session initialize", () => {
           if (event.type === "turn_item.updated") {
             if (event.turnItem.type === "error" && event.turnItem.retry?.retryDelayMs != null)
               return Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs);
+            if (event.turnItem.nativeItemRef?.nativeId === saved.id)
+              return event.turnItem.status === "completed"
+                ? Deferred.succeed(savedDone, undefined)
+                : Effect.void;
             if (event.turnItem.type === "command_execution")
               return Deferred.succeed(
                 event.turnItem.nativeItemRef?.nativeId === "preview" ? previewStarted : started,
@@ -2120,6 +2148,7 @@ describe("CodexAdapterV2 session initialize", () => {
       yield* TestClock.adjust(yield* Deferred.await(retryScheduled));
       const providerTurn = yield* Deferred.await(active);
       yield* Deferred.await(started);
+      if (boundary) yield* Deferred.await(savedDone);
       const reservation = session.runtime.restartReservation;
       assert.isDefined(reservation);
       const turn = {
@@ -2137,12 +2166,43 @@ describe("CodexAdapterV2 session initialize", () => {
         yield* watcher!.onStopAbandoned(command.id);
       }
       assert.isTrue(yield* reservation.reserve([turn]));
-      assert.isTrue(
-        yield* reservation.confirm([
-          { ...turn, runtimePolicy: input.runtimePolicy, modelSelection: input.modelSelection },
-        ]),
-      );
+      const prepared = {
+        ...turn,
+        runtimePolicy: input.runtimePolicy,
+        modelSelection: input.modelSelection,
+        isItemCompleted: (id: string) => Effect.succeed(id === saved.id),
+      };
+      if (boundary && !overlapCommands)
+        assert.isFalse(
+          yield* reservation.confirm([
+            { ...prepared, isItemCompleted: () => Effect.succeed(false) },
+          ]),
+        );
+      assert.isTrue(yield* reservation.confirm([prepared]));
       assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
+      const completedItems = new Set<string>();
+      if (boundary) {
+        const snapshot = parked[0] as { historyAnchor?: string };
+        assert.equal(snapshot.historyAnchor, overlapCommands ? undefined : saved.id);
+        if (!uncommitted) completedItems.add(saved.id);
+      }
+      if (long || stale) {
+        // More than 448 full 64-item pages. Following the older cursor would
+        // exceed the startup budget on the affected server.
+        const { positions } = parked[0] as {
+          positions: { id: string; ordinal: number; startedAt: number }[];
+        };
+        for (const pos of positions) pos.ordinal += 30_000;
+        positions.splice(
+          stale ? 1 : 0,
+          0,
+          ...Array.from({ length: 30_000 }, (_, i) => {
+            const id = "old-" + i;
+            completedItems.add(id);
+            return { id, ordinal: 201 + i, startedAt: 1782622440000 };
+          }),
+        );
+      }
       const early = scenario.endsWith(" output");
       const overlap = scenario === "overlapping output" || scenario === "partly overlapping output";
       const history =
@@ -2192,13 +2252,20 @@ describe("CodexAdapterV2 session initialize", () => {
               },
             },
           });
-      if (scenario === "live retry")
+      const older = scenario === "live retry" || overlapCommands || uncommitted;
+      if (older)
         replay.push(
           {
             type: "emit_inbound",
             frame: {
               id: 6,
-              result: { nextCursor: "older", data: [{ turnId: "retry", item: command }] },
+              result: {
+                nextCursor: "older",
+                data: [
+                  ...(uncommitted ? [{ turnId: "retry", item: history }] : []),
+                  { turnId: "retry", item: boundary ? done : command },
+                ],
+              },
             },
           },
           {
@@ -2290,16 +2357,17 @@ describe("CodexAdapterV2 session initialize", () => {
             {
               type: "emit_inbound",
               frame: {
-                id: scenario === "live retry" ? 7 : 6,
+                id: older ? 7 : 6,
                 result: {
-                  nextCursor: null,
+                  nextCursor: long ? "saved-prefix" : null,
                   data:
-                    scenario === "missing" || scenario === "live retry"
+                    scenario === "missing" || scenario === "live retry" || uncommitted
                       ? []
                       : [
                           ...(recovered || commentary ? [{ turnId: "retry", item: next }] : []),
                           ...(commentary ? [{ turnId: "retry", item: note }] : []),
                           { turnId: "retry", item: history },
+                          ...(long || stale ? [{ turnId: "retry", item: done }] : []),
                         ],
                 },
               },
@@ -2313,7 +2381,7 @@ describe("CodexAdapterV2 session initialize", () => {
       yield* resumed.ensureThread(threadId);
       const rejoin = resumed.runtime.rejoinTurn!(
         { ...input, providerTurnOrdinal: providerTurn.ordinal },
-        { ...turn, completedItems: new Set() },
+        { ...turn, completedItems },
       );
       if (scenario === "missing" || scenario === "conflict") {
         assert.isTrue(yield* Effect.isFailure(rejoin));
@@ -2366,8 +2434,13 @@ describe("CodexAdapterV2 session initialize", () => {
         assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
         return;
       }
+      if (stale) {
+        assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
+        return;
+      }
       assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([turn]));
       assert.isTrue(yield* resumed.runtime.parkForRestart!([turn]));
+      if (long) assert.include(parked[0], { historyAnchor: saved.id });
       assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, [
         { id: command.id, processId: "17" },
       ]);

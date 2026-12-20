@@ -1659,6 +1659,20 @@ const parkedTokenCounts = {
   outputTokens: Schema.Number,
   reasoningTokens: Schema.Number,
 };
+// A full history page took about 50 ms on a multi-day turn. Leave most of
+// the shared startup deadline for opening sessions, SQLite and tool reattachment.
+const HISTORY_PAGE_SIZE = 64;
+const MAX_HANDOFF_TAIL_ITEMS = 64 * HISTORY_PAGE_SIZE;
+
+function isHistoryAnchor(item: CodexSchema.V2ItemCompletedNotification["item"]) {
+  return (
+    (item.type === "commandExecution" ||
+      item.type === "mcpToolCall" ||
+      item.type === "dynamicToolCall") &&
+    item.status === "completed"
+  );
+}
+
 const ParkedTurns = Schema.Array(
   Schema.Struct({
     threadId: Schema.String,
@@ -1699,6 +1713,7 @@ const ParkedTurns = Schema.Array(
         hasSubagents: Schema.Boolean,
       }),
     ),
+    historyAnchor: Schema.optional(Schema.String),
     positions: Schema.Array(
       Schema.Struct({
         id: Schema.String,
@@ -1763,6 +1778,8 @@ interface ActiveCodexTurnContext {
   readonly fileChangeKindsByItem: Map<string, CodexFileChangeKinds>;
   readonly messagePhases: Map<string, "commentary" | "partial_answer" | "final_answer">;
   readonly asyncMessageIds: Set<string>;
+  readonly openHistoryItems: Set<string>;
+  historyAnchor?: string;
   readonly itemPositions: Map<
     string,
     { readonly ordinal: number; readonly startedAt: DateTime.Utc }
@@ -3711,6 +3728,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             rootNodeId: input.turnInput.rootNodeId,
             subagent: null,
             startedAt: input.startedAt,
+            openHistoryItems: new Set(),
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -4462,6 +4480,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               rootNodeId: providerNodeId,
               subagent,
               startedAt: turn.startedAt,
+              openHistoryItems: new Set(),
               itemPositions: new Map(),
               fileChangeKindsByItem: new Map(),
               messagePhases: new Map(),
@@ -7042,6 +7061,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
 
+            if (
+              host &&
+              payload.item.type !== "userMessage" &&
+              payload.item.type !== "subAgentActivity" &&
+              (payload.item.type !== "collabAgentToolCall" || payload.item.tool === "spawnAgent")
+            )
+              context.openHistoryItems.add(payload.item.id);
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
                 context,
@@ -7251,6 +7277,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const { context, settled } = resolved;
 
+            // Completed items are ingested in order, but starts can overlap. An
+            // earlier item may still need its result even after this one finishes.
+            if (
+              context.openHistoryItems.delete(payload.item.id) &&
+              !restoring &&
+              context.openHistoryItems.size === 0 &&
+              isHistoryAnchor(payload.item)
+            )
+              context.historyAnchor = payload.item.id;
             const activeCyberRecovery =
               !settled &&
               context.cyberPolicyRecovery !== undefined &&
@@ -9389,6 +9424,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             rootNodeId: turnInput.rootNodeId,
             subagent: null,
             startedAt: now,
+            openHistoryItems: new Set(),
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -10205,6 +10241,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (expected.size !== pending.size) return undefined;
           const stopped = yield* Ref.get(userStoppedCommandItemIds);
           const snapshots: Array<(typeof ParkedTurns.Type)[number]> = [];
+          let remaining = MAX_HANDOFF_TAIL_ITEMS;
           for (const turn of turns) {
             const nativeTurnId = turn.providerTurn.nativeTurnRef?.nativeId;
             const nativeThreadId = turn.providerThread.nativeThreadRef?.nativeId;
@@ -10250,6 +10287,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               chain.slice(0, -1).some((ancestor) => !ancestor.turnRetryPending)
             )
               return undefined;
+            const positions = Array.from(ctx.itemPositions, ([id, pos]) => ({
+              id,
+              ordinal: pos.ordinal,
+              startedAt: DateTime.toEpochMillis(pos.startedAt),
+            }));
+            if (automated) {
+              const anchor = positions.findLastIndex(({ id }) => id === ctx.historyAnchor);
+              remaining -= positions.length - Math.max(0, anchor);
+              if (remaining < 0) return undefined;
+            }
             snapshots.push({
               runningCommands: Array.from(commands?.values() ?? [], ({ id, processId }) => ({
                 id,
@@ -10272,11 +10319,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               attemptId: ctx.input.attemptId,
               policy: ctx.input.runtimePolicy,
               selection: ctx.input.modelSelection,
-              positions: Array.from(ctx.itemPositions, ([id, pos]) => ({
-                id,
-                ordinal: pos.ordinal,
-                startedAt: DateTime.toEpochMillis(pos.startedAt),
-              })),
+              historyAnchor: ctx.historyAnchor,
+              positions,
             });
           }
           return CodexHost.canParkCodexSnapshot(snapshots) ? snapshots : undefined;
@@ -10295,22 +10339,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     Effect.catchCause(() => Effect.succeed(false)),
                   );
                 }),
-                confirm: (turns: readonly ProviderAdapter.ReservableProviderTurn[]) =>
-                  restartSnapshot(turns, true).pipe(
-                    Effect.flatMap((snapshot) =>
-                      !snapshot ||
-                      !snapshot.every((saved, index) => {
-                        const next = turns[index];
-                        return (
-                          next !== undefined &&
-                          matchesParkedValue(parkedValue(saved.policy), next.runtimePolicy) &&
-                          matchesParkedValue(parkedValue(saved.selection), next.modelSelection)
-                        );
-                      })
-                        ? Effect.succeed(false)
-                        : Effect.promise(() => host.reserveRestart()),
-                    ),
-                  ),
+                confirm: Effect.fn("CodexAdapterV2.confirmRestart")(function* (
+                  turns: readonly ProviderAdapter.ReservableProviderTurn[],
+                ) {
+                  const snapshot = yield* restartSnapshot(turns, true);
+                  if (!snapshot) return false;
+                  for (const [index, saved] of snapshot.entries()) {
+                    const next = turns[index];
+                    if (
+                      !next ||
+                      !matchesParkedValue(parkedValue(saved.policy), next.runtimePolicy) ||
+                      !matchesParkedValue(parkedValue(saved.selection), next.modelSelection) ||
+                      (saved.historyAnchor !== undefined &&
+                        !(yield* next.isItemCompleted(saved.historyAnchor)))
+                    )
+                      return false;
+                  }
+                  return yield* Effect.promise(() => host.reserveRestart());
+                }),
                 cancel: Effect.promise(() => host.cancelRestart()).pipe(
                   Effect.ensuring(intake.open),
                   Effect.ignoreCause({ log: true }),
@@ -10443,9 +10489,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const [current] = page.data;
             if (thread.id !== nativeThreadId || current?.id !== nativeTurnId)
               return yield* toProtocolError("The live Codex turn is unavailable");
-            // Resume reissues pending requests and open items. Completed work in the gap is only in the snapshot.
-            // One multi-day turn can exceed the socket frame limit. Walk backwards from a fixed
-            // end, retaining only missing items, then replay them in their native order.
+            // Resume reissues open work. Completions during the gap exist only in paged
+            // history, which can exceed a socket frame. Bound the backward scan only by
+            // a previously persisted completion, never by a live callback.
+            const anchor = snapshot.historyAnchor;
+            const pagedCommands = new Set<string>();
             const missing: CodexSchema.V2ThreadItemsListResponse__ThreadItemEntry[] = [];
             const visited = new Set<string>();
             let cursor: string | null = null;
@@ -10455,13 +10503,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: nativeThreadId,
                   turnId: nativeTurnId,
                   cursor,
-                  limit: 64,
+                  limit: HISTORY_PAGE_SIZE,
                   sortDirection: "desc",
                 })
                 .pipe(withAppServerDeadline("thread/items/list"));
               for (const entry of items.data) {
                 if (entry.turnId !== nativeTurnId)
                   return yield* toProtocolError("Unexpected turn in Codex history");
+                if (entry.item.type === "commandExecution" && unseen.has(entry.item.id))
+                  pagedCommands.add(entry.item.id);
+                if (
+                  entry.item.id === anchor &&
+                  isHistoryAnchor(entry.item) &&
+                  context.itemPositions.has(anchor) &&
+                  target.completedItems.has(anchor)
+                )
+                  context.historyAnchor = anchor;
                 if (entry.item.type === "commandExecution" && restoring.unseeded.has(entry.item.id))
                   yield* emitCommandOutput(
                     nativeTurnId,
@@ -10472,6 +10529,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 if (!finished.has(entry.item.id) && entry.item.type !== "userMessage")
                   missing.push(entry);
               }
+              // A running command can reappear on the live stream instead of in history.
+              if (
+                context.historyAnchor !== undefined &&
+                [...unseen].every((id) => pagedCommands.has(id))
+              )
+                break;
               cursor = items.nextCursor ?? null;
               if (cursor !== null) {
                 if (visited.has(cursor))

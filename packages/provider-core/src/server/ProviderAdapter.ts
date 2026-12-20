@@ -793,6 +793,7 @@ export interface RunningProviderTurn {
 }
 
 export interface ReservableProviderTurn extends RunningProviderTurn {
+  readonly isItemCompleted: (nativeItemId: string) => Effect.Effect<boolean>;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly modelSelection: ModelSelection;
 }
