@@ -1563,12 +1563,27 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(idle())
         (proc / "75/missing").rename(proc / "75/fd")
 
-        def open_during_scan(command, flags):
+        for stage in ("-Hnxa", "-Hntaup"):
+            def open_during_scan(command, flags):
+                if flags == stage:
+                    link("75", 11, "/dev/snd/pcmC0D0p")
+                return logs + ipc if flags == "-Hnxa" else ""
+
+            with self.subTest(stage=stage), patch.object(watcher, "output", side_effect=open_during_scan):
+                self.assertFalse(watcher.warm_preview(server, helpers, proc))
+            (proc / "75/fd/11").unlink()
+
+        # A download can resume on the existing network process during the audio check.
+        downloading = False
+
+        def resume_during_scan(command, flags):
+            nonlocal downloading
             if flags == "-Hnxa":
-                link("75", 11, "/dev/snd/pcmC0D0p")
+                downloading = True
                 return logs + ipc
-            return ""
-        with patch.object(watcher, "output", side_effect=open_during_scan):
+            return 'tcp ESTAB 0 0 local remote users:(("chrome",pid=73,fd=8))' if downloading else ""
+
+        with patch.object(watcher, "output", side_effect=resume_during_scan):
             self.assertFalse(watcher.warm_preview(server, helpers, proc))
 
     def test_preview_scope_must_stay_stable_during_inspection(self):

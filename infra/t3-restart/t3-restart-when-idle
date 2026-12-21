@@ -583,7 +583,13 @@ def session_host(group, session, procfs=Path("/proc")):
     return Host(scope, pid, fields[19])
 
 
-def idle_audio_service(browser, audio, binary):
+def preview_connections_idle(tree, browser, audio, binary):
+    def network_idle():
+        return tree.isdisjoint(re.findall(r"\bpid=(\d+),", output("ss", "-Hntaup")))
+
+    if audio is None:
+        return network_idle()
+
     def descriptors(proc):
         return {fd.name: str(fd.readlink()) for fd in (proc / "fd").iterdir()}
 
@@ -614,7 +620,9 @@ def idle_audio_service(browser, audio, binary):
         if peer not in parent.values() or peers.get(peer) != target:
             return False
         connected = True
-    return connected and descriptors(audio) == fds and descriptors(browser) == parent
+    # An existing network helper can resume a download during the audio check.
+    return (connected and network_idle()
+            and descriptors(audio) == fds and descriptors(browser) == parent)
 
 
 def warm_preview(server_pid, members, procfs=Path("/proc")):
@@ -692,9 +700,7 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
         if pid not in browser_scope or tree != pids | browser_scope:
             return False
         # A transfer can outlive its page, and its helper can change during ss.
-        connections = output("ss", "-Hntaup")
-        return (tree.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
-                and (audio is None or idle_audio_service(procfs / pid, audio, exe))
+        return (preview_connections_idle(tree, procfs / pid, audio, exe)
                 and set(scope_members.read_text().split()) == browser_scope)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
