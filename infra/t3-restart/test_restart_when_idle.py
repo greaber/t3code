@@ -92,9 +92,19 @@ ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN node_id;
 ALTER TABLE orchestration_v2_projection_runtime_requests ADD COLUMN node_id;
 """
 
+QUESTION = """
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+    ('async','t2','turn2','user_input','pending',NULL,
+     '{"responseCapability":{"type":"message"},"nativeRequestRef":{"driver":"codex","nativeId":"async:ask"}}','node');
+INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('t2','r2','user_input_request','waiting','2025-01-02','p2','turn2',
+     '{"responseMode":"message","requestId":"async","questions":[{}],"nativeItemRef":{"driver":"codex","nativeId":"ask"}}',
+     'question-card','node');
+"""
+
 DELEGATE = NODES + """
 UPDATE orchestration_v2_projection_threads SET payload_json=
-    '{"creationSource":"mcp","lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}'
+    '{"creationSource":"mcp","forkedFrom":{"type":"node","nodeId":"worker"},"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}'
     WHERE thread_id='t2';
 INSERT INTO orchestration_v2_projection_subagents VALUES
     ('t1','r1','t2','running',NULL,'2025-01-01','worker','app_owned','codex','custom',NULL,
@@ -267,6 +277,20 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(b"", self.guarded(before_ready=change))
         self.assertIsNone(watcher.disposition(self.key))
 
+    def test_buffered_provider_notifications_need_the_original_server(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(QUEUE + """
+            UPDATE orchestration_v2_projection_messages SET payload_json=
+                '{"createdBy":"agent","creationSource":"provider","notification":{}}';
+        """)
+        self.assertIn("agent runs", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_messages
+                SET payload_json=json_set(payload_json,'$.creationSource','server');
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
     def test_rechecks_worker_identity_even_if_the_work_count_is_unchanged(self):
         self.turns()
         self.checkpoint_servers()
@@ -290,6 +314,22 @@ class WatcherTest(unittest.TestCase):
             UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.userMessageId','wake')
                 WHERE run_id='queued';
             UPDATE orchestration_v2_projection_messages SET run_id='queued' WHERE message_id='wake';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_follow_up_must_be_named_by_the_running_child(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_threads
+                SET payload_json=json_set(payload_json,'$.forkedFrom.nodeId','earlier') WHERE thread_id='t2';
+            UPDATE orchestration_v2_projection_subagents SET completion_delivery_state='pending',
+                payload_json=json_set(payload_json,'$.completionDelivery.state','pending');
+        """)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_runs
+                SET payload_json=json_set(payload_json,'$.delegatedTaskId','worker') WHERE run_id='r2';
         """)
         self.assertEqual(b"commit\n", self.guarded())
 
@@ -327,6 +367,7 @@ class WatcherTest(unittest.TestCase):
             "UPDATE orchestration_v2_projection_subagents SET child_thread_id=NULL WHERE subagent_id='worker'",
             "UPDATE orchestration_v2_projection_subagents SET provider_instance_id='other' WHERE subagent_id='worker'",
             "UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.forkedFrom.nodeId','other') WHERE thread_id='t2'",
             "UPDATE orchestration_v2_projection_provider_threads SET driver='antigravity' WHERE thread_id='t2'",
             "DELETE FROM orchestration_v2_projection_turn_items WHERE type='subagent'",
             "UPDATE orchestration_v2_projection_turn_items SET payload_json='{}' WHERE type='subagent'",
@@ -340,18 +381,9 @@ class WatcherTest(unittest.TestCase):
                 db.executescript(SCHEMA + RUNNING + QUEUE + DELEGATE + DELIVERY + change)
                 self.assertIsNone(watcher.handoff(db, watcher.work(db), checkpoints=True))
 
-    def test_only_durable_async_questions_on_transferring_turns_can_wait(self):
-        question = NODES + """
-            INSERT INTO orchestration_v2_projection_runtime_requests VALUES
-                ('async','t2','turn2','user_input','pending',NULL,
-                 '{"responseCapability":{"type":"message"},"nativeRequestRef":{"driver":"codex","nativeId":"async:ask"}}','node');
-            INSERT INTO orchestration_v2_projection_turn_items VALUES
-                ('t2','r2','user_input_request','waiting','2025-01-02','p2','turn2',
-                 '{"responseMode":"message","requestId":"async","questions":[{}],"nativeItemRef":{"driver":"codex","nativeId":"ask"}}',
-                 'card','node');
-        """
+    def test_only_durable_async_questions_on_active_turns_can_wait(self):
         self.turns()
-        self.db.executescript(question)
+        self.db.executescript(NODES + QUESTION)
         self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
         self.checkpoint_servers()
         self.assertEqual(b"commit\n", self.guarded())
@@ -365,8 +397,56 @@ class WatcherTest(unittest.TestCase):
             "UPDATE orchestration_v2_projection_runtime_requests SET resolved_at='now' WHERE runtime_request_id='async'",
         ):
             with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
-                db.executescript(SCHEMA + RUNNING + question + change)
+                db.executescript(SCHEMA + RUNNING + NODES + QUESTION + change)
                 self.assertIsNone(watcher.handoff(db, watcher.work(db), checkpoints=True))
+
+    def test_saved_question_can_outlive_its_turn_during_a_live_update(self):
+        finished = """
+            UPDATE orchestration_v2_projection_runs SET status='completed', completed_at='2025-01-03'
+                WHERE run_id='r2';
+            UPDATE orchestration_v2_projection_run_attempts SET status='completed',
+                payload_json=json_set(payload_json,'$.completedAt','2025-01-03') WHERE run_id='r2';
+            UPDATE orchestration_v2_projection_provider_turns SET status='completed', completed_at='2025-01-03'
+                WHERE provider_turn_id='turn2';
+            UPDATE orchestration_v2_projection_provider_threads SET status='idle' WHERE thread_id='t2';
+        """
+        fixture = SCHEMA + RUNNING + NODES + QUESTION + finished
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(fixture)
+            busy = watcher.work(db)
+            self.assertEqual(busy["pending requests"], 2)
+            self.assertIsNone(watcher.handoff(db, busy.copy()))
+            candidate = watcher.handoff(db, busy, checkpoints=True)
+            self.assertIsNotNone(candidate)
+            self.assertEqual(len(candidate.questions), 1)
+            self.assertEqual(len(candidate.requests), 1)
+            self.assertEqual(len(candidate.turns), 1)
+        for change in (
+            "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE run_id='r2'",
+            "UPDATE orchestration_v2_projection_run_attempts SET status='failed' WHERE run_id='r2'",
+            "UPDATE orchestration_v2_projection_provider_turns SET run_attempt_id='a1' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_runtime_requests SET payload_json=json_set(payload_json,'$.responseCapability.type','live') WHERE runtime_request_id='async'",
+            "UPDATE orchestration_v2_projection_turn_items SET node_id='other'",
+        ):
+            with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(fixture + change)
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), checkpoints=True))
+
+    def test_async_child_question_needs_its_saved_parent_notification(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + QUESTION)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_messages VALUES
+                ('t1','r1','message:delegated-task-question:t1:other','user',0,'2025-01-02',
+                '{"creationSource":"server","notification":{"source":{"kind":"delegated_task"}}}');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_messages SET message_id='message:delegated-task-question:t1:async';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
 
     def test_matching_new_runtime_verifies_both_original_turns(self):
         self.turns()

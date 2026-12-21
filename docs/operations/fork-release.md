@@ -110,11 +110,14 @@ checkpoint before that first restart.
 
 With an outgoing `0.1.13-grant.29` or later, the watcher also checks work attached
 to those turns. A queued follow-up must still be unsent on a transferring thread.
-A local delegated worker needs its own transferable Codex turn. A linked worker
-needs a saved remote run that T3 can follow again. A claimed result must belong
-to a saved message on a transferring or queued run. A saved asynchronous question
-can wait for a later message. The watcher checks the same identities again while
-admission is paused. Missing records or a change during the reservation defer the update.
+Provider notifications with buffered output must finish first. A local delegated
+worker needs its own transferable Codex turn tied to the original task or its
+follow-up. A linked worker needs a saved remote run that T3 can follow again.
+A claimed result must belong to a saved message on a transferring or queued run.
+An asynchronous question can outlive its turn. For a delegated question the
+parent notification must also be saved. The watcher checks the same identities
+again while admission is paused. Missing records or a change during the
+reservation defer the update.
 
 If a reinstall unlinks the running resource monitor, the watcher checks the
 server's launcher, arguments and installed bytes before accepting the old process.
