@@ -12,6 +12,7 @@ import workletUrl from "./pcmWorklet.ts?worker&url";
 import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
+const MUTE_GRACE_MS = 1_000;
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 
 type PreparedBrowserTranscription = PreparedVoiceTranscription & {
@@ -35,6 +36,7 @@ export function createBrowserPcmCapture(
   let chunks: Float32Array<ArrayBuffer>[] = [];
   let audioContext: AudioContext | undefined;
   let worklet: AudioWorkletNode | undefined;
+  let muteTimer: ReturnType<typeof setTimeout> | undefined;
   let durationTimer: ReturnType<typeof setTimeout> | undefined;
   let signal: AbortSignal | undefined;
   let stopAcceptingAudio: (() => void) | undefined;
@@ -44,15 +46,19 @@ export function createBrowserPcmCapture(
     | undefined;
 
   const cleanupCapture = () => {
+    clearTimeout(muteTimer);
+    muteTimer = undefined;
     if (durationTimer) clearTimeout(durationTimer);
     durationTimer = undefined;
     worklet?.disconnect();
     worklet?.port.close();
     worklet = undefined;
-    stream?.getTracks().forEach((track) => track.stop());
+    const previous = stream;
     stream = undefined;
-    void audioContext?.close();
+    previous?.getTracks().forEach((track) => track.stop());
+    const context = audioContext;
     audioContext = undefined;
+    void context?.close();
     stopped?.resolve();
     stopped = undefined;
     chunks = [];
@@ -122,23 +128,43 @@ export function createBrowserPcmCapture(
           if (feed) feed(data);
           else chunks.push(data);
         };
-        node.onprocessorerror = () => {
-          stopped?.reject(new Error(m(msg("Microphone processing failed."))));
-          input.onError(m(msg("Microphone processing failed.")), "microphone-failed");
+        let failed = false;
+        const fail = (disconnected: boolean) => {
+          if (failed || stream !== captured || captureSignal.aborted) return;
+          failed = true;
+          clearTimeout(muteTimer);
+          muteTimer = undefined;
+          const message = disconnected
+            ? m(msg("The microphone disconnected."))
+            : m(msg("Microphone processing failed."));
+          stopped?.reject(new Error(message));
+          input.onError(message, disconnected ? "microphone-disconnected" : "microphone-failed");
         };
-        for (const track of captured.getTracks())
-          track.addEventListener(
-            "ended",
-            () => input.onError(m(msg("The microphone disconnected.")), "microphone-disconnected"),
-            {
-              once: true,
-            },
-          );
+        node.onprocessorerror = () => fail(false);
+        for (const track of captured.getTracks()) {
+          // A live track can deliver only silence during a device interruption.
+          const onMute = () => {
+            if (stream === captured && !failed)
+              muteTimer ??= setTimeout(() => fail(true), MUTE_GRACE_MS);
+          };
+          track.addEventListener("ended", () => fail(true), { once: true });
+          track.addEventListener("mute", onMute);
+          track.addEventListener("unmute", () => {
+            if (stream !== captured) return;
+            clearTimeout(muteTimer);
+            muteTimer = undefined;
+          });
+          if (track.readyState === "ended") fail(true);
+          else if (track.muted) onMute();
+        }
         context.createMediaStreamSource(captured).connect(node);
         // The processor emits silence, keeping the graph active without microphone playback.
         node.connect(context.destination);
         await context.resume();
         captureSignal.throwIfAborted();
+        context.addEventListener("statechange", () => {
+          if (audioContext === context && context.state !== "running") fail(false);
+        });
       } catch (error) {
         cleanupCapture();
         throw error;

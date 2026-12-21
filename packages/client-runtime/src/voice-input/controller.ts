@@ -189,7 +189,9 @@ export function resolveTranscriptCommit(
         mapPosition(captured.text, text, captured.selection.end, false),
         mapPosition(captured.text, text, captured.selection.end, true),
       );
-  const start = unchanged ? captured.selection.start : end;
+  // Select-all often remains after copying a draft. Dictation should keep that text.
+  const selectedAll = captured.selection.start === 0 && captured.selection.end === text.length;
+  const start = unchanged && !selectedAll ? captured.selection.start : end;
   const isEmptySelection = start === end;
   const language = locale.split(/[-_]/)[0]!.toLowerCase();
   let insertion = replacement;
