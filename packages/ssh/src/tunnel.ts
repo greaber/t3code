@@ -703,6 +703,8 @@ t3_acquire_lock() {
         printf 'Failed to write lock %s.\\n' "$T3_WRITE_PATH" >&2
         exit 1
       fi
+    else
+      T3_WRITE_FAILURES=0
     fi
     if [ "$T3_LOCK_WAITED" -ge "$2" ]; then break; fi
     sleep 1
