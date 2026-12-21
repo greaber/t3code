@@ -215,8 +215,7 @@ def delegated_workers(db, turns):
     active = {(t["thread_id"], t["provider_instance_id"]) for t in turns}
     rows = db.execute("""
         SELECT s.child_thread_id, s.provider_instance_id, s.thread_id, s.run_id, s.subagent_id,
-               i.turn_item_id, s.updated_at, i.updated_at, r.status AS parent_status,
-               json_extract(s.payload_json,'$.completionWake') AS completion_wake,
+               i.turn_item_id, s.updated_at, i.updated_at,
                json_extract(s.payload_json,'$.remoteChild.environmentId') AS remote_environment,
                json_extract(s.payload_json,'$.remoteChild.threadId') AS remote_thread,
                json_extract(s.payload_json,'$.remoteChild.runId') AS remote_run
@@ -352,14 +351,11 @@ def saved_questions(db, active):
     """) if row["status"] == "completed" or row[:4] in active)
 
 
-def question_notifications(db, workers):
-    # DelegatedTaskQuestionReactor saves the parent's message asynchronously.
-    # A blocking delegate_task wait itself delivers live questions.
-    waiting = {w["child_thread_id"] for w in workers
-               if w["completion_wake"] == "settled_only" and w["parent_status"] == "running"}
-    return tuple(row for row in db.execute("""
-        SELECT q.thread_id, q.runtime_request_id, wake.message_id, wake.updated_at,
-               json_extract(q.payload_json,'$.responseCapability.type') AS capability
+def question_notifications(db):
+    # A blocking wait may return the question directly. Its wake policy alone
+    # cannot prove delivery, so wait for the message or the answer.
+    return tuple(db.execute("""
+        SELECT q.thread_id, q.runtime_request_id, wake.message_id, wake.updated_at
         FROM orchestration_v2_projection_runtime_requests q
         JOIN orchestration_v2_projection_threads th ON th.thread_id=q.thread_id
         LEFT JOIN orchestration_v2_projection_messages wake
@@ -371,18 +367,20 @@ def question_notifications(db, workers):
         WHERE q.status='pending' AND q.kind='user_input'
           AND json_extract(th.payload_json,'$.lineage.relationshipToParent')='subagent'
         ORDER BY q.runtime_request_id
-    """) if row["capability"] != "live" or row["thread_id"] not in waiting)
+    """))
 
 
 def handoff(db, busy, *, current=()):
     # Account for every busy row in the same read transaction as work(). A
     # single attempt may span several native turns, and a session several threads.
-    checkpoints = current >= grant_version("0.1.13-grant.29")
+    # Even an aborted reservation can refuse a question from a child started
+    # during preflight. Only expand eligibility once the running server retries.
+    attached_work = current >= grant_version("0.1.13-grant.32")
     count = busy.get("provider turns")
     tasks = busy.get("subagents or deliveries", 0)
     if (not count or busy.keys() - {"agent runs", "provider turns", "provider background work",
                                     "pending requests", "unfinished tools", "subagents or deliveries"}
-            or (not checkpoints and (busy.get("agent runs") != count or tasks))
+            or (not attached_work and (busy.get("agent runs") != count or tasks))
             or busy.get("provider background work") != count):
         return None
     cursor = db.cursor()
@@ -436,18 +434,13 @@ def handoff(db, busy, *, current=()):
             or not all(isinstance(value, str) and value for row in turns for value in row)):
         return None
     queued = workers = deliveries = ()
-    if checkpoints and busy.get("agent runs") != count:
+    if attached_work and busy.get("agent runs") != count:
         queued = queued_inputs(cursor, turns)
     if (count + len(queued) != busy.get("agent runs")
             or len({q["run_id"] for q in queued}) != len(queued)):
         return None
-    if checkpoints and tasks:
+    if attached_work and tasks:
         workers = delegated_workers(cursor, turns)
-        # Even an aborted reservation can refuse a child's question notification.
-        # Only the outgoing server can retry it when admission reopens.
-        if (current < grant_version("0.1.13-grant.32")
-                and any(w["child_thread_id"] is not None for w in workers)):
-            return None
         deliveries = claimed_deliveries(cursor, turns, queued)
     if (len(workers) + len(deliveries) != tasks
             or len({w["child_thread_id"] or remote_run(w) for w in workers}) != len(workers)
@@ -467,8 +460,8 @@ def handoff(db, busy, *, current=()):
     active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
               for t in turns}
     pending = busy.get("pending requests", 0)
-    questions = saved_questions(cursor, active) if checkpoints and pending > len(requests) else ()
-    notifications = question_notifications(cursor, workers) if checkpoints and pending else ()
+    questions = saved_questions(cursor, active) if attached_work and pending > len(requests) else ()
+    notifications = question_notifications(cursor) if attached_work and pending else ()
     if (len(requests) + len(questions) != pending
             or any(row["message_id"] is None for row in notifications)
             or len({q["runtime_request_id"] for q in questions}) != len(questions)
@@ -899,6 +892,7 @@ def guarded_claim(identity, candidate, key, inspect, clock):
         require(type(result.get("codexHandoff")) is int and result["codexHandoff"] == handoff_format(identity[2]),
                 "Staged runtime did not confirm Codex handoff. Waiting.")
     require(path == guard_socket(pid), "Restart socket disappeared. Waiting.")
+    require(inspect(identity) == candidate, "Work changed during preflight. No restart.")
     deadline = clock() + GUARD_BUDGET
 
     def remaining():

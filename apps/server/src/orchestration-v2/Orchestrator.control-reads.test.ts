@@ -44,6 +44,7 @@ import {
 } from "../observability/Metrics.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import { ServerActivation } from "../serverActivation.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -1503,6 +1504,36 @@ const createQuestionTask = () =>
       }) satisfies OrchestrationV2DomainEvent;
     return { parentThreadId, parentRun, task, childRun, now, requestEvent };
   });
+
+it.effect("delivers a child question saved during rejoin before server activation", () =>
+  Effect.gen(function* () {
+    const { parentThreadId, requestEvent } = yield* createQuestionTask();
+    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const activate = yield* Deferred.make<void>();
+    yield* reactor.start().pipe(Effect.provideService(ServerActivation, Deferred.await(activate)));
+    const question = requestEvent("event:rejoin-question", "request:rejoin-question");
+    yield* eventSink.write({ events: [question] });
+    const wake = MessageId.make(
+      `message:delegated-task-question:${parentThreadId}:${question.payload.id}`,
+    );
+    const notifications = projections
+      .getThreadRecords(parentThreadId, ["messages"])
+      .pipe(Effect.map(({ messages }) => messages.filter((message) => message.id === wake)));
+    assert.isEmpty(yield* notifications);
+    const afterSequence = yield* eventSink.latestSequence();
+    yield* Deferred.succeed(activate, undefined);
+    yield* eventSink
+      .stream({ threadId: parentThreadId, afterSequence, eventType: "message.updated" })
+      .pipe(
+        Stream.filter(({ event }) => event.type === "message.updated" && event.payload.id === wake),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+    assert.lengthOf(yield* notifications, 1);
+  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+);
 
 it.effect.each(["pending", "answered", "cancel"] as const)(
   "rechecks the delegated task question after a refused restart (%s)",

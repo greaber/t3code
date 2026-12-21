@@ -264,17 +264,38 @@ class WatcherTest(unittest.TestCase):
         self.assertIn("agent runs", watcher.check(self.identity))
         self.assertEqual(b"commit\n", self.guarded())
 
-    def test_local_worker_requires_question_retry_on_the_outgoing_server(self):
-        self.turns()
-        self.db.executescript(DELEGATE)
+    def assert_requires_question_retry(self, reason):
         for minor in (29, 30, 31):
             with self.subTest(minor=minor):
                 self.identity = (*self.identity[:2], f"0.1.13-grant.{minor}", "0.1.13-grant.32")
                 self.snapshot.return_value = (self.identity, None, 1)
-                self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+                self.assertIn(reason, watcher.check(self.identity, allow_handoff=True))
                 self.host.assert_not_called()
         self.checkpoint_servers()
         self.assertEqual(b"commit\n", self.guarded())
+
+    def test_local_worker_requires_question_retry_on_the_outgoing_server(self):
+        self.turns()
+        self.db.executescript(DELEGATE)
+        self.assert_requires_question_retry("subagents or deliveries")
+
+    def test_queued_input_alone_does_not_expand_reservations_on_older_servers(self):
+        self.turns()
+        self.db.executescript(QUEUE)
+        self.assert_requires_question_retry("agent runs")
+
+    def test_child_starting_during_preflight_does_not_pause_admission(self):
+        self.turns()
+        self.checkpoint_servers("0.1.13-grant.31")
+        def preflight(*args, **kwargs):
+            self.db.executescript(DELEGATE)
+            return self.preflight.return_value
+        self.preflight.side_effect = preflight
+        with patch.object(socket.socket, "connect") as connect:
+            self.follow(0)
+        self.preflight.assert_called_once()
+        connect.assert_not_called()
+        self.assertIsNone(watcher.disposition(self.key))
 
     def test_rechecks_queued_messages_and_delegated_tasks_under_reservation(self):
         self.turns()
@@ -356,7 +377,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_only_a_recorded_remote_run_can_be_followed_after_restart(self):
         self.turns()
-        self.checkpoint_servers("0.1.13-grant.29")
+        self.checkpoint_servers()
         self.db.executescript(DELEGATE + """
             UPDATE orchestration_v2_projection_subagents
                SET driver='remote', child_thread_id=NULL, payload_json=
@@ -438,7 +459,7 @@ class WatcherTest(unittest.TestCase):
             busy = watcher.work(db)
             self.assertEqual(busy["pending requests"], 2)
             self.assertIsNone(watcher.handoff(db, busy.copy()))
-            candidate = watcher.handoff(db, busy, current=watcher.grant_version("0.1.13-grant.29"))
+            candidate = watcher.handoff(db, busy, current=watcher.grant_version("0.1.13-grant.32"))
             self.assertIsNotNone(candidate)
             self.assertEqual(len(candidate.questions), 1)
             self.assertEqual(len(candidate.requests), 1)
@@ -452,7 +473,7 @@ class WatcherTest(unittest.TestCase):
         ):
             with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
                 db.executescript(fixture + change)
-                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version("0.1.13-grant.29")))
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version("0.1.13-grant.32")))
 
     def test_async_child_question_needs_its_saved_parent_notification(self):
         self.turns()
@@ -488,13 +509,23 @@ class WatcherTest(unittest.TestCase):
             "DELETE FROM orchestration_v2_projection_messages")))
         self.assertIsNone(watcher.disposition(self.key))
 
-    def test_blocking_parent_receives_the_live_question_from_the_wait_itself(self):
+    def test_blocking_wait_does_not_prove_delivery_of_a_child_question(self):
         self.turns()
         self.checkpoint_servers()
         self.db.executescript(DELEGATE + """
             UPDATE orchestration_v2_projection_runtime_requests SET thread_id='t2', provider_turn_id='turn2';
             UPDATE orchestration_v2_projection_subagents
                 SET payload_json=json_set(payload_json,'$.completionWake','settled_only');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        # Returning the live question upgrades the wake policy without saving a message.
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_subagents
+                SET payload_json=json_set(payload_json,'$.completionWake','always');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_runtime_requests SET status='resolved', resolved_at='2025-01-03';
         """)
         self.assertEqual(b"commit\n", self.guarded())
 

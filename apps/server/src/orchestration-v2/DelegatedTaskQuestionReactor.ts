@@ -19,6 +19,7 @@ import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import { forkParked } from "../serverActivation.ts";
+import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { RestartAdmission } from "./RestartAdmission.ts";
@@ -33,6 +34,7 @@ export class DelegatedTaskQuestionReactor extends Context.Service<
 
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
+  const eventSink = yield* EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const admission = yield* RestartAdmission;
   const restartPending = Schema.is(Orchestrator.OrchestratorRestartPendingError);
@@ -264,8 +266,11 @@ const make = Effect.gen(function* () {
     "DelegatedTaskQuestionReactor.start",
   )(function* () {
     const parentReactions = yield* KeyedLock.makeRunner<ThreadId>();
+    // Reclaimed sessions can save questions while other sessions are still rejoining.
+    // Capture the cursor before parking, but leave dispatch behind server activation.
+    const afterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
     yield* forkParked(
-      Stream.runForEach(engine.streamDomainEvents, (event) =>
+      Stream.runForEach(eventSink.stream({ afterSequence }), ({ event }) =>
         parentOf(event).pipe(
           Effect.flatMap((parentThreadId) =>
             parentThreadId === null

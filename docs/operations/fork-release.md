@@ -108,21 +108,24 @@ tools still have to finish. Ordinary idle restarts still wait for all benchmark 
 to exit. Workers launched before durable hosting was enabled need to finish or reach a
 checkpoint before that first restart.
 
-With an outgoing `0.1.13-grant.29` or later, the watcher also checks work attached
-to those turns. A queued follow-up must still be unsent on a transferring thread.
+The **running** server must already be `0.1.13-grant.32` or later to transfer
+turns with the additional work described below. An earlier server can lose
+a child's question notification even if the restart is cancelled. Starting with
+this release, T3 rechecks the question when the server accepts messages again
+and picks up questions saved while the new server is reconnecting sessions.
+
+A queued follow-up must still be unsent on a transferring thread.
 Provider notifications with buffered output and deferred steers must finish
 first. A linked worker needs a saved remote run that T3 can follow again.
 A local delegated worker needs its own transferable Codex turn tied to the
-original task or its follow-up. The **running** server must already be
-`0.1.13-grant.32` or later for this case. Earlier versions can lose a child's
-question notification even if the restart is cancelled. Starting with that
-release, T3 rechecks the question and retries the notification when the
-server accepts messages again.
+original task or its follow-up.
 A claimed result must belong to a saved message on a transferring or queued run.
 An asynchronous question can outlive its turn. A delegated question needs a
-saved parent notification unless a blocking wait delivers the live question
-directly. The watcher checks the same identities again while admission is
-paused. Missing records or a change during the reservation defer the update.
+saved parent notification. A blocking wait can return a live question directly
+without saving a notification. In that case the update waits for the question
+to be answered or dismissed. The watcher checks the same identities again
+after preflight and while admission is paused. Missing records or a change
+during either check defer the update.
 
 If a reinstall unlinks the running resource monitor, the watcher checks the
 server's launcher, arguments and installed bytes before accepting the old process.
