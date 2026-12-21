@@ -108,6 +108,18 @@ tools still have to finish. Ordinary idle restarts still wait for all benchmark 
 to exit. Workers launched before durable hosting was enabled need to finish or reach a
 checkpoint before that first restart.
 
+With an outgoing `0.1.13-grant.29` or later, the watcher also checks work attached
+to those turns. A queued follow-up must still be unsent on a transferring thread.
+A local delegated worker needs its own transferable Codex turn. A linked worker
+needs a saved remote run that T3 can follow again. A claimed result must belong
+to a saved message on a transferring or queued run. A saved asynchronous question
+can wait for a later message. The watcher checks the same identities again while
+admission is paused. Missing records or a change during the reservation defer the update.
+
+If a reinstall unlinks the running resource monitor, the watcher checks the
+server's launcher, arguments and installed bytes before accepting the old process.
+A different or missing binary still blocks activation.
+
 Running `~/.local/bin/t3-restart-when-idle` without arguments gives a read-only sample of
 the same checks the watcher uses. The watcher requests a reservation on the first
 eligible sample, including just after a turn starts or finishes. The running server
@@ -151,9 +163,10 @@ send is never retried automatically.
 
 To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
 Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.
-Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It starts two real turns
-with a local Responses stub, temporary home and private launcher. It checks
-original command results and MCP calls on both sides of the restart.
+Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It uses a local Responses
+stub, temporary home and private launcher. It checks command results and MCP calls
+across a restart, then takes a coordinator, its child, a saved question and a
+queued follow-up through two consecutive restarts and checks result delivery.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had

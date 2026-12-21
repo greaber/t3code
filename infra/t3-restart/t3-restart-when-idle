@@ -91,7 +91,7 @@ def snapshot():
 
 
 def work(db):
-    # Read a consistent snapshot. Never inspect prompts, messages or command output.
+    # Read a consistent snapshot. Never inspect prompt, message or command text.
     db.execute("PRAGMA query_only = ON")
     db.execute("BEGIN")
 
@@ -171,15 +171,160 @@ class Handoff(NamedTuple):
     hosts: tuple = ()
     commands: frozenset = frozenset()
     needs_gap: bool = False
+    queued: tuple = ()
+    workers: tuple = ()
+    deliveries: tuple = ()
+    questions: tuple = ()
 
 
-def handoff(db, busy):
+def queued_inputs(db, turns):
+    # Recovery leaves the entire thread alone when it preserves its running
+    # turn. Only count unsent follow-ups on those exact threads.
+    threads = {t["thread_id"] for t in turns}
+    return tuple(row for row in db.execute("""
+        SELECT q.thread_id, q.run_id, a.attempt_id, m.message_id, m.updated_at
+        FROM orchestration_v2_projection_runs q
+        JOIN orchestration_v2_projection_run_attempts a
+          ON a.thread_id=q.thread_id AND a.run_id=q.run_id
+         AND a.attempt_id=json_extract(q.payload_json,'$.activeAttemptId')
+         AND a.root_node_id=json_extract(q.payload_json,'$.rootNodeId')
+         AND a.status='pending' AND json_extract(a.payload_json,'$.nativeThreadId') IS NULL
+        JOIN orchestration_v2_projection_messages m
+          ON m.thread_id=q.thread_id AND m.run_id=q.run_id
+         AND m.message_id=json_extract(q.payload_json,'$.userMessageId')
+         AND m.role='user' AND m.streaming=0
+        WHERE q.status='queued' AND q.completed_at IS NULL
+          AND q.status IN ('queued','preparing','starting','running','waiting')
+          AND json_extract(q.payload_json,'$.startedAt') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+                          WHERE t.run_attempt_id=a.attempt_id)
+        ORDER BY q.run_id
+    """) if row[0] in threads)
+
+
+def delegated_workers(db, turns):
+    # A local child needs its own reservation. For a linked child the remote
+    # server keeps running it and RemoteDelegation.start resumes following it.
+    active = {(t["thread_id"], t["provider_instance_id"]) for t in turns}
+    rows = db.execute("""
+        SELECT s.child_thread_id, s.provider_instance_id, s.thread_id, s.run_id, s.subagent_id,
+               i.turn_item_id, s.updated_at, i.updated_at,
+               json_extract(s.payload_json,'$.remoteChild.environmentId') AS remote_environment,
+               json_extract(s.payload_json,'$.remoteChild.threadId') AS remote_thread,
+               json_extract(s.payload_json,'$.remoteChild.runId') AS remote_run
+        FROM orchestration_v2_projection_subagents s
+        LEFT JOIN orchestration_v2_projection_threads c
+          ON c.thread_id=s.child_thread_id AND c.thread_id<>s.thread_id
+         AND json_extract(c.payload_json,'$.lineage.parentThreadId')=s.thread_id
+         AND json_extract(c.payload_json,'$.lineage.relationshipToParent')='subagent'
+         AND json_extract(c.payload_json,'$.creationSource')='mcp'
+        JOIN orchestration_v2_projection_runs r ON r.thread_id=s.thread_id AND r.run_id=s.run_id
+         AND r.status IN ('running','completed')
+        JOIN orchestration_v2_projection_turn_items i
+          ON i.thread_id=s.thread_id AND i.run_id=s.run_id AND i.node_id=s.subagent_id
+         AND i.type='subagent' AND i.status='running'
+         AND i.status IN ('pending','running','waiting')
+         AND json_extract(i.payload_json,'$.origin')='app_owned'
+         AND json_extract(i.payload_json,'$.subagentId')=s.subagent_id
+         AND json_extract(i.payload_json,'$.childThreadId') IS s.child_thread_id
+        WHERE s.origin='app_owned' AND s.status='running'
+          AND json_extract(s.payload_json,'$.origin')='app_owned'
+          AND json_extract(s.payload_json,'$.status')='running'
+          AND s.completed_at IS NULL AND s.completion_delivery_state IS NULL
+          AND json_type(s.payload_json,'$.result')='null'
+          AND json_extract(s.payload_json,'$.childThreadId') IS s.child_thread_id
+          AND ((s.driver='codex' AND c.thread_id IS NOT NULL
+                AND json_type(s.payload_json,'$.remoteChild') IS NULL
+                AND json_type(i.payload_json,'$.remoteChild') IS NULL)
+            OR (s.driver='remote' AND s.child_thread_id IS NULL
+                AND json_type(s.payload_json,'$.childThreadId')='null'
+                AND json_type(i.payload_json,'$.childThreadId')='null'
+                AND json_type(s.payload_json,'$.remoteChild')='object'
+                AND json_extract(s.payload_json,'$.remoteChild')=json_extract(i.payload_json,'$.remoteChild')))
+        ORDER BY s.subagent_id
+    """)
+    return tuple(row for row in rows if row[:2] in active or (
+        row["child_thread_id"] is None and all(isinstance(v, str) and v.strip() for v in remote_run(row))))
+
+
+def remote_run(worker):
+    return worker["remote_environment"], worker["remote_thread"], worker["remote_run"]
+
+
+def claimed_deliveries(db, turns, queued):
+    # A claim can last the entire receiving turn. Require its durable initial
+    # message, exact generation and task membership. A steer isn't proof.
+    receivers = {(t["thread_id"], t["run_id"]) for t in turns}
+    receivers.update(row[:2] for row in queued)
+    return tuple(row for row in db.execute("""
+        SELECT m.thread_id, m.run_id, s.subagent_id, s.run_id, m.message_id,
+               json_extract(m.payload_json,'$.delegatedCompletion.generation'), m.updated_at
+        FROM orchestration_v2_projection_subagents s
+        JOIN orchestration_v2_projection_runs r ON r.run_id=s.run_id AND r.thread_id=s.thread_id
+         AND json_extract(r.payload_json,'$.delegatedCompletion.disposition')='open'
+        JOIN orchestration_v2_projection_messages m ON m.thread_id=r.thread_id
+         AND m.message_id=json_extract(r.payload_json,'$.delegatedCompletion.delivery.messageId')
+         AND m.role='user' AND m.streaming=0
+         AND json_extract(m.payload_json,'$.delegatedCompletion.parentRunId')=s.run_id
+         AND json_type(m.payload_json,'$.delegatedCompletion.generation')='integer'
+         AND json_type(r.payload_json,'$.delegatedCompletion.delivery.generation')='integer'
+         AND json_extract(m.payload_json,'$.delegatedCompletion.generation')=
+             json_extract(r.payload_json,'$.delegatedCompletion.delivery.generation')
+        JOIN orchestration_v2_projection_runs receiver
+          ON receiver.thread_id=m.thread_id AND receiver.run_id=m.run_id
+         AND json_extract(receiver.payload_json,'$.userMessageId')=m.message_id
+        WHERE s.origin='app_owned' AND s.status IN ('completed','failed','cancelled','interrupted')
+          AND s.completed_at IS NOT NULL AND s.completion_delivery_state='claimed'
+          AND json_extract(s.payload_json,'$.completionDelivery.state')='claimed'
+          AND json_extract(s.payload_json,'$.result') IS NOT NULL
+          AND json_type(m.payload_json,'$.delegatedCompletion.taskIds')='array'
+          AND EXISTS (SELECT 1 FROM json_each(m.payload_json,'$.delegatedCompletion.taskIds')
+                      WHERE value=s.subagent_id)
+          -- Reading one sibling's result removes it from the claim but does
+          -- not rewrite an already running turn's initial message.
+          AND json_type(r.payload_json,'$.delegatedCompletion.delivery.taskIds')='array'
+          AND EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.delegatedCompletion.delivery.taskIds')
+                      WHERE value=s.subagent_id)
+        ORDER BY s.subagent_id
+    """) if row[:2] in receivers)
+
+
+def saved_questions(db, active):
+    # Codex has finished the item. The answer will be a new message, so
+    # there is no live provider callback to transfer for this request.
+    return tuple(row for row in db.execute("""
+        SELECT i.thread_id, i.run_id, i.provider_thread_id, i.provider_turn_id,
+               q.runtime_request_id, i.turn_item_id, i.node_id, i.updated_at,
+               json_extract(q.payload_json,'$.nativeRequestRef.nativeId')
+        FROM orchestration_v2_projection_runtime_requests q
+        JOIN orchestration_v2_projection_turn_items i
+          ON i.thread_id=q.thread_id AND i.provider_turn_id=q.provider_turn_id AND i.node_id=q.node_id
+         AND i.type='user_input_request' AND i.status='waiting'
+         AND i.status IN ('pending','running','waiting')
+         AND json_extract(i.payload_json,'$.requestId')=q.runtime_request_id
+         AND json_extract(i.payload_json,'$.responseMode')='message'
+         AND json_array_length(i.payload_json,'$.questions')>0
+         AND json_extract(i.payload_json,'$.nativeItemRef.driver')='codex'
+         AND json_type(i.payload_json,'$.nativeItemRef.nativeId')='text'
+         AND length(json_extract(i.payload_json,'$.nativeItemRef.nativeId'))>0
+        WHERE q.status='pending' AND q.resolved_at IS NULL AND q.kind='user_input'
+          AND json_extract(q.payload_json,'$.responseCapability.type')='message'
+          AND json_extract(q.payload_json,'$.nativeRequestRef.driver')='codex'
+          AND json_extract(q.payload_json,'$.nativeRequestRef.nativeId')=
+              'async:' || json_extract(i.payload_json,'$.nativeItemRef.nativeId')
+        ORDER BY q.runtime_request_id
+    """) if row[:4] in active)
+
+
+def handoff(db, busy, *, checkpoints=False):
     # Account for every busy row in the same read transaction as work(). A
     # single attempt may span several native turns, and a session several threads.
-    count = busy.get("agent runs")
+    count = busy.get("provider turns")
+    tasks = busy.get("subagents or deliveries", 0)
     if (not count or busy.keys() - {"agent runs", "provider turns", "provider background work",
-                                    "pending requests", "unfinished tools"}
-            or busy.get("provider turns") != count or busy.get("provider background work") != count):
+                                    "pending requests", "unfinished tools", "subagents or deliveries"}
+            or (not checkpoints and (busy.get("agent runs") != count or tasks))
+            or busy.get("provider background work") != count):
         return None
     cursor = db.cursor()
     cursor.row_factory = sqlite3.Row
@@ -230,6 +375,19 @@ def handoff(db, busy):
     if (len(turns) != count or len({row["thread_id"] for row in turns}) != count
             or len({(t["provider_session_id"], t["native_turn_id"]) for t in turns}) != count
             or not all(isinstance(value, str) and value for row in turns for value in row)):
+        return None
+    queued = workers = deliveries = ()
+    if checkpoints and busy.get("agent runs") != count:
+        queued = queued_inputs(cursor, turns)
+    if (count + len(queued) != busy.get("agent runs")
+            or len({q["run_id"] for q in queued}) != len(queued)):
+        return None
+    if checkpoints and tasks:
+        workers = delegated_workers(cursor, turns)
+        deliveries = claimed_deliveries(cursor, turns, queued)
+    if (len(workers) + len(deliveries) != tasks
+            or len({w["child_thread_id"] or remote_run(w) for w in workers}) != len(workers)
+            or len({w["subagent_id"] for w in workers + deliveries}) != tasks):
         return None
     blockers = db.execute("""
         SELECT i.type, count(*) FROM orchestration_v2_projection_turn_items i
@@ -293,11 +451,18 @@ def handoff(db, busy):
         ORDER BY thread_id, runtime_request_id
     """))
     owners = {(t["thread_id"], t["provider_turn_id"], t["provider_session_id"]) for t in turns}
-    if (len(requests) != busy.get("pending requests", 0)
+    active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
+              for t in turns}
+    pending = busy.get("pending requests", 0)
+    questions = saved_questions(cursor, active) if checkpoints and pending > len(requests) else ()
+    if (len(requests) + len(questions) != pending
+            or len({q["runtime_request_id"] for q in questions}) != len(questions)
             or any(req[:3] not in owners or not isinstance(req[-1], str) or not req[-1] for req in requests)):
         return None
-    if not busy.get("unfinished tools"):
-        return Handoff(turns, requests)
+    candidate = Handoff(turns, requests, queued=queued, workers=workers,
+                        deliveries=deliveries, questions=questions)
+    if not busy.get("unfinished tools") and not workers:
+        return candidate
     running = tuple(db.execute("""
         SELECT thread_id, run_id, provider_thread_id, provider_turn_id, turn_item_id,
                CASE WHEN type='command_execution'
@@ -309,16 +474,15 @@ def handoff(db, busy):
           -- Match the partial active-items index even with the stricter status above.
           AND status IN ('pending','running','waiting')
     """))
-    active = {(t["thread_id"], t["run_id"], t["provider_thread_id"], t["provider_turn_id"])
-              for t in turns}
-    if len(running) != busy["unfinished tools"] or any(item[:4] not in active for item in running):
+    if (len(running) + len(workers) != busy.get("unfinished tools", 0)
+            or any(item[:4] not in active for item in running)):
         return None
     # Owned tools can count toward stability. Only uniquely identified native
     # commands can stay in flight while the server reserves their Codex hosts.
     if (not all(isinstance(v, str) and v.strip() for item in running for v in item[4:])
             or len({item[-1] for item in running}) != len(running)):
-        return Handoff(turns, requests, needs_gap=True)
-    return Handoff(turns, requests, commands=frozenset(running))
+        return candidate._replace(needs_gap=True)
+    return candidate._replace(commands=frozenset(running))
 
 
 def continuing_host(proc, exe, scope):
@@ -503,6 +667,36 @@ def is_warm_codex_app_server(proc, exe):
     )
 
 
+def reinstalled_monitor(proc, exe, runtime, parent_pid, server_pid):
+    # A same-version reinstall can unlink the running telemetry helper.
+    # A "(deleted)" suffix alone does not establish its identity.
+    if (exe.name != "t3-resource-monitor (deleted)" or not server_pid
+            or exe.parent.parent != runtime / "resource-monitor"
+            or exe.parent.name not in ("linux-x64", "linux-arm64")):
+        return False
+    expected = exe.with_name("t3-resource-monitor")
+    launcher = proc.parent / parent_pid
+    try:
+        if ((proc / "cmdline").read_bytes() != os.fsencode(expected) + b"\0"
+                or (launcher / "exe").readlink() != runtime / "t3"
+                or (launcher / "cmdline").read_bytes() != os.fsencode(runtime / "t3") + b"\0__process-launcher\0"
+                or (launcher / "stat").read_text().rsplit(") ", 1)[1].split()[1] != str(server_pid)):
+            return False
+        fd = os.open(expected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as installed, (proc / "exe").open("rb") as running:
+            target, original = os.fstat(fd), os.fstat(running.fileno())
+            if (not stat.S_ISREG(target.st_mode) or target.st_uid != os.getuid()
+                    or target.st_mode & 0o022 or not target.st_mode & 0o100
+                    or original.st_nlink != 0 or original.st_size != target.st_size):
+                return False
+            while chunk := running.read(131072):
+                if installed.read(len(chunk)) != chunk:
+                    return False
+            return not installed.read(1)
+    except (OSError, IndexError):
+        return False
+
+
 def local_activity(group, port, current, hosts=(), server_pid=None):
     # Verify the server is listening, but do not block on idle UI or linked-peer
     # WebSockets (clients reconnect automatically; active work is gated by DB + processes).
@@ -525,9 +719,10 @@ def local_activity(group, port, current, hosts=(), server_pid=None):
         except FileNotFoundError:
             continue
         runtime = RT / "versions" / current
-        if exe != runtime / "t3" and not (
-                exe.is_relative_to(runtime / "resource-monitor") and exe.name == "t3-resource-monitor") and not (
-                is_warm_codex_app_server(proc, exe)):
+        if not (exe == runtime / "t3"
+                or (exe.is_relative_to(runtime / "resource-monitor") and exe.name == "t3-resource-monitor")
+                or reinstalled_monitor(proc, exe, runtime, stat_fields[1], server_pid)
+                or is_warm_codex_app_server(proc, exe)):
             busy["other service processes"] = busy.get("other service processes", 0) + 1
         if int(stat_fields[4]) != 0:
             busy["terminal"] = 1
@@ -573,7 +768,7 @@ def check(expected, *, allow_handoff=False):
             if not busy and current >= grant_version("0.1.13-grant.25"):
                 candidate = Handoff((), ())
             elif busy.get("agent runs") and handoff_format(identity[2]) == handoff_format(identity[3]):
-                candidate = handoff(db, busy)
+                candidate = handoff(db, busy, checkpoints=current >= grant_version("0.1.13-grant.29"))
             # Earlier servers require a gap between commands.
             if candidate and candidate.commands and current < grant_version("0.1.13-grant.19"):
                 candidate = candidate._replace(needs_gap=True)
