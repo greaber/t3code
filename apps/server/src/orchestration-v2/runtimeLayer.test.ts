@@ -10359,7 +10359,45 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             Stream.runHead,
           );
         });
-      return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
+      // Stop is recorded before the provider acknowledges it. Keep the turn live in that gap.
+      const recordStopRequest = (key: string) =>
+        Effect.gen(function* () {
+          const target = yield* runFor(key);
+          assert.isNotNull(target.rootNodeId);
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:${key}:interrupt-request`),
+                type: "turn-item.updated",
+                threadId,
+                runId: target.id,
+                nodeId: target.rootNodeId,
+                providerInstanceId: target.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:${key}:interrupt-request`),
+                  type: "run_interrupt_request",
+                  threadId,
+                  runId: target.id,
+                  nodeId: target.rootNodeId,
+                  providerThreadId: target.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "completed",
+                  title: "Interrupt requested",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  message: "Stopped by user",
+                },
+              },
+            ],
+          });
+        });
+      return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld, recordStopRequest };
     });
 
   it.effect.each(["stop", "complete"] as const)(
@@ -10403,11 +10441,26 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("holds a fresh occurrence queued after Stop if the provider reports failure", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("queue-hold-after-late-provider-failure");
+      const { send, runFor, end, awaitHeld, recordStopRequest } = yield* queueTestThread(threadId);
+      const task = ScheduledTaskId.make("task:recurring");
+      yield* send("active", "user", true, task);
+      yield* recordStopRequest("active");
+      yield* send("queued", "user", false);
+      yield* send("tick", "user", false, task);
+      assert.equal((yield* runFor("tick")).status, "queued");
+      yield* end("active", "failed");
+      yield* awaitHeld("queued");
+      assert.isTrue((yield* runFor("tick")).queueHeld);
+    }),
+  );
+
   it.effect("releases held agent messages once a later run completes, not the user's", () =>
     Effect.gen(function* () {
-      const eventSink = yield* EventSink.EventSinkV2;
       const threadId = ThreadId.make("runtime-layer-failed-queue-agent-messages");
-      const { send, runFor, end, startedRunIds, releasedAfter, awaitHeld } =
+      const { send, runFor, end, startedRunIds, releasedAfter, awaitHeld, recordStopRequest } =
         yield* queueTestThread(threadId);
       yield* send("earlier", "agent", true);
       yield* end("earlier", "completed");
@@ -10432,40 +10485,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       // A run that finishes despite a stop request does not release what the stop held.
       yield* send("after-stop", "agent", false);
       assert.isTrue((yield* runFor("after-stop")).queueHeld);
-      const issue = yield* runFor("issue");
-      assert.isNotNull(issue.rootNodeId);
-      const now = yield* DateTime.now;
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make(`${threadId}:issue:interrupt-request`),
-            type: "turn-item.updated",
-            threadId,
-            runId: issue.id,
-            nodeId: issue.rootNodeId,
-            providerInstanceId: issue.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: TurnItemId.make(`${threadId}:issue:interrupt-request`),
-              type: "run_interrupt_request",
-              threadId,
-              runId: issue.id,
-              nodeId: issue.rootNodeId,
-              providerThreadId: issue.providerThreadId,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 2,
-              status: "completed",
-              title: "Interrupt requested",
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              message: "Stopped by user",
-            },
-          },
-        ],
-      });
+      yield* recordStopRequest("issue");
       yield* end("issue", "completed");
       // The next completed run releases it, which also shows the listener handled the stopped one.
       yield* send("probe", "agent", true);

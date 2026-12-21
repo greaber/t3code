@@ -1557,12 +1557,31 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               );
               if (userSize === null) return false;
               const maxBytes = 1024 * 1024;
-              if (
-                !headExists ||
-                userSize > maxBytes ||
-                (yield* fileSystem.stat(tempIndexPath)).size > maxBytes
-              ) {
-                return true;
+              if (!headExists) return true;
+              if (userSize > maxBytes || (yield* fileSystem.stat(tempIndexPath)).size > maxBytes) {
+                // A clean or modified-only index needs no ignore scan. Let the normal
+                // listing handle both additions and errors, including a corrupt index.
+                const diff = yield* execute({
+                  operation,
+                  cwd: input.cwd,
+                  args: [
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-renames",
+                    "--diff-filter=A",
+                    "--ignore-submodules=none",
+                    "--ita-visible-in-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    ".",
+                    ...excludedPathspecs(input.excludePaths),
+                  ],
+                  env: { GIT_OPTIONAL_LOCKS: "0" },
+                  allowNonZeroExit: true,
+                });
+                return diff.exitCode !== 0;
               }
               const [user, scratch] = yield* Effect.all([
                 fileSystem.readFile(userIndex).pipe(Effect.map(parseIndex)),

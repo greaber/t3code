@@ -2865,7 +2865,12 @@ it.effect.each(["ignored", "ordinary", "ignored after reuse", "ignored beside a 
               (_, i) => `100644 ${oid}\t${folder}/${name}-${i}.txt\0`,
             ).join(""),
           });
-          if (folder === "committed") yield* git(["-C", cwd, "commit", "-qm", "committed"]);
+          if (folder === "committed") {
+            yield* git(["-C", cwd, "commit", "-qm", "committed"]);
+            const commands = yield* captureRecordingGitCommands(cwd, checkpointRef);
+            // The one ls-files checks the scratch index. No scan of ignored user paths.
+            assert.equal(commands.filter((command) => command === "ls-files").length, 1);
+          }
         }
       }
       if (kind !== "ordinary") {

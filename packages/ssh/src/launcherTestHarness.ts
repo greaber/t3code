@@ -69,7 +69,7 @@ export function runLauncher(
   script: string,
   options: {
     readonly marker?: unknown;
-    readonly staleLocks?: "pid" | "both";
+    readonly staleLocks?: "pid" | "both" | "liveMarker";
     readonly archive?: boolean;
     readonly clearMarkerOnReady?: boolean;
     readonly recordedKind?: "managed" | "external";
@@ -93,7 +93,11 @@ export function runLauncher(
     const launchLock = NodePath.join(home, ".t3/ssh-launch/.launch.lock");
     if (options.staleLocks) {
       NodeFS.mkdirSync(NodePath.dirname(launchLock), { recursive: true });
-      NodeFS.writeFileSync(launchLock, "99999999\n");
+      if (options.staleLocks === "liveMarker") {
+        NodeFS.writeFileSync(launchLock + ".break", `${process.pid}\n`);
+      } else {
+        NodeFS.writeFileSync(launchLock, "99999999\n");
+      }
       if (options.staleLocks === "both") NodeFS.writeFileSync(launchLock + ".break", "99999998\n");
     }
     const markerPath = NodePath.join(runtime, "desktop-update-in-progress");

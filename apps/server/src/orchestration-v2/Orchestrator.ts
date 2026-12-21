@@ -2756,7 +2756,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Holding the next fresh occurrence blocks every later tick of the same task.
         const failedTaskId =
           failedRun !== null &&
-          (failureClass === "provider_error" || failureClass === "transport_error")
+          (failureClass === "provider_error" || failureClass === "transport_error") &&
+          !(yield* projectionStore.hasRunInterruptRequest(threadId, failedRun.id))
             ? scheduledRunTaskId(failedRun, projection.turnItems)
             : undefined;
         const unheld =

@@ -2794,6 +2794,16 @@ describe("SSH launch during desktop update", () => {
     }),
   );
 
+  it.effect("reports the recovery marker when it alone blocks a launch", () =>
+    Effect.gen(function* () {
+      const script = (yield* captureLauncher).replace("T3_LOCK_WAITED=0", "T3_LOCK_WAITED=9999");
+      const result = runLauncher(script, { staleLocks: "liveMarker", allowFailure: true });
+      assert.notEqual(result.status, 0);
+      assert.include(result.stderr, ".launch.lock.break");
+      assert.isTrue(result.breakLockExists);
+    }),
+  );
+
   it.effect("a launch without flock or Perl leaves only a recoverable PID during startup", () =>
     Effect.gen(function* () {
       const script = (yield* captureLauncher).replaceAll(/command -v (?:flock|perl)\b/g, "false");

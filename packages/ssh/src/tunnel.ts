@@ -578,6 +578,7 @@ t3_acquire_lock() {
   T3_WRITE_FAILURES=0
   while true; do
     T3_RC=0
+    T3_WAIT_PATH="$1"
     t3_claim_guard "$1" || T3_RC=$?
     if [ "$T3_RC" -gt 1 ]; then exit 1; fi
     # Older launchers serialize stale removal only on .break. Claim it
@@ -593,7 +594,10 @@ t3_acquire_lock() {
         if [ "$T3_BREAK_UNOWNED" -lt 5 ]; then T3_RC=1; fi
       else
         T3_BREAK_UNOWNED=0
-        if t3_pid_alive "$T3_BREAK_OWNER"; then T3_RC=1; fi
+        if t3_pid_alive "$T3_BREAK_OWNER"; then
+          T3_WAIT_PATH="$1.break"
+          T3_RC=1
+        fi
       fi
     fi
     if [ "$T3_RC" = 0 ]; then
@@ -704,7 +708,7 @@ t3_acquire_lock() {
     sleep 1
     T3_LOCK_WAITED=$((T3_LOCK_WAITED + 1))
   done
-  printf 'Another %s %s has held %s for too long.\\n' "$3" "$4" "$1" >&2
+  printf 'Another %s %s has held %s for too long.\\n' "$3" "$4" "$T3_WAIT_PATH" >&2
   exit 1
 }`;
 

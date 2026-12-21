@@ -11,27 +11,38 @@ export function isScheduledFreshRun(
   run: Pick<OrchestrationV2Run, "id" | "freshContext" | "userMessageId">,
   turnItems: OrchestrationV2ThreadProjection["turnItems"],
 ): boolean {
-  return run.freshContext === true && scheduledRunTaskId(run, turnItems) !== undefined;
+  return (
+    run.freshContext === true && firstRunMessage(run, turnItems)?.scheduledTaskId !== undefined
+  );
 }
 
 export function scheduledRunTaskId(
   run: Pick<OrchestrationV2Run, "id" | "userMessageId">,
   turnItems: OrchestrationV2ThreadProjection["turnItems"],
 ): ScheduledTaskId | undefined {
+  const prompt = firstRunMessage(run, turnItems);
+  // A notification can start the run, leaving a steer as its first user message.
+  return prompt?.inputIntent === "turn_start" || prompt?.inputIntent === "queued_turn"
+    ? prompt.scheduledTaskId
+    : undefined;
+}
+
+function firstRunMessage(
+  run: Pick<OrchestrationV2Run, "id" | "userMessageId">,
+  turnItems: OrchestrationV2ThreadProjection["turnItems"],
+) {
   // A steering restart replaces userMessageId; the run's first prompt still records its origin.
   // A compacted thread's command read loads these prompts for every fresh-context run.
   let prompt: OrchestrationV2ThreadProjection["turnItems"][number] | undefined;
   for (const item of turnItems) {
     if (item.type !== "user_message") continue;
-    // A notification can start the run, leaving a steer as its first user message.
-    if (item.inputIntent !== "turn_start" && item.inputIntent !== "queued_turn") continue;
     if (item.runId === run.id) {
       if (prompt?.runId !== run.id || item.ordinal < prompt.ordinal) prompt = item;
     } else if (prompt === undefined && item.messageId === run.userMessageId) {
       prompt = item;
     }
   }
-  return prompt?.type === "user_message" ? prompt.scheduledTaskId : undefined;
+  return prompt?.type === "user_message" ? prompt : undefined;
 }
 
 /** Ordinal of the latest started fresh-context run. Runs before it never reach a provider again. */
