@@ -21,7 +21,7 @@ import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
-import { createBrowserPcmCapture } from "./browserPcmCapture";
+import { createBrowserPcmCapture, waitForSpeechOperation } from "./browserPcmCapture";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
 import { msg } from "gt-react";
 import { m } from "../i18n/messages";
@@ -147,18 +147,6 @@ export function createBrowserVoiceInputPlatform(input: {
   });
 }
 
-async function waitForAppleSpeech<T>(request: Promise<T>, signal: AbortSignal): Promise<T> {
-  const aborted = Promise.withResolvers<never>();
-  const onAbort = () => aborted.reject(signal.reason);
-  signal.addEventListener("abort", onAbort, { once: true });
-  if (signal.aborted) onAbort();
-  try {
-    return await Promise.race([request, aborted.promise]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-}
-
 /** Records like the environment path, then transcribes in the desktop main process; audio stays on this Mac. */
 export function createAppleSpeechVoiceInputPlatform(input: {
   readonly hasAudioConsent: () => boolean;
@@ -175,7 +163,7 @@ export function createAppleSpeechVoiceInputPlatform(input: {
     const system = window.desktopBridge?.getPreferredSystemLanguages?.() ?? [];
     if (!appleSpeech) throw new Error("Apple Speech is not available.");
     signal.throwIfAborted();
-    const prepared = await waitForAppleSpeech(
+    const prepared = await waitForSpeechOperation(
       appleSpeech.prepare(
         resolveAppleSpeechLocale(readAppleSpeechLocales(), speechLanguage, system) ??
           navigator.language,
@@ -205,7 +193,7 @@ export function createAppleSpeechVoiceInputPlatform(input: {
             code: "cancelled",
             message: m(msg("Voice transcription was cancelled.")),
           });
-        const result = await waitForAppleSpeech(
+        const result = await waitForSpeechOperation(
           appleSpeech.transcribe({ locale, pcm }),
           transcriptionSignal,
         );
