@@ -94,12 +94,54 @@ and its standard library. Run its tests separately with
 After publication, back up the installed watcher and `~/.t3/service.env` privately. Install the
 watcher at `~/.local/bin/t3-restart-when-idle` and set both `T3CODE_DURABLE_CODEX=1` and
 `T3CODE_RESTART_READINESS=1` in the owner-only service environment file (mode `0600`).
-Stage the release normally. Let the old watcher finish its current cycle and the server start
-at ordinary idle. Verify the running version, the private `restart-<pid>.sock` in the state
+
+Stage the latest published fork release approved for the host using the noninteractive
+command below. Leave activation to the watcher. The first activation after enabling
+these settings waits for ordinary idle. Only subsequent updates can reserve live turns.
+
+### Replacing a pending release
+
+If an older release is staged, replace it so the host can skip the intermediate restart.
+
+1. Use one coordinator. Run the watcher without arguments and check its journal
+   and `~/.t3/runtime/service-state.json` for an in-flight `update`. Wait for any
+   activation to finish. If status says `skipped`, leave the hold in place. If it
+   says `attempted`, verify the outcome before proceeding. Neither state carries
+   over to a new marker.
+2. Privately record the version, inode and modification time in nanoseconds of
+   `~/.t3/runtime/.restart-pending`. If a notice is armed, save the recipient on line two of
+   `~/.local/state/t3-restart-when-idle/notify` after matching line one to
+   `version:inode:mtime_ns`.
+3. Before downloading the replacement, run `~/.local/bin/t3-restart-when-idle --cancel`
+   for the older pending release. Require `Skipped this update.` and confirm the same
+   marker is now skipped. Otherwise recheck the journal and running server first.
+4. Keep the safeguards required by the **running** server. The standard watcher
+   picks up a new marker automatically. Inspect the user unit with
+   `systemctl --user cat t3-restart-when-idle.service`. If a temporary `ExecStart`
+   wrapper pins the target, change only its target. Verify the running watcher
+   has loaded any wrapper changes and supports the required checks and notices.
+   Replacing a file on disk does not update a running process.
+5. Stage the new version without forcing a restart. Immediately re-register any
+   notice with `--notify-thread` for the original recipient. Each staging allows one
+   recipient. Verify the registration, selection, marker and watcher's journal
+   against the new target. Allow about a minute for the watcher to notice the change.
+
+If staging fails, recheck the selection and marker. If both are unchanged and you
+skipped that update yourself, restore any wrapper's old target, run
+`~/.local/bin/t3-restart-when-idle --arm` and restore any notice.
+
+After either staging or re-arming, activation can start before registration.
+If the watcher refuses the notice, verify the running server and journal directly.
+If no notice was registered for that activation, relay the verified outcome to
+the original recipient.
+
+### Verifying activation and live handoff
+
+After activation, verify the running version, the private `restart-<pid>.sock` in the state
 directory and the active `t3-restart-when-idle.path` unit.
 
-Only subsequent updates can reserve eligible live turns. A detached benchmark started
-by Codex can stay in its durable systemd scope through a guarded update. The watcher
+A detached benchmark started by Codex can stay in its durable systemd scope through
+a guarded update. The watcher
 matches the session’s host lock, PID, start time and scope before and during the
 reservation. Starting with an outgoing `0.1.13-grant.19` server, a native Codex command
 can keep running if the watcher and server verify its identity and owner through
