@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { DATABASE_MIGRATION_PROGRESS_MESSAGE } from "@t3tools/shared/databaseMigrationLog";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as Clock from "effect/Clock";
@@ -2582,6 +2583,16 @@ const canBind = (port) =>
       if (await canBind(port)) return process.stdout.write(String(port));
     }
   } else if (helper === "wait-ready") {
+    const timeout = path.join(process.env.HOME, "migration-timeouts");
+    if (fs.existsSync(timeout)) {
+      const log = path.join(process.env.HOME, ".t3/ssh-launch/test-state/server.log");
+      fs.appendFileSync(log, "${DATABASE_MIGRATION_PROGRESS_MESSAGE} (4 of 14, long step)\\n");
+      const remaining = Number(fs.readFileSync(timeout, "utf8")) - 1;
+      if (remaining > 0) fs.writeFileSync(timeout, String(remaining));
+      else fs.unlinkSync(timeout);
+      process.exitCode = 2;
+      return;
+    }
     const deadline = Date.now() + Number(b);
     while (Date.now() < deadline) {
       if (await probe(Number(a))) return;
@@ -2626,7 +2637,11 @@ const canBind = (port) =>
   const runScript = (home: string, args: ReadonlyArray<string>) =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const child = yield* spawner.spawn(ChildProcess.make("sh", args, { env: { HOME: home } }));
+      // Effect kills a detached command's process group on nonzero exit. A failed SSH
+      // command cannot signal the server on the other machine.
+      const child = yield* spawner.spawn(
+        ChildProcess.make("sh", args, { env: { HOME: home }, detached: false }),
+      );
       const collect = (stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>) =>
         stream.pipe(Stream.decodeText(), Stream.mkString);
       const [stdout, stderr, exitCode] = yield* Effect.all(
@@ -2679,17 +2694,23 @@ const canBind = (port) =>
           }),
         ),
       );
-      const connect = (archiveVersion: string) =>
+      const tryConnect = (archiveVersion: string) =>
         Effect.gen(function* () {
           const launch = `${root}/launch-${archiveVersion}.sh`;
           yield* fs.writeFileString(launch, SshTunnel.buildRemoteLaunchScript({ archiveVersion }));
-          const result = yield* runScript(home, [launch, "test-state"]);
+          return yield* runScript(home, [launch, "test-state"]);
+        });
+      const connect = (archiveVersion: string) =>
+        Effect.gen(function* () {
+          const result = yield* tryConnect(archiveVersion);
           assert.equal(result.exitCode, 0, result.stderr);
           const pid = yield* readManagedPid;
           launchedPids.add(pid);
           return pid;
         });
-      return { connect, readManagedPid, readServerVersion };
+      const timeoutDuringMigration = (waits: number) =>
+        fs.writeFileString(`${home}/migration-timeouts`, String(waits));
+      return { tryConnect, connect, readManagedPid, readServerVersion, timeoutDuringMigration };
     });
 
   it.live.skipIf(windowsHost)(
@@ -2746,9 +2767,33 @@ const canBind = (port) =>
         assert.equal(yield* readServerVersion, "0.1.5");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+  for (const waits of [1, 2]) {
+    it.live.skipIf(windowsHost)(
+      `keeps the migrating server after ${waits} readiness attempts`,
+      () =>
+        Effect.gen(function* () {
+          const launch = yield* prepareLaunch(["0.1.6"]);
+          yield* launch.timeoutDuringMigration(waits);
+          const result = yield* launch.tryConnect("0.1.6");
+          assert.equal(result.exitCode, waits === 1 ? 0 : 1, result.stderr);
+          if (waits === 2) assert.include(result.stderr, "still upgrading");
+          const pid = yield* launch.readManagedPid;
+          assert.isTrue(isAlive(pid));
+          assert.equal(yield* launch.connect("0.1.6"), pid);
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
+  }
 });
 
 describe("SSH launch during desktop update", () => {
+  it.effect("recovers a stale launch without removing another recovery marker", () =>
+    Effect.gen(function* () {
+      const result = runLauncher(yield* captureLauncher, { staleLocks: true });
+      assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
+      assert.isTrue(result.breakLockExists);
+    }),
+  );
+
   it.effect("archive launcher reuses the replacement without host Node", () =>
     Effect.gen(function* () {
       const script = yield* captureLauncherFor({ archiveVersion: "1.2.3" });
