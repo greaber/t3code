@@ -330,8 +330,13 @@ const make = Effect.gen(function* () {
               Effect.mapError((cause) => new HandoffGitStepError({ step: "diff-tree", cause })),
             ))
         ) {
-          // --sparse with --renormalize also tries to read intentionally omitted paths.
-          yield* git(cwd, [...indexConfig, "add", "--renormalize", "--", ":/"], { env });
+          // Ignore cone patterns for this pass but keep skip-worktree bits for absent files.
+          // Adding --sparse to --renormalize would also try to read those omitted paths.
+          yield* git(
+            cwd,
+            [...indexConfig, "-c", "core.sparseCheckout=false", "add", "--renormalize", "--", ":/"],
+            { env },
+          );
           return yield* writeTree();
         }
         return captured;

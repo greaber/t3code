@@ -291,13 +291,23 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         yield* sh(laptop, ["commit", "--quiet", "-m", "Outside the cone"]);
         yield* sh(laptop, ["sparse-checkout", "set", "--cone", "inside"]);
         assert.isFalse(yield* fs.exists(outside));
-        const before = yield* handoff.prepare({ cwd: laptop, handoffId: "before" });
         yield* fs.makeDirectory(outside);
+        // Keep a materialized file outside the cone stat-clean when its encoding changes.
+        const script = path.join(outside, "script.ps1");
+        const bytes = Buffer.from("Write-Output 'ok'\n", "utf16le");
+        yield* fs.writeFile(script, bytes);
+        yield* fs.utimes(script, 1000000000, 1000000000);
+        yield* sh(laptop, ["add", "--sparse", "--", "outside/script.ps1"]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "Store raw script outside the cone"]);
+        const before = yield* handoff.prepare({ cwd: laptop, handoffId: "before" });
         yield* fs.writeFileString(path.join(outside, "edit.ts"), "changed");
         const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited" });
         assert.notEqual(edited.fingerprint, before.fingerprint);
         yield* fs.writeFileString(path.join(outside, "new.ts"), "new");
-        yield* fs.writeFileString(path.join(laptop, ".gitattributes"), "*.ts text\n");
+        yield* fs.writeFileString(
+          path.join(laptop, ".gitattributes"),
+          "*.ts text\n*.ps1 working-tree-encoding=UTF-16LE\n",
+        );
         const packed = yield* handoff.pack({ cwd: laptop, handoffId: "sparse", outDir });
         const worktreePath = path.join(root, "resumed");
         yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: "sparse" });
@@ -305,6 +315,12 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         assert.equal(yield* read("edit.ts"), "changed");
         assert.equal(yield* read("omitted.ts"), "original");
         assert.equal(yield* read("new.ts"), "new");
+        assert.deepEqual(
+          Buffer.from(yield* fs.readFile(path.join(worktreePath, "outside", "script.ps1"))),
+          bytes,
+        );
+        assert.equal(yield* sh(laptop, ["config", "--bool", "core.sparseCheckout"]), "true");
+        assert.equal(yield* sh(laptop, ["diff", "--cached", "--name-only"]), "");
         assert.isFalse(yield* fs.exists(path.join(outside, "omitted.ts")));
       }),
     ),
