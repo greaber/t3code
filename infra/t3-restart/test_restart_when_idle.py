@@ -35,7 +35,10 @@ CREATE TABLE orchestration_v2_projection_provider_sessions
 CREATE TABLE orchestration_v2_projection_provider_turns
     (thread_id, provider_thread_id, provider_turn_id, run_attempt_id, node_id, status, started_at, completed_at, payload_json);
 CREATE TABLE orchestration_v2_projection_subagents
-    (thread_id, run_id, child_thread_id, status, completion_delivery_state, updated_at);
+    (thread_id, run_id, child_thread_id, status, completion_delivery_state, updated_at,
+     subagent_id, origin, driver, provider_instance_id, completed_at, payload_json);
+CREATE TABLE orchestration_v2_projection_messages
+    (thread_id, run_id, message_id, role, streaming, updated_at, payload_json);
 CREATE TABLE orchestration_v2_projection_runtime_requests
     (runtime_request_id, thread_id, provider_turn_id, kind, status, resolved_at, payload_json);
 CREATE TABLE orchestration_v2_projection_turn_items
@@ -72,6 +75,57 @@ COMMAND = """
 INSERT INTO orchestration_v2_projection_turn_items VALUES
     ('t1','r1','command_execution','running',NULL,'p1','turn1',
      '{"nativeItemRef":{"driver":"codex","nativeId":"cmd1"}}','item1');
+"""
+
+QUEUE = """
+INSERT INTO orchestration_v2_projection_runs VALUES
+    ('t1','queued','custom','p1','queued','2025-01-02',NULL,
+     '{"activeAttemptId":"aq","rootNodeId":"nq","userMessageId":"mq","startedAt":null}');
+INSERT INTO orchestration_v2_projection_run_attempts VALUES
+    ('t1','queued','aq','nq','custom','p1','pending','{}');
+INSERT INTO orchestration_v2_projection_messages VALUES
+    ('t1','queued','mq','user',0,'2025-01-02','{}');
+"""
+
+NODES = """
+ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN node_id;
+ALTER TABLE orchestration_v2_projection_runtime_requests ADD COLUMN node_id;
+"""
+
+QUESTION = """
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+    ('async','t2','turn2','user_input','pending',NULL,
+     '{"responseCapability":{"type":"message"},"nativeRequestRef":{"driver":"codex","nativeId":"async:ask"}}','node');
+INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('t2','r2','user_input_request','waiting','2025-01-02','p2','turn2',
+     '{"responseMode":"message","requestId":"async","questions":[{}],"nativeItemRef":{"driver":"codex","nativeId":"ask"}}',
+     'question-card','node');
+"""
+
+DELEGATE = NODES + """
+UPDATE orchestration_v2_projection_threads SET payload_json=
+    '{"creationSource":"mcp","forkedFrom":{"type":"node","nodeId":"worker"},"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}'
+    WHERE thread_id='t2';
+INSERT INTO orchestration_v2_projection_subagents VALUES
+    ('t1','r1','t2','running',NULL,'2025-01-01','worker','app_owned','codex','custom',NULL,
+     '{"origin":"app_owned","status":"running","childThreadId":"t2","result":null}');
+INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('t1','r1','subagent','running','2025-01-01','p1','turn1',
+     '{"subagentId":"worker","origin":"app_owned","childThreadId":"t2"}','card','worker');
+"""
+
+DELIVERY = """
+INSERT INTO orchestration_v2_projection_runs VALUES
+    ('t1','earlier','custom','p1','completed','2024-12-01','2024-12-02',
+     '{"delegatedCompletion":{"disposition":"open","delivery":{"messageId":"wake","generation":1,"taskIds":["done"]}}}');
+INSERT INTO orchestration_v2_projection_subagents VALUES
+    ('t1','earlier','old','completed','claimed','2025-01-01','done','app_owned','antigravity','other',
+     '2025-01-01','{"completionDelivery":{"state":"claimed"},"result":"saved"}');
+INSERT INTO orchestration_v2_projection_messages VALUES
+    ('t1','r1','wake','user',0,'2025-01-01',
+     '{"delegatedCompletion":{"parentRunId":"earlier","generation":1,"taskIds":["already-read","done"]}}');
+UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.userMessageId','wake')
+    WHERE run_id='r1';
 """
 
 
@@ -186,6 +240,294 @@ class WatcherTest(unittest.TestCase):
         self.snapshot.return_value = (self.identity, None, 1)
         self.assertEqual(2, watcher.check(self.identity, allow_handoff=True)["agent runs"])
         self.assertFalse(self.host.called)
+
+    def checkpoint_servers(self, current="0.1.13-grant.32"):
+        self.identity = (*self.identity[:2], current, "0.1.13-grant.33")
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.marker.write_text(self.identity[3])
+        self.key = watcher.generation()
+        command = self.base / "versions" / self.identity[3] / "t3"
+        command.parent.mkdir()
+        command.touch()
+        self.preflight.return_value = json.dumps({
+            "status": "ready", "version": self.identity[3], "launcherProtocol": 4, "codexHandoff": 2,
+        })
+
+    def test_reserves_only_the_two_live_turns_with_durable_work(self):
+        self.turns()
+        self.db.executescript(COMMAND + QUEUE + DELEGATE + DELIVERY)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.identity = (*self.identity[:2], "0.1.13-grant.28", "0.1.13-grant.31")
+        self.snapshot.return_value = (self.identity, None, 1)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.checkpoint_servers()
+        self.assertIn("agent runs", watcher.check(self.identity))
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def assert_requires_question_retry(self, reason):
+        for minor in (29, 30, 31):
+            with self.subTest(minor=minor):
+                self.identity = (*self.identity[:2], f"0.1.13-grant.{minor}", "0.1.13-grant.32")
+                self.snapshot.return_value = (self.identity, None, 1)
+                self.assertIn(reason, watcher.check(self.identity, allow_handoff=True))
+                self.host.assert_not_called()
+        self.checkpoint_servers()
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_local_worker_requires_question_retry_on_the_outgoing_server(self):
+        self.turns()
+        self.db.executescript(DELEGATE)
+        self.assert_requires_question_retry("subagents or deliveries")
+
+    def test_queued_input_alone_does_not_expand_reservations_on_older_servers(self):
+        self.turns()
+        self.db.executescript(QUEUE)
+        self.assert_requires_question_retry("agent runs")
+
+    def test_child_starting_during_preflight_does_not_pause_admission(self):
+        self.turns()
+        self.checkpoint_servers("0.1.13-grant.31")
+        def preflight(*args, **kwargs):
+            self.db.executescript(DELEGATE)
+            return self.preflight.return_value
+        self.preflight.side_effect = preflight
+        with patch.object(socket.socket, "connect") as connect:
+            self.follow(0)
+        self.preflight.assert_called_once()
+        connect.assert_not_called()
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_rechecks_queued_messages_and_delegated_tasks_under_reservation(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(QUEUE + DELEGATE + DELIVERY)
+        def change():
+            self.db.executescript("""
+                UPDATE orchestration_v2_projection_messages SET message_id='new' WHERE message_id='mq';
+                UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.userMessageId','new')
+                    WHERE run_id='queued';
+            """)
+        self.assertEqual(b"", self.guarded(before_ready=change))
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_buffered_provider_notifications_need_the_original_server(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(QUEUE + """
+            UPDATE orchestration_v2_projection_messages SET payload_json=
+                '{"createdBy":"agent","creationSource":"provider","notification":{}}';
+        """)
+        self.assertIn("agent runs", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_messages
+                SET payload_json=json_set(payload_json,'$.creationSource','server');
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_rechecks_worker_identity_even_if_the_work_count_is_unchanged(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE)
+        def change():
+            self.db.executescript("""
+                UPDATE orchestration_v2_projection_subagents SET subagent_id='replacement';
+                UPDATE orchestration_v2_projection_turn_items SET node_id='replacement',
+                    payload_json=json_set(payload_json,'$.subagentId','replacement');
+            """)
+        self.assertEqual(b"", self.guarded(before_ready=change))
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_claim_can_target_an_unstarted_follow_up_on_a_preserved_thread(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(NODES + QUEUE + DELIVERY + """
+            DELETE FROM orchestration_v2_projection_messages WHERE message_id='mq';
+            UPDATE orchestration_v2_projection_runs SET payload_json=json_remove(payload_json,'$.userMessageId')
+                WHERE run_id='r1';
+            UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.userMessageId','wake')
+                WHERE run_id='queued';
+            UPDATE orchestration_v2_projection_messages SET run_id='queued' WHERE message_id='wake';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_follow_up_must_be_named_by_the_running_child(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_threads
+                SET payload_json=json_set(payload_json,'$.forkedFrom.nodeId','earlier') WHERE thread_id='t2';
+            UPDATE orchestration_v2_projection_subagents SET completion_delivery_state='pending',
+                payload_json=json_set(payload_json,'$.completionDelivery.state','pending');
+        """)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_runs
+                SET payload_json=json_set(payload_json,'$.delegatedTaskId','worker') WHERE run_id='r2';
+        """)
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_threads
+                SET payload_json=json_remove(payload_json,'$.forkedFrom.type') WHERE thread_id='t2';
+        """)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_threads
+                SET payload_json=json_set(payload_json,'$.forkedFrom.type','node') WHERE thread_id='t2';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_only_a_recorded_remote_run_can_be_followed_after_restart(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_subagents
+               SET driver='remote', child_thread_id=NULL, payload_json=
+                '{"origin":"app_owned","status":"running","childThreadId":null,"result":null,"remoteChild":{"environmentId":"e","threadId":"t","runId":"r"}}';
+            UPDATE orchestration_v2_projection_turn_items SET payload_json=
+                '{"origin":"app_owned","subagentId":"worker","childThreadId":null,"remoteChild":{"environmentId":"e","threadId":"t","runId":"r"}}';
+        """)
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        self.db.executescript("""UPDATE orchestration_v2_projection_turn_items
+            SET payload_json=json_set(payload_json,'$.remoteChild.runId','different')""")
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_subagents SET payload_json=json_remove(payload_json,'$.remoteChild.runId');
+            UPDATE orchestration_v2_projection_turn_items SET payload_json=json_remove(payload_json,'$.remoteChild.runId');
+        """)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+
+    def test_unproven_queue_or_worker_ownership_blocks_reservation(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(QUEUE + DELEGATE + DELIVERY)
+        self.assertIsInstance(watcher.check(self.identity, allow_handoff=True), watcher.Handoff)
+        for change in (
+            "UPDATE orchestration_v2_projection_run_attempts SET status='running' WHERE attempt_id='aq'",
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id='mq'",
+            "UPDATE orchestration_v2_projection_runs SET thread_id='unrelated' WHERE run_id='queued'",
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.steerWhenReadyRunId','r1') WHERE run_id='queued'",
+            "INSERT INTO orchestration_v2_projection_provider_turns (run_attempt_id,status) VALUES ('aq','completed')",
+            "UPDATE orchestration_v2_projection_subagents SET origin='provider_native' WHERE subagent_id='worker'",
+            "UPDATE orchestration_v2_projection_subagents SET child_thread_id=NULL WHERE subagent_id='worker'",
+            "UPDATE orchestration_v2_projection_subagents SET provider_instance_id='other' WHERE subagent_id='worker'",
+            "UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.forkedFrom.nodeId','other') WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_provider_threads SET driver='antigravity' WHERE thread_id='t2'",
+            "DELETE FROM orchestration_v2_projection_turn_items WHERE type='subagent'",
+            "UPDATE orchestration_v2_projection_turn_items SET payload_json='{}' WHERE type='subagent'",
+            "UPDATE orchestration_v2_projection_subagents SET completion_delivery_state='pending' WHERE subagent_id='done'",
+            "UPDATE orchestration_v2_projection_messages SET run_id='r2' WHERE message_id='wake'",
+            "UPDATE orchestration_v2_projection_messages SET payload_json='{}' WHERE message_id='wake'",
+            "UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.delegatedCompletion.generation',2) WHERE message_id='wake'",
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.delegatedCompletion.delivery.taskIds',json('[\"other\"]')) WHERE run_id='earlier'",
+        ):
+            with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(SCHEMA + RUNNING + QUEUE + DELEGATE + DELIVERY + change)
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version(self.identity[2])))
+
+    def test_only_durable_async_questions_on_active_turns_can_wait(self):
+        self.turns()
+        self.db.executescript(NODES + QUESTION)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.checkpoint_servers()
+        self.assertEqual(b"commit\n", self.guarded())
+        for change in (
+            "DELETE FROM orchestration_v2_projection_turn_items",
+            "UPDATE orchestration_v2_projection_turn_items SET node_id='other'",
+            "UPDATE orchestration_v2_projection_turn_items SET provider_thread_id='p1'",
+            "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.responseMode','live')",
+            "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','other')",
+            "UPDATE orchestration_v2_projection_runtime_requests SET kind='command' WHERE runtime_request_id='async'",
+            "UPDATE orchestration_v2_projection_runtime_requests SET resolved_at='now' WHERE runtime_request_id='async'",
+        ):
+            with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(SCHEMA + RUNNING + NODES + QUESTION + change)
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version(self.identity[2])))
+
+    def test_saved_question_can_outlive_its_turn_during_a_live_update(self):
+        finished = """
+            UPDATE orchestration_v2_projection_runs SET status='completed', completed_at='2025-01-03'
+                WHERE run_id='r2';
+            UPDATE orchestration_v2_projection_run_attempts SET status='completed',
+                payload_json=json_set(payload_json,'$.completedAt','2025-01-03') WHERE run_id='r2';
+            UPDATE orchestration_v2_projection_provider_turns SET status='completed', completed_at='2025-01-03'
+                WHERE provider_turn_id='turn2';
+            UPDATE orchestration_v2_projection_provider_threads SET status='idle' WHERE thread_id='t2';
+        """
+        fixture = SCHEMA + RUNNING + NODES + QUESTION + finished
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(fixture)
+            busy = watcher.work(db)
+            self.assertEqual(busy["pending requests"], 2)
+            self.assertIsNone(watcher.handoff(db, busy.copy()))
+            candidate = watcher.handoff(db, busy, current=watcher.grant_version("0.1.13-grant.32"))
+            self.assertIsNotNone(candidate)
+            self.assertEqual(len(candidate.questions), 1)
+            self.assertEqual(len(candidate.requests), 1)
+            self.assertEqual(len(candidate.turns), 1)
+        for change in (
+            "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE run_id='r2'",
+            "UPDATE orchestration_v2_projection_run_attempts SET status='failed' WHERE run_id='r2'",
+            "UPDATE orchestration_v2_projection_provider_turns SET run_attempt_id='a1' WHERE thread_id='t2'",
+            "UPDATE orchestration_v2_projection_runtime_requests SET payload_json=json_set(payload_json,'$.responseCapability.type','live') WHERE runtime_request_id='async'",
+            "UPDATE orchestration_v2_projection_turn_items SET node_id='other'",
+        ):
+            with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(fixture + change)
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version("0.1.13-grant.32")))
+
+    def test_async_child_question_needs_its_saved_parent_notification(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + QUESTION)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_messages VALUES
+                ('t1','r1','message:delegated-task-question:t1:other','user',0,'2025-01-02',
+                '{"creationSource":"server","notification":{"source":{"kind":"delegated_task"}}}');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_messages SET message_id='message:delegated-task-question:t1:async';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_live_child_question_rechecks_the_parent_notification(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_runtime_requests SET thread_id='t2', provider_turn_id='turn2';
+            UPDATE orchestration_v2_projection_subagents
+                SET payload_json=json_set(payload_json,'$.completionWake','always');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_messages VALUES
+                ('t1','r1','message:delegated-task-question:t1:q','user',0,'2025-01-02',
+                '{"creationSource":"server","notification":{"source":{"kind":"delegated_task"}}}');
+        """)
+        self.assertEqual(b"", self.guarded(before_ready=lambda: self.db.executescript(
+            "DELETE FROM orchestration_v2_projection_messages")))
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_blocking_wait_does_not_prove_delivery_of_a_child_question(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_runtime_requests SET thread_id='t2', provider_turn_id='turn2';
+            UPDATE orchestration_v2_projection_subagents
+                SET payload_json=json_set(payload_json,'$.completionWake','settled_only');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        # Returning the live question upgrades the wake policy without saving a message.
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_subagents
+                SET payload_json=json_set(payload_json,'$.completionWake','always');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_runtime_requests SET status='resolved', resolved_at='2025-01-03';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
 
     def test_matching_new_runtime_verifies_both_original_turns(self):
         self.turns()
@@ -1014,6 +1356,54 @@ class WatcherTest(unittest.TestCase):
                 self.assertIsNone(watcher.disposition(self.key))
                 self.assertFalse(self.verified)
                 self.assertFalse(self.activated)
+
+    def test_unlinked_monitor_must_still_match_this_server_and_installed_bytes(self):
+        runtime = self.base / "versions" / self.identity[2]
+        binary = runtime / "resource-monitor/linux-x64/t3-resource-monitor"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"monitor")
+        # Keep a reference to the original inode, as /proc/<pid>/exe does.
+        original = self.stack.enter_context(binary.open("rb"))
+        binary.unlink()
+        binary.write_bytes(b"monitor")
+        binary.chmod(0o700)
+        proc, parent = self.base / "13", self.base / "12"
+        proc.mkdir()
+        parent.mkdir()
+        (proc / "exe").symlink_to(f"/proc/self/fd/{original.fileno()}")
+        (proc / "cmdline").write_bytes(os.fsencode(binary) + b"\0")
+        (parent / "exe").symlink_to(runtime / "t3")
+        (parent / "cmdline").write_bytes(os.fsencode(runtime / "t3") + b"\0__process-launcher\0")
+        (parent / "stat").write_text("12 (launcher) S 11 0")
+        def known():
+            return watcher.reinstalled_monitor(proc, Path(f"{binary} (deleted)"), runtime, "12", "11")
+        self.assertTrue(known())
+        (parent / "stat").write_text("12 (launcher) S 14 0")
+        self.assertFalse(known())
+        (parent / "stat").write_text("12 (launcher) S 11 0")
+        (proc / "cmdline").write_bytes(os.fsencode(binary) + b"\0extra\0")
+        self.assertFalse(known())
+        (proc / "cmdline").write_bytes(os.fsencode(binary) + b"\0")
+        for mode in (0o600, 0o720, 0o702):
+            binary.chmod(mode)
+            self.assertFalse(known())
+        binary.chmod(0o700)
+        linked = binary.rename(binary.with_name(binary.name + " (deleted)"))
+        binary.symlink_to(linked)
+        self.assertFalse(known())
+        binary.unlink()
+        binary.write_bytes(b"monitor")
+        binary.chmod(0o700)
+        self.assertTrue(known())
+        (proc / "exe").unlink()
+        (proc / "exe").symlink_to(linked)
+        self.assertFalse(known())
+        (proc / "exe").unlink()
+        (proc / "exe").symlink_to(f"/proc/self/fd/{original.fileno()}")
+        binary.write_bytes(b"changed")
+        self.assertFalse(known())
+        binary.unlink()
+        self.assertFalse(known())
 
     def test_only_an_empty_server_owned_preview_browser_can_be_idle(self):
         proc = self.base / "proc"

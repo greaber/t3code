@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import shlex
 import shutil
@@ -48,6 +49,12 @@ def wait_for_write(directory, proc, read, timeout):
                      "requires the packaged Linux CLI and native Codex")
 class LiveHandoff(unittest.TestCase):
     def test_running_turns_keep_commands_and_mcp(self):
+        self.exercise(delegated=False)
+
+    def test_coordinator_keeps_child_question_and_queued_input_across_two_restarts(self):
+        self.exercise(delegated=True)
+
+    def exercise(self, *, delegated):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             base = home / "t3"
@@ -88,6 +95,7 @@ class LiveHandoff(unittest.TestCase):
             released = threading.Event()
             ready = threading.Condition()
             commands, replies = [], []
+            coordinator = []
 
             class Responses(BaseHTTPRequestHandler):
                 def log_message(self, *_):
@@ -122,7 +130,20 @@ class LiveHandoff(unittest.TestCase):
                     key = uuid.uuid4().hex
                     response = dict(id="resp_" + key, object="response", status="in_progress", output=[])
                     send("response.created", response=response)
-                    if len(outputs) in (0, 2):
+                    if delegated and not outputs:
+                        if not coordinator:
+                            coordinator.append(thread)
+                            target = dict(providerInstanceId="codex", model="gpt-6.3-astra",
+                                          options=dict(reasoningEffort="xhigh"))
+                            namespace, name = "mcp__t3_code_direct", "delegate_task"
+                            arguments = dict(task="child", target=target)
+                        else:
+                            namespace, name = "functions", "request_user_input_async"
+                            arguments = dict(questions=[dict(title="Which branch?", options=["A", "B"])])
+                        item = dict(type="function_call", id="fc_" + key, call_id="call_" + key,
+                                    namespace=namespace, name=name, arguments=json.dumps(arguments))
+                        send("response.output_item.added", output_index=0, item={**item, "arguments": ""})
+                    elif len(outputs) in (0, 2):
                         item = dict(type="custom_tool_call", id="ct_" + key, call_id="call_" + key,
                                     namespace="functions", name="exec",
                                     input="text((await tools.mcp__t3_code__t3_environment_read({})).structuredContent.serverVersion)")
@@ -141,8 +162,11 @@ class LiveHandoff(unittest.TestCase):
                     send("response.output_item.done", output_index=0, item=item)
                     send("response.completed", response={**response, "status": "completed", "output": [item]})
 
+            def read_database():
+                return closing(sqlite3.connect((data / "statev2.sqlite").as_uri() + "?mode=ro", uri=True))
+
             def turns():
-                with closing(sqlite3.connect((data / "statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                with read_database() as db:
                     return db.execute("""
                         SELECT a.run_id, a.attempt_id, t.provider_turn_id,
                                json_extract(a.payload_json,'$.nativeThreadId'), i.turn_item_id,
@@ -156,6 +180,32 @@ class LiveHandoff(unittest.TestCase):
                     """).fetchall()
 
             seen = set()
+
+            def reservation():
+                watcher = runpy.run_path(str(Path(__file__).with_name("t3-restart-when-idle")))
+                with read_database() as db:
+                    work = watcher["work"](db)
+                    candidate = watcher["handoff"](db, work, current=watcher["grant_version"](version))
+                    if candidate is None:
+                        return None
+                    self.assertFalse(candidate.needs_gap)
+                    self.assertEqual(len(candidate.turns), 2)
+                    self.assertEqual(len(candidate.commands), 2)
+                    self.assertEqual(len(candidate.workers), 1)
+                    self.assertEqual(len(candidate.questions), 1)
+                    self.assertEqual(len(candidate.notifications), 1)
+                    self.assertEqual(len(candidate.queued), 1)
+                    return candidate
+
+            def delivered():
+                with read_database() as db:
+                    tasks = db.execute("""
+                        SELECT status, completion_delivery_state FROM orchestration_v2_projection_subagents
+                    """).fetchall()
+                    if tasks != [("completed", "delivered")]:
+                        return False
+                    rows = turns()
+                    return rows if all(row[5:8] == ("completed",) * 3 for row in rows) else None
 
             @contextmanager
             def server(bootstrap=False, **extra):
@@ -210,7 +260,7 @@ class LiveHandoff(unittest.TestCase):
                         pass
                     # The first process has already probed Claude. The replacement hasn't.
                     with server(CLAUDE_AGENT_SDK_VERSION="probe") as first:
-                        for _ in range(2):
+                        for _ in range(1 if delegated else 2):
                             subprocess.run([cli, "thread", "start", ".", "test", "--provider", "codex",
                                             "--model", "gpt-6.3-astra", "--json"], cwd=repo, env=env,
                                            check=True, timeout=20, stdout=subprocess.DEVNULL)
@@ -225,12 +275,48 @@ class LiveHandoff(unittest.TestCase):
                         self.assertEqual(len({r[3] for r in original}), 2)
                         for row in original:
                             self.assertTrue(all(row[:5]))
+                        if delegated:
+                            with read_database() as db:
+                                (parent,) = db.execute("""
+                                    SELECT thread_id FROM orchestration_v2_projection_subagents WHERE status='running'
+                                """).fetchone()
+                            sent = json.loads(subprocess.check_output(
+                                [cli, "thread", "send", "--json", parent, "follow-up"],
+                                cwd=repo, env=env, timeout=15))
+                            self.assertEqual(sent["delivery"], "queued")
+                            saved = wait_for_write(data, first, reservation, 5)
+                            self.assertEqual(saved.queued[0]["run_id"], sent["runId"])
+                            request = saved.questions[0]["runtime_request_id"]
+                            self.assertEqual(saved.notifications[0]["message_id"],
+                                             f"message:delegated-task-question:{parent}:{request}")
                         # Old app updates run the incoming executable before the old
                         # launcher starts its trial. They do not use the watcher.
                         legacy = app_preflight("0.1.13-grant.26")
                         compatible = app_preflight(version)
                         (runtime / "desktop-update-restart").touch()
+                    if delegated:
+                        with server():
+                            self.assertEqual(reservation(), saved)
+                            (runtime / "desktop-update-restart").touch()
                     with server() as second:
+                        if delegated:
+                            self.assertEqual(reservation(), saved)
+                            released.set()
+                            final = wait_for_write(data, second, delivered, 20)
+                            self.assertEqual(len(commands), 2)
+                            self.assertEqual(sum(r[0] == sent["runId"] for r in final), 1)
+                            with read_database() as db:
+                                self.assertEqual(db.execute("""
+                                    SELECT count(*) FROM orchestration_v2_projection_messages
+                                    WHERE json_type(payload_json, '$.delegatedCompletion')='object'
+                                """).fetchone(), (1,))
+                            for row in original:
+                                self.assertIn(row[:5] + ("completed",) * 4, final)
+                                held, = [path for path in commands if path.startswith(f"/hold/{row[3]}/")]
+                                self.assertTrue(any(thread == row[3] and held in result.splitlines()
+                                                    and "Process exited with code 0" in result and version in after
+                                                    for thread, (_, result, after) in replies))
+                            return
                         self.assertEqual(turns(), original)
                         released.set()
                         expected = [r[:5] + ("completed",) * 4 for r in original]

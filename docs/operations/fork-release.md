@@ -108,6 +108,29 @@ tools still have to finish. Ordinary idle restarts still wait for all benchmark 
 to exit. Workers launched before durable hosting was enabled need to finish or reach a
 checkpoint before that first restart.
 
+The **running** server must already be `0.1.13-grant.32` or later to transfer
+turns with the additional work described below. An earlier server can lose
+a child's question notification even if the restart is cancelled. Starting with
+this release, T3 rechecks the question when the server accepts messages again
+and picks up questions saved while the new server is reconnecting sessions.
+
+A queued follow-up must still be unsent on a transferring thread.
+Provider notifications with buffered output and deferred steers must finish
+first. A linked worker needs a saved remote run that T3 can follow again.
+A local delegated worker needs its own transferable Codex turn tied to the
+original task or its follow-up.
+A claimed result must belong to a saved message on a transferring or queued run.
+An asynchronous question can outlive its turn. A delegated question needs a
+saved parent notification. A blocking wait can return a live question directly
+without saving a notification. In that case the update waits for the question
+to be answered or dismissed. The watcher checks the same identities again
+after preflight and while admission is paused. Missing records or a change
+during either check defer the update.
+
+If a reinstall unlinks the running resource monitor, the watcher checks the
+server's launcher, arguments and installed bytes before accepting the old process.
+A different or missing binary still blocks activation.
+
 Running `~/.local/bin/t3-restart-when-idle` without arguments gives a read-only sample of
 the same checks the watcher uses. The watcher requests a reservation on the first
 eligible sample, including just after a turn starts or finishes. The running server
@@ -150,10 +173,12 @@ the notice. Check the journal for suppression or delivery failures. An ambiguous
 send is never retried automatically.
 
 To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
-Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.
-Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It starts two real turns
-with a local Responses stub, temporary home and private launcher. It checks
-original command results and MCP calls on both sides of the restart.
+Linux `t3` executable from `0.1.13-grant.32` or later and `T3_HANDOFF_CODEX`
+to the native Codex executable.
+Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It uses a local Responses
+stub, temporary home and private launcher. It checks command results and MCP calls
+across a restart, then takes a coordinator, its child, a saved question and a
+queued follow-up through two consecutive restarts and checks result delivery.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had

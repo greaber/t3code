@@ -44,6 +44,7 @@ import {
 } from "../observability/Metrics.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import { ServerActivation } from "../serverActivation.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -51,6 +52,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { makeRestartAdmission, reserveAll, RestartAdmission } from "./RestartAdmission.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -1424,11 +1426,10 @@ it.effect("keeps delegated child pull-request links independent of the parent", 
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("wakes the parent once when its delegated task asks a question", () =>
+const createQuestionTask = () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
     const parentThreadId = ThreadId.make("thread:question-parent");
     yield* orchestrator.dispatch({
       type: "thread.create",
@@ -1501,6 +1502,105 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
           resolvedAt: null,
         },
       }) satisfies OrchestrationV2DomainEvent;
+    return { parentThreadId, parentRun, task, childRun, now, requestEvent };
+  });
+
+it.effect("delivers a child question saved during rejoin before server activation", () =>
+  Effect.gen(function* () {
+    const { parentThreadId, requestEvent } = yield* createQuestionTask();
+    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const activate = yield* Deferred.make<void>();
+    yield* reactor.start().pipe(Effect.provideService(ServerActivation, Deferred.await(activate)));
+    const question = requestEvent("event:rejoin-question", "request:rejoin-question");
+    yield* eventSink.write({ events: [question] });
+    const wake = MessageId.make(
+      `message:delegated-task-question:${parentThreadId}:${question.payload.id}`,
+    );
+    const notifications = projections
+      .getThreadRecords(parentThreadId, ["messages"])
+      .pipe(Effect.map(({ messages }) => messages.filter((message) => message.id === wake)));
+    assert.isEmpty(yield* notifications);
+    const afterSequence = yield* eventSink.latestSequence();
+    yield* Deferred.succeed(activate, undefined);
+    yield* eventSink
+      .stream({ threadId: parentThreadId, afterSequence, eventType: "message.updated" })
+      .pipe(
+        Stream.filter(({ event }) => event.type === "message.updated" && event.payload.id === wake),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+    assert.lengthOf(yield* notifications, 1);
+  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+);
+
+it.effect.each(["pending", "answered", "cancel"] as const)(
+  "rechecks the delegated task question after a refused restart (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const gate = makeRestartAdmission();
+      const waiting = yield* Deferred.make<boolean>();
+      const admission = {
+        ...gate,
+        whenOpen: Deferred.succeed(waiting, true).pipe(Effect.andThen(gate.whenOpen)),
+      };
+      yield* Effect.gen(function* () {
+        const { parentThreadId, now, requestEvent } = yield* createQuestionTask();
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const question = requestEvent("event:question", "request:question");
+        const resolved = {
+          ...question,
+          id: EventId.make("event:resolved"),
+          payload: { ...question.payload, status: "resolved" as const, resolvedAt: now },
+        };
+        if (scenario === "cancel") {
+          yield* eventSink.write({ events: [question] });
+          yield* reactor.handle(question);
+        }
+        const event = scenario === "cancel" ? resolved : question;
+        const hold = yield* reserveAll(gate, "idle", Effect.succeed(true));
+        assert.isDefined(hold);
+        yield* eventSink.write({ events: [event] });
+        const reaction = yield* reactor
+          .handle(event)
+          .pipe(Effect.ensuring(Deferred.succeed(waiting, false)), Effect.forkChild);
+        assert.isTrue(yield* Deferred.await(waiting));
+        if (scenario === "answered") yield* eventSink.write({ events: [resolved] });
+        yield* hold.cancel;
+        yield* Fiber.join(reaction);
+        const { messages, runs } = yield* projections.getThreadRecords(parentThreadId, [
+          "messages",
+          "runs",
+        ]);
+        const wakes = messages.filter((message) => message.notification !== undefined);
+        assert.equal(wakes.length, scenario === "answered" ? 0 : 1);
+        if (scenario !== "answered") {
+          assert.deepEqual(
+            runs.filter((run) => run.userMessageId === wakes[0]!.id).map((run) => run.status),
+            [scenario === "cancel" ? "cancelled" : "queued"],
+          );
+        }
+      }).pipe(
+        Effect.provide(
+          DelegatedTaskQuestionReactor.layer.pipe(
+            Layer.provideMerge(layerTest),
+            Layer.provide(Layer.succeed(RestartAdmission, admission)),
+          ),
+        ),
+      );
+    }),
+);
+
+it.effect("wakes the parent once when its delegated task asks a question", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+    const { parentThreadId, parentRun, task, childRun, now, requestEvent } =
+      yield* createQuestionTask();
     const question = requestEvent("event:question", "request:question", "live");
     const asyncQuestion = requestEvent("event:async-question", "request:async-question");
     const answered = requestEvent("event:answered", "request:answered", "live");

@@ -7,9 +7,11 @@ import {
   type RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -17,8 +19,10 @@ import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import { forkParked } from "../serverActivation.ts";
+import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { RestartAdmission } from "./RestartAdmission.ts";
 
 export class DelegatedTaskQuestionReactor extends Context.Service<
   DelegatedTaskQuestionReactor,
@@ -30,7 +34,12 @@ export class DelegatedTaskQuestionReactor extends Context.Service<
 
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
+  const eventSink = yield* EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const admission = yield* RestartAdmission;
+  const restartPending = Schema.is(Orchestrator.OrchestratorRestartPendingError);
+  const reportFailure = (cause: Cause.Cause<Orchestrator.OrchestratorV2Error>) =>
+    !restartPending(Cause.squash(cause));
 
   const wakeParent = Effect.fnUntraced(function* (
     task: OrchestrationV2Subagent,
@@ -81,7 +90,7 @@ const make = Effect.gen(function* () {
           runId: queued.id,
         })
         .pipe(
-          Effect.catchCause((cause) =>
+          Effect.catchCauseIf(reportFailure, (cause) =>
             Effect.logWarning("cancelling a delegated task question wake failed", {
               threadId: parentThreadId,
               requestId,
@@ -122,7 +131,7 @@ const make = Effect.gen(function* () {
               continue;
             }
             yield* wakeParent(task, request).pipe(
-              Effect.catchCause((cause) =>
+              Effect.catchCauseIf(reportFailure, (cause) =>
                 Effect.logWarning("catching up a delegated task question failed", {
                   taskId: task.id,
                   requestId: request.id,
@@ -219,6 +228,12 @@ const make = Effect.gen(function* () {
     },
     (effect, event) =>
       effect.pipe(
+        // A provider can save a question after admission closes. On cancellation,
+        // repeat the reads under the same parent lock in case it was answered.
+        Effect.retry({
+          while: (error) =>
+            admission && restartPending(error) ? Effect.as(admission.whenOpen, true) : false,
+        }),
         Effect.catchCause((cause) =>
           Effect.logWarning("waking the parent of a delegated task question failed", {
             threadId: event.threadId,
@@ -251,8 +266,11 @@ const make = Effect.gen(function* () {
     "DelegatedTaskQuestionReactor.start",
   )(function* () {
     const parentReactions = yield* KeyedLock.makeRunner<ThreadId>();
+    // Reclaimed sessions can save questions while other sessions are still rejoining.
+    // Capture the cursor before parking, but leave dispatch behind server activation.
+    const afterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
     yield* forkParked(
-      Stream.runForEach(engine.streamDomainEvents, (event) =>
+      Stream.runForEach(eventSink.stream({ afterSequence }), ({ event }) =>
         parentOf(event).pipe(
           Effect.flatMap((parentThreadId) =>
             parentThreadId === null
