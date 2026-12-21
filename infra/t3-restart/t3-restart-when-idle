@@ -175,6 +175,7 @@ class Handoff(NamedTuple):
     workers: tuple = ()
     deliveries: tuple = ()
     questions: tuple = ()
+    notifications: tuple = ()
 
 
 def queued_inputs(db, turns):
@@ -201,6 +202,7 @@ def queued_inputs(db, turns):
         WHERE q.status='queued' AND q.completed_at IS NULL
           AND q.status IN ('queued','preparing','starting','running','waiting')
           AND json_extract(q.payload_json,'$.startedAt') IS NULL
+          AND json_extract(q.payload_json,'$.steerWhenReadyRunId') IS NULL
           AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
                           WHERE t.run_attempt_id=a.attempt_id)
         ORDER BY q.run_id
@@ -213,7 +215,8 @@ def delegated_workers(db, turns):
     active = {(t["thread_id"], t["provider_instance_id"]) for t in turns}
     rows = db.execute("""
         SELECT s.child_thread_id, s.provider_instance_id, s.thread_id, s.run_id, s.subagent_id,
-               i.turn_item_id, s.updated_at, i.updated_at,
+               i.turn_item_id, s.updated_at, i.updated_at, r.status AS parent_status,
+               json_extract(s.payload_json,'$.completionWake') AS completion_wake,
                json_extract(s.payload_json,'$.remoteChild.environmentId') AS remote_environment,
                json_extract(s.payload_json,'$.remoteChild.threadId') AS remote_thread,
                json_extract(s.payload_json,'$.remoteChild.runId') AS remote_run
@@ -223,6 +226,8 @@ def delegated_workers(db, turns):
          AND json_extract(c.payload_json,'$.lineage.parentThreadId')=s.thread_id
          AND json_extract(c.payload_json,'$.lineage.relationshipToParent')='subagent'
          AND json_extract(c.payload_json,'$.creationSource')='mcp'
+         AND json_extract(c.payload_json,'$.forkedFrom.type')='node'
+         AND json_type(c.payload_json,'$.forkedFrom.nodeId')='text'
         LEFT JOIN orchestration_v2_projection_runs child
           ON child.thread_id=c.thread_id AND child.status='running'
          AND child.provider_instance_id=s.provider_instance_id
@@ -247,7 +252,6 @@ def delegated_workers(db, turns):
                 -- A follow-up reuses the child but owns a different task.
                 AND ((s.completion_delivery_state IS NULL
                       AND json_extract(child.payload_json,'$.delegatedTaskId') IS NULL
-                      AND json_extract(c.payload_json,'$.forkedFrom.type')='node'
                       AND json_extract(c.payload_json,'$.forkedFrom.nodeId')=s.subagent_id)
                   OR (s.completion_delivery_state='pending'
                       AND json_extract(s.payload_json,'$.completionDelivery.state')='pending'
@@ -312,8 +316,7 @@ def saved_questions(db, active):
     return tuple(row for row in db.execute("""
         SELECT i.thread_id, i.run_id, i.provider_thread_id, i.provider_turn_id,
                q.runtime_request_id, i.turn_item_id, i.node_id, i.updated_at,
-               json_extract(q.payload_json,'$.nativeRequestRef.nativeId'),
-               r.status, wake.message_id, wake.updated_at
+               json_extract(q.payload_json,'$.nativeRequestRef.nativeId'), r.status
         FROM orchestration_v2_projection_runtime_requests q
         JOIN orchestration_v2_projection_turn_items i
           ON i.thread_id=q.thread_id AND i.provider_turn_id=q.provider_turn_id AND i.node_id=q.node_id
@@ -336,27 +339,39 @@ def saved_questions(db, active):
           ON t.thread_id=a.thread_id AND t.run_attempt_id=a.attempt_id
          AND t.provider_thread_id=i.provider_thread_id AND t.provider_turn_id=i.provider_turn_id
          AND json_extract(t.payload_json,'$.nativeTurnRef.driver')='codex'
-        -- DelegatedTaskQuestionReactor dispatches asynchronously. Do not lose
-        -- the event between persisting the child's card and waking the parent.
-        LEFT JOIN orchestration_v2_projection_messages wake
-          ON wake.thread_id=json_extract(th.payload_json,'$.lineage.parentThreadId')
-         AND wake.message_id='message:delegated-task-question:' || wake.thread_id || ':' || q.runtime_request_id
-         AND wake.role='user' AND wake.streaming=0
-         AND json_extract(wake.payload_json,'$.creationSource')='server'
-         AND json_extract(wake.payload_json,'$.notification.source.kind')='delegated_task'
         WHERE q.status='pending' AND q.resolved_at IS NULL AND q.kind='user_input'
           AND json_extract(q.payload_json,'$.responseCapability.type')='message'
           AND json_extract(q.payload_json,'$.nativeRequestRef.driver')='codex'
           AND json_extract(q.payload_json,'$.nativeRequestRef.nativeId')=
               'async:' || json_extract(i.payload_json,'$.nativeItemRef.nativeId')
-          AND (json_extract(th.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
-               OR wake.message_id IS NOT NULL)
           AND (r.status='running' OR
                (r.status='completed' AND r.completed_at IS NOT NULL
                 AND a.status='completed' AND json_extract(a.payload_json,'$.completedAt') IS NOT NULL
                 AND t.status='completed' AND t.completed_at IS NOT NULL))
         ORDER BY q.runtime_request_id
     """) if row["status"] == "completed" or row[:4] in active)
+
+
+def question_notifications(db, workers):
+    # DelegatedTaskQuestionReactor saves the parent's message asynchronously.
+    # A blocking delegate_task wait itself delivers live questions.
+    waiting = {w["child_thread_id"] for w in workers
+               if w["completion_wake"] == "settled_only" and w["parent_status"] == "running"}
+    return tuple(row for row in db.execute("""
+        SELECT q.thread_id, q.runtime_request_id, wake.message_id, wake.updated_at,
+               json_extract(q.payload_json,'$.responseCapability.type') AS capability
+        FROM orchestration_v2_projection_runtime_requests q
+        JOIN orchestration_v2_projection_threads th ON th.thread_id=q.thread_id
+        LEFT JOIN orchestration_v2_projection_messages wake
+          ON wake.thread_id=json_extract(th.payload_json,'$.lineage.parentThreadId')
+         AND wake.message_id='message:delegated-task-question:' || wake.thread_id || ':' || q.runtime_request_id
+         AND wake.role='user' AND wake.streaming=0
+         AND json_extract(wake.payload_json,'$.creationSource')='server'
+         AND json_extract(wake.payload_json,'$.notification.source.kind')='delegated_task'
+        WHERE q.status='pending' AND q.kind='user_input'
+          AND json_extract(th.payload_json,'$.lineage.relationshipToParent')='subagent'
+        ORDER BY q.runtime_request_id
+    """) if row["capability"] != "live" or row["thread_id"] not in waiting)
 
 
 def handoff(db, busy, *, checkpoints=False):
@@ -447,7 +462,9 @@ def handoff(db, busy, *, checkpoints=False):
               for t in turns}
     pending = busy.get("pending requests", 0)
     questions = saved_questions(cursor, active) if checkpoints and pending > len(requests) else ()
+    notifications = question_notifications(cursor, workers) if checkpoints and pending else ()
     if (len(requests) + len(questions) != pending
+            or any(row["message_id"] is None for row in notifications)
             or len({q["runtime_request_id"] for q in questions}) != len(questions)
             or any(req[:3] not in owners or not isinstance(req[-1], str) or not req[-1] for req in requests)):
         return None
@@ -505,7 +522,7 @@ def handoff(db, busy, *, checkpoints=False):
             busy["blocking " + label] = total
         return None
     candidate = Handoff(turns, requests, queued=queued, workers=workers,
-                        deliveries=deliveries, questions=questions)
+                        deliveries=deliveries, questions=questions, notifications=notifications)
     if not busy.get("unfinished tools") and not workers:
         return candidate
     running = tuple(db.execute("""

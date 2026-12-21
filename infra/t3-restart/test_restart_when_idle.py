@@ -331,6 +331,15 @@ class WatcherTest(unittest.TestCase):
             UPDATE orchestration_v2_projection_runs
                 SET payload_json=json_set(payload_json,'$.delegatedTaskId','worker') WHERE run_id='r2';
         """)
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_threads
+                SET payload_json=json_remove(payload_json,'$.forkedFrom.type') WHERE thread_id='t2';
+        """)
+        self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            UPDATE orchestration_v2_projection_threads
+                SET payload_json=json_set(payload_json,'$.forkedFrom.type','node') WHERE thread_id='t2';
+        """)
         self.assertEqual(b"commit\n", self.guarded())
 
     def test_only_a_recorded_remote_run_can_be_followed_after_restart(self):
@@ -362,6 +371,7 @@ class WatcherTest(unittest.TestCase):
             "UPDATE orchestration_v2_projection_run_attempts SET status='running' WHERE attempt_id='aq'",
             "DELETE FROM orchestration_v2_projection_messages WHERE message_id='mq'",
             "UPDATE orchestration_v2_projection_runs SET thread_id='unrelated' WHERE run_id='queued'",
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.steerWhenReadyRunId','r1') WHERE run_id='queued'",
             "INSERT INTO orchestration_v2_projection_provider_turns (run_attempt_id,status) VALUES ('aq','completed')",
             "UPDATE orchestration_v2_projection_subagents SET origin='provider_native' WHERE subagent_id='worker'",
             "UPDATE orchestration_v2_projection_subagents SET child_thread_id=NULL WHERE subagent_id='worker'",
@@ -445,6 +455,34 @@ class WatcherTest(unittest.TestCase):
         self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
         self.db.executescript("""
             UPDATE orchestration_v2_projection_messages SET message_id='message:delegated-task-question:t1:async';
+        """)
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_live_child_question_rechecks_the_parent_notification(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_runtime_requests SET thread_id='t2', provider_turn_id='turn2';
+            UPDATE orchestration_v2_projection_subagents
+                SET payload_json=json_set(payload_json,'$.completionWake','always');
+        """)
+        self.assertIn("pending requests", watcher.check(self.identity, allow_handoff=True))
+        self.db.executescript("""
+            INSERT INTO orchestration_v2_projection_messages VALUES
+                ('t1','r1','message:delegated-task-question:t1:q','user',0,'2025-01-02',
+                '{"creationSource":"server","notification":{"source":{"kind":"delegated_task"}}}');
+        """)
+        self.assertEqual(b"", self.guarded(before_ready=lambda: self.db.executescript(
+            "DELETE FROM orchestration_v2_projection_messages")))
+        self.assertIsNone(watcher.disposition(self.key))
+
+    def test_blocking_parent_receives_the_live_question_from_the_wait_itself(self):
+        self.turns()
+        self.checkpoint_servers()
+        self.db.executescript(DELEGATE + """
+            UPDATE orchestration_v2_projection_runtime_requests SET thread_id='t2', provider_turn_id='turn2';
+            UPDATE orchestration_v2_projection_subagents
+                SET payload_json=json_set(payload_json,'$.completionWake','settled_only');
         """)
         self.assertEqual(b"commit\n", self.guarded())
 
@@ -1300,6 +1338,25 @@ class WatcherTest(unittest.TestCase):
         (parent / "stat").write_text("12 (launcher) S 14 0")
         self.assertFalse(known())
         (parent / "stat").write_text("12 (launcher) S 11 0")
+        (proc / "cmdline").write_bytes(os.fsencode(binary) + b"\0extra\0")
+        self.assertFalse(known())
+        (proc / "cmdline").write_bytes(os.fsencode(binary) + b"\0")
+        for mode in (0o600, 0o720, 0o702):
+            binary.chmod(mode)
+            self.assertFalse(known())
+        binary.chmod(0o700)
+        linked = binary.rename(binary.with_name(binary.name + " (deleted)"))
+        binary.symlink_to(linked)
+        self.assertFalse(known())
+        binary.unlink()
+        binary.write_bytes(b"monitor")
+        binary.chmod(0o700)
+        self.assertTrue(known())
+        (proc / "exe").unlink()
+        (proc / "exe").symlink_to(linked)
+        self.assertFalse(known())
+        (proc / "exe").unlink()
+        (proc / "exe").symlink_to(f"/proc/self/fd/{original.fileno()}")
         binary.write_bytes(b"changed")
         self.assertFalse(known())
         binary.unlink()

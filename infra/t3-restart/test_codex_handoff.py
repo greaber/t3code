@@ -186,12 +186,14 @@ class LiveHandoff(unittest.TestCase):
                 with read_database() as db:
                     work = watcher["work"](db)
                     candidate = watcher["handoff"](db, work, checkpoints=True)
-                    self.assertIsNotNone(candidate, work)
+                    if candidate is None:
+                        return None
                     self.assertFalse(candidate.needs_gap)
                     self.assertEqual(len(candidate.turns), 2)
                     self.assertEqual(len(candidate.commands), 2)
                     self.assertEqual(len(candidate.workers), 1)
                     self.assertEqual(len(candidate.questions), 1)
+                    self.assertEqual(len(candidate.notifications), 1)
                     self.assertEqual(len(candidate.queued), 1)
                     return candidate
 
@@ -282,8 +284,11 @@ class LiveHandoff(unittest.TestCase):
                                 [cli, "thread", "send", "--json", parent, "follow-up"],
                                 cwd=repo, env=env, timeout=15))
                             self.assertEqual(sent["delivery"], "queued")
-                            saved = reservation()
+                            saved = wait_for_write(data, first, reservation, 5)
                             self.assertEqual(saved.queued[0]["run_id"], sent["runId"])
+                            request = saved.questions[0]["runtime_request_id"]
+                            self.assertEqual(saved.notifications[0]["message_id"],
+                                             f"message:delegated-task-question:{parent}:{request}")
                         # Old app updates run the incoming executable before the old
                         # launcher starts its trial. They do not use the watcher.
                         legacy = app_preflight("0.1.13-grant.26")
