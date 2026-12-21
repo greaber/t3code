@@ -8,7 +8,7 @@ import {
 import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import { expect, it, vi } from "vite-plus/test";
 
-import { stubGlobal } from "../../test/render";
+import { fakeTimers, stubGlobal } from "../../test/render";
 import { resolveAppleSpeechLocale } from "./appleSpeech";
 import { createBrowserPcmCapture } from "./browserPcmCapture";
 import {
@@ -31,16 +31,19 @@ vi.mock("../connection/runtime", async () => {
 function capture() {
   let receive: ((event: { data: Float32Array | "stopped" }) => void) | undefined;
   const stopTrack = vi.fn();
+  const track = Object.assign(new EventTarget(), { stop: stopTrack });
+  const resumeContext = vi.fn(async () => {});
   const resources = new DisposableStack();
   resources.use(
     stubGlobal(
       "AudioContext",
-      class {
+      class extends EventTarget {
+        state = "running";
         audioWorklet = { addModule: async () => {} };
         createMediaStreamSource() {
           return { connect() {} };
         }
-        resume = async () => {};
+        resume = resumeContext;
         close = async () => {};
       },
     ),
@@ -65,12 +68,14 @@ function capture() {
   );
   resources.use(
     vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue({
-      getTracks: () => [{ stop: stopTrack, addEventListener() {} }],
+      getTracks: () => [track],
     } as unknown as MediaStream),
   );
   return {
     feed: (data: Float32Array) => receive?.({ data }),
     stopTrack,
+    track,
+    resume: resumeContext,
     [Symbol.dispose]: () => resources.dispose(),
   };
 }
@@ -104,6 +109,64 @@ const status = {
   gpuDevices: [],
   benchmarkTier: "cpu",
 } satisfies EnvironmentSpeechStatus;
+
+it("retries a sustained mute without waiting for the abandoned audio context to resume", async () => {
+  using _timers = fakeTimers();
+  using microphone = capture();
+  const entered = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  microphone.resume.mockImplementationOnce(() => {
+    entered.resolve();
+    return pending.promise;
+  });
+  const platform = createBrowserPcmCapture(
+    {
+      getMicrophoneId: () => "",
+      onLevel() {},
+      onDurationLimit() {},
+      onError: (message, code) => void controller.interruptRecording(message, null, code),
+    },
+    async () => ({ locale: "en", transcribe: async () => "" }),
+  );
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({
+      ownerKey: "draft",
+      text: "",
+      selection: { start: 0, end: 0 },
+      revision: 0,
+    }),
+    commitDraft: vi.fn(),
+    onStateChange() {},
+  });
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+  const start = controller.start();
+  try {
+    await entered.promise;
+    microphone.track.dispatchEvent(new Event("mute"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(controller.currentState).toMatchObject({
+      phase: "error",
+      errorAction: "retry",
+      errorCode: "microphone-disconnected",
+    });
+    expect(microphone.stopTrack).toHaveBeenCalledOnce();
+    await controller.start();
+    expect(controller.currentState.phase).toBe("recording");
+  } finally {
+    pending.resolve();
+    await start;
+  }
+  expect(controller.currentState.phase).toBe("recording");
+  expect(microphone.stopTrack).toHaveBeenCalledOnce();
+  await controller.stop();
+  expect(microphone.stopTrack).toHaveBeenCalledTimes(2);
+});
 
 it("retains all PCM until stop, retries batch audio, and captures preferences before status resolves", async () => {
   using microphone = capture();

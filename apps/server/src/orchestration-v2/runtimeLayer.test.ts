@@ -10229,7 +10229,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         branch: null,
         worktreePath: process.cwd(),
       });
-      const send = (key: string, createdBy: "user" | "agent", start: boolean) =>
+      const send = (
+        key: string,
+        createdBy: "user" | "agent",
+        start: boolean,
+        scheduledTaskId?: ScheduledTaskId,
+      ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
           createdBy,
@@ -10238,6 +10243,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           messageId: MessageId.make(`${threadId}:message:${key}`),
           text: key,
+          ...(scheduledTaskId === undefined ? {} : { scheduledTaskId, freshContext: true }),
           attachments: [],
           modelSelection,
           dispatchMode: { type: start ? "start_immediately" : "queue_after_active" },
@@ -10353,14 +10359,108 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             Stream.runHead,
           );
         });
-      return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
+      // Stop is recorded before the provider acknowledges it. Keep the turn live in that gap.
+      const recordStopRequest = (key: string) =>
+        Effect.gen(function* () {
+          const target = yield* runFor(key);
+          assert.isNotNull(target.rootNodeId);
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:${key}:interrupt-request`),
+                type: "turn-item.updated",
+                threadId,
+                runId: target.id,
+                nodeId: target.rootNodeId,
+                providerInstanceId: target.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:${key}:interrupt-request`),
+                  type: "run_interrupt_request",
+                  threadId,
+                  runId: target.id,
+                  nodeId: target.rootNodeId,
+                  providerThreadId: target.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "completed",
+                  title: "Interrupt requested",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  message: "Stopped by user",
+                },
+              },
+            ],
+          });
+        });
+      return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld, recordStopRequest };
     });
+
+  it.effect.each(["stop", "complete"] as const)(
+    "starts only the next fresh occurrence after a provider failure, then handles %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make(`queue-hold-after-failure-${outcome}`);
+        const { send, runFor, end, startedRunIds, releasedAfter } =
+          yield* queueTestThread(threadId);
+        const task = ScheduledTaskId.make("task:recurring");
+        yield* send("active", "user", true, task);
+        yield* send("queued", "user", false);
+        yield* send("other", "user", false, ScheduledTaskId.make("task:unrelated"));
+        yield* send("tick", "user", false, task);
+        const tick = yield* runFor("tick");
+        assert.equal(tick.status, "queued");
+        assert.notEqual(tick.queueHeld, true);
+        yield* end("active", "failed");
+        assert.equal(yield* Queue.take(startedRunIds), tick.id);
+        assert.equal((yield* runFor("tick")).status, "starting");
+        assert.isTrue((yield* runFor("other")).queueHeld);
+        assert.isTrue((yield* runFor("queued")).queueHeld);
+        if (outcome === "stop") {
+          yield* send("following", "user", false, task);
+          assert.notEqual((yield* runFor("following")).queueHeld, true);
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(`${threadId}:stop`),
+            threadId,
+            runId: tick.id,
+            holdQueue: true,
+          });
+          assert.isTrue((yield* runFor("following")).queueHeld);
+        } else {
+          yield* end("tick", "completed");
+          assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("other")).id);
+          yield* releasedAfter("other", "tick");
+        }
+        assert.isTrue((yield* runFor("queued")).queueHeld);
+      }),
+  );
+
+  it.effect("holds a fresh occurrence queued after Stop if the provider reports failure", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("queue-hold-after-late-provider-failure");
+      const { send, runFor, end, awaitHeld, recordStopRequest } = yield* queueTestThread(threadId);
+      const task = ScheduledTaskId.make("task:recurring");
+      yield* send("active", "user", true, task);
+      yield* recordStopRequest("active");
+      yield* send("queued", "user", false);
+      yield* send("tick", "user", false, task);
+      assert.equal((yield* runFor("tick")).status, "queued");
+      yield* end("active", "failed");
+      yield* awaitHeld("queued");
+      assert.isTrue((yield* runFor("tick")).queueHeld);
+    }),
+  );
 
   it.effect("releases held agent messages once a later run completes, not the user's", () =>
     Effect.gen(function* () {
-      const eventSink = yield* EventSink.EventSinkV2;
       const threadId = ThreadId.make("runtime-layer-failed-queue-agent-messages");
-      const { send, runFor, end, startedRunIds, releasedAfter, awaitHeld } =
+      const { send, runFor, end, startedRunIds, releasedAfter, awaitHeld, recordStopRequest } =
         yield* queueTestThread(threadId);
       yield* send("earlier", "agent", true);
       yield* end("earlier", "completed");
@@ -10385,40 +10485,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       // A run that finishes despite a stop request does not release what the stop held.
       yield* send("after-stop", "agent", false);
       assert.isTrue((yield* runFor("after-stop")).queueHeld);
-      const issue = yield* runFor("issue");
-      assert.isNotNull(issue.rootNodeId);
-      const now = yield* DateTime.now;
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make(`${threadId}:issue:interrupt-request`),
-            type: "turn-item.updated",
-            threadId,
-            runId: issue.id,
-            nodeId: issue.rootNodeId,
-            providerInstanceId: issue.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: TurnItemId.make(`${threadId}:issue:interrupt-request`),
-              type: "run_interrupt_request",
-              threadId,
-              runId: issue.id,
-              nodeId: issue.rootNodeId,
-              providerThreadId: issue.providerThreadId,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 2,
-              status: "completed",
-              title: "Interrupt requested",
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              message: "Stopped by user",
-            },
-          },
-        ],
-      });
+      yield* recordStopRequest("issue");
       yield* end("issue", "completed");
       // The next completed run releases it, which also shows the listener handled the stopped one.
       yield* send("probe", "agent", true);

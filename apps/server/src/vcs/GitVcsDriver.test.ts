@@ -916,6 +916,17 @@ it.effect.each([
     change: ({ write }: CaptureIndexChange) => write(".gitignore", "nested/\n"),
   },
   {
+    name: "an ignored filename looks like a pattern matching a staged path",
+    file: "nested/build[1].log",
+    reuses: true,
+    change: ({ git, write }: CaptureIndexChange) =>
+      Effect.gen(function* () {
+        yield* write(".gitignore", "nested/\n");
+        yield* write("nested/build1.log", "staged\n");
+        yield* git(["add", "-f", "--", "nested/build1.log"]);
+      }),
+  },
+  {
     name: "an ignored file stopped being ignored",
     reuses: true,
     setup: ({ write }: CaptureIndexChange) =>
@@ -2632,7 +2643,7 @@ it.effect.each(
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
-it.effect.each(["missing", "invalid"] as const)(
+it.effect.each(["missing", "invalid", "corrupt"] as const)(
   "checkpoint capture falls back when the user index is %s",
   (indexState) =>
     Effect.gen(function* () {
@@ -2642,10 +2653,11 @@ it.effect.each(["missing", "invalid"] as const)(
       const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-checkpoint-index-" });
       const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
       const indexPath = path.join(cwd, ".git", "index");
+      const badIndex = indexState === "invalid" ? "invalid index" : "x".repeat(4096);
       if (indexState === "missing") {
         yield* fileSystem.remove(indexPath);
       } else {
-        yield* fileSystem.writeFileString(indexPath, "invalid index");
+        yield* fileSystem.writeFileString(indexPath, badIndex);
       }
 
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
@@ -2654,7 +2666,7 @@ it.effect.each(["missing", "invalid"] as const)(
       if (indexState === "missing") {
         assert.isFalse(yield* fileSystem.exists(indexPath));
       } else {
-        assert.strictEqual(yield* fileSystem.readFileString(indexPath), "invalid index");
+        assert.strictEqual(yield* fileSystem.readFileString(indexPath), badIndex);
       }
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
@@ -2823,6 +2835,63 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           "nested\n",
         );
       }
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect.each(["ignored", "ordinary", "ignored after reuse", "ignored beside a large import"])(
+  "restores a staged %s addition present before the turn",
+  (kind) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const driver = yield* GitVcsDriver.makeVcsDriverShape();
+      const { git, checkpointRef } = yield* makeCheckpointFixture(driver, root);
+      yield* git(["worktree", "add", "-b", "task", cwd]);
+      const file = path.join(cwd, "fixture.json");
+      if (kind === "ignored beside a large import") {
+        // Seed the index directly. Git quotes each path into >840 bytes, enough for both
+        // listings to exceed 16 MiB before fixture.json, without creating deep paths on disk.
+        const oid = (yield* git(["rev-parse", "HEAD:file.txt"])).stdout.trim();
+        const name = "記事資料集目録".repeat(10);
+        for (const folder of ["committed", "added"]) {
+          yield* driver.execute({
+            operation: "checkpoint-test",
+            cwd,
+            args: ["update-index", "-z", "--index-info"],
+            stdin: Array.from(
+              { length: 20_000 },
+              (_, i) => `100644 ${oid}\t${folder}/${name}-${i}.txt\0`,
+            ).join(""),
+          });
+          if (folder === "committed") {
+            yield* git(["-C", cwd, "commit", "-qm", "committed"]);
+            const commands = yield* captureRecordingGitCommands(cwd, checkpointRef);
+            // The one ls-files checks the scratch index. No scan of ignored user paths.
+            assert.equal(commands.filter((command) => command === "ls-files").length, 1);
+          }
+        }
+      }
+      if (kind !== "ordinary") {
+        yield* fs.writeFileString(
+          path.join(root, ".git", "info", "exclude"),
+          "fixture.json\ncommitted/\n",
+        );
+      }
+      if (kind === "ignored after reuse") {
+        yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+      }
+      yield* fs.writeFileString(file, "[]\n");
+      yield* git(["-C", cwd, "add", "-f", "fixture.json"]);
+      assert.equal((yield* git(["-C", cwd, "show", ":fixture.json"])).stdout, "[]\n");
+      yield* fs.writeFileString(file, "[1]\n");
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+      assert.equal((yield* git(["-C", cwd, "show", ":fixture.json"])).stdout, "[]\n");
+      yield* fs.writeFileString(path.join(cwd, "file.txt"), "turn edit\n");
+      assert.isTrue(yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef }));
+      assert.isTrue(yield* fs.exists(file));
+      assert.equal(yield* fs.readFileString(file), "[1]\n");
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 

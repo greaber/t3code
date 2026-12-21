@@ -69,6 +69,7 @@ export function runLauncher(
   script: string,
   options: {
     readonly marker?: unknown;
+    readonly staleLocks?: "pid" | "both" | "liveMarker";
     readonly archive?: boolean;
     readonly clearMarkerOnReady?: boolean;
     readonly recordedKind?: "managed" | "external";
@@ -89,6 +90,16 @@ export function runLauncher(
     const runtime = NodePath.join(home, ".t3/runtime");
     NodeFS.mkdirSync(bin);
     NodeFS.mkdirSync(runtime, { recursive: true });
+    const launchLock = NodePath.join(home, ".t3/ssh-launch/.launch.lock");
+    if (options.staleLocks) {
+      NodeFS.mkdirSync(NodePath.dirname(launchLock), { recursive: true });
+      if (options.staleLocks === "liveMarker") {
+        NodeFS.writeFileSync(launchLock + ".break", `${process.pid}\n`);
+      } else {
+        NodeFS.writeFileSync(launchLock, "99999999\n");
+      }
+      if (options.staleLocks === "both") NodeFS.writeFileSync(launchLock + ".break", "99999998\n");
+    }
     const markerPath = NodePath.join(runtime, "desktop-update-in-progress");
     if (options.marker)
       NodeFS.writeFileSync(
@@ -135,6 +146,7 @@ case "\${2:-}" in
     else exit 1; fi ;;
   */port)
     printf 'start %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"
+    if [ -e "$HOME/.t3/ssh-launch/.launch.lock.break" ]; then echo held-break >> "$HOME/events"; fi
     touch "$HOME/picked-port"
     printf 5999 ;;
   [0-9]*)
@@ -247,6 +259,7 @@ ${script}`,
       events: NodeFS.readFileSync(NodePath.join(home, "events"), "utf8").trim().split("\n"),
       now: Number(NodeFS.readFileSync(NodePath.join(home, "clock"), "utf8")),
       markerExists: NodeFS.existsSync(markerPath),
+      breakLockExists: NodeFS.existsSync(launchLock + ".break"),
     };
   } finally {
     NodeFS.rmSync(home, { recursive: true, force: true });

@@ -304,6 +304,17 @@ describe("resolveTranscriptCommit", () => {
     },
   );
 
+  it("appends dictation when the entire draft was selected", () => {
+    const text = "Keep this draft.";
+    const captured = draft({ text, selection: { start: 0, end: text.length } });
+    const combined = text + " New thought";
+    expect(resolveTranscriptCommit(captured, captured, "New thought", "en-US")).toEqual({
+      kind: "commit",
+      text: combined,
+      selection: { start: combined.length, end: combined.length },
+    });
+  });
+
   it("replaces the recorded UTF-16 selection around emoji and composer tokens", () => {
     const text = "Fix 🧪 then $review please";
     const tokenStart = text.indexOf("$review");
