@@ -916,6 +916,17 @@ it.effect.each([
     change: ({ write }: CaptureIndexChange) => write(".gitignore", "nested/\n"),
   },
   {
+    name: "an ignored filename looks like a pattern matching a staged path",
+    file: "nested/build[1].log",
+    reuses: true,
+    change: ({ git, write }: CaptureIndexChange) =>
+      Effect.gen(function* () {
+        yield* write(".gitignore", "nested/\n");
+        yield* write("nested/build1.log", "staged\n");
+        yield* git(["add", "-f", "--", "nested/build1.log"]);
+      }),
+  },
+  {
     name: "an ignored file stopped being ignored",
     reuses: true,
     setup: ({ write }: CaptureIndexChange) =>
@@ -2840,15 +2851,20 @@ it.effect.each(["ignored", "ordinary", "ignored after reuse", "ignored beside a 
       yield* git(["worktree", "add", "-b", "task", cwd]);
       const file = path.join(cwd, "fixture.json");
       if (kind === "ignored beside a large import") {
-        // Quoted as octal, each set of paths lists more than the 16 MiB output cap: one is
-        // committed and later ignored, the other a staged import.
-        const deep = path.join(...Array.from({ length: 12 }, () => "記事資料集目録".repeat(12)));
-        for (const folder of ["committed", "imported"]) {
-          yield* fs.makeDirectory(path.join(cwd, folder, deep), { recursive: true });
-          for (let index = 0; index < 1500; index++) {
-            yield* fs.writeFileString(path.join(cwd, folder, deep, `${index}.txt`), "x\n");
-          }
-          yield* git(["-C", cwd, "add", "--", folder]);
+        // Seed the index directly. Git quotes each path into >840 bytes, enough for both
+        // listings to exceed 16 MiB before fixture.json, without creating deep paths on disk.
+        const oid = (yield* git(["rev-parse", "HEAD:file.txt"])).stdout.trim();
+        const name = "記事資料集目録".repeat(10);
+        for (const folder of ["committed", "added"]) {
+          yield* driver.execute({
+            operation: "checkpoint-test",
+            cwd,
+            args: ["update-index", "-z", "--index-info"],
+            stdin: Array.from(
+              { length: 20_000 },
+              (_, i) => `100644 ${oid}\t${folder}/${name}-${i}.txt\0`,
+            ).join(""),
+          });
           if (folder === "committed") yield* git(["-C", cwd, "commit", "-qm", "committed"]);
         }
       }

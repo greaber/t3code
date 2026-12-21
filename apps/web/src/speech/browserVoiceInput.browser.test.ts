@@ -36,6 +36,7 @@ function capture() {
     stubGlobal(
       "AudioContext",
       class extends EventTarget {
+        state = "running";
         audioWorklet = { addModule: async () => {} };
         createMediaStreamSource() {
           return { connect() {} };

@@ -2335,14 +2335,17 @@ it.effect(
     }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 keeps a shared session live while a second thread attaches",
-  () =>
+it.effect.each(["timer", "probe"] as const)(
+  "ProviderSessionManagerV2 keeps a shared session live while a second thread attaches during an idle %s",
+  (phase) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const armed = yield* Ref.make(false);
       const paused = yield* Deferred.make<void>();
       const resume = yield* Deferred.make<void>();
+      const probing = yield* Deferred.make<void>();
+      const finishProbe = yield* Deferred.make<void>();
+      const probes = yield* Ref.make(0);
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -2365,22 +2368,48 @@ it.effect(
           modelSelection,
           runtimePolicy,
         });
-        yield* TestClock.adjust(900);
+        yield* TestClock.adjust(phase === "timer" ? 900 : 1_000);
+        // A lookup reschedules expiry and waits for the old probe to finish. An attachment
+        // in that gap must not inherit the lookup's timer.
+        if (phase === "probe") yield* Deferred.await(probing);
+        const lookup =
+          phase === "probe"
+            ? yield* manager
+                .get(providerSessionId)
+                .pipe(Effect.forkChild({ startImmediately: true }))
+            : undefined;
         yield* Ref.set(armed, true);
         const opening = yield* manager
           .open({ threadId: second, providerSessionId, modelSelection, runtimePolicy })
           .pipe(Effect.forkChild({ startImmediately: true }));
         yield* Deferred.await(paused);
+        yield* Deferred.succeed(finishProbe, undefined);
+        if (lookup) assert.isTrue(Option.isSome(yield* Fiber.join(lookup)));
         yield* TestClock.adjust(1_200);
+        assert.equal(yield* Ref.get(probes), phase === "timer" ? 0 : 1);
         assert.isTrue(yield* manager.isLive(providerSessionId));
         yield* Deferred.succeed(resume, undefined);
         assert.strictEqual(yield* Fiber.join(opening), runtime);
         assert.isTrue(yield* manager.isLive(providerSessionId));
-        yield* TestClock.adjust(1_000);
+        yield* TestClock.adjust(999);
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        yield* TestClock.adjust(1);
         assert.isFalse(yield* manager.isLive(providerSessionId));
       }).pipe(
         Effect.provide(
-          layerTest({ state, idleTimeoutMs: 1_000, pauseAttachWrite: { armed, paused, resume } }),
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            pauseAttachWrite: { armed, paused, resume },
+            hasPendingBackgroundWork: Effect.uninterruptible(
+              Effect.gen(function* () {
+                yield* Ref.update(probes, (n) => n + 1);
+                yield* Deferred.succeed(probing, undefined);
+                yield* Deferred.await(finishProbe);
+                return false;
+              }),
+            ),
+          }),
         ),
       );
     }),

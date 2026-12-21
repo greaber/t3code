@@ -157,14 +157,17 @@ export function createBrowserPcmCapture(
           if (track.readyState === "ended") fail(true);
           else if (track.muted) onMute();
         }
+        captureSignal.throwIfAborted();
         context.createMediaStreamSource(captured).connect(node);
         // The processor emits silence, keeping the graph active without microphone playback.
         node.connect(context.destination);
         await context.resume();
         captureSignal.throwIfAborted();
-        context.addEventListener("statechange", () => {
+        const checkContext = () => {
           if (audioContext === context && context.state !== "running") fail(false);
-        });
+        };
+        context.addEventListener("statechange", checkContext);
+        checkContext();
       } catch (error) {
         cleanupCapture();
         throw error;
