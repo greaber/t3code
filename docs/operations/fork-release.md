@@ -125,11 +125,15 @@ If an older release is staged, replace it so the host can skip the intermediate 
    notice with `--notify-thread` for the original recipient. Each staging allows one
    recipient. Verify the registration, selection, marker and watcher's journal
    against the new target. Allow about a minute for the watcher to notice the change.
-   If activation has already started, verify the running server directly.
 
 If staging fails, recheck the selection and marker. If both are unchanged and you
 skipped that update yourself, restore any wrapper's old target, run
 `~/.local/bin/t3-restart-when-idle --arm` and restore any notice.
+
+After either staging or re-arming, activation can start before registration.
+If the watcher refuses the notice, verify the running server and journal directly.
+If no notice was registered for that activation, relay the verified outcome to
+the original recipient.
 
 ### Verifying activation and live handoff
 
