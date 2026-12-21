@@ -94,8 +94,18 @@ and its standard library. Run its tests separately with
 After publication, back up the installed watcher and `~/.t3/service.env` privately. Install the
 watcher at `~/.local/bin/t3-restart-when-idle` and set both `T3CODE_DURABLE_CODEX=1` and
 `T3CODE_RESTART_READINESS=1` in the owner-only service environment file (mode `0600`).
-Stage the release normally. Let the old watcher finish its current cycle and the server start
-at ordinary idle. Verify the running version, the private `restart-<pid>.sock` in the state
+Stage the latest published fork release approved for the host. If a newer one ships
+while an earlier release is still waiting, replace the staged target so the host can
+skip the intermediate restart. Respect operator holds and let any activation already
+underway finish. Check who owns the pending update so only one coordinator stages it.
+
+Keep the safeguards required by the **running** server. If a temporary guard pins
+the target, retarget it with the same checks. Let the old watcher finish its cycle.
+Use the noninteractive staging command below. Verify that the selected version,
+restart marker and active watcher agree on the new target. Re-register any activation
+notice for the replacement. Leave the restart to the watcher.
+
+After activation, verify the running version, the private `restart-<pid>.sock` in the state
 directory and the active `t3-restart-when-idle.path` unit.
 
 Only subsequent updates can reserve eligible live turns. A detached benchmark started
