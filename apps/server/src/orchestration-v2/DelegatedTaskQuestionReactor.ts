@@ -11,6 +11,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -34,8 +35,9 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const admission = yield* RestartAdmission;
-  const reportFailure = (cause: Cause.Cause<unknown>) =>
-    !(Cause.squash(cause) instanceof Orchestrator.OrchestratorRestartPendingError);
+  const restartPending = Schema.is(Orchestrator.OrchestratorRestartPendingError);
+  const reportFailure = (cause: Cause.Cause<Orchestrator.OrchestratorV2Error>) =>
+    !restartPending(Cause.squash(cause));
 
   const wakeParent = Effect.fnUntraced(function* (
     task: OrchestrationV2Subagent,
@@ -228,9 +230,7 @@ const make = Effect.gen(function* () {
         // repeat the reads under the same parent lock in case it was answered.
         Effect.retry({
           while: (error) =>
-            admission && error instanceof Orchestrator.OrchestratorRestartPendingError
-              ? Effect.as(admission.whenOpen, true)
-              : false,
+            admission && restartPending(error) ? Effect.as(admission.whenOpen, true) : false,
         }),
         Effect.catchCause((cause) =>
           Effect.logWarning("waking the parent of a delegated task question failed", {
