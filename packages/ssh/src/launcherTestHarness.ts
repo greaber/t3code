@@ -69,7 +69,7 @@ export function runLauncher(
   script: string,
   options: {
     readonly marker?: unknown;
-    readonly staleLocks?: boolean;
+    readonly staleLocks?: "pid" | "both";
     readonly archive?: boolean;
     readonly clearMarkerOnReady?: boolean;
     readonly recordedKind?: "managed" | "external";
@@ -94,7 +94,7 @@ export function runLauncher(
     if (options.staleLocks) {
       NodeFS.mkdirSync(NodePath.dirname(launchLock), { recursive: true });
       NodeFS.writeFileSync(launchLock, "99999999\n");
-      NodeFS.writeFileSync(launchLock + ".break", "99999998\n");
+      if (options.staleLocks === "both") NodeFS.writeFileSync(launchLock + ".break", "99999998\n");
     }
     const markerPath = NodePath.join(runtime, "desktop-update-in-progress");
     if (options.marker)
@@ -142,6 +142,7 @@ case "\${2:-}" in
     else exit 1; fi ;;
   */port)
     printf 'start %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"
+    if [ -e "$HOME/.t3/ssh-launch/.launch.lock.break" ]; then echo held-break >> "$HOME/events"; fi
     touch "$HOME/picked-port"
     printf 5999 ;;
   [0-9]*)

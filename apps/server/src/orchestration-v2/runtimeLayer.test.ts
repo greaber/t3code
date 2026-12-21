@@ -10229,7 +10229,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         branch: null,
         worktreePath: process.cwd(),
       });
-      const send = (key: string, createdBy: "user" | "agent", start: boolean) =>
+      const send = (
+        key: string,
+        createdBy: "user" | "agent",
+        start: boolean,
+        scheduledTaskId?: ScheduledTaskId,
+      ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
           createdBy,
@@ -10238,6 +10243,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           messageId: MessageId.make(`${threadId}:message:${key}`),
           text: key,
+          ...(scheduledTaskId === undefined ? {} : { scheduledTaskId, freshContext: true }),
           attachments: [],
           modelSelection,
           dispatchMode: { type: start ? "start_immediately" : "queue_after_active" },
@@ -10355,6 +10361,47 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
+
+  it.effect.each(["stop", "complete"] as const)(
+    "starts only the next fresh occurrence after a provider failure, then handles %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make(`queue-hold-after-failure-${outcome}`);
+        const { send, runFor, end, startedRunIds, releasedAfter } =
+          yield* queueTestThread(threadId);
+        const task = ScheduledTaskId.make("task:recurring");
+        yield* send("active", "user", true, task);
+        yield* send("queued", "user", false);
+        yield* send("other", "user", false, ScheduledTaskId.make("task:unrelated"));
+        yield* send("tick", "user", false, task);
+        const tick = yield* runFor("tick");
+        assert.equal(tick.status, "queued");
+        assert.notEqual(tick.queueHeld, true);
+        yield* end("active", "failed");
+        assert.equal(yield* Queue.take(startedRunIds), tick.id);
+        assert.equal((yield* runFor("tick")).status, "starting");
+        assert.isTrue((yield* runFor("other")).queueHeld);
+        assert.isTrue((yield* runFor("queued")).queueHeld);
+        if (outcome === "stop") {
+          yield* send("following", "user", false, task);
+          assert.notEqual((yield* runFor("following")).queueHeld, true);
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(`${threadId}:stop`),
+            threadId,
+            runId: tick.id,
+            holdQueue: true,
+          });
+          assert.isTrue((yield* runFor("following")).queueHeld);
+        } else {
+          yield* end("tick", "completed");
+          assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("other")).id);
+          yield* releasedAfter("other", "tick");
+        }
+        assert.isTrue((yield* runFor("queued")).queueHeld);
+      }),
+  );
 
   it.effect("releases held agent messages once a later run completes, not the user's", () =>
     Effect.gen(function* () {
@@ -12600,195 +12647,145 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["a provider wake", "a fresh schedule"] as const)(
-    "starts %s queued behind a run that fails, holding the rest",
-    (kind) =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const eventSink = yield* EventSink.EventSinkV2;
-        const threadId = ThreadId.make(
-          `queue-hold-after-failure-${kind === "a provider wake" ? "wake" : "scheduled"}`,
+  it.effect("starts a provider wake queued behind a run that fails, holding the rest", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("queue-hold-provider-wake-after-failure");
+      const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Wake behind a failed run",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:message:active`),
+        threadId,
+        messageId: messageId("active"),
+        text: "Active",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:message:queued`),
+        threadId,
+        messageId: messageId("queued"),
+        text: "Queued by the user",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // The CLI started this execution itself as the active turn ended.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "provider",
+        commandId: CommandId.make(`${threadId}:message:wake`),
+        threadId,
+        messageId: messageId("wake"),
+        text: "Background task completed.",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "updated",
+          summary: "Background activity updated",
+        },
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      const runFor = (key: string) => runs.find((run) => run.userMessageId === messageId(key))!;
+      const [active, wake, queued] = [runFor("active"), runFor("wake"), runFor("queued")];
+      assert.equal(wake.status, "queued");
+      assert.notEqual(wake.queueHeld, true);
+      const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const firstUpdateOf = (runId: RunId) =>
+        eventSink.stream({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) => stored.event.type === "run.updated" && stored.event.payload.id === runId,
+          ),
+          Stream.runHead,
+          Effect.forkScoped,
         );
-        const scheduled = kind === "a fresh schedule";
-        const task = {
-          scheduledTaskId: ScheduledTaskId.make("task:recurring"),
-          freshContext: true,
-        };
-        const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          createdBy: "user",
-          creationSource: "web",
-          commandId: CommandId.make(`${threadId}:create`),
-          threadId,
-          projectId: ProjectId.make(`${threadId}:project`),
-          title: "Wake behind a failed run",
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: process.cwd(),
-        });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          createdBy: "user",
-          creationSource: "web",
-          commandId: CommandId.make(`${threadId}:message:active`),
-          threadId,
-          messageId: messageId("active"),
-          text: "Active",
-          ...(scheduled ? task : {}),
-          attachments: [],
-          modelSelection,
-          dispatchMode: { type: "start_immediately" },
-        });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          createdBy: "user",
-          creationSource: "web",
-          commandId: CommandId.make(`${threadId}:message:queued`),
-          threadId,
-          messageId: messageId("queued"),
-          text: "Queued by the user",
-          attachments: [],
-          modelSelection,
-          dispatchMode: { type: "queue_after_active" },
-        });
-        const queueTask = (key: string, scheduledTaskId = task.scheduledTaskId) =>
-          orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(`${threadId}:message:${key}`),
+      const wakeUpdate = yield* firstUpdateOf(wake.id);
+      const queuedUpdate = yield* firstUpdateOf(queued.id);
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:active:error`),
+            type: "turn-item.updated",
             threadId,
-            messageId: messageId(key),
-            text: "Scheduled prompt",
-            scheduledTaskId,
-            freshContext: true,
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-        if (scheduled) {
-          yield* queueTask("other", ScheduledTaskId.make("task:unrelated"));
-          yield* queueTask("wake");
-        } else {
-          // The CLI started this execution itself as the active turn ended.
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            createdBy: "agent",
-            creationSource: "provider",
-            commandId: CommandId.make(`${threadId}:message:wake`),
-            threadId,
-            messageId: messageId("wake"),
-            text: "Background task completed.",
-            notification: {
-              source: { kind: "background_task" },
-              outcome: "updated",
-              summary: "Background activity updated",
-            },
-            attachments: [],
-            modelSelection,
-            dispatchMode: { type: "queue_after_active" },
-          });
-        }
-        const { runs } = yield* orchestrator.getThreadProjection(threadId);
-        const runFor = (key: string) => runs.find((run) => run.userMessageId === messageId(key))!;
-        const [active, wake, queued] = [runFor("active"), runFor("wake"), runFor("queued")];
-        assert.equal(wake.status, "queued");
-        assert.notEqual(wake.queueHeld, true);
-        const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
-        const firstUpdateOf = (runId: RunId) =>
-          eventSink.stream({ threadId, afterSequence }).pipe(
-            Stream.filter(
-              (stored) => stored.event.type === "run.updated" && stored.event.payload.id === runId,
-            ),
-            Stream.runHead,
-            Effect.forkScoped,
-          );
-        const wakeUpdate = yield* firstUpdateOf(wake.id);
-        const queuedUpdate = yield* firstUpdateOf(queued.id);
-        const now = yield* DateTime.now;
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make(`${threadId}:active:error`),
-              type: "turn-item.updated",
+            runId: active.id,
+            nodeId: active.rootNodeId!,
+            providerInstanceId: active.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${threadId}:active:error`),
+              type: "error",
               threadId,
               runId: active.id,
-              nodeId: active.rootNodeId!,
-              providerInstanceId: active.providerInstanceId,
-              occurredAt: now,
-              payload: {
-                id: TurnItemId.make(`${threadId}:active:error`),
-                type: "error",
-                threadId,
-                runId: active.id,
-                nodeId: active.rootNodeId,
-                providerThreadId: active.providerThreadId,
-                providerTurnId: null,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 2,
-                status: "failed",
-                title: "Provider failure",
-                startedAt: now,
-                completedAt: now,
-                updatedAt: now,
-                failure: {
-                  class: "provider_error",
-                  message: "Provider request failed with HTTP 502",
-                  code: null,
-                  retryable: null,
-                },
+              nodeId: active.rootNodeId,
+              providerThreadId: active.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "failed",
+              title: "Provider failure",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              failure: {
+                class: "provider_error",
+                message: "Provider request failed with HTTP 502",
+                code: null,
+                retryable: null,
               },
             },
-            {
-              id: EventId.make(`${threadId}:active:failed`),
-              type: "run.updated",
-              threadId,
-              runId: active.id,
-              providerInstanceId: active.providerInstanceId,
-              occurredAt: now,
-              payload: { ...active, status: "failed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        const queuedEvent = Option.getOrUndefined(yield* Fiber.join(queuedUpdate))?.event;
-        assert.deepInclude(
-          queuedEvent?.type === "run.updated" ? queuedEvent.payload : undefined,
-          { status: "queued", queueHeld: true },
-          "the user's queued message waits after the provider failure",
-        );
-        const wakeEvent = Option.getOrUndefined(yield* Fiber.join(wakeUpdate))?.event;
-        const wakeRun = wakeEvent?.type === "run.updated" ? wakeEvent.payload : undefined;
-        assert.notEqual(
-          wakeRun?.queueHeld,
-          true,
-          "a provider failure must not hold the next independent occurrence or buffered wake",
-        );
-        assert.equal(wakeRun?.status, "starting");
-        if (scheduled) {
-          const queuedTask = (key: string) =>
-            orchestrator
-              .getThreadProjection(threadId)
-              .pipe(
-                Effect.map((next) =>
-                  next.runs.find((run) => run.userMessageId === messageId(key))!,
-                ),
-              );
-          assert.isTrue((yield* queuedTask("other")).queueHeld);
-          yield* queueTask("following");
-          assert.notEqual((yield* queuedTask("following")).queueHeld, true);
-          yield* orchestrator.dispatch({
-            type: "run.interrupt",
-            commandId: CommandId.make(`${threadId}:stop`),
+          },
+          {
+            id: EventId.make(`${threadId}:active:failed`),
+            type: "run.updated",
             threadId,
-            runId: wake.id,
-            holdQueue: true,
-          });
-          assert.isTrue((yield* queuedTask("following")).queueHeld);
-        }
-      }),
+            runId: active.id,
+            providerInstanceId: active.providerInstanceId,
+            occurredAt: now,
+            payload: { ...active, status: "failed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      const queuedEvent = Option.getOrUndefined(yield* Fiber.join(queuedUpdate))?.event;
+      assert.deepInclude(
+        queuedEvent?.type === "run.updated" ? queuedEvent.payload : undefined,
+        { status: "queued", queueHeld: true },
+        "the user's queued message waits after the provider failure",
+      );
+      const wakeEvent = Option.getOrUndefined(yield* Fiber.join(wakeUpdate))?.event;
+      const wakeRun = wakeEvent?.type === "run.updated" ? wakeEvent.payload : undefined;
+      assert.notEqual(
+        wakeRun?.queueHeld,
+        true,
+        "the provider wake replays output the CLI already produced, so the failure must not hold it",
+      );
+      assert.equal(wakeRun?.status, "starting");
+    }),
   );
 
   it.effect("starts an edited queued run on the provider and model it was edited to", () =>

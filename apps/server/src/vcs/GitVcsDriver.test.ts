@@ -2632,7 +2632,7 @@ it.effect.each(
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
-it.effect.each(["missing", "invalid"] as const)(
+it.effect.each(["missing", "invalid", "corrupt"] as const)(
   "checkpoint capture falls back when the user index is %s",
   (indexState) =>
     Effect.gen(function* () {
@@ -2642,10 +2642,11 @@ it.effect.each(["missing", "invalid"] as const)(
       const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-checkpoint-index-" });
       const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
       const indexPath = path.join(cwd, ".git", "index");
+      const badIndex = indexState === "invalid" ? "invalid index" : "x".repeat(4096);
       if (indexState === "missing") {
         yield* fileSystem.remove(indexPath);
       } else {
-        yield* fileSystem.writeFileString(indexPath, "invalid index");
+        yield* fileSystem.writeFileString(indexPath, badIndex);
       }
 
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
@@ -2654,7 +2655,7 @@ it.effect.each(["missing", "invalid"] as const)(
       if (indexState === "missing") {
         assert.isFalse(yield* fileSystem.exists(indexPath));
       } else {
-        assert.strictEqual(yield* fileSystem.readFileString(indexPath), "invalid index");
+        assert.strictEqual(yield* fileSystem.readFileString(indexPath), badIndex);
       }
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );

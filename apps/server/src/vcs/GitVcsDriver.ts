@@ -1555,9 +1555,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   () => Effect.succeed(null),
                 ),
               );
-              // Missing or truncated indexes cannot contain any usable entry. Preserve the
-              // checkpoint fallback to HEAD when Git cannot even read an index header and trailer.
-              if (userSize === null || userSize < 32n) return false;
+              if (userSize === null) return false;
               const maxBytes = 1024 * 1024;
               if (
                 !headExists ||
@@ -1582,25 +1580,47 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           // outside ignored workspaces so case-only renames do not collide and sparse indexes
           // stay collapsed.
           // core.quotePath keeps both listings ASCII, so a chunk boundary cannot split a character.
-          const streamLines = (args: ReadonlyArray<string>, onLine: (line: string) => void) => {
+          const streamLines = Effect.fnUntraced(function* (
+            args: ReadonlyArray<string>,
+            onLine: (line: string) => void,
+          ) {
             let pending = "";
-            return vcsProcess
-              .run({
-                operation,
-                command: "git",
-                cwd: input.cwd,
-                args,
-                env: { GIT_OPTIONAL_LOCKS: "0" },
-                maxOutputBytes: 1,
-                outputMode: "truncate",
-                onStdoutChunk: (chunk) => {
-                  const lines = (pending + Buffer.from(chunk).toString("latin1")).split("\n");
-                  pending = lines.pop() ?? "";
-                  lines.forEach(onLine);
-                },
-              })
-              .pipe(Effect.andThen(Effect.sync(() => onLine(pending))));
-          };
+            const result = yield* vcsProcess.run({
+              operation,
+              command: "git",
+              cwd: input.cwd,
+              args,
+              env: { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+              allowNonZeroExit: true,
+              // Only an ignored workspace buffers all staged additions in collect.
+              maxOutputBytes: workspaceIgnored ? WORKSPACE_FILES_MAX_OUTPUT_BYTES : 4096,
+              outputMode: workspaceIgnored ? "error" : "truncate",
+              onStdoutChunk: (chunk) => {
+                const lines = (pending + Buffer.from(chunk).toString("latin1")).split("\n");
+                pending = lines.pop() ?? "";
+                lines.forEach(onLine);
+              },
+            });
+            if (result.exitCode === 0) {
+              onLine(pending);
+              return;
+            }
+            // Keep the HEAD fallback only when Git rejects the user index itself. Other
+            // failures could hide a staged addition and must prevent publishing the checkpoint.
+            if (
+              result.exitCode === 128 &&
+              result.stdout.length === 0 &&
+              /^fatal: (?:index file corrupt|.*: index file smaller than expected)\r?$/m.test(
+                result.stderr,
+              )
+            )
+              return;
+            return yield* VcsProcessExitError.fromProcessExit(
+              { operation, command: "git", cwd: input.cwd },
+              result,
+              "command-failed",
+            );
+          });
           let ignoredPaths: Set<string> | undefined;
           if (!workspaceIgnored) {
             // Lists committed ignored paths too, so it streams rather than buffering.
@@ -1693,20 +1713,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               ".",
               ...excludedPathspecs(input.excludePaths),
             ];
-            if (ignoredPaths === undefined) {
-              const diff = yield* execute({
-                operation,
-                cwd: input.cwd,
-                args: diffArgs,
-                env: { GIT_OPTIONAL_LOCKS: "0" },
-                maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
-                outputMode: "error",
-              });
-              diff.stdout.split("\n").forEach(collect);
-            } else {
-              // Stream so a large import of ordinary files is never buffered; only ignored ones are kept.
-              yield* streamLines(diffArgs, collect);
-            }
+            yield* streamLines(diffArgs, collect);
             if (additions.length > 0) {
               const updates: Array<string> = [];
               if (deletions.length > 0) {

@@ -2788,9 +2788,25 @@ const canBind = (port) =>
 describe("SSH launch during desktop update", () => {
   it.effect("recovers a stale launch without removing another recovery marker", () =>
     Effect.gen(function* () {
-      const result = runLauncher(yield* captureLauncher, { staleLocks: true });
+      const result = runLauncher(yield* captureLauncher, { staleLocks: "both" });
       assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
       assert.isTrue(result.breakLockExists);
+    }),
+  );
+
+  it.effect("a launch without flock or Perl leaves only a recoverable PID during startup", () =>
+    Effect.gen(function* () {
+      const script = (yield* captureLauncher).replaceAll(/command -v (?:flock|perl)\b/g, "false");
+      const first = runLauncher(script, {});
+      assert.deepEqual(first.output, { remotePort: 5999, serverKind: "managed" });
+      assert.notInclude(first.events, "held-break");
+      const next = runLauncher(script, { staleLocks: "pid" });
+      assert.deepEqual(next.output, first.output);
+      assert.notInclude(next.events, "held-break");
+      assert.isFalse(next.breakLockExists);
+      const unsafe = runLauncher(script, { staleLocks: "both", allowFailure: true });
+      assert.notEqual(unsafe.status, 0);
+      assert.isTrue(unsafe.breakLockExists);
     }),
   );
 

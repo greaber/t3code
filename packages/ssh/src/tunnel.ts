@@ -532,24 +532,36 @@ const REMOTE_LOCK_SCRIPT = `t3_claim_guard() {
 }
 T3_LOCK_HELD=0
 T3_BREAK_HELD=0
+t3_remove_pid() {
+  if [ "$T3_GUARDED" = 1 ]; then
+    rm -f "$1"
+  else
+    # A waiter with a different PATH may have flock. Keep it from
+    # reclaiming this PID while an unguarded unlink is pending.
+    : >> "$1.releasing.$2"
+    rm -f "$1"
+    rm -f "$1.releasing.$2"
+  fi
+}
+t3_release_break() {
+  if [ "$T3_BREAK_HELD" = 1 ]; then
+    T3_BREAK_HELD=0
+    rm -f "$1.break"
+  fi
+}
 t3_release_lock() {
   if [ "$T3_LOCK_HELD" = 1 ] && [ "$(cat "$1" 2>/dev/null || true)" = "$$" ]; then
-    if [ "$T3_GUARDED" = 1 ]; then
-      rm -f "$1"
-    else
-      # A waiter with a different PATH may have flock. Keep it from
-      # reclaiming our PID while this unguarded unlink is pending.
-      : >> "$1.releasing.$$"
-      rm -f "$1"
-      rm -f "$1.releasing.$$"
-    fi
+    t3_remove_pid "$1" "$$"
   fi
   T3_LOCK_HELD=0
-  if [ "$T3_BREAK_HELD" = 1 ]; then
-    rm -f "$1.break"
-    T3_BREAK_HELD=0
-  fi
+  t3_release_break "$1"
   exec 9>&-
+}
+t3_own_lock() {
+  T3_LOCK_HELD=1
+  # Without flock an abandoned .break cannot be reclaimed. Only use it
+  # during acquisition so an interrupted startup leaves a recoverable PID.
+  if [ "$T3_GUARDED" = 0 ]; then t3_release_break "$1"; fi
 }
 t3_pid_alive() {
   case "$1" in "" | 0* | *[!0-9]*) return 1 ;; esac
@@ -632,7 +644,8 @@ t3_acquire_lock() {
           T3_LOCK_UNOWNED=0
         fi
         if { [ -n "$T3_OWNER" ] || [ "$T3_LOCK_UNOWNED" -ge 5 ]; } && ! t3_pid_alive "$T3_OWNER"; then
-          if [ "$T3_GUARDED" = 0 ] || [ -e "$1.releasing.$T3_OWNER" ]; then T3_UNSAFE=1; fi
+          case "$T3_OWNER" in *[!0-9]*) T3_UNSAFE=1 ;; esac
+          if [ -e "$1.releasing.$T3_OWNER" ]; then T3_UNSAFE=1; fi
           if ! T3_CURRENT_OWNER="$(cat "$1" 2>/dev/null)" || [ "$T3_CURRENT_OWNER" != "$T3_OWNER" ]; then
             T3_UNSAFE=0
           elif [ "$T3_UNSAFE" = 0 ] && [ "$4" = installation ]; then
@@ -643,7 +656,7 @@ t3_acquire_lock() {
               printf '%s\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n' "$$" >&8 || exit 3
             ) 8<>"$1"; then
               if [ "$(cat "$1" 2>/dev/null)" = "$$" ]; then
-                T3_LOCK_HELD=1
+                t3_own_lock "$1"
                 return 0
               fi
             elif [ "$?" = 3 ]; then
@@ -651,7 +664,7 @@ t3_acquire_lock() {
               T3_WRITE_PATH="$1"
             fi
           elif [ "$T3_UNSAFE" = 0 ]; then
-            rm -f "$1"
+            t3_remove_pid "$1" "$T3_OWNER"
           fi
         fi
       else
@@ -664,7 +677,7 @@ t3_acquire_lock() {
       # Desktop also claims the PID file with exclusive create.
       if [ ! -e "$1" ]; then
         if (umask 077; set -C; { printf '%s\\n' "$$" || exit 3; } >"$1") 2>/dev/null; then
-          T3_LOCK_HELD=1
+          t3_own_lock "$1"
           return 0
         elif [ "$?" = 3 ]; then
           if [ "$T3_GUARDED" = 0 ]; then
@@ -679,6 +692,7 @@ t3_acquire_lock() {
         T3_WRITE_PATH="$1"
       fi
     fi
+    if [ "$T3_GUARDED" = 0 ]; then t3_release_break "$1"; fi
     if [ "$T3_RC" = 3 ]; then
       T3_WRITE_FAILURES=$((T3_WRITE_FAILURES + 1))
       if [ "$T3_WRITE_FAILURES" -gt 5 ] || [ "$T3_LOCK_WAITED" -ge "$2" ]; then
