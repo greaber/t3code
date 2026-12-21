@@ -593,8 +593,19 @@ def preview_connections_idle(tree, browser, audio, binary):
     def descriptors(proc):
         return {fd.name: str(fd.readlink()) for fd in (proc / "fd").iterdir()}
 
-    fds = descriptors(audio)
-    parent = descriptors(browser)
+    # Check IPC on both sides of the network scan. A helper can queue audio
+    # on an existing socket, or reconnect a download without changing PIDs.
+    processes = (browser.parent / pid for pid in tree)
+    before = {proc: descriptors(proc) for proc in processes}
+
+    def quiet():
+        return audio_connections_idle(before[audio], before[browser], binary)
+
+    return (quiet() and network_idle() and quiet()
+            and all(descriptors(proc) == fds for proc, fds in before.items()))
+
+
+def audio_connections_idle(fds, parent, binary):
     # Chromium inherits its log sockets. Every other socket must be a quiet
     # anonymous stream to the browser itself, never an audio server.
     peers = {}
@@ -620,9 +631,7 @@ def preview_connections_idle(tree, browser, audio, binary):
         if peer not in parent.values() or peers.get(peer) != target:
             return False
         connected = True
-    # An existing network helper can resume a download during the audio check.
-    return (connected and network_idle()
-            and descriptors(audio) == fds and descriptors(browser) == parent)
+    return connected
 
 
 def warm_preview(server_pid, members, procfs=Path("/proc")):

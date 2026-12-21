@@ -1497,6 +1497,8 @@ class WatcherTest(unittest.TestCase):
         process("71", server, flags, "72 73 75")
         audio = "--type=utility --utility-sub-type=audio.mojom.AudioService"
         process("75", "71", audio)
+        for pid in helpers:
+            (proc / pid / "fd").mkdir()
 
         def link(pid, fd, target):
             entry = proc / pid / "fd" / str(fd)
@@ -1532,6 +1534,7 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(idle(logs + ipc.replace("0 0 * 31", "1 0 * 31")))
         self.assertFalse(idle(logs + ipc.replace("0 0 * 30", "0 1 * 30")))
         self.assertFalse(idle(logs + ipc.replace("* 31 * 30", "* 31 /run/user/1/pulse/native 30")))
+        self.assertFalse(idle(logs + ipc.replace("* 30 * 31", "/run/user/1/pulse/native 30 * 31")))
         link("71", 1, "socket:[12]")
         self.assertFalse(idle())
         link("71", 1, "socket:[10]")
@@ -1584,6 +1587,28 @@ class WatcherTest(unittest.TestCase):
             return 'tcp ESTAB 0 0 local remote users:(("chrome",pid=73,fd=8))' if downloading else ""
 
         with patch.object(watcher, "output", side_effect=resume_during_scan):
+            self.assertFalse(watcher.warm_preview(server, helpers, proc))
+
+        # Activity can also start on an existing IPC socket without changing any fd.
+        network_checked = False
+
+        def enqueue_during_network_scan(command, flags):
+            nonlocal network_checked
+            if flags == "-Hntaup":
+                network_checked = True
+                return ""
+            return logs + (ipc.replace("0 0 * 31", "1 0 * 31") if network_checked else ipc)
+
+        with patch.object(watcher, "output", side_effect=enqueue_during_network_scan):
+            self.assertFalse(watcher.warm_preview(server, helpers, proc))
+
+        def connect_after_network_scan(command, flags):
+            if flags == "-Hntaup":
+                link("73", 12, "socket:[80]")
+                return ""
+            return logs + ipc
+
+        with patch.object(watcher, "output", side_effect=connect_after_network_scan):
             self.assertFalse(watcher.warm_preview(server, helpers, proc))
 
     def test_preview_scope_must_stay_stable_during_inspection(self):
