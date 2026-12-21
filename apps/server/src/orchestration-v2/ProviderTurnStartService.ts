@@ -58,6 +58,7 @@ import {
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
+import { messageTextForSession } from "./NotificationMailbox.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
@@ -1391,7 +1392,7 @@ export const layer: Layer.Layer<
       const messageText = withMessageSenderNote(
         providerMessage,
         projectComposerContextForProvider({
-          text: providerMessage.text,
+          text: messageTextForSession(providerMessage, session),
           records: providerMessage.context?.records ?? [],
         }),
       );
@@ -3197,7 +3198,7 @@ export const layer: Layer.Layer<
           runtimePolicy: policy,
           message: {
             messageId: message.id,
-            text: message.text,
+            text: messageTextForSession(message, session),
             attachments: [],
             createdBy: message.createdBy,
             creationSource: message.creationSource,

@@ -45,7 +45,7 @@ const DEFAULT_TEXT_GENERATION_INSTANCE_ID = ProviderInstanceId.make("codex");
 
 // Legacy per-driver buckets would leak custom-instance models into stock instances.
 export function readInstanceCustomModels(
-  settings: UnifiedSettings,
+  settings: Pick<ServerSettings, "providerInstances">,
   instanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
 ): ReadonlyArray<CustomModelDefinition> {
@@ -113,7 +113,7 @@ function toAppModelOption(
 }
 
 export function readInstanceModelPreferences(
-  settings: UnifiedSettings,
+  settings: Pick<UnifiedSettings, "desktopHiddenModels" | "providerModelPreferences">,
   instanceId: ProviderInstanceId,
   driver: ProviderDriverKind,
 ): { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> } {

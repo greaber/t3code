@@ -4598,6 +4598,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             WHERE thread_id = ${threadId}
               AND (status IN ('pending','starting','running','waiting')
                 OR run_id IN (SELECT value FROM json_each(${cohortRunIds}))
+                -- A retained completion can refer to workers whose original turn has paged out.
+                OR run_id IN (
+                  SELECT json_extract(message.payload_json, '$.delegatedCompletion.parentRunId')
+                  FROM json_each(${cohortMessageIds}) AS wanted
+                  CROSS JOIN orchestration_v2_projection_messages AS message ON message.message_id = wanted.value
+                  WHERE message.thread_id = ${threadId} AND message.role = 'user'
+                  UNION ALL
+                  SELECT json_extract(message.payload_json, '$.delegatedCompletion.parentRunId')
+                  FROM orchestration_v2_projection_runs AS run
+                  CROSS JOIN orchestration_v2_projection_messages AS message ON message.run_id = run.run_id
+                  WHERE run.thread_id = ${threadId} AND run.status IN ('queued','preparing','starting','running','waiting')
+                    AND message.thread_id = ${threadId} AND message.role = 'user'
+                )
                 OR parent_node_id IN (SELECT value FROM json_each(${cohortNodeIds})))
             ORDER BY COALESCE(started_at, ''), subagent_id ASC
           `,

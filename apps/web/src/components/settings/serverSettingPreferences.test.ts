@@ -1,9 +1,15 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerSettingPreferences,
+  type ServerProvider,
   type ManagedPolicySummary,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -17,6 +23,8 @@ import {
   skipBlockedPreferenceWrites,
   withoutPreferredFields,
 } from "./serverSettingPreferences";
+
+const decodePreferences = Schema.decodeUnknownSync(ServerSettingPreferences);
 
 const settings = (overrides: Partial<ServerSettings> = {}): ServerSettings => ({
   ...DEFAULT_SERVER_SETTINGS,
@@ -209,6 +217,188 @@ describe("deciding when to write preferences", () => {
     prefs: Parameters<typeof nextPreferenceWrites>[2] = preferences,
     canWrite = true,
   ) => nextPreferenceWrites(attempts, connected, prefs, () => canWrite).map(({ patch }) => patch);
+
+  it("applies snoozes now and the exact default only when its provider and options are ready", () => {
+    const attempts: PreferenceSyncAttempts = new Map();
+    const instanceId = ProviderInstanceId.make("codex");
+    const selection = { instanceId, model: "example", options: [{ id: "effort", value: "high" }] };
+    const snoozePresets = [{ kind: "after", minutes: 45 }] as const;
+    const provider: ServerProvider = {
+      driver: ProviderDriverKind.make("codex"),
+      instanceId,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      slashCommands: [],
+      skills: [],
+      models: [
+        {
+          slug: "example",
+          name: "Example",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [{ id: "high", label: "High" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const desktop = { ...DEFAULT_CLIENT_SETTINGS, desktopHiddenModels: { codex: [] } };
+    const hidden = settings({
+      providerModelPreferences: { [instanceId]: { hiddenModels: ["example"], modelOrder: [] } },
+    });
+    const modelPreference = { defaultModelSelection: { driver: provider.driver, selection } };
+    const modelPatch = { defaultModelSelection: selection };
+    const reconnect = (client: typeof DEFAULT_CLIENT_SETTINGS) =>
+      nextPreferenceWrites(
+        new Map(),
+        [target({ settings: hidden, providers: [provider] })],
+        modelPreference,
+        () => true,
+        client,
+      ).map((write) => write.patch);
+    expect(reconnect(DEFAULT_CLIENT_SETTINGS)).toEqual([]);
+    expect.soft(reconnect(desktop)).toEqual([modelPatch]);
+    expect
+      .soft(
+        planServerSettingPreferencesPatch(modelPreference, settings(), undefined, [provider], {
+          ...desktop,
+          desktopHiddenModels: { codex: ["example"] },
+        }),
+      )
+      .toEqual({});
+    expect
+      .soft(
+        recordServerSettingPreferences({}, { kind: "all" }, modelPatch, {
+          sourceProviders: [{ ...provider, models: [] }],
+          sourceSettings: settings(),
+          clientSettings: desktop,
+        }),
+      )
+      .toBeNull();
+    expect
+      .soft(
+        recordServerSettingPreferences({}, { kind: "all" }, modelPatch, {
+          sourceProviders: [provider],
+          sourceSettings: hidden,
+          clientSettings: desktop,
+        }),
+      )
+      .toEqual(modelPreference);
+    const recorded = recordServerSettingPreferences(
+      {},
+      { kind: "all" },
+      { defaultModelSelection: selection, snoozePresets },
+      { sourceProviders: [provider], sourceSettings: settings() },
+    );
+    expect(decodePreferences(recorded)).toEqual(recorded);
+    const patch = { defaultModelSelection: selection, snoozePresets };
+    expect(
+      skipBlockedPreferenceWrites(
+        [
+          { environmentId: laptop, patch },
+          { environmentId: server, patch },
+        ],
+        { acceptsModel: (id) => id === laptop, policyOf: () => undefined, canWrite: () => true },
+      ),
+    ).toEqual([
+      { environmentId: laptop, patch },
+      { environmentId: server, patch: { snoozePresets } },
+    ]);
+    expect(
+      serverSettingPreferenceDifferences(
+        recorded!,
+        ["defaultModelSelection"],
+        [
+          {
+            environmentId: server,
+            label: "Server",
+            settings: settings(),
+            managedPolicy: undefined,
+            canWrite: true,
+            failure: undefined,
+            providers: [],
+          },
+          {
+            environmentId: laptop,
+            label: "Laptop",
+            settings: settings({ defaultModelSelection: selection }),
+            providers: [{ ...provider, driver: ProviderDriverKind.make("other") }],
+            managedPolicy: undefined,
+            canWrite: true,
+            failure: undefined,
+          },
+        ],
+      ),
+    ).toMatchObject([
+      { reason: "model or options unavailable" },
+      { label: "Laptop", reason: "model or options unavailable" },
+    ]);
+    expect(decide(attempts, [target()], recorded!)).toEqual([{ snoozePresets }]);
+    const connected = (snapshot: ServerProvider) =>
+      target({ settings: settings({ snoozePresets }), providers: [snapshot] });
+    for (const other of [
+      { ...provider, enabled: false },
+      { ...provider, availability: "unavailable" as const },
+      { ...provider, driver: ProviderDriverKind.make("other") },
+      { ...provider, instanceId: ProviderInstanceId.make("another") },
+      { ...provider, models: [] },
+      { ...provider, models: provider.models.map((model) => ({ ...model, capabilities: null })) },
+    ]) {
+      expect(decide(attempts, [connected(other)], recorded!)).toEqual([]);
+    }
+    const whenRefreshing = (driver: string, customModels: readonly string[], isCustom: boolean) =>
+      planServerSettingPreferencesPatch(
+        recorded!,
+        settings({
+          snoozePresets,
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make(driver),
+              enabled: true,
+              config: { customModels },
+            },
+          },
+        }),
+        undefined,
+        [{ ...provider, models: provider.models.map((item) => ({ ...item, isCustom })) }],
+      );
+    expect.soft(whenRefreshing("other", [], false)).toEqual({});
+    expect.soft(whenRefreshing("codex", [], true)).toEqual({});
+    expect
+      .soft(whenRefreshing("codex", ["example"], true))
+      .toEqual({ defaultModelSelection: selection });
+    expect(decide(attempts, [connected(provider)], recorded!)).toEqual([
+      { defaultModelSelection: selection },
+    ]);
+    expect(decide(attempts, [connected(provider)], recorded!)).toEqual([]);
+    const reconnected = { ...connected(provider), generation: 2 };
+    expect(decide(attempts, [{ ...reconnected, providers: undefined }], recorded!)).toEqual([]);
+    expect(decide(attempts, [{ ...reconnected, providers: [] }], recorded!)).toEqual([]);
+    expect(decide(attempts, [reconnected], recorded!)).toEqual([modelPatch]);
+    const reset = recordServerSettingPreferences(
+      recorded!,
+      { kind: "all" },
+      { defaultModelSelection: null },
+    );
+    expect(decodePreferences(reset).defaultModelSelection).toBeNull();
+    expect(
+      decide(
+        attempts,
+        [target({ settings: settings({ defaultModelSelection: selection, snoozePresets }) })],
+        reset!,
+      ),
+    ).toEqual([{ defaultModelSelection: null }]);
+  });
 
   it("waits for the session, including one that failed to load, and for write permission", () => {
     const attempts: PreferenceSyncAttempts = new Map();

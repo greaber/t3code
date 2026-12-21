@@ -28,6 +28,34 @@ describe("ClusterBackupService", () => {
   it.effect("uploads changed WIP git bundles once and deduplicates unchanged sweeps", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const git = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-git-" });
+      const run = (...args: string[]) =>
+        git.run({ cwd, command: "git", operation: "ClusterBackupService.test", args });
+      yield* run("init", "--quiet", "--initial-branch=main");
+      const tracked = path.join(cwd, "main.ts");
+      yield* fs.writeFileString(tracked, "one");
+      yield* run("add", "main.ts");
+      yield* run(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+      );
+      yield* fs.writeFileString(tracked, "two");
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cluster-backup-test-" });
+      const files = Array.from({ length: 11 }, (_, i) => ({
+        id: "photo-" + i,
+        mimeType: "image/png",
+      }));
+      const ids = [threadId, ThreadId.make("thread-2")];
+      let attachmentPuts = 0;
+      let reject = true;
       const blobPuts: Array<string> = [];
       const bundleMetaPuts: Array<string> = [];
       const existingBlobs = new Set<string>();
@@ -58,8 +86,16 @@ describe("ClusterBackupService", () => {
             );
           }
           if (request.method === "PUT") {
+            if (request.headers["x-t3-blob-kind"] === "attachment") {
+              attachmentPuts++;
+            } else {
+              blobPuts.push(sha);
+            }
+            if (reject)
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(request, new Response("Rejected", { status: 503 })),
+              );
             existingBlobs.add(sha);
-            blobPuts.push(sha);
             return Effect.succeed(
               HttpClientResponse.fromWeb(request, new Response("{}", { status: 200 })),
             );
@@ -67,7 +103,9 @@ describe("ClusterBackupService", () => {
         }
         if (
           request.method === "PUT" &&
-          request.url.endsWith(`/_cluster/mirror/nodes/macbook/threads/${threadId}/bundle`)
+          ids.some((id) =>
+            request.url.endsWith(`/_cluster/mirror/nodes/macbook/threads/${id}/bundle`),
+          )
         ) {
           bundleMetaPuts.push(request.url);
           return Effect.succeed(
@@ -80,7 +118,7 @@ describe("ClusterBackupService", () => {
       });
 
       const testLayer = ClusterBackupService.layer.pipe(
-        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-cluster-backup-test-" })),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
         Layer.provide(
           Layer.mock(ServerEnvironment.ServerEnvironment)({
             getEnvironmentId: Effect.succeed(envId),
@@ -94,55 +132,53 @@ describe("ClusterBackupService", () => {
                 snapshotSequence: 1,
                 projects: [],
                 archivedThreads: [],
-                threads: [
-                  {
-                    id: threadId,
-                    projectId,
-                    title: "Dirty worktree thread",
-                    createdBy: "user" as const,
-                    creationSource: "web" as const,
-                    providerInstanceId,
-                    modelSelection: {
-                      instanceId: providerInstanceId,
-                      provider: "claudeAgent" as const,
-                      model: "claude-opus-4-6",
-                    },
-                    runtimeMode: "auto" as const,
-                    interactionMode: "default" as const,
-                    branch: "grant/feature",
-                    worktreePath: "/tmp/wt",
-                    lineage: {
-                      rootThreadId: threadId,
-                      parentThreadId: null,
-                      relationshipToParent: null,
-                      forkedFromItemId: null,
-                    },
-                    forkedFrom: null,
-                    activeProviderThreadId: null,
-                    latestRunId: null,
-                    activeRunId: null,
-                    status: "idle" as const,
-                    pendingRuntimeRequest: null,
-                    latestVisibleMessage: null,
-                    latestUserMessageAt: now,
-                    hasActionableProposedPlan: false,
-                    pendingBackgroundTasks: [],
-                    providerInstanceHistory: [],
-                    itemCount: 0,
-                    visibleItemCount: 0,
-                    createdAt: now,
-                    updatedAt: now,
-                    archivedAt: null,
-                    settledOverride: null,
-                    settledAt: null,
-                    deletedAt: null,
+                threads: ids.map((id) => ({
+                  id,
+                  projectId,
+                  title: "Dirty worktree thread",
+                  createdBy: "user" as const,
+                  creationSource: "web" as const,
+                  providerInstanceId,
+                  modelSelection: {
+                    instanceId: providerInstanceId,
+                    provider: "claudeAgent" as const,
+                    model: "claude-opus-4-6",
                   },
-                ],
+                  runtimeMode: "auto" as const,
+                  interactionMode: "default" as const,
+                  branch: "grant/feature",
+                  worktreePath: cwd,
+                  lineage: {
+                    rootThreadId: id,
+                    parentThreadId: null,
+                    relationshipToParent: null,
+                    forkedFromItemId: null,
+                  },
+                  forkedFrom: null,
+                  activeProviderThreadId: null,
+                  latestRunId: null,
+                  activeRunId: null,
+                  status: "idle" as const,
+                  pendingRuntimeRequest: null,
+                  latestVisibleMessage: null,
+                  latestUserMessageAt: now,
+                  hasActionableProposedPlan: false,
+                  pendingBackgroundTasks: [],
+                  providerInstanceHistory: [],
+                  itemCount: 0,
+                  visibleItemCount: 0,
+                  createdAt: now,
+                  updatedAt: now,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  deletedAt: null,
+                })),
               }),
             getThreadRecords: () =>
               Effect.succeed({
                 thread: {} as never,
-                messages: [],
+                messages: [{ attachments: files }],
               } as never),
           }),
         ),
@@ -152,7 +188,7 @@ describe("ClusterBackupService", () => {
               Effect.succeedSome({
                 id: projectId,
                 title: "t3code",
-                workspaceRoot: "/d/repos/t3code",
+                workspaceRoot: cwd,
                 defaultModelSelection: null,
                 scripts: [],
                 createdAt: DateTime.formatIso(now),
@@ -177,41 +213,8 @@ describe("ClusterBackupService", () => {
               }),
           }),
         ),
-        Layer.provide(
-          Layer.mock(VcsProcess.VcsProcess)({
-            run: (input) =>
-              Effect.succeed({
-                exitCode: 0 as VcsProcess.VcsProcessOutput["exitCode"],
-                stdout: input.args.includes("HEAD")
-                  ? "1111111111111111111111111111111111111111\n"
-                  : " M file.ts\n",
-                stderr: "",
-                stdoutTruncated: false,
-                stderrTruncated: false,
-              }),
-          }),
-        ),
-        Layer.provide(
-          Layer.mock(HandoffGit.HandoffGit)({
-            pack: ({ outDir, handoffId }) =>
-              Effect.gen(function* () {
-                const fs = yield* FileSystem.FileSystem;
-                const p = yield* Path.Path;
-                const bundlePath = p.join(outDir, `${handoffId}.bundle`);
-                yield* fs.writeFile(bundlePath, new Uint8Array([9, 8, 7, 6])).pipe(Effect.orDie);
-                return {
-                  bundlePath,
-                  bundleBytes: 4,
-                  branch: "grant/feature",
-                  tip: "1111111111111111111111111111111111111111",
-                  snapshot: "2222222222222222222222222222222222222222",
-                  baseRemoteUrl: null,
-                };
-              }).pipe(Effect.provide(NodeServices.layer)),
-          }),
-        ),
+        Layer.provide(HandoffGit.layer),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, fakeHttp)),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
       vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
@@ -219,20 +222,57 @@ describe("ClusterBackupService", () => {
         const res = yield* ClusterBackupService.ClusterBackupService.pipe(
           Effect.flatMap((svc) =>
             Effect.gen(function* () {
-              const first = yield* svc.syncOnce();
-              const second = yield* svc.syncOnce();
-              return { first, second };
+              const sync = () =>
+                svc.syncOnce().pipe(Effect.map((result) => result.bundlesUploaded));
+              for (const file of files) {
+                yield* fs.writeFileString(
+                  path.join(baseDir, "userdata", "attachments", file.id + ".png"),
+                  file.id,
+                );
+              }
+              expect(yield* svc.syncOnce()).toEqual({ bundlesUploaded: 0, attachmentsUploaded: 0 });
+              expect(attachmentPuts).toBe(10);
+              expect(blobPuts).toHaveLength(1);
+              expect(bundleMetaPuts).toHaveLength(0);
+              reject = false;
+              const first = yield* sync();
+              const unchanged = yield* sync();
+              yield* fs.writeFileString(tracked, "six");
+              const edited = yield* sync();
+              yield* fs.makeDirectory(path.join(cwd, "new"));
+              const untracked = path.join(cwd, "new", "file");
+              yield* fs.writeFileString(untracked, "one");
+              const added = yield* sync();
+              yield* fs.writeFileString(untracked, "two");
+              const rewritten = yield* sync();
+              return { first, unchanged, edited, added, rewritten, final: yield* sync() };
             }),
           ),
           Effect.provide(testLayer),
         );
-        expect(res.first.bundlesUploaded).toBe(1);
-        expect(res.second.bundlesUploaded).toBe(0);
-        expect(blobPuts).toHaveLength(1);
-        expect(bundleMetaPuts).toHaveLength(1);
+        expect(res).toEqual({
+          first: 2,
+          unchanged: 0,
+          edited: 2,
+          added: 2,
+          rewritten: 2,
+          final: 0,
+        });
+        expect(blobPuts).toHaveLength(5);
+        expect(new Set(blobPuts.slice(1)).size).toBe(4);
+        expect(attachmentPuts).toBe(21);
+        for (const id of ids) {
+          expect(bundleMetaPuts.filter((url) => url.endsWith(`/${id}/bundle`))).toHaveLength(4);
+        }
       } finally {
         vi.unstubAllEnvs();
       }
-    }),
+    }).pipe(
+      Effect.provide(
+        VcsProcess.layer.pipe(
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
   );
 });

@@ -11,6 +11,12 @@ T3 Code supports running parallel agents—either spawned natively by a provider
 
 > Tip: Type `@` and part of a model name (such as `@opus` or `@opus:opencode`) in your prompt to tell the agent which model to delegate to without changing the current thread's model.
 
+## Coordinator
+
+On web and desktop, open **Coordinator** beside the sidebar search box. It uses your project filter and groups open threads by what needs your input, blocked work, progress and results. Snoozed and settled threads stay in their own lists.
+
+Expand a thread to see the latest update from its coordinator, pending questions, plan progress and task counts. Open a worker asking for input or choose **Open thread** to answer in the original conversation. Closing the overview leaves the work running.
+
 ## Follow and manage subagents
 
 - **Another local project**: Ask for a subagent in a project you've added to T3 Code. It stays under the current thread and works in that project's folder. An isolated worktree starts from the remote default branch when the project uses that setting and the branch is available. Otherwise it starts from the project's current commit.

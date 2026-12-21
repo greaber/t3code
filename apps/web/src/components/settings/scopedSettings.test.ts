@@ -30,6 +30,7 @@ import {
   type PendingScopedWrite,
 } from "./scopedSettings";
 import { resolveSettingsScope } from "./settingsScope";
+import { skipBlockedPreferenceWrites } from "./serverSettingPreferences";
 
 function environment(
   id: string,
@@ -621,6 +622,54 @@ describe("scoped settings writes", () => {
       third.label,
     ]);
     expect(persistServer).toHaveBeenCalledTimes(4);
+  });
+
+  it("settles a queued shared model save without sending it if the model disappears", async () => {
+    const settings = server.serverConfig!.settings;
+    const write = createScopedSettingsWriter(() => settings);
+    const save = {};
+    const patch = {
+      defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "removed" },
+    };
+    let pending: readonly PendingScopedWrite[] = [
+      { save, environmentId: server.environmentId, patch },
+    ];
+    let available = true;
+    const persist = vi.fn(async () => {
+      available = false;
+      return { _tag: "Success" as const };
+    });
+    const first = write(
+      [server],
+      (current) => planScopedSettingsPatch(all, current, { defaultAutoPull: true }),
+      persist,
+      vi.fn(),
+    );
+    const queued = write(
+      [server],
+      (current) => {
+        const plan = planScopedSettingsPatch(all, current, patch);
+        return {
+          ...plan,
+          serverWrites: skipBlockedPreferenceWrites(plan.serverWrites, {
+            acceptsModel: () => available,
+            policyOf: () => undefined,
+            canWrite: () => true,
+          }),
+        };
+      },
+      persist,
+      vi.fn(),
+      (environmentId) => {
+        pending = settlePendingScopedWrites(pending, { save, environmentId }, () => settings);
+      },
+    );
+    await first;
+    const result = await queued;
+    expect.soft(persist).toHaveBeenCalledTimes(1);
+    expect.soft(result.savedEnvironmentCount).toBe(0);
+    expect.soft(result.failedEnvironments).toEqual([]);
+    expect(pending).toEqual([]);
   });
 
   describe("rapid project saves on one environment", () => {

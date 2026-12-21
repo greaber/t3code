@@ -7,12 +7,21 @@ import {
   isManagedSettingPath,
   type ManagedPolicySummary,
   readsIdleCompactionModes,
+  resolveProjectProviderInstanceEnabled,
+  type ServerProvider,
   type ServerSettings,
   ServerSettingPreferences,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
+import { resolveModelPreferences } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
 
+import { readInstanceCustomModels, readInstanceModelPreferences } from "../../modelSelection";
+import {
+  deriveProviderInstanceEntries,
+  isProviderInstancePickerReady,
+} from "../../providerInstances";
 import type { ResolvedSettingsScope } from "./settingsScope";
 
 export type ServerSettingPreferenceKey = keyof typeof ServerSettingPreferences.fields;
@@ -41,6 +50,62 @@ function serverValue(settings: ServerSettings, key: ServerSettingPreferenceKey):
   return key === "idleCompaction" ? globalIdleCompaction(settings) : settings[key];
 }
 
+function preferredValue(preferences: ServerSettingPreferences, key: ServerSettingPreferenceKey) {
+  if (key !== "defaultModelSelection") return preferences[key];
+  const model = preferences.defaultModelSelection;
+  return model == null ? model : model.selection;
+}
+
+export function acceptsDefaultModel(
+  preference: ServerSettingPreferences["defaultModelSelection"],
+  settings: ServerSettings,
+  providers: readonly ServerProvider[] | undefined,
+  client: ClientSettings = DEFAULT_CLIENT_SETTINGS,
+): boolean {
+  if (preference === null) return true;
+  if (preference === undefined) return false;
+  const { driver, selection } = preference;
+  const { instanceId, model, options } = selection;
+  const provider = providers?.find(
+    (item) => item.instanceId === instanceId && item.driver === driver,
+  );
+  const configured = settings.providerInstances[instanceId];
+  if (
+    !provider ||
+    (configured !== undefined && configured.driver !== driver) ||
+    !resolveProjectProviderInstanceEnabled(settings, null, instanceId) ||
+    !isProviderInstancePickerReady(deriveProviderInstanceEntries([provider])[0]!)
+  )
+    return false;
+  const advertised = provider.models.find((item) => item.slug === model);
+  if (!advertised) return false;
+  const visibility = readInstanceModelPreferences(
+    { ...client, ...resolveModelPreferences(settings, client) },
+    instanceId,
+    driver,
+  );
+  if (!advertised.isCustom && visibility.hiddenModels.includes(model)) return false;
+  // A provider snapshot can still list custom models removed from the current settings.
+  if (
+    advertised.isCustom &&
+    !readInstanceCustomModels(settings, instanceId, driver).some((item) => item.slug === model)
+  )
+    return false;
+  if (
+    advertised.subProvider &&
+    provider.subProviders?.some(
+      (part) => part.name === advertised.subProvider && part.unavailableReason !== undefined,
+    )
+  )
+    return false;
+  return (options ?? []).every(({ id, value }) => {
+    const descriptor = advertised.capabilities?.optionDescriptors?.find((item) => item.id === id);
+    return descriptor?.type === "boolean"
+      ? typeof value === "boolean"
+      : descriptor?.options.some((option) => option.id === value) === true;
+  });
+}
+
 function isPreferenceLocked(
   policy: ManagedPolicySummary | undefined,
   key: ServerSettingPreferenceKey,
@@ -57,7 +122,12 @@ export function recordServerSettingPreferences(
   current: ServerSettingPreferences,
   scope: Pick<ResolvedSettingsScope, "kind">,
   patch: ServerSettingsPatch,
-  options?: { readonly onlyExisting?: boolean },
+  options?: {
+    readonly onlyExisting?: boolean;
+    readonly sourceProviders?: readonly ServerProvider[] | undefined;
+    readonly sourceSettings?: ServerSettings | undefined;
+    readonly clientSettings?: ClientSettings;
+  },
 ): ServerSettingPreferences | null {
   if (scope.kind !== "all") return null;
   const next: Record<string, unknown> = { ...current };
@@ -65,7 +135,26 @@ export function recordServerSettingPreferences(
   for (const key of PREFERENCE_KEYS) {
     if (patch[key] === undefined) continue;
     if (options?.onlyExisting && current[key] === undefined) continue;
-    next[key] = patch[key];
+    if (key === "defaultModelSelection" && patch[key] != null) {
+      const selection = patch[key];
+      const source = options?.sourceProviders?.find(
+        (item) => item.instanceId === selection.instanceId,
+      );
+      if (!source || !options?.sourceSettings) continue;
+      const preference = { driver: source.driver, selection };
+      if (
+        !acceptsDefaultModel(
+          preference,
+          options.sourceSettings,
+          options.sourceProviders,
+          options.clientSettings,
+        )
+      )
+        continue;
+      next[key] = preference;
+    } else {
+      next[key] = patch[key];
+    }
     recorded = true;
   }
   return recorded ? (next as ServerSettingPreferences) : null;
@@ -103,6 +192,7 @@ export function skipBlockedPreferenceWrites<
 >(
   writes: readonly W[],
   environment: {
+    readonly acceptsModel?: (environmentId: EnvironmentId) => boolean;
     readonly policyOf: (environmentId: EnvironmentId) => ManagedPolicySummary | undefined;
     readonly canWrite: (environmentId: EnvironmentId, patch: ServerSettingsPatch) => boolean;
   },
@@ -112,6 +202,12 @@ export function skipBlockedPreferenceWrites<
     const fields = Object.keys(write.patch);
     const kept = fields.filter((field) => {
       const key = preferenceKeyOf(field);
+      if (
+        key === "defaultModelSelection" &&
+        write.patch.defaultModelSelection !== null &&
+        !environment.acceptsModel?.(write.environmentId)
+      )
+        return false;
       return key === null || !isPreferenceLocked(policy, key);
     });
     if (kept.length === 0) return [];
@@ -133,12 +229,19 @@ export function planServerSettingPreferencesPatch(
   preferences: ServerSettingPreferences,
   settings: ServerSettings,
   policy: ManagedPolicySummary | undefined,
+  providers?: readonly ServerProvider[],
+  client?: ClientSettings,
 ): ServerSettingsPatch {
   const patch: ServerSettingsPatch = {};
   for (const key of PREFERENCE_KEYS) {
-    const value = preferences[key];
+    const value = preferredValue(preferences, key);
     if (value === undefined || isPreferenceLocked(policy, key)) continue;
     if (Equal.equals(serverValue(settings, key), value)) continue;
+    if (
+      key === "defaultModelSelection" &&
+      !acceptsDefaultModel(preferences.defaultModelSelection, settings, providers, client)
+    )
+      continue;
     const write: ServerSettingsPatch =
       key === "idleCompaction"
         ? idleCompactionPatch(settings, preferences.idleCompaction!)
@@ -156,6 +259,7 @@ export interface PreferenceSyncTarget {
   readonly environmentId: EnvironmentId;
   readonly generation: number;
   readonly settings: ServerSettings;
+  readonly providers?: readonly ServerProvider[] | undefined;
   readonly managedPolicy: ManagedPolicySummary | undefined;
   /** False until the auth session has loaded; a failed load also waits for a retry. */
   readonly sessionReady: boolean;
@@ -178,6 +282,7 @@ export function nextPreferenceWrites(
   connected: readonly PreferenceSyncTarget[],
   preferences: ServerSettingPreferences,
   canWrite: (environmentId: EnvironmentId, patch: ServerSettingsPatch) => boolean,
+  client?: ClientSettings,
 ) {
   const connectedIds = new Set(connected.map((target) => target.environmentId));
   for (const environmentId of attempts.keys()) {
@@ -189,6 +294,8 @@ export function nextPreferenceWrites(
       preferences,
       target.settings,
       target.managedPolicy,
+      target.providers,
+      client,
     );
     if (Object.keys(patch).length === 0 || !canWrite(target.environmentId, patch)) return [];
     const key = JSON.stringify(patch);
@@ -207,6 +314,7 @@ export interface ServerSettingPreferenceTarget {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly settings: ServerSettings;
+  readonly providers?: readonly ServerProvider[] | undefined;
   readonly managedPolicy: ManagedPolicySummary | undefined;
   readonly canWrite: boolean;
   /** Why this app's last write of the preferences failed there, if it did. */
@@ -218,6 +326,7 @@ function differenceReason(
   target: ServerSettingPreferenceTarget,
   preferences: ServerSettingPreferences,
   differing: readonly ServerSettingPreferenceKey[],
+  modelUnavailable: boolean,
 ): string {
   if (differing.some((key) => isPreferenceLocked(target.managedPolicy, key))) {
     return m(msg("managed there"));
@@ -230,6 +339,7 @@ function differenceReason(
   ) {
     return m(msg("can't store Never, update T3 Code there"));
   }
+  if (modelUnavailable) return m(msg("model or options unavailable"));
   return target.failure === undefined
     ? m(msg("not applied yet"))
     : m(msg("not saved: {reason}", { reason: target.failure }));
@@ -240,13 +350,24 @@ export function serverSettingPreferenceDifferences(
   preferences: ServerSettingPreferences,
   keys: readonly string[],
   targets: readonly ServerSettingPreferenceTarget[],
+  client?: ClientSettings,
 ) {
   const followed = keys.filter(isServerSettingPreferenceKey);
   return targets.flatMap((target) => {
+    const modelUnavailable =
+      followed.includes("defaultModelSelection") &&
+      preferences.defaultModelSelection != null &&
+      !acceptsDefaultModel(
+        preferences.defaultModelSelection,
+        target.settings,
+        target.providers,
+        client,
+      );
     const differing = followed.filter(
       (key) =>
         preferences[key] !== undefined &&
-        !Equal.equals(serverValue(target.settings, key), preferences[key]),
+        ((key === "defaultModelSelection" && modelUnavailable) ||
+          !Equal.equals(serverValue(target.settings, key), preferredValue(preferences, key))),
     );
     return differing.length === 0
       ? []
@@ -254,7 +375,7 @@ export function serverSettingPreferenceDifferences(
           {
             environmentId: target.environmentId,
             label: target.label,
-            reason: differenceReason(target, preferences, differing),
+            reason: differenceReason(target, preferences, differing, modelUnavailable),
           },
         ];
   });

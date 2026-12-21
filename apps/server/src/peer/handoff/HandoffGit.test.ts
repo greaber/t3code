@@ -244,6 +244,166 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     ),
   );
 
+  it.effect(
+    "restores the original bytes when a new attribute changes an unchanged file's encoding",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const handoff = yield* HandoffGit.HandoffGit;
+          const { laptop, box, root, outDir } = yield* repos;
+          yield* sh(laptop, ["checkout", "--quiet", "-b", "attributes"]);
+          const bytes = Buffer.from("Write-Output 'ok'\n", "utf16le");
+          const script = path.join(laptop, "script.ps1");
+          yield* fs.writeFile(script, bytes);
+          yield* fs.utimes(script, 1000000000, 1000000000);
+          yield* sh(laptop, ["add", "script.ps1"]);
+          yield* sh(laptop, ["commit", "--quiet", "-m", "Store raw script"]);
+          yield* fs.writeFileString(
+            path.join(laptop, ".gitattributes"),
+            "*.ps1 working-tree-encoding=UTF-16LE\n",
+          );
+          const packed = yield* handoff.pack({ cwd: laptop, handoffId: "attributes", outDir });
+          const worktreePath = path.join(root, "resumed");
+          yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: null });
+          assert.deepEqual(
+            Buffer.from(yield* fs.readFile(path.join(worktreePath, "script.ps1"))),
+            bytes,
+          );
+        }),
+      ),
+  );
+
+  it.effect("captures files written outside the sparse cone and keeps omitted files intact", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, root, outDir } = yield* repos;
+        yield* sh(laptop, ["checkout", "--quiet", "-b", "sparse"]);
+        const outside = path.join(laptop, "outside");
+        yield* fs.makeDirectory(outside);
+        yield* fs.writeFileString(path.join(outside, "edit.ts"), "old");
+        yield* fs.writeFileString(path.join(outside, "omitted.ts"), "original");
+        yield* sh(laptop, ["add", "outside"]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "Outside the cone"]);
+        yield* sh(laptop, ["sparse-checkout", "set", "--cone", "inside"]);
+        assert.isFalse(yield* fs.exists(outside));
+        yield* fs.makeDirectory(outside);
+        // Keep a materialized file outside the cone stat-clean when its encoding changes.
+        const script = path.join(outside, "script.ps1");
+        const bytes = Buffer.from("Write-Output 'ok'\n", "utf16le");
+        yield* fs.writeFile(script, bytes);
+        yield* fs.utimes(script, 1000000000, 1000000000);
+        yield* sh(laptop, ["add", "--sparse", "--", "outside/script.ps1"]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "Store raw script outside the cone"]);
+        const before = yield* handoff.prepare({ cwd: laptop, handoffId: "before" });
+        yield* fs.writeFileString(path.join(outside, "edit.ts"), "changed");
+        const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited" });
+        assert.notEqual(edited.fingerprint, before.fingerprint);
+        yield* fs.writeFileString(path.join(outside, "new.ts"), "new");
+        yield* fs.writeFileString(
+          path.join(laptop, ".gitattributes"),
+          "*.ts text\n*.ps1 working-tree-encoding=UTF-16LE\n",
+        );
+        const packed = yield* handoff.pack({ cwd: laptop, handoffId: "sparse", outDir });
+        const worktreePath = path.join(root, "resumed");
+        yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: "sparse" });
+        const read = (file: string) => fs.readFileString(path.join(worktreePath, "outside", file));
+        assert.equal(yield* read("edit.ts"), "changed");
+        assert.equal(yield* read("omitted.ts"), "original");
+        assert.equal(yield* read("new.ts"), "new");
+        assert.deepEqual(
+          Buffer.from(yield* fs.readFile(path.join(worktreePath, "outside", "script.ps1"))),
+          bytes,
+        );
+        assert.equal(yield* sh(laptop, ["config", "--bool", "core.sparseCheckout"]), "true");
+        assert.equal(yield* sh(laptop, ["diff", "--cached", "--name-only"]), "");
+        assert.isFalse(yield* fs.exists(path.join(outside, "omitted.ts")));
+      }),
+    ),
+  );
+
+  it.effect("a dirty mirror does not run clean filters on unchanged tracked files", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop } = yield* repos;
+        const log = path.join(laptop, ".git", "filter-log");
+        yield* sh(laptop, ["config", "filter.audit.clean", "echo read >> .git/filter-log && cat"]);
+        yield* fs.writeFileString(path.join(laptop, ".gitattributes"), "old.ts filter=audit\n");
+        yield* fs.writeFileString(path.join(laptop, "old.ts"), "untouched\n");
+        // Keep the tracked entry outside Git's racy timestamp window.
+        yield* fs.utimes(path.join(laptop, "old.ts"), 1000000000, 1000000000);
+        yield* sh(laptop, ["add", "."]);
+        yield* sh(laptop, ["commit", "--quiet", "-m", "set filter"]);
+        assert.isTrue(yield* fs.exists(log));
+        yield* fs.remove(log);
+        yield* fs.writeFileString(path.join(laptop, "app.ts"), "dirty\n");
+        yield* handoff.prepare({ cwd: laptop, handoffId: "mirror-1" });
+        yield* handoff.prepare({ cwd: laptop, handoffId: "mirror-2" });
+        assert.isFalse(yield* fs.exists(log));
+      }),
+    ),
+  );
+
+  it.effect.each([
+    { flag: "assume-unchanged", tag: "h" },
+    { flag: "skip-worktree", tag: "S" },
+  ])("hands off edits hidden by $flag without changing the user index", ({ flag, tag }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, root, outDir } = yield* repos;
+        const clean = yield* handoff.prepare({ cwd: laptop, handoffId: "clean" });
+        yield* sh(laptop, ["update-index", "--" + flag, "app.ts"]);
+        yield* fs.writeFileString(path.join(laptop, "app.ts"), "hidden edit\n");
+        assert.deepEqual(yield* status(laptop), []);
+        const edited = yield* handoff.prepare({ cwd: laptop, handoffId: "edited" });
+        assert.notEqual(edited.fingerprint, clean.fingerprint);
+        const packed = yield* handoff.pack({ cwd: laptop, handoffId: "move", outDir });
+        const worktreePath = path.join(root, "resumed");
+        yield* handoff.apply({ ...packed, repoRoot: box, worktreePath, handoffId: "move" });
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "app.ts")), "hidden edit\n");
+        assert.equal(yield* sh(laptop, ["ls-files", "-v", "app.ts"]), tag + " app.ts");
+      }),
+    ),
+  );
+
+  it.effect("restores a mirrored bundle by its snapshot without the original handoff ID", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, outDir, root } = yield* repos;
+        const worktreePath = path.join(root, "resumed");
+        yield* workOnLaptop(laptop);
+        const packed = yield* handoff.pack({
+          cwd: laptop,
+          handoffId: "mirror-0123456789ab",
+          outDir,
+        });
+        yield* handoff.apply({
+          ...packed,
+          repoRoot: box,
+          worktreePath,
+          handoffId: null,
+        });
+        assert.equal(
+          yield* fs.readFileString(path.join(worktreePath, "app.ts")),
+          "export const version = 3;\n",
+        );
+      }),
+    ),
+  );
+
   it.effect("preserves a branch ending in a nonbreaking space, even when already checked out", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -525,6 +525,15 @@ export interface FetchedMachineCatalog {
   readonly skills: ServerProviderEntry["skills"];
 }
 
+// A live projection can outlast its socket. Tag it without retaining the closed session.
+const configSessionIds = new WeakMap<RpcSession, symbol>();
+
+export function isServerConfigFromSession(projection: ServerConfigProjection, session: RpcSession) {
+  return (
+    projection.sessionId !== undefined && projection.sessionId === configSessionIds.get(session)
+  );
+}
+
 function withFetchedMachineCatalogs(
   projection: ServerConfigProjection,
   catalogs: ReadonlyArray<FetchedMachineCatalog>,
@@ -703,23 +712,34 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     ) => Option.Option<ServerConfigProjection>;
     // Written and read inside the one update loop below.
     let fetchedCatalogs: ReadonlyArray<FetchedMachineCatalog> = [];
-    const configUpdates = subscribe(WS_METHODS.subscribeServerConfig, {
-      ...(subscription.omitKeybindings === true ? { omitKeybindings: true } : {}),
-      ...(subscription.environmentThemes === true ? { environmentThemes: true } : {}),
-      ...(subscription.usageLimitSources === true ? { usageLimitSources: true } : {}),
-      ...(subscription.hostPressure === true ? { hostPressure: true } : {}),
-      ...(subscription.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
-      ...(subscription.providerCatalogsOnDemand === true ? { providerCatalogsOnDemand: true } : {}),
-      ...(subscription.providerCatalogDigests === true ? { providerCatalogDigests: true } : {}),
-      ...(subscription.providerStatusDeltas === true ? { providerStatusDeltas: true } : {}),
-    }).pipe(
-      Stream.map((event): Update => (current) => {
+    const configUpdates = subscribeDynamicWithSession(WS_METHODS.subscribeServerConfig, () =>
+      Effect.succeed({
+        ...(subscription.omitKeybindings === true ? { omitKeybindings: true } : {}),
+        ...(subscription.environmentThemes === true ? { environmentThemes: true } : {}),
+        ...(subscription.usageLimitSources === true ? { usageLimitSources: true } : {}),
+        ...(subscription.hostPressure === true ? { hostPressure: true } : {}),
+        ...(subscription.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
+        ...(subscription.providerCatalogsOnDemand === true
+          ? { providerCatalogsOnDemand: true }
+          : {}),
+        ...(subscription.providerCatalogDigests === true ? { providerCatalogDigests: true } : {}),
+        ...(subscription.providerStatusDeltas === true ? { providerStatusDeltas: true } : {}),
+      }),
+    ).pipe(
+      Stream.map(([session, event]): Update => (current) => {
         const next = applyServerConfigProjection(current, event);
-        return fetchedCatalogs.length === 0
-          ? next
-          : Option.map(next, (projection) =>
-              withFetchedMachineCatalogs(projection, fetchedCatalogs),
-            );
+        if (Option.isNone(next) || next.value === Option.getOrUndefined(current)) return current;
+        let sessionId = configSessionIds.get(session);
+        if (sessionId === undefined) {
+          sessionId = Symbol();
+          configSessionIds.set(session, sessionId);
+        }
+        const projection = { ...next.value, sessionId };
+        return Option.some(
+          fetchedCatalogs.length === 0
+            ? projection
+            : withFetchedMachineCatalogs(projection, fetchedCatalogs),
+        );
       }),
     );
     const catalogUpdates = machineCatalogs.pipe(

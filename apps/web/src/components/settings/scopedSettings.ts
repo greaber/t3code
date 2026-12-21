@@ -594,6 +594,7 @@ export function createScopedSettingsWriter(
     plan: (environments: readonly ScopedSettingsEnvironment[]) => ScopedSettingsPlan,
     persistServer: ScopedSettingsPersistServer,
     persistClient: (patch: ClientSettingsPatch) => void,
+    onSkipped?: (environmentId: EnvironmentId) => void,
   ) =>
     persistScopedSettingsPlan(
       plan(environments),
@@ -608,10 +609,14 @@ export function createScopedSettingsWriter(
           const continues =
             copy !== null && response !== undefined && (response.copy === copy || isOwnEcho(copy));
           const settings = continues ? response.settings : copy;
-          const replanned =
-            settings === null ? null : plan(withSettings(environments, environmentId, settings));
-          const write =
-            replanned?.serverWrites.find((next) => next.environmentId === environmentId) ?? planned;
+          const replanned = plan(
+            settings === null ? environments : withSettings(environments, environmentId, settings),
+          );
+          const write = replanned.serverWrites.find((next) => next.environmentId === environmentId);
+          if (!write) {
+            onSkipped?.(environmentId);
+            return { write: planned, result: { _tag: "Skipped" as const } };
+          }
           const result = await persistServer({ environmentId, input: { patch: write.patch } });
           const savedCopy = readSettings(environmentId);
           if (result._tag === "Success" && result.value !== undefined && savedCopy !== null) {
@@ -659,7 +664,9 @@ async function persistScopedSettingsPlan(
   plan: ScopedSettingsPlan,
   persistWrite: (write: ScopedServerWrite) => Promise<{
     readonly write: ScopedServerWrite;
-    readonly result: Awaited<ReturnType<ScopedSettingsPersistServer>>;
+    readonly result:
+      | Awaited<ReturnType<ScopedSettingsPersistServer>>
+      | { readonly _tag: "Skipped" };
   }>,
   persistClient: (patch: ClientSettingsPatch) => void,
 ) {
@@ -680,6 +687,7 @@ async function persistScopedSettingsPlan(
   const failedEnvironments = writes.flatMap((environment, index) => {
     if (saved(index)) return [];
     const result = results[index];
+    if (result?.status === "fulfilled" && result.value.result._tag === "Skipped") return [];
     if (result?.status === "fulfilled" && result.value.result._tag === "Success") {
       return [
         {
@@ -691,7 +699,9 @@ async function persistScopedSettingsPlan(
     const error: unknown =
       result?.status === "rejected"
         ? result.reason
-        : result?.status === "fulfilled" && result.value.result.cause
+        : result?.status === "fulfilled" &&
+            result.value.result._tag === "Failure" &&
+            result.value.result.cause
           ? Cause.squash(result.value.result.cause)
           : undefined;
     return [

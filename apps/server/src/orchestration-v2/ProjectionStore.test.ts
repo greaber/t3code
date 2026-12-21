@@ -5005,6 +5005,29 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         subagentPage.subagents?.map((agent) => [agent.id, agent.model]),
         [[subagentId, "claude-haiku-4-5-20251001"]],
       );
+      // A completion can wake the coordinator after the delegating run left the window.
+      yield* sql`
+        UPDATE orchestration_v2_projection_messages
+        SET payload_json = json_set(payload_json, '$.delegatedCompletion',
+          json_object('parentRunId', 'run:bounded-sql-history:580', 'generation', 1,
+            'taskIds', json_array(${subagentId})))
+        WHERE thread_id = ${threadId} AND message_id = 'message:bounded-sql-history:1000'
+      `;
+      const wake = yield* committed(
+        projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 76 }),
+      );
+      const reopened = buildBoundedThreadStreamSnapshot(wake).projection;
+      assert.deepEqual(reopened.messages.at(-1)?.delegatedCompletion?.taskIds, [subagentId]);
+      assert.deepEqual(
+        reopened.subagents.map((task) => task.id),
+        [subagentId],
+      );
+      assert.isFalse(reopened.runs.some((run) => run.id === "run:bounded-sql-history:580"));
+      yield* sql`
+        UPDATE orchestration_v2_projection_messages
+        SET payload_json = json_remove(payload_json, '$.delegatedCompletion')
+        WHERE thread_id = ${threadId} AND message_id = 'message:bounded-sql-history:1000'
+      `;
       yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`;
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
