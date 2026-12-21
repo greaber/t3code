@@ -228,8 +228,11 @@ all finished by then, and the thread has no pending request.
 
 A persistent preview profile can keep Chromium running after the last tab closes.
 For both ordinary idle updates and guarded handoffs, the watcher verifies the browser
-belongs to this server and checks its whole process tree and network activity. An
-open page, a download in progress or an unknown helper still blocks the update.
+belongs to this server and checks its whole process tree and network activity.
+Chromium’s audio helper can stay open if its only connections are inherited
+log sockets and quiet streams to the browser. An open page, a download in
+progress, an audio device, an external audio connection or an unrecognized
+helper or file descriptor still blocks the update.
 
 Check the user journal for
 `t3-restart-when-idle.service`. After a refusal the watcher retries on the next

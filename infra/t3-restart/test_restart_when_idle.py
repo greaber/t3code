@@ -1405,7 +1405,7 @@ class WatcherTest(unittest.TestCase):
         binary.unlink()
         self.assertFalse(known())
 
-    def test_only_an_empty_server_owned_preview_browser_can_be_idle(self):
+    def preview_tree(self, server):
         proc = self.base / "proc"
         groups = self.base / "cgroups"
         self.stack.enter_context(patch.object(watcher, "CGROUPS", groups))
@@ -1415,7 +1415,6 @@ class WatcherTest(unittest.TestCase):
         exe = self.base / "tools/chrome-headless-shell/linux64/158.0.8127.88/chrome-headless-shell"
         profile = watcher.DATA / "server-browser/profiles/default"
         flags = f"--remote-debugging-pipe --user-data-dir={profile}"
-        server = "70"
 
         def process(pid, parent, args, children="", executable=exe):
             root = proc / pid
@@ -1432,6 +1431,11 @@ class WatcherTest(unittest.TestCase):
         process("72", "71", "--type=zygote", "74")
         process("73", "71", "--type=utility --utility-sub-type=network.mojom.NetworkService")
         process("74", "72", "--type=gpu-process")
+        return proc, moved, profile, flags, process
+
+    def test_only_an_empty_server_owned_preview_browser_can_be_idle(self):
+        server = "70"
+        proc, moved, profile, flags, process = self.preview_tree(server)
         # Chromium can move just the browser process into its own systemd scope.
         helpers = {"72", "73", "74"}
         self.preflight.return_value = ""
@@ -1481,6 +1485,90 @@ class WatcherTest(unittest.TestCase):
         for args in (flags + " --single-process", "--user-data-dir=/tmp/unrelated --remote-debugging-pipe",
                      "--remote-debugging-pipe", f"--user-data-dir={profile}"):
             process("71", server, args, "72 73")
+            self.assertFalse(watcher.warm_preview(server, helpers, proc))
+
+    def test_preview_audio_requires_idle_browser_connections_and_no_audio_device(self):
+        server = "70"
+        proc, moved, _, flags, process = self.preview_tree(server)
+        exe = (proc / "71/exe").readlink()
+        helpers = {"72", "73", "74"}
+        # A persistent profile can launch audio after Chromium moved to its own scope.
+        moved.write_text("71\n75\n")
+        process("71", server, flags, "72 73 75")
+        audio = "--type=utility --utility-sub-type=audio.mojom.AudioService"
+        process("75", "71", audio)
+
+        def link(pid, fd, target):
+            entry = proc / pid / "fd" / str(fd)
+            entry.parent.mkdir(exist_ok=True)
+            entry.unlink(missing_ok=True)
+            entry.symlink_to(target)
+            return entry
+
+        for pid in ("71", "75"):
+            link(pid, 0, "/dev/null")
+            link(pid, 1, "socket:[10]")
+            link(pid, 2, "socket:[20]")
+        link("71", 6, "socket:[30]")
+        link("75", 5, "socket:[31]")
+        link("75", 7, exe.parent / "icudtl.dat")
+        link("75", 8, "anon_inode:[eventpoll]")
+        link("75", 9, "pipe:[40]")
+        link("75", 10, "pipe:[40]")
+        logs = "u_str ESTAB 0 0 * 10 * 11\nu_str ESTAB 0 0 * 20 * 21\n"
+        ipc = "u_str ESTAB 0 0 * 31 * 30\nu_str ESTAB 0 0 * 30 * 31\n"
+
+        def idle(unix=logs + ipc, network=""):
+            def scan(command, flags):
+                self.assertEqual(command, "ss")
+                return {"-Hnxa": unix, "-Hntaup": network}[flags]
+            with patch.object(watcher, "output", side_effect=scan):
+                return watcher.warm_preview(server, helpers, proc)
+
+        self.assertTrue(idle())
+        self.assertFalse(idle(network='tcp ESTAB 0 0 local remote users:(("chrome",pid=73,fd=8))'))
+        self.assertFalse(idle(logs))
+        self.assertFalse(idle(logs + ipc.replace("* 31 * 30", "* 31 * 99")))
+        self.assertFalse(idle(logs + ipc.replace("0 0 * 31", "1 0 * 31")))
+        self.assertFalse(idle(logs + ipc.replace("0 0 * 30", "0 1 * 30")))
+        self.assertFalse(idle(logs + ipc.replace("* 31 * 30", "* 31 /run/user/1/pulse/native 30")))
+        link("71", 1, "socket:[12]")
+        self.assertFalse(idle())
+        link("71", 1, "socket:[10]")
+        for target in ("/dev/snd/pcmC0D0p", "/dev/snd/pcmC0D0c", "/memfd:pipewire (deleted)",
+                       "pipe:[50]", "socket:[60]", "/tmp/capture.raw"):
+            with self.subTest(target=target):
+                extra = link("75", 11, target)
+                self.assertFalse(idle())
+                extra.unlink()
+        process("75", "71", audio + " --utility-sub-type=network.mojom.NetworkService")
+        self.assertFalse(idle())
+        process("71", server, flags, "72 73")
+        process("72", "71", "--type=zygote", "74 75")
+        process("75", "72", audio)
+        self.assertFalse(idle())
+        process("72", "71", "--type=zygote", "74")
+        process("71", server, flags, "72 73 75 76")
+        process("75", "71", audio)
+        process("76", "71", audio)
+        (proc / "76/fd").symlink_to(proc / "75/fd")
+        moved.write_text("71\n75\n76\n")
+        self.assertFalse(idle())
+        process("76", "71", "--type=renderer")
+        self.assertFalse(idle())
+        process("71", server, flags, "72 73 75")
+        moved.write_text("71\n75\n")
+        self.assertTrue(idle())
+        (proc / "75/fd").rename(proc / "75/missing")
+        self.assertFalse(idle())
+        (proc / "75/missing").rename(proc / "75/fd")
+
+        def open_during_scan(command, flags):
+            if flags == "-Hnxa":
+                link("75", 11, "/dev/snd/pcmC0D0p")
+                return logs + ipc
+            return ""
+        with patch.object(watcher, "output", side_effect=open_during_scan):
             self.assertFalse(watcher.warm_preview(server, helpers, proc))
 
     def test_preview_scope_must_stay_stable_during_inspection(self):
