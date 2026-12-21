@@ -583,6 +583,57 @@ def session_host(group, session, procfs=Path("/proc")):
     return Host(scope, pid, fields[19])
 
 
+def preview_connections_idle(tree, browser, audio, binary):
+    def network_idle():
+        return tree.isdisjoint(re.findall(r"\bpid=(\d+),", output("ss", "-Hntaup")))
+
+    if audio is None:
+        return network_idle()
+
+    def descriptors(proc):
+        return {fd.name: str(fd.readlink()) for fd in (proc / "fd").iterdir()}
+
+    # Check IPC on both sides of the network scan. A helper can queue audio
+    # on an existing socket, or reconnect a download without changing PIDs.
+    processes = (browser.parent / pid for pid in tree)
+    before = {proc: descriptors(proc) for proc in processes}
+
+    def quiet():
+        return audio_connections_idle(before[audio], before[browser], binary)
+
+    return (quiet() and network_idle() and quiet()
+            and all(descriptors(proc) == fds for proc, fds in before.items()))
+
+
+def audio_connections_idle(fds, parent, binary):
+    # Chromium inherits its log sockets. Every other socket must be a quiet
+    # anonymous stream to the browser itself, never an audio server.
+    peers = {}
+    for row in output("ss", "-Hnxa").splitlines():
+        fields = row.split()
+        if (len(fields) == 8 and fields[:5] == ["u_str", "ESTAB", "0", "0", "*"]
+                and fields[6] == "*"):
+            peers[f"socket:[{fields[5]}]"] = f"socket:[{fields[7]}]"
+
+    if fds.get("0") != "/dev/null" or any(
+        fds.get(fd) not in peers or fds[fd] != parent.get(fd) for fd in ("1", "2")
+    ):
+        return False
+    connected = False
+    for fd, target in fds.items():
+        if fd in ("0", "1", "2") or target in ("anon_inode:[eventpoll]", "anon_inode:[eventfd]"):
+            continue
+        if re.fullmatch(r"pipe:\[\d+\]", target) and list(fds.values()).count(target) == 2:
+            continue
+        if Path(target).parent == binary.parent and target.endswith((".pak", ".bin", ".dat")):
+            continue
+        peer = peers.get(target)
+        if peer not in parent.values() or peers.get(peer) != target:
+            return False
+        connected = True
+    return connected
+
+
 def warm_preview(server_pid, members, procfs=Path("/proc")):
     # Chromium can move its main process into its own systemd scope. Prove
     # ownership and account for the entire tree, including other scopes.
@@ -626,6 +677,7 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
             return False
         pending = [(pid, server_pid)]
         tree = set()
+        audio = None
         while pending:
             member, parent = pending.pop()
             if member in tree:
@@ -639,7 +691,12 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
                 if owner != parent or binary != exe or len(roles) != 1:
                     return False
                 if roles[0] == "--type=utility":
-                    if "--utility-sub-type=network.mojom.NetworkService" not in args:
+                    services = [arg for arg in args if arg.startswith("--utility-sub-type=")]
+                    if services == ["--utility-sub-type=audio.mojom.AudioService"]:
+                        if owner != pid or audio is not None:
+                            return False
+                        audio = procfs / member
+                    elif services != ["--utility-sub-type=network.mojom.NetworkService"]:
                         return False
                 elif roles[0] not in ("--type=zygote", "--type=gpu-process"):
                     return False
@@ -652,8 +709,7 @@ def warm_preview(server_pid, members, procfs=Path("/proc")):
         if pid not in browser_scope or tree != pids | browser_scope:
             return False
         # A transfer can outlive its page, and its helper can change during ss.
-        connections = output("ss", "-Hntaup")
-        return (tree.isdisjoint(re.findall(r"\bpid=(\d+),", connections))
+        return (preview_connections_idle(tree, procfs / pid, audio, exe)
                 and set(scope_members.read_text().split()) == browser_scope)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
