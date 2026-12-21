@@ -241,8 +241,8 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(2, watcher.check(self.identity, allow_handoff=True)["agent runs"])
         self.assertFalse(self.host.called)
 
-    def checkpoint_servers(self):
-        self.identity = (*self.identity[:2], "0.1.13-grant.29", "0.1.13-grant.30")
+    def checkpoint_servers(self, current="0.1.13-grant.32"):
+        self.identity = (*self.identity[:2], current, "0.1.13-grant.33")
         self.snapshot.return_value = (self.identity, None, 1)
         self.marker.write_text(self.identity[3])
         self.key = watcher.generation()
@@ -262,6 +262,18 @@ class WatcherTest(unittest.TestCase):
         self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
         self.checkpoint_servers()
         self.assertIn("agent runs", watcher.check(self.identity))
+        self.assertEqual(b"commit\n", self.guarded())
+
+    def test_local_worker_requires_question_retry_on_the_outgoing_server(self):
+        self.turns()
+        self.db.executescript(DELEGATE)
+        for minor in (29, 30, 31):
+            with self.subTest(minor=minor):
+                self.identity = (*self.identity[:2], f"0.1.13-grant.{minor}", "0.1.13-grant.32")
+                self.snapshot.return_value = (self.identity, None, 1)
+                self.assertIn("subagents or deliveries", watcher.check(self.identity, allow_handoff=True))
+                self.host.assert_not_called()
+        self.checkpoint_servers()
         self.assertEqual(b"commit\n", self.guarded())
 
     def test_rechecks_queued_messages_and_delegated_tasks_under_reservation(self):
@@ -344,7 +356,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_only_a_recorded_remote_run_can_be_followed_after_restart(self):
         self.turns()
-        self.checkpoint_servers()
+        self.checkpoint_servers("0.1.13-grant.29")
         self.db.executescript(DELEGATE + """
             UPDATE orchestration_v2_projection_subagents
                SET driver='remote', child_thread_id=NULL, payload_json=
@@ -389,7 +401,7 @@ class WatcherTest(unittest.TestCase):
         ):
             with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
                 db.executescript(SCHEMA + RUNNING + QUEUE + DELEGATE + DELIVERY + change)
-                self.assertIsNone(watcher.handoff(db, watcher.work(db), checkpoints=True))
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version(self.identity[2])))
 
     def test_only_durable_async_questions_on_active_turns_can_wait(self):
         self.turns()
@@ -408,7 +420,7 @@ class WatcherTest(unittest.TestCase):
         ):
             with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
                 db.executescript(SCHEMA + RUNNING + NODES + QUESTION + change)
-                self.assertIsNone(watcher.handoff(db, watcher.work(db), checkpoints=True))
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version(self.identity[2])))
 
     def test_saved_question_can_outlive_its_turn_during_a_live_update(self):
         finished = """
@@ -426,7 +438,7 @@ class WatcherTest(unittest.TestCase):
             busy = watcher.work(db)
             self.assertEqual(busy["pending requests"], 2)
             self.assertIsNone(watcher.handoff(db, busy.copy()))
-            candidate = watcher.handoff(db, busy, checkpoints=True)
+            candidate = watcher.handoff(db, busy, current=watcher.grant_version("0.1.13-grant.29"))
             self.assertIsNotNone(candidate)
             self.assertEqual(len(candidate.questions), 1)
             self.assertEqual(len(candidate.requests), 1)
@@ -440,7 +452,7 @@ class WatcherTest(unittest.TestCase):
         ):
             with self.subTest(change=change), closing(sqlite3.connect(":memory:")) as db:
                 db.executescript(fixture + change)
-                self.assertIsNone(watcher.handoff(db, watcher.work(db), checkpoints=True))
+                self.assertIsNone(watcher.handoff(db, watcher.work(db), current=watcher.grant_version("0.1.13-grant.29")))
 
     def test_async_child_question_needs_its_saved_parent_notification(self):
         self.turns()

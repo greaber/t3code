@@ -111,9 +111,13 @@ checkpoint before that first restart.
 With an outgoing `0.1.13-grant.29` or later, the watcher also checks work attached
 to those turns. A queued follow-up must still be unsent on a transferring thread.
 Provider notifications with buffered output and deferred steers must finish
-first. A local delegated worker needs its own transferable Codex turn tied to
-the original task or its follow-up. A linked worker needs a saved remote run
-that T3 can follow again.
+first. A linked worker needs a saved remote run that T3 can follow again.
+A local delegated worker needs its own transferable Codex turn tied to the
+original task or its follow-up. The **running** server must already be
+`0.1.13-grant.32` or later for this case. Earlier versions can lose a child's
+question notification even if the restart is cancelled. Starting with that
+release, T3 rechecks the question and retries the notification when the
+server accepts messages again.
 A claimed result must belong to a saved message on a transferring or queued run.
 An asynchronous question can outlive its turn. A delegated question needs a
 saved parent notification unless a blocking wait delivers the live question
@@ -166,7 +170,8 @@ the notice. Check the journal for suppression or delivery failures. An ambiguous
 send is never retried automatically.
 
 To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
-Linux `t3` executable and `T3_HANDOFF_CODEX` to the native Codex executable.
+Linux `t3` executable from `0.1.13-grant.32` or later and `T3_HANDOFF_CODEX`
+to the native Codex executable.
 Run `python3 -B infra/t3-restart/test_codex_handoff.py`. It uses a local Responses
 stub, temporary home and private launcher. It checks command results and MCP calls
 across a restart, then takes a coordinator, its child, a saved question and a

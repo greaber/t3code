@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
 
 export const RestartAdmission = Context.Reference<
   ReturnType<typeof makeRestartAdmission> | undefined
@@ -8,11 +9,11 @@ export const RestartAdmission = Context.Reference<
 // Never wait for a dispatch that could itself be waiting for a provider response.
 // A restart loses to any operation already admitted.
 export function makeRestartAdmission() {
-  let paused = false;
+  const accepting = Latch.makeUnsafe(true);
   let cancelling = false;
   let active = 0;
   const enter = Effect.sync(() => {
-    if (paused) return false;
+    if (!accepting.isOpen()) return false;
     active++;
     return true;
   });
@@ -28,19 +29,16 @@ export function makeRestartAdmission() {
         leave,
       );
     },
-    pause: Effect.sync(() => {
-      if (paused || cancelling || active !== 0) return false;
-      paused = true;
-      return true;
-    }),
+    pause: Effect.sync(() => !cancelling && active === 0 && accepting.closeUnsafe()),
+    whenOpen: accepting.await,
     // A held MCP mutation can arrive as soon as the first helper resumes.
     beginCancellation: Effect.sync(() => {
       cancelling = true;
-      paused = false;
+      accepting.openUnsafe();
     }),
     resume: Effect.sync(() => {
       cancelling = false;
-      paused = false;
+      accepting.openUnsafe();
     }),
   };
 }

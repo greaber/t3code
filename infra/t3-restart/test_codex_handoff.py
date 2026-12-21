@@ -185,7 +185,7 @@ class LiveHandoff(unittest.TestCase):
                 watcher = runpy.run_path(str(Path(__file__).with_name("t3-restart-when-idle")))
                 with read_database() as db:
                     work = watcher["work"](db)
-                    candidate = watcher["handoff"](db, work, checkpoints=True)
+                    candidate = watcher["handoff"](db, work, current=watcher["grant_version"](version))
                     if candidate is None:
                         return None
                     self.assertFalse(candidate.needs_gap)
