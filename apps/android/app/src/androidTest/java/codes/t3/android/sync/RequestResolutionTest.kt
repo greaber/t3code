@@ -21,7 +21,7 @@ class RequestResolutionTest {
     private val db = Room.inMemoryDatabaseBuilder(context, T3Database::class.java).build()
     private val session = EnvironmentSyncSession(
         "server", db, { error("No network") }, T3AuthClient({ _, _ -> error("No network") }),
-        T3Notifier(context), { false }, { null to null }, {}, {},
+        T3Notifier(context), { false }, { null to null }, {}, {}, {},
     )
 
     @After
