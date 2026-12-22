@@ -1,4 +1,6 @@
 import {
+  ChatAttachmentId,
+  type ChatFileAttachment,
   EnvironmentId,
   MessageId,
   type OrchestrationV2TurnItem,
@@ -239,8 +241,8 @@ describe("stepComposerPromptHistory", () => {
 
 describe("stepInPromptHistoryWindow", () => {
   const threadId = ThreadId.make("thread");
-  const at = (second: number) => DateTime.makeUnsafe(Date.UTC(2026, 8, 4, 12, 0, second));
-  const base = (id: string, ordinal: number, startedAt: number, completedAt = startedAt) => ({
+  const at = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+  const base = (id: string, ordinal: number) => ({
     id: TurnItemId.make(id),
     threadId,
     runId: null,
@@ -252,17 +254,12 @@ describe("stepInPromptHistoryWindow", () => {
     ordinal,
     status: "completed" as const,
     title: null,
-    startedAt: at(startedAt),
-    completedAt: at(completedAt),
-    updatedAt: at(completedAt),
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
   });
-  const message = (
-    id: string,
-    ordinal: number,
-    text: string,
-    second = ordinal,
-  ): OrchestrationV2TurnItem => ({
-    ...base(id, ordinal, second),
+  const message = (id: string, ordinal: number, text: string): OrchestrationV2TurnItem => ({
+    ...base(id, ordinal),
     type: "user_message",
     messageId: MessageId.make(id),
     inputIntent: "steer",
@@ -275,9 +272,12 @@ describe("stepInPromptHistoryWindow", () => {
     id: string,
     ordinal: number,
     answers: Readonly<Record<string, string | ReadonlyArray<string>>>,
-    options: { readonly answeredAt?: number; readonly responseMode?: "message" } = {},
+    options: {
+      readonly responseMode?: "message";
+      readonly attachment?: ChatFileAttachment;
+    } = {},
   ): OrchestrationV2TurnItem => ({
-    ...base(id, ordinal, ordinal, options.answeredAt),
+    ...base(id, ordinal),
     type: "user_input_request",
     requestId: RuntimeRequestId.make(id),
     ...(options.responseMode ? { responseMode: options.responseMode } : {}),
@@ -290,7 +290,13 @@ describe("stepInPromptHistoryWindow", () => {
         { label: "Cold", description: "Cold" },
       ],
     })),
-    questionAnswer: { requestId: id, answers, attachmentsByQuestionId: {} },
+    questionAnswer: {
+      requestId: id,
+      answers,
+      attachmentsByQuestionId: options.attachment
+        ? Object.fromEntries(Object.keys(answers).map((key) => [key, [options.attachment!]]))
+        : {},
+    },
   });
   const entriesOf = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
     deriveTimelineEntriesFromVisibleTurnItems({
@@ -314,31 +320,44 @@ describe("stepInPromptHistoryWindow", () => {
     }
   };
 
-  it("recalls the messages the conversation shows, in the order they were sent", () => {
+  it("recalls the messages the conversation shows, in the order it shows them", () => {
+    const plan = 'Attached file "plan.md": "/srv/attachments/plan.md"';
     const entries = entriesOf([
       message("first", 1, "first"),
-      card(
-        "blocking",
-        2,
-        { start: "Cold", why: "because of the cache", also: ["1", "Cold"], who: "the data team" },
-        { answeredAt: 4 },
-      ),
+      card("blocking", 2, {
+        start: "Cold",
+        why: "because of the cache",
+        also: ["1", "Cold"],
+        who: "the data team",
+      }),
       message("while-asked", 3, "sent while the card was open"),
-      card("async", 5, { how: "slowly", when: "1" }, { responseMode: "message" }),
-      message("async-answer:async", 6, "1. slowly\n\n2. 1"),
-      card("picked", 7, { start: "1" }),
-      card("attached", 8, { file: 'Attached file "plan.md": "/srv/attachments/plan.md"' }),
-      // Queued before anything else, but its turn started last.
-      message("queued", 9, "queued"),
+      card("async", 4, { how: "slowly", when: "1" }, { responseMode: "message" }),
+      message("async-answer:async", 5, "1. slowly\n\n2. 1"),
+      card("picked", 6, { start: "1" }),
+      card(
+        "attached",
+        7,
+        { file: plan, start: `1\n\n${plan}` },
+        {
+          attachment: {
+            type: "file",
+            id: ChatAttachmentId.make("plan"),
+            name: "plan.md",
+            mimeType: "text/plain",
+            sizeBytes: 1,
+          },
+        },
+      ),
+      // Its turn started after the card was answered, whenever it was sent.
+      message("queued", 8, "queued"),
     ]);
-    const messages = [{ id: MessageId.make("queued"), createdAt: at(0) }];
-    expect(recallAll({ entries, messages, history: { historyCursor: null } })).toEqual([
+    expect(recallAll({ entries, history: { historyCursor: null } })).toEqual([
+      "queued",
       "1. slowly\n\n2. Warm",
+      "sent while the card was open",
       "the data team",
       "because of the cache",
-      "sent while the card was open",
       "first",
-      "queued",
     ]);
   });
 

@@ -95,6 +95,7 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
+import { replyMessage } from "../../questionAnswers";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
@@ -307,7 +308,7 @@ function AnswerBubbles({
 }) {
   return (
     <div className="flex flex-col gap-2">
-      {replies.map(({ questions, text, attachments }, index) => {
+      {replies.map((reply, index) => {
         const first = index === 0;
         const last = index === replies.length - 1;
         return (
@@ -315,10 +316,10 @@ function AnswerBubbles({
             // Agents can ask the same question twice, so only the position tells replies apart.
             // oxlint-disable-next-line react/no-array-index-key -- a card's replies never reorder
             key={index}
-            questions={questions}
+            questions={reply.questions}
             row={{
               ...row,
-              message: { ...row.message, text, attachments },
+              message: replyMessage(row.message, reply),
               groupedWithPrevious: first && row.groupedWithPrevious === true,
               groupedWithNext: last && row.groupedWithNext === true,
               continuesSteer: !first || row.continuesSteer === true,
@@ -1254,11 +1255,11 @@ function AnsweredQuestions({ questions }: { questions: ReadonlyArray<string> }) 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows whether the clamp hides text
   useLayoutEffect(() => {
     const element = ref.current;
-    if (!element || expanded) return;
+    if (!element || expanded || questions.length === 0) return;
     return observeResize(element, () =>
       setCutOff([...element.children].some((line) => line.scrollHeight > line.clientHeight)),
     );
-  }, [expanded]);
+  }, [expanded, questions]);
   const toggle = () => setExpanded((value) => !value);
   return (
     <div

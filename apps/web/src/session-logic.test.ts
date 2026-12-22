@@ -1308,6 +1308,46 @@ describe("native provider presentation in the v2 timeline", () => {
     expect(entry).not.toHaveProperty("entry.questionAnswer");
   });
 
+  it("keeps an answer that reads like a compaction command as an answer", () => {
+    const requestId = RuntimeRequestId.make("question");
+    const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base,
+        type: "user_input_request",
+        requestId,
+        responseMode: "message",
+        questions: [{ id: "next", header: "Next", question: "What next?", options: [] }],
+        questionAnswer: { requestId, answers: { next: "/compact" }, attachmentsByQuestionId: {} },
+      },
+      {
+        ...base,
+        id: TurnItemId.make("answer"),
+        type: "user_message",
+        messageId: MessageId.make(`async-answer:${requestId}`),
+        inputIntent: "turn_start",
+        // The server numbers a leading command so the provider does not run it.
+        text: "1. /compact",
+        createdBy: "user",
+        creationSource: "server",
+        attachments: [],
+      },
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: items.map(visible),
+        optimisticMessages: [],
+      }),
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows.at(-1)).toMatchObject({
+      kind: "message",
+      replies: [{ questions: ["What next?"], text: "/compact" }],
+    });
+  });
+
   it("shows a late async answer that started a later run where that run begins", () => {
     const requestId = RuntimeRequestId.make("late-question");
     const inRun = (item: OrchestrationV2TurnItem, runId: string, ordinal: number) =>

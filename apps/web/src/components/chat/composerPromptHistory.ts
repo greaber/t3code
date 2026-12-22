@@ -3,7 +3,6 @@ import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-mes
 import {
   EnvironmentContextRecord,
   type OrchestrationMessageContext,
-  type OrchestrationV2ConversationMessage,
   ThreadContextRecord,
 } from "@t3tools/contracts";
 import {
@@ -11,7 +10,7 @@ import {
   collectComposerContextReferences,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
-import { DateTime, Schema } from "effect";
+import { Schema } from "effect";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
 import type { TimelineEntry } from "../../session-logic";
 
@@ -233,51 +232,17 @@ export function stepComposerPromptHistory(input: {
 
 export interface ComposerPromptHistoryWindow {
   readonly entries: ReadonlyArray<TimelineEntry>;
-  /** The server's records, which keep when a queued message was sent rather than when it started. */
-  readonly messages?:
-    | ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "createdAt">>
-    | undefined;
   readonly history: Pick<ThreadHistoryMeta, "historyCursor" | "gaps">;
 }
 
-/** The user messages the conversation shows, in the order they were sent. */
-function sentMessages(
-  source: ComposerPromptHistoryWindow,
-  oldestOrdinal: number,
-): ReadonlyArray<ComposerPromptHistoryMessage> {
-  const sentAtById = new Map<string, string>(
-    source.messages?.map(({ id, createdAt }) => [id, DateTime.formatIso(createdAt)]),
+/** The messages an entry shows; a blocking answer counts only where the user typed it. */
+function shownMessages(entry: TimelineEntry): ReadonlyArray<ComposerPromptHistoryMessage> {
+  if (entry.kind === "message") return [entry.message];
+  if (entry.kind !== "work" || !entry.answer) return [];
+  const { message, replies } = entry.answer;
+  return replies.flatMap(({ text, typed }, index) =>
+    typed ? [{ id: `${message.id}:${index}`, role: message.role, text }] : [],
   );
-  return source.entries
-    .flatMap((entry) => {
-      const item =
-        entry.kind === "message"
-          ? entry.projectedItem?.item
-          : entry.kind === "work"
-            ? entry.entry.projectedItem?.item
-            : undefined;
-      if (item && item.ordinal < oldestOrdinal) return [];
-      if (entry.kind === "message") {
-        const { message } = entry;
-        return [{ sentAt: sentAtById.get(message.id) ?? message.createdAt, message }];
-      }
-      if (entry.kind !== "work" || !entry.answer) return [];
-      const { message, replies } = entry.answer;
-      return replies.flatMap(({ text, typed }, index) =>
-        typed
-          ? [
-              {
-                sentAt: message.createdAt,
-                message: { id: `${message.id}:${index}`, role: message.role, text },
-              },
-            ]
-          : [],
-      );
-    })
-    .toSorted((left, right) =>
-      left.sentAt < right.sentAt ? -1 : left.sentAt > right.sentAt ? 1 : 0,
-    )
-    .map(({ message }) => message);
 }
 
 // A jump to an old search result can leave a gap. Only the continuous tail is safe to
@@ -289,9 +254,16 @@ export function stepInPromptHistoryWindow(
   currentPrompt: string,
 ) {
   const gap = source.history.gaps?.at(-1);
-  const entries = buildComposerPromptHistoryEntries(
-    sentMessages(source, gap?.ordinal ?? -Infinity),
-  );
+  const messages = source.entries.flatMap((entry) => {
+    const row =
+      entry.kind === "message"
+        ? entry.projectedItem
+        : entry.kind === "work"
+          ? entry.entry.projectedItem
+          : undefined;
+    return gap === undefined || !row || row.item.ordinal >= gap.ordinal ? shownMessages(entry) : [];
+  });
+  const entries = buildComposerPromptHistoryEntries(messages);
   const step = stepComposerPromptHistory({ direction, entries, position, currentPrompt });
   const cursor = gap?.cursor ?? source.history.historyCursor;
   if (step || direction === "forward" || !cursor) return step;

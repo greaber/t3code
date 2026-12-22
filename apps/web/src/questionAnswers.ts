@@ -61,24 +61,25 @@ export function findQuestionCard(
   return undefined;
 }
 
-// The server appends these lines for the agent (its userInputAttachments.ts); the user attached
-// the files and never typed the paths.
-const JSON_STRING = String.raw`"(?:[^"\\\n]|\\.)*"`;
-const ATTACHMENT_LINE = String.raw`Attached (?:image|file) ${JSON_STRING}: ${JSON_STRING}(?: \(text extracted to: ${JSON_STRING}\))?`;
-const ATTACHMENT_LINES = new RegExp(
-  String.raw`(?:^|\n\n)${ATTACHMENT_LINE}(?:\n${ATTACHMENT_LINE})*(?=\n\n|$)`,
-  "g",
-);
 const ATTACHMENT_PLACEHOLDER = /(?:^|\n\n)(?:\d+\. )?\[Attachment\](?=\n\n|$)/g;
 
-function readableText(text: string): string {
-  return composerContextProviderTextForDisplay(text.replace(ATTACHMENT_LINES, ""));
+/** An async answer as people read it, without the note that stands in for a bare attachment. */
+function readableAsyncAnswer({ text, attachments }: SentAnswer): string {
+  const readable = composerContextProviderTextForDisplay(text);
+  return attachments.length > 0 ? readable.replace(ATTACHMENT_PLACEHOLDER, "").trim() : readable;
 }
 
-/** An async answer as people read it, without the note that stands in for a bare attachment. */
-function readableAsyncAnswer(text: string, hasAttachments: boolean): string {
-  const readable = readableText(text);
-  return hasAttachments ? readable.replace(ATTACHMENT_PLACEHOLDER, "").trim() : readable;
+/** Drops the file paths the server ends a blocking answer with (its userInputAttachments.ts). */
+function withoutAttachmentLines(value: string, attachments: ReadonlyArray<ChatAttachment>): string {
+  const lines = value.split("\n");
+  const added = lines.splice(-attachments.length, attachments.length);
+  const isAdded =
+    attachments.length > 0 &&
+    attachments.every(({ type, name }, index) =>
+      added[index]?.startsWith(`Attached ${type} ${JSON.stringify(name)}: "`),
+    );
+  // A blank line separates them from what the user wrote.
+  return isAdded && !lines.pop() ? lines.join("\n") : value;
 }
 
 function answerValues(value: unknown): ReadonlyArray<string> {
@@ -91,14 +92,20 @@ function answerValues(value: unknown): ReadonlyArray<string> {
 
 function cardReplies(card: QuestionCard) {
   return card.questions.flatMap((question, index) => {
-    const values = answerValues(card.questionAnswer?.answers[question.id]).flatMap((value) => {
+    const answer = card.questionAnswer?.answers[question.id];
+    const attachments = card.questionAnswer?.attachmentsByQuestionId[question.id] ?? [];
+    const values = answerValues(answer).flatMap((submitted) => {
+      const value = withoutAttachmentLines(submitted, attachments);
       const option = question.options.find(
         (candidate) => (candidate.value ?? candidate.label).trim() === value.trim(),
       );
-      const text = option?.label ?? readableText(value);
+      const text = option?.label ?? composerContextProviderTextForDisplay(value);
       return text.trim() === "" ? [] : [{ text, typed: option === undefined }];
     });
-    const attachments = card.questionAnswer?.attachmentsByQuestionId[question.id] ?? [];
+    if (question.multiSelect && !question.required && Array.isArray(answer) && !answer.length) {
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- the server sends these words for an async answer
+      values.push({ text: "None selected", typed: false });
+    }
     if (values.length === 0 && attachments.length === 0) return [];
     const reply: QuestionReply = {
       questions: [question.question],
@@ -149,9 +156,7 @@ function sentAsRecorded(sentAnswer: SentAnswer, card: QuestionCard): boolean {
     !("error" in sent) &&
     (sent.text === sentAnswer.text || sent.legacyText === sentAnswer.text) &&
     attachmentIds(Object.values(answer.attachmentsByQuestionId).flat()) ===
-      attachmentIds(sentAnswer.attachments) &&
-    // Choosing none of the options is sent as words that the card does not hold.
-    !Object.values(answer.answers).some((value) => Array.isArray(value) && value.length === 0)
+      attachmentIds(sentAnswer.attachments)
   );
 }
 
@@ -177,7 +182,7 @@ export function asyncAnswer(sentAnswer: SentAnswer, card: QuestionCard | undefin
       replies: replies.map(({ reply }) => reply),
     };
   } else {
-    const text = readableAsyncAnswer(sentAnswer.text, sentAnswer.attachments.length > 0);
+    const text = readableAsyncAnswer(sentAnswer);
     answer = card
       ? {
           text,
@@ -194,4 +199,15 @@ export function asyncAnswer(sentAnswer: SentAnswer, card: QuestionCard | undefin
   }
   asyncAnswers.set(sentAnswer, { card, answer });
   return answer;
+}
+
+/** One reply of an answer as its own message. Only the message's attachments carry preview URLs. */
+export function replyMessage(message: ChatMessage, reply: QuestionReply): ChatMessage {
+  return {
+    ...message,
+    text: reply.text,
+    attachments: reply.attachments.map(
+      (attachment) => message.attachments?.find(({ id }) => id === attachment.id) ?? attachment,
+    ),
+  };
 }

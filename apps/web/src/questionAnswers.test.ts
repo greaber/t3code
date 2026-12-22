@@ -11,7 +11,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { asyncAnswer, blockingAnswer } from "./questionAnswers";
+import { asyncAnswer, blockingAnswer, replyMessage } from "./questionAnswers";
 
 type Card = Extract<OrchestrationV2TurnItem, { type: "user_input_request" }>;
 type UserMessage = Extract<OrchestrationV2TurnItem, { type: "user_message" }>;
@@ -104,6 +104,25 @@ describe("blockingAnswer", () => {
     ]);
   });
 
+  it("strips only the lines added for the files that were attached", () => {
+    const plan = file("plan.md");
+    const line = 'Attached file "plan.md": "/srv/a/plan.md"';
+    const typed = `Keep this line:\n\n${line}`;
+    expect(
+      blockingAnswer(
+        card(
+          { picked: `pg\n\n${line}`, several: ["pg", line], quoted: `${typed}\n\n${line}`, typed },
+          { picked: [plan], several: [plan], quoted: [plan] },
+        ),
+      )?.replies.map(({ text, typed }) => ({ text, typed })),
+    ).toEqual([
+      { text: "Postgres", typed: false },
+      { text: "Postgres", typed: false },
+      { text: typed, typed: true },
+      { text: typed, typed: true },
+    ]);
+  });
+
   it("has nothing to show for a card that was skipped", () => {
     expect(blockingAnswer(card({ why: "" }))).toBeNull();
   });
@@ -131,6 +150,32 @@ describe("asyncAnswer", () => {
     expect(asyncAnswer(message, undefined)).toEqual({
       text: `1. ${OPEN_CODE}\n\n2. pg\n\n3. ${readableReviewComment}`,
     });
+  });
+
+  it("keeps the other answers apart when an optional multi-select was left empty", () => {
+    const answered = card({ databases: [], why: "Not yet" });
+    const loaded: Card = {
+      ...answered,
+      questions: answered.questions.map((asked) => ({
+        ...asked,
+        multiSelect: asked.id === "databases",
+      })),
+    };
+    const replies = [
+      { questions: ["databases?"], text: "None selected", attachments: [], typed: false },
+      { questions: ["why?"], text: "Not yet", attachments: [], typed: true },
+    ];
+    expect(asyncAnswer(sent("1. None selected\n\n2. Not yet"), loaded).replies).toEqual(replies);
+    expect(blockingAnswer(loaded)?.replies).toEqual(replies);
+  });
+
+  it("draws attachments with the message's preview URLs", () => {
+    const notes = file("notes.txt");
+    const loaded = card({ why: "See the file" }, { why: [notes] });
+    const [reply] = asyncAnswer(sent("See the file", [notes]), loaded).replies!;
+    const previewed = { ...notes, previewUrl: "blob:notes" };
+    const message = { ...blockingAnswer(loaded)!.message, attachments: [previewed] };
+    expect(replyMessage(message, reply!).attachments).toEqual([previewed]);
   });
 
   it("shows an edited message as it was sent, not what the card recorded", () => {

@@ -307,11 +307,17 @@ export function QueuedRunsControl({
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
           const { message } = item;
-          const text =
+          const answer =
             message && isAsyncAnswerMessageId(message.id)
               ? asyncAnswer(message, findQuestionCard(message.id, projection?.visibleTurnItems))
-                  .text
-              : item.text;
+              : undefined;
+          // Images show as thumbnails; any other file sent as the whole answer needs its name.
+          const text = answer
+            ? answer.text ||
+              item.attachments
+                .flatMap((file) => (isImageAttachment(file) ? [] : file.name))
+                .join(", ")
+            : item.text;
           const previewText = isAttachmentOnlyBootstrapPrompt(text)
             ? ""
             : composerFileLinksToPlainText(

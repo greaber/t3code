@@ -47,7 +47,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../../session-logic";
-import type { QuestionReply } from "../../questionAnswers";
+import { isAsyncAnswerMessageId, type QuestionReply } from "../../questionAnswers";
 import { type ChatMessage, type ProposedPlan, type TurnDiffSummary } from "../../types";
 import {
   idleCompactionOf,
@@ -760,6 +760,11 @@ export function resolveAssistantMessageCopyState({
     text: hasText ? (visible ? renderCodexDirectivesForCopy(text) : text) : null,
     visible,
   };
+}
+
+/** An answer to a question can read `/compact` without being one. */
+function isCompactionPrompt(message: ChatMessage): boolean {
+  return isCompactionCommandMessage(message) && !isAsyncAnswerMessageId(message.id);
 }
 
 function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<TimelineEntry>) {
@@ -1858,7 +1863,7 @@ export function deriveMessagesTimelineRows(
     if (
       entry.kind === "message" &&
       entry.message.runId !== null &&
-      isCompactionCommandMessage(entry.message)
+      isCompactionPrompt(entry.message)
     ) {
       compactionRuns.set(entry.message.runId, idleCompactionOf(entry.message));
     } else if (entry.kind === "work" && entry.entry.runId) {
@@ -1902,7 +1907,7 @@ export function deriveMessagesTimelineRows(
       (entry) =>
         timelineEntryRunId(entry) === unsettledRunId &&
         !timelineEntryIsCompaction(entry) &&
-        !(entry.kind === "message" && isCompactionCommandMessage(entry.message)),
+        !(entry.kind === "message" && isCompactionPrompt(entry.message)),
     );
   const runningCompactionRunId =
     activeRunIsCompaction && !compactionRunFinished ? unsettledRunId : null;
@@ -2345,8 +2350,7 @@ export function deriveMessagesTimelineRows(
     }
 
     const compactionRunId = timelineEntry.message.runId;
-    const compactionRun =
-      compactionRunId !== null && isCompactionCommandMessage(timelineEntry.message);
+    const compactionRun = compactionRunId !== null && isCompactionPrompt(timelineEntry.message);
     if (compactionRun) {
       if (!compactedRunIds.has(compactionRunId) && compactionRunId !== activeCompactionRunId) {
         const pending = compactionRunId === runningCompactionRunId;
@@ -2695,6 +2699,7 @@ function replaceStreamingMessageRows(
       continue;
     }
     if (entry.kind !== "message" || previousEntry.kind !== "message") return null;
+    if (entry.replies !== previousEntry.replies) return null;
     if (
       entry.projectedItem !== previousEntry.projectedItem &&
       (entry.projectedItem === undefined ||

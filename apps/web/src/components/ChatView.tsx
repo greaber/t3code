@@ -1774,7 +1774,6 @@ export default function ChatView(props: ChatViewProps) {
         .filter(isCompleteTurnItemRow);
       return {
         history: appAtomRegistry.get(environmentThreadDetails.historyAtom(routeThreadDetailRef)),
-        messages: serverProjection?.messages,
         entries: deriveTimelineEntriesFromVisibleTurnItems({
           visibleTurnItems: rows.filter(
             ({ item }) => item.type === "user_message" || item.type === "user_input_request",
@@ -4010,7 +4009,6 @@ export default function ChatView(props: ChatViewProps) {
                                 promptHistory={{
                                   entries: timelineEntries,
                                   history: serverThreadHistory,
-                                  messages: serverProjection?.messages,
                                 }}
                                 loadEarlierPromptHistory={loadEarlierPromptHistory}
                                 forceExpandedOnMobile={
