@@ -3,12 +3,12 @@ import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
 import { useNavigation } from "@react-navigation/native";
 import {
-  claimThreadOpen,
   nextShownOrder,
   threadSearchSubject,
   type EnvironmentThreadSearchMatch,
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
+import { pickThread } from "@t3tools/client-runtime/state/thread-visits";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
 import {
@@ -58,8 +58,6 @@ import { useCanShareWithGuest } from "../threads/useCanShareWithGuest";
 import { useCanMoveThreads } from "../../state/threadHandoff";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
-import { threadEnvironment } from "../../state/threads";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
@@ -242,7 +240,6 @@ export function CommandPalette(props: {
   const delegatedUnderParent = useDelegatedUnderParent();
   const activeThreadRef = parseActiveThreadPath(props.pathname);
   const activeThread = useThreadShell(activeThreadRef);
-  const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   const environments = useWorkspaceEnvironments();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const [query, setQuery] = useState("");
@@ -493,7 +490,7 @@ export function CommandPalette(props: {
             project?.title,
             environments.length > 1 ? environment : null,
           ),
-          // Last among threads: picking the thread already open does nothing.
+          // Last among threads: the user is looking at it.
           ...(thread.environmentId === activeThread?.environmentId && thread.id === activeThread.id
             ? { secondary: true }
             : {}),
@@ -576,19 +573,9 @@ export function CommandPalette(props: {
     // A message result opens the thread at that message.
     const messageId = item.fromMessages ? contentMatchByKey.get(item.key)?.messageId : undefined;
     if (messageId) requestThreadMessageJump(item.key, messageId);
-    // A pick sends its open with the query, always, so the server records it;
-    // the thread screen then skips its own open. The open thread is no pick.
-    if (thread && !item.secondary) claimThreadOpen(thread.environmentId, thread.id, Date.now());
-    if (thread && thread.lastVisitedAt !== undefined && !item.secondary) {
-      void visitThread({
-        environmentId: thread.environmentId,
-        input: {
-          threadId: thread.id,
-          visitedAt: thread.updatedAt,
-          opened: true,
-          searchQuery: pickedQuery(query),
-        },
-      });
+    // The thread screen sends the open with this query. The open thread is no search pick.
+    if (thread && !item.secondary) {
+      pickThread({ environmentId: thread.environmentId, threadId: thread.id }, pickedQuery(query));
     }
     item.run();
   };

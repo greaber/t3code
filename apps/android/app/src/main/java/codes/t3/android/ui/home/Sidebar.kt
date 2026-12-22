@@ -2,6 +2,7 @@ package codes.t3.android.ui.home
 
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.ThreadRuntime
+import codes.t3.android.sync.MARKED_UNREAD_AT
 import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.thread.ThreadKey
@@ -16,9 +17,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlin.math.abs
-
-/** The visit time a server stores for Mark unread. */
-private const val MARKED_UNREAD_AT = 0L
 
 internal enum class Shelf { Pinned, Active, Working, Snoozed, Settled, Archived, Offline }
 
@@ -68,10 +66,14 @@ internal data class SidebarRow(
     val needsAttention get() = thread.needsAttention(nested)
     val markedUnread get() = thread.lastVisitedAt == MARKED_UNREAD_AT
 
+    /** Its visit time only says when its first message was sent. A side chat's later visit is a look. */
+    val neverOpened get() = thread.sidebar.neverOpened == true && seenAt == thread.lastVisitedAt
+
     /** Mirrors client-runtime's canMarkThreadUnread. Older servers refuse a thread that is still working. */
     fun canMarkUnread(whileWorking: Boolean): Boolean = when {
         shelf == Shelf.Archived || shelf == Shelf.Offline -> false
-        working && whileWorking -> true
+        // The server has nothing to mark before the first run.
+        working && whileWorking -> thread.sidebar.requestedAt != null
         else -> thread.sidebar.completedAt != null && thread.runtime in setOf("completed", "failed", "idle")
     }
 
@@ -100,13 +102,6 @@ internal data class Sidebar(
     val attention = searchable.filter { it.needsAttention }
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
-
-    /** The row that shows when the user last saw [key]. A side chat counts for its parent. */
-    fun seenRow(key: ThreadKey): SidebarRow? {
-        val row = row(key)
-        val parent = row?.thread?.sidebar?.takeIf { it.sideChat == true }?.parentThreadId ?: return row
-        return row(ThreadKey(key.environmentId, parent))
-    }
 }
 
 private data class InboxState(
@@ -143,8 +138,9 @@ internal class SidebarOrder {
             if (parent.key == thread.key) continue
             nested.add(thread.key)
             children.getOrPut(parent.key) { mutableListOf() }.add(thread)
-            if (thread.sidebar.sideChat == true && thread.lastVisitedAt != null) {
-                sideChatsSeenAt.merge(parent.key, thread.lastVisitedAt, ::maxOf)
+            val visitedAt = thread.lastVisitedAt.takeIf { it != MARKED_UNREAD_AT }
+            if (thread.sidebar.sideChat == true && visitedAt != null) {
+                sideChatsSeenAt.merge(parent.key, visitedAt, ::maxOf)
             }
             // A cached child still holds the parent until a fresh list confirms its return.
             if (thread.sidebar.parentEnvironmentId != null && thread.sidebar.blockedOnThreadWait != true &&

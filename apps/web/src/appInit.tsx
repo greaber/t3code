@@ -3,6 +3,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { pickThread } from "@t3tools/client-runtime/state/thread-visits";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
@@ -240,6 +241,17 @@ function startBrowserChromeThemeSync(router: AppRouter): void {
   router.subscribe("onResolved", resync);
 }
 
+/**
+ * Reports a navigation to the page already shown, such as clicking the open thread's row, a link to
+ * it, or its notification. The thread view does not remount for those.
+ */
+function startOpenThreadPicks(router: AppRouter): void {
+  router.subscribe("onBeforeLoad", ({ hrefChanged }) => {
+    const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+    if (!hrefChanged && target?.kind === "server") pickThread(target.threadRef);
+  });
+}
+
 /** Chat overlays belong to the thread they were opened in, so leaving its route drops them. */
 function startThreadOverlayRetention(router: AppRouter): void {
   router.subscribe("onResolved", () => {
@@ -300,6 +312,7 @@ export function startAppServices(): AppRouter {
   installCommandPaletteCommands(router);
   registerOpenFavoriteEditorCommand();
   startThreadOverlayRetention(router);
+  startOpenThreadPicks(router);
   // Drafts promote as their server threads arrive, wherever the user is.
   subscribeDraftThreadPromotion({
     registry: appAtomRegistry,

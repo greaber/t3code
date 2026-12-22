@@ -25,7 +25,7 @@ import {
 import { type EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import {
   formatWorkingDurationLabel,
-  isThreadMarkedUnread,
+  threadLastSeen,
   resolveThreadProviderStack,
 } from "@t3tools/client-runtime/state/models";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
@@ -344,7 +344,7 @@ function SidebarThreadTooltip({
   } | null;
   terminalStatus: TerminalStatusIndicator | null;
   terminalProcessCount: number;
-  /** Set where the row shows something else in its place. */
+  /** Set where the row itself shows something else. */
   runDuration?: ReactNode;
 }) {
   const driverKind = providerEntry?.driverKind ?? null;
@@ -906,7 +906,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
-  const markedUnread = isThreadMarkedUnread(thread);
+  const isAtWork = status === "preparing" || status === "working" || status === "waiting";
+  const lastSeen = isAtWork ? threadLastSeen(thread) : null;
+  const markedUnread = lastSeen?.kind === "unread";
+  // Outside the Working section the run time matters more than when the user last looked.
+  const shownSeen = props.inWorkingSection || markedUnread ? lastSeen : null;
   const shouldRecede =
     !markedUnread &&
     shouldRecedeSidebarThread({
@@ -1012,18 +1016,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
     : thread.modelSelection.model;
 
-  const isAtWork = status === "preparing" || status === "working" || status === "waiting";
-  const runDuration = isAtWork ? (
-    <WorkingDuration
-      environmentId={thread.environmentId}
-      startedAt={
-        status === "waiting"
-          ? (thread.latestRun?.completedAt ?? null)
-          : resolveWorkingStartedAt(thread)
-      }
-    />
-  ) : null;
-  const lastSeenAt = props.inWorkingSection && isAtWork ? (thread.lastSeenAt ?? null) : null;
+  const workStartedAt = !isAtWork
+    ? null
+    : status === "waiting"
+      ? (thread.latestRun?.completedAt ?? null)
+      : resolveWorkingStartedAt(thread);
+  const runDuration =
+    workStartedAt === null ? null : (
+      <WorkingDuration environmentId={thread.environmentId} startedAt={workStartedAt} />
+    );
   const detailsTooltip = (
     <SidebarThreadTooltip
       thread={checkoutThread}
@@ -1040,7 +1041,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       terminalStatus={terminalStatus}
       terminalProcessCount={terminalProcessCount}
       runDuration={
-        lastSeenAt !== null ? (
+        shownSeen !== null && runDuration !== null ? (
           <>
             {topStatus?.label} {runDuration}
           </>
@@ -1233,7 +1234,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     title: thread.title,
     statusLabel: pendingSync
       ? gt("Pending")
-      : topStatus && lastSeenAt !== null && markedUnread
+      : topStatus && markedUnread
         ? gt("{status}, unread", { status: topStatus.label })
         : (topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
@@ -1557,18 +1558,23 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             BackgroundThreadAnnouncer and the open thread's
             timeline speak status changes instead. */}
         {/* The Working section's heading says it already, and the time needs the room. */}
-        {lastSeenAt !== null && status === "working" && thread.goal?.status !== "active"
+        {props.inWorkingSection &&
+        shownSeen !== null &&
+        status === "working" &&
+        thread.goal?.status !== "active"
           ? null
           : topStatus.label}
-        {lastSeenAt !== null ? (
+        {shownSeen !== null ? (
           <span
             aria-hidden
             className={cn("whitespace-nowrap", !markedUnread && "font-normal text-secondary-label")}
           >
-            {markedUnread ? (
+            {shownSeen.kind === "unread" ? (
               <T context="thread status: marked unread">Unread</T>
+            ) : shownSeen.kind === "never" ? (
+              <T context="thread status: the user never opened it">Not opened</T>
             ) : (
-              <LastSeenLabel environmentId={thread.environmentId} seenAt={lastSeenAt} />
+              <LastSeenLabel environmentId={thread.environmentId} seenAt={shownSeen.at} />
             )}
           </span>
         ) : runDuration ? (
@@ -1893,7 +1899,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       )}
                     >
                       <TopStatusIcon icon={topStatus.icon} className="size-3" />
-                      {topStatus.label}
+                      {markedUnread ? (
+                        <T context="thread status: marked unread">Unread</T>
+                      ) : (
+                        topStatus.label
+                      )}
                     </span>
                   ) : (
                     <span className="text-xs">

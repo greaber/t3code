@@ -432,6 +432,15 @@ describe("v2 thread shell lists", () => {
       DateTime.formatIso(at(30)),
     );
     expect(show(at(10), child("a", fork, 40))).toBe(DateTime.formatIso(at(40)));
+    // A side chat the user marked unread says nothing about when they looked.
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [
+        { ...root, lastVisitedAt: null },
+        { ...child("a", fork, 40), lastVisitedAt: THREAD_MARKED_UNREAD_AT },
+      ],
+    });
+    expect(registry.get(quiet)?.lastSeenAt).toBeNull();
     expect(show(at(50), child("a", fork, 40))).toBe(DateTime.formatIso(at(50)));
     expect(show(THREAD_MARKED_UNREAD_AT, child("a", fork, 40))).toBe(
       DateTime.formatIso(THREAD_MARKED_UNREAD_AT),

@@ -601,7 +601,7 @@ private fun ThreadRowCard(
     onCopyId: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleSettle: () -> Unit,
-    marksWorkingUnread: StateFlow<Set<String>>,
+    marksWorkingUnread: StateFlow<Map<String, Boolean>>,
     onMarkUnread: () -> Unit,
     snoozePresets: StateFlow<Map<String, List<SnoozePresetSetting>>>,
     latestRow: () -> SidebarRow?,
@@ -714,13 +714,15 @@ private fun ThreadRowCard(
                     }
                     // The Working shelf orders by this time, so its rows show it.
                     val seenAt = row.seenAt.takeIf { row.shelf == Shelf.Working }
-                    val unread = seenAt != null && row.markedUnread
+                    val unread = row.working && row.markedUnread
                     Text(
                         text = if (row.shelf == Shelf.Snoozed) {
                             val labels = remember(row.timestamp) { snoozeWakeLabels(row.timestamp) }
                             labels.collectAsStateWithLifecycle(snoozeWakeLabel(row.timestamp, System.currentTimeMillis())).value
                         } else if (unread) {
                             "Unread"
+                        } else if (seenAt != null && row.neverOpened) {
+                            "Not opened"
                         } else if (seenAt != null) {
                             val labels = remember(seenAt) { lastSeenLabels(seenAt) }
                             labels.collectAsStateWithLifecycle(lastSeenLabel(seenAt, System.currentTimeMillis())).value

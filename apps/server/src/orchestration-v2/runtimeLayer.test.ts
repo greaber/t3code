@@ -1200,6 +1200,117 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
     }),
   );
 
+  it.effect(
+    "opening a side chat waits for its parent's command before ending the parent's mark",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const projectId = ProjectId.make("runtime-side-chat-visit-lock");
+        const parentId = ThreadId.make("runtime-side-chat-visit-lock-parent");
+        const sideChatId = ThreadId.make("runtime-side-chat-visit-lock-child");
+        yield* projects.create({
+          commandId: CommandId.make("runtime-side-chat-visit-lock-project"),
+          projectId,
+          title: "Side chat visit lock",
+          workspaceRoot: "/work/side-chat-visit-lock",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("runtime-side-chat-visit-lock-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: parentId,
+          projectId,
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("runtime-side-chat-visit-lock-message"),
+          threadId: parentId,
+          messageId: MessageId.make("runtime-side-chat-visit-lock-message"),
+          text: "Work",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "defer_start" },
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("runtime-side-chat-visit-lock-fork"),
+          sourceThreadId: parentId,
+          targetThreadId: sideChatId,
+          sourcePoint: { type: "latest_stable" },
+          sideChat: true,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        yield* TestClock.adjust("1 second");
+        const markHoldsParent = yield* Deferred.make<void>();
+        const releaseMark = yield* Deferred.make<void>();
+        const visitWaitsForParent = yield* Deferred.make<void>();
+        const withLock = executor.withLock;
+        let parentLockRequests = 0;
+        const locksTaken: Array<ThreadId> = [];
+        const observeLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLock"] = (
+          key,
+          effect,
+        ) =>
+          Effect.suspend(() => {
+            const taken = Effect.sync(() => locksTaken.push(key)).pipe(Effect.andThen(effect));
+            if (key !== parentId) return withLock(key, taken);
+            return ++parentLockRequests === 1
+              ? withLock(
+                  key,
+                  Deferred.succeed(markHoldsParent, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseMark)),
+                    Effect.andThen(taken),
+                  ),
+                )
+              : Deferred.succeed(visitWaitsForParent, undefined).pipe(
+                  Effect.andThen(withLock(key, taken)),
+                );
+          });
+        const lockSpy = vi.spyOn(executor, "withLock").mockImplementation(observeLock);
+        yield* Effect.gen(function* () {
+          const mark = yield* orchestrator
+            .dispatch({
+              type: "thread.mark-unread",
+              commandId: CommandId.make("runtime-side-chat-visit-lock-mark"),
+              threadId: parentId,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(markHoldsParent);
+          const visit = yield* orchestrator
+            .dispatch({
+              type: "thread.visit",
+              commandId: CommandId.make("runtime-side-chat-visit-lock-visit"),
+              threadId: sideChatId,
+              visitedAt: DateTime.formatIso(yield* DateTime.now),
+              opened: true,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(visitWaitsForParent);
+          yield* Deferred.succeed(releaseMark, undefined);
+          yield* Fiber.join(mark);
+          yield* Fiber.join(visit);
+          assert.deepEqual(locksTaken, [parentId, parentId, sideChatId]);
+          assert.notDeepEqual(
+            (yield* orchestrator.getThreadShell(parentId))?.lastVisitedAt,
+            THREAD_MARKED_UNREAD_AT,
+          );
+        }).pipe(Effect.ensuring(Effect.sync(() => lockSpy.mockRestore())));
+      }),
+  );
+
   it.effect("deleted sources keep the html_render pages any live fork shows", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;

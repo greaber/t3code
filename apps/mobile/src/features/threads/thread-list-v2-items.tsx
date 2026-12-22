@@ -28,8 +28,9 @@ import {
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
   formatWorkingDurationLabel,
-  isThreadMarkedUnread,
   resolveThreadWorkingStartedAt,
+  threadLastSeen,
+  type ThreadLastSeen,
 } from "@t3tools/client-runtime/state/models";
 import {
   THREAD_SEARCH_MAX_EXCLUDED_THREADS,
@@ -255,8 +256,8 @@ export type ThreadRowStatusValue =
       readonly label: StatusLabel;
       /** When the timer after the label started, or null for no timer. */
       readonly timerStartedAt: string | null;
-      /** Shown in place of the timer: when the user last saw the thread, or that it is unread. */
-      readonly lastSeen?: { readonly at: string; readonly markedUnread: boolean } | null;
+      /** Shown in place of the timer. */
+      readonly lastSeen?: ThreadLastSeen | null;
     };
 
 /** A thread row's run status, shared by the thread list and the Thread rows preview. */
@@ -320,8 +321,10 @@ export function ThreadRowStatus(props: {
         {value.lastSeen ? (
           <>
             {label.label === null ? null : " "}
-            {value.lastSeen.markedUnread ? (
+            {value.lastSeen.kind === "unread" ? (
               gt("Unread", { $context: "thread status: marked unread" })
+            ) : value.lastSeen.kind === "never" ? (
+              gt("Not opened", { $context: "thread status: the user never opened it" })
             ) : (
               <ThreadListV2LastSeen
                 environmentId={props.environmentId}
@@ -1070,11 +1073,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ...statusEntry,
     label: statusEntry.label === null ? null : m(statusEntry.label),
   };
-  const markedUnread = isThreadMarkedUnread(thread);
-  const lastSeen =
-    props.inWorkingSection && thread.lastSeenAt != null
-      ? { at: thread.lastSeenAt, markedUnread }
-      : null;
+  const seen = status === "working" || status === "waiting" ? threadLastSeen(thread) : null;
+  const markedUnread = seen?.kind === "unread";
+  const lastSeen = props.inWorkingSection || markedUnread ? seen : null;
   const recede = !markedUnread && shouldRecedeThreadRow({ status, selected });
   const pendingSync = useAtomValue(
     threadEnvironment.pendingSyncAtom(thread.environmentId),
@@ -1099,7 +1100,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       variant,
       woke: showsWoke,
       statusLabel:
-        spokenStatus && lastSeen?.markedUnread
+        spokenStatus && markedUnread
           ? gt("{status}, unread", { status: spokenStatus })
           : spokenStatus,
       timeLabel,
@@ -1701,7 +1702,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                   : status === "waiting"
                     ? (thread.latestRun?.completedAt ?? null)
                     : null,
-              lastSeen: status === "working" || status === "waiting" ? lastSeen : null,
+              lastSeen,
             }}
           />
         ) : undefined

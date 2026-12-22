@@ -119,6 +119,8 @@ data class SidebarInfo(
     val blockedOnThreadWait: Boolean? = null,
     val hasError: Boolean? = null,
     val quietStop: Boolean? = null,
+    /** Null when the server can't say, as for a thread older than open tracking. */
+    val neverOpened: Boolean? = null,
 ) {
     // A delegate's link may still be answerable after it has returned its result.
     fun finishedDelegateCard(kind: String?) =

@@ -1,4 +1,3 @@
-import { claimThreadOpen } from "@t3tools/client-runtime/state/thread-search";
 import { EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
@@ -28,6 +27,7 @@ vi.mock(import("../../state/threads"), async (original) => {
   };
 });
 
+import { HiddenThreadContext, SidePaneShownContext } from "./backgroundThread";
 import { ThreadVisitWatermark } from "./ThreadVisitWatermark";
 
 // Kept alive so a shell set before its tracker mounts is still there when it does.
@@ -45,7 +45,6 @@ function setShell(ref: ScopedThreadRef, updatedAt: string) {
     updatedAt,
     lastVisitedAt: "2026-01-01T00:00:00.000Z",
     latestRun: null,
-    lineage: { parentThreadId: null },
   });
 }
 
@@ -63,19 +62,16 @@ it("records the visit of the next thread at once after switching threads", async
   using _focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
   using _timers = fakeTimers();
   vi.setSystemTime(NOW);
-  // A palette pick already sent B's open with its query, so B's visit is a plain watermark advance.
-  claimThreadOpen(threadB.environmentId, threadB.threadId, NOW);
-
   await using screen = await render(
     <AppAtomRegistryProvider>
-      <ThreadVisitWatermark threadRef={threadA} />
+      <ThreadVisitWatermark threadRef={threadA} covered={false} />
     </AppAtomRegistryProvider>,
   );
   expect(visitedThreadIds()).toEqual(["a"]);
 
   await screen.rerender(
     <AppAtomRegistryProvider>
-      <ThreadVisitWatermark threadRef={threadB} />
+      <ThreadVisitWatermark threadRef={threadB} covered={false} />
     </AppAtomRegistryProvider>,
   );
 
@@ -100,7 +96,7 @@ it("does not mark a run that finishes in a background window as seen", async () 
 
   await using _screen = await render(
     <AppAtomRegistryProvider>
-      <ThreadVisitWatermark threadRef={threadC} />
+      <ThreadVisitWatermark threadRef={threadC} covered={false} />
     </AppAtomRegistryProvider>,
   );
   expect(visitedThreadIds()).toEqual(["c"]);
@@ -118,7 +114,6 @@ it("does not mark a run that finishes in a background window as seen", async () 
     updatedAt: completedAt,
     lastVisitedAt: "2026-01-02T00:00:00.000Z",
     latestRun: { completedAt },
-    lineage: { parentThreadId: null },
   });
   vi.advanceTimersByTime(60_000);
 
@@ -131,3 +126,39 @@ it("does not mark a run that finishes in a background window as seen", async () 
 
   expect(visitedThreadIds()).toEqual(["c", "c"]);
 });
+
+it.each(["under Settings", "in a closed panel", "behind a maximized panel"])(
+  "does not count a thread %s as seen, nor its return as an open",
+  async (where) => {
+    mocks.visitRun.mockReset();
+    mocks.visitRun.mockReturnValue(Effect.void);
+    const ref: ScopedThreadRef = { environmentId: ENVIRONMENT, threadId: ThreadId.make(where) };
+    setShell(ref, "2026-01-02T00:00:00.000Z");
+    using _focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    using _timers = fakeTimers();
+    vi.setSystemTime(NOW);
+    const view = (hidden: boolean) => (
+      <AppAtomRegistryProvider>
+        <HiddenThreadContext value={hidden && where === "under Settings"}>
+          <SidePaneShownContext value={!(hidden && where === "in a closed panel")}>
+            <ThreadVisitWatermark
+              threadRef={ref}
+              covered={hidden && where === "behind a maximized panel"}
+            />
+          </SidePaneShownContext>
+        </HiddenThreadContext>
+      </AppAtomRegistryProvider>
+    );
+    await using screen = await render(view(false));
+    await screen.rerender(view(true));
+    setShell(ref, "2026-01-03T00:00:00.000Z");
+    vi.advanceTimersByTime(60_000);
+    expect(visitedThreadIds()).toEqual([where]);
+
+    await screen.rerender(view(false));
+    const opened = mocks.visitRun.mock.calls.map(
+      ([, input]) => (input as { input: { opened: boolean } }).input.opened,
+    );
+    expect(opened).toEqual([true, false]);
+  },
+);

@@ -1,5 +1,6 @@
 import {
   ContextTransferId,
+  NEVER_OPENED,
   OrchestrationV2Actor,
   OrchestrationV2AppThread,
   OrchestrationV2ContextSourcePoint,
@@ -146,7 +147,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         guestShare: null,
         lastVisitedAt: null,
         // A fork is a new thread; it does not inherit how often the source was opened.
-        opens: null,
+        opens: NEVER_OPENED,
         deletedAt: null,
       };
       const transfer: OrchestrationV2ContextTransfer = {

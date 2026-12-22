@@ -1,11 +1,11 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
-  claimThreadOpen,
   nextShownOrder,
   type EnvironmentThreadSearchMatch,
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
+import { pickThread } from "@t3tools/client-runtime/state/thread-visits";
 import {
   foldSearchQuery,
   PALETTE_MESSAGE_LIMIT,
@@ -34,9 +34,7 @@ import { useDebouncedValue, useThreadSearch } from "../state/queries";
 import { useEnvironmentQuery } from "../state/query";
 import { primaryServerProvidersAtom } from "../state/server";
 import { openResumeFromMirrorDialog, threadHandoffEnvironment } from "../state/threadHandoff";
-import { threadEnvironment } from "../state/threads";
 import { useStableCallback } from "../hooks/useStableCallback";
-import { useAtomCommand } from "../state/use-atom-command";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import type { SidebarThreadSummary } from "../types";
@@ -283,39 +281,23 @@ export function useCommandPaletteThreadItems(input: {
   const navigate = useNavigate();
   const messageSearch = useConnectedThreadSearch(threadSearchQuery);
   const clusterMirrorItems = useClusterMirrorPaletteItems(threadSearchQuery);
-  const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   // Ranking is relative to when the palette opened, so rows do not reorder as time passes.
   const [now] = useState(() => Date.now());
   // Rows already shown keep their places when a slower environment answers.
   const [shownOrder, setShownOrder] = useState<ShownOrder | null>(null);
   // Reads the query when picked, so the rows need not be rebuilt on every keystroke.
   const runThread = useStableCallback(async (thread: SidebarThreadSummary) => {
-    // A pick sends its open with the query, always, so the server records
-    // it; the thread view then skips its own open. The open thread is no pick.
+    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+    // The thread view sends the open with this query. The open thread is no search pick.
     const isOpen =
       activeThread?.environmentId === thread.environmentId && activeThread.id === thread.id;
-    if (threadSearchQuery.trim().length > 0 && !threadSearchQuery.startsWith(">") && !isOpen) {
-      claimThreadOpen(thread.environmentId, thread.id, Date.now());
-    }
-    if (
-      threadSearchQuery.trim().length > 0 &&
-      !threadSearchQuery.startsWith(">") &&
-      thread.lastVisitedAt !== undefined &&
-      !isOpen
-    ) {
-      void visitThread({
-        environmentId: thread.environmentId,
-        input: {
-          threadId: thread.id,
-          visitedAt: thread.updatedAt,
-          opened: true,
-          searchQuery: pickedQuery(threadSearchQuery),
-        },
-      });
-    }
+    pickThread(
+      threadRef,
+      isOpen || threadSearchQuery.startsWith(">") ? undefined : pickedQuery(threadSearchQuery),
+    );
     await navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+      params: buildThreadRouteParams(threadRef),
     });
   });
   const threadItems = useThreadActionItems({ activeThread, runThread });

@@ -146,7 +146,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadProjectFromScratch: Schema.optionalKey(Schema.Boolean),
   threadTitleRegeneration: Schema.optionalKey(Schema.Boolean),
   threadVisitedTracking: Schema.optionalKey(Schema.Boolean),
-  /** Marks a working thread unread; older servers reject one whose latest run has not completed. */
+  /**
+   * Marks a working thread unread and records visits at its own time. Older servers reject a mark
+   * before the latest run completes and let any visit clear one.
+   */
   threadWorkingMarkUnread: Schema.optionalKey(Schema.Boolean),
   threadPullRequestLinking: Schema.optionalKey(Schema.Boolean),
   serverResolvedCommandContext: Schema.optionalKey(Schema.Boolean),

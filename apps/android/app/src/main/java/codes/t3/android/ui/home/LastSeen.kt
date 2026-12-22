@@ -14,9 +14,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
 
-/** How often a thread that stays on screen counts as seen again. Labels show whole minutes. */
-internal const val SEEN_INTERVAL_MS = 60_000L
-
 internal fun lastSeenLabel(seenAt: Long, now: Long): String {
     val minutes = (now - seenAt) / 60_000
     return when {
@@ -38,8 +35,8 @@ internal fun lastSeenLabels(seenAt: Long, clock: () -> Long = System::currentTim
 
 /** The Mark unread entry in a thread's menu, where it would change something. */
 @Composable
-internal fun MarkUnreadMenuItem(row: SidebarRow, marksWorkingUnread: StateFlow<Set<String>>, onMarkUnread: () -> Unit) {
-    val whileWorking = row.thread.environmentId in marksWorkingUnread.collectAsStateWithLifecycle().value
+internal fun MarkUnreadMenuItem(row: SidebarRow, marksWorkingUnread: StateFlow<Map<String, Boolean>>, onMarkUnread: () -> Unit) {
+    val whileWorking = marksWorkingUnread.collectAsStateWithLifecycle().value[row.thread.environmentId] == true
     if (!row.canMarkUnread(whileWorking)) return
     DropdownMenuItem(
         text = { Text("Mark unread") },

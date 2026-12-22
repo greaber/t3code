@@ -1,16 +1,15 @@
-import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
 import type { VisitThreadInput } from "../operations/commands.ts";
-import { claimThreadOpen } from "./threadSearch.ts";
 import {
   createThreadVisitTracker,
-  QUIET_VISIT_INTERVAL_MS,
+  pickThread,
   VISIT_DISPATCH_THROTTLE_MS,
+  VISIT_REPEAT_MS,
 } from "./threadVisits.ts";
 
 const environmentId = EnvironmentId.make("env-visits");
@@ -22,55 +21,23 @@ interface Shell {
   readonly lastVisitedAt?: string | null;
   readonly latestRun: { readonly completedAt: string | null } | null;
   readonly wokeAt?: string | null;
-  readonly working?: boolean;
-  readonly sideChatOf?: ThreadId;
 }
 
-// The tracker's view of a test shell: only a `working` one has a live runtime.
-function presentShell({ working, sideChatOf, latestRun, ...shell }: Shell) {
-  const providerInstanceId = ProviderInstanceId.make("codex");
-  return {
-    ...shell,
-    interactionMode: "default" as const,
-    hasPendingApprovals: false,
-    hasPendingUserInput: false,
-    hasActionableProposedPlan: false,
-    lineage: {
-      parentThreadId: sideChatOf ?? null,
-      relationshipToParent: sideChatOf ? ("fork" as const) : null,
-      rootThreadId: sideChatOf ?? shell.id,
-      ...(sideChatOf ? { sideChat: true } : {}),
-    },
-    latestRun: latestRun && {
-      runId: RunId.make("run"),
-      status: "completed" as const,
-      requestedAt: null,
-      startedAt: null,
-      assistantMessageId: null,
-      ...latestRun,
-    },
-    runtime: working
-      ? {
-          status: "running" as const,
-          activeRunId: null,
-          providerInstanceId,
-          providerName: null,
-          lastError: null,
-          updatedAt: shell.updatedAt,
-        }
-      : null,
-  };
+interface ServerOptions {
+  /** A server that records its own visit time and keeps marks. */
+  readonly recordsVisitTime?: boolean;
+  readonly restored?: boolean;
 }
 
 function at(seconds: number) {
   return `2026-01-01T00:00:${String(seconds).padStart(2, "0")}.000Z`;
 }
 
-// claimThreadOpen dedupes per thread in module state, so each test opens its own thread.
+// Picks and mounted trackers are module state, so each test opens its own thread.
 function setup(
   threadName: string,
   initial: Omit<Shell, "environmentId" | "id"> | null,
-  parent: Omit<Shell, "environmentId"> | null = null,
+  { recordsVisitTime = false, restored = false }: ServerOptions = {},
 ) {
   vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
   const threadId = ThreadId.make(threadName);
@@ -85,15 +52,10 @@ function setup(
   let pendingResult: Effect.Effect<void, string> | undefined;
   const attempts: Array<VisitThreadInput> = [];
   const sessionGenerationAtom = Atom.make(1);
-  const onScreenAtom = Atom.make(true);
-  const shownAtom = Atom.make((get) => {
-    const shell = get(shellAtom);
-    return shell && presentShell(shell);
-  });
-  const parentAtom = Atom.make(parent && presentShell({ environmentId, ...parent }));
-  const tracker = createThreadVisitTracker({
-    threadShellAtom: (shellRef) => (shellRef.threadId === threadId ? shownAtom : parentAtom),
-    onScreenAtom,
+  const { trackerAtom, shownAtom } = createThreadVisitTracker({
+    recordsVisitTime: () => recordsVisitTime,
+    isRestored: () => restored,
+    threadShellAtom: () => shellAtom,
     sessionGenerationAtom: () => sessionGenerationAtom,
     visit: {
       label: "test-visit",
@@ -122,8 +84,12 @@ function setup(
       return () => Deferred.doneUnsafe(deferred, Effect.fail("disconnected"));
     },
     reconnect: () => registry.set(sessionGenerationAtom, registry.get(sessionGenerationAtom) + 1),
-    mount: () => registry.mount(tracker(ref)),
-    setOnScreen: (value: boolean) => registry.set(onScreenAtom, value),
+    mount: (shown = true) => {
+      registry.mount(shownAtom(ref));
+      registry.set(shownAtom(ref), shown);
+      return registry.mount(trackerAtom(ref));
+    },
+    setShown: (shown: boolean) => registry.set(shownAtom(ref), shown),
     setOnline: (value: boolean) => {
       online = value;
     },
@@ -175,11 +141,15 @@ it("sends an unseen completion without waiting for the throttle", () => {
   ]);
 });
 
-it("does not resend the open a palette pick already sent", () => {
+it("sends one open for a palette pick, with its query", () => {
   using t = setup("thread-palette", { updatedAt: at(10), lastVisitedAt: at(0), latestRun: null });
-  claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1));
+  pickThread(t.ref, "upl");
   t.mount();
-  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(10), opened: false }]);
+  // The navigation reports the same pick again.
+  pickThread(t.ref);
+  expect(t.visits).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(10), opened: true, searchQuery: "upl" },
+  ]);
 });
 
 it("keeps a mark-unread on the open thread until new activity lands", () => {
@@ -196,23 +166,22 @@ it("keeps a mark-unread on the open thread until new activity lands", () => {
   ]);
 });
 
-it("keeps a mark-unread on a read thread reopened within the open dedupe window", () => {
+it("keeps a mark-unread on a read thread through an older snapshot", () => {
   using t = setup("thread-unread-reopened", {
     updatedAt: at(10),
     lastVisitedAt: at(10),
     latestRun: { completedAt: at(9) },
   });
-  claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1));
   t.mount();
   t.update({ lastVisitedAt: at(8) });
   vi.advanceTimersByTime(VISIT_DISPATCH_THROTTLE_MS);
-  expect(t.visits).toEqual([]);
+  expect(t.visits).toHaveLength(1);
 
   // An authoritative snapshot can briefly replace the row with an older one.
   t.update({ updatedAt: at(5), lastVisitedAt: at(5), latestRun: { completedAt: at(4) } });
   t.update({ updatedAt: at(10), lastVisitedAt: at(8), latestRun: { completedAt: at(9) } });
   vi.advanceTimersByTime(VISIT_DISPATCH_THROTTLE_MS);
-  expect(t.visits).toEqual([]);
+  expect(t.visits).toHaveLength(1);
 });
 
 it("keeps mark unread sticky after an expired wake is retired", () => {
@@ -257,7 +226,6 @@ it("drops a pending visit when the thread is no longer viewed", () => {
 it("sends the open with the first visit when the shell arrives after the thread is shown", () => {
   using t = setup("thread-shell-missing", null);
   t.mount();
-  expect(claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1))).toBe(false);
   expect(t.visits).toEqual([]);
 
   t.update({ updatedAt: at(10), lastVisitedAt: at(0), latestRun: null });
@@ -295,7 +263,14 @@ it("retries a failed visit when the same shell returns after reconnect", async (
   t.setOnline(true);
   t.reconnect();
   await vi.advanceTimersByTimeAsync(VISIT_DISPATCH_THROTTLE_MS);
-  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(10), opened: true }]);
+  expect(t.visits).toEqual([
+    {
+      threadId: t.ref.threadId,
+      visitedAt: at(10),
+      opened: true,
+      openedAgoMs: VISIT_DISPATCH_THROTTLE_MS,
+    },
+  ]);
 });
 
 it("does not retry a failed visit the server already shows as seen", async () => {
@@ -350,7 +325,14 @@ it.each(["unchanged shell", "new shell snapshot"] as const)(
     if (snapshot === "new shell snapshot") t.update({});
     fail();
     await vi.advanceTimersByTimeAsync(VISIT_DISPATCH_THROTTLE_MS);
-    expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(10), opened: true }]);
+    expect(t.visits).toEqual([
+      {
+        threadId: t.ref.threadId,
+        visitedAt: at(10),
+        opened: true,
+        openedAgoMs: VISIT_DISPATCH_THROTTLE_MS,
+      },
+    ]);
   },
 );
 
@@ -380,72 +362,107 @@ it("retries rejected opens only once per connection generation", async () => {
 });
 
 const NEVER_SEEN = "1970-01-01T00:00:00.000Z";
-const clock = (seconds: number) =>
-  DateTime.formatIso(DateTime.makeUnsafe(Date.UTC(2026, 0, 1) + seconds * 1_000));
+const CAPABLE = { recordsVisitTime: true };
 
-it("counts opening a quiet working thread as seeing it now, and again while it stays open", () => {
-  using t = setup("thread-quiet", {
-    updatedAt: at(0),
-    lastVisitedAt: at(0),
-    latestRun: null,
-    working: true,
-  });
-  // A quick switch back within the open dedupe window is still a look.
-  claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1));
-  vi.advanceTimersByTime(300_000);
-  const unmount = t.mount();
-  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: clock(300), opened: true }]);
-  t.update({ lastVisitedAt: clock(300) });
+it("repeats the visit of a quiet thread only while it shows", () => {
+  using t = setup(
+    "thread-quiet",
+    { updatedAt: at(0), lastVisitedAt: at(0), latestRun: null },
+    CAPABLE,
+  );
+  t.mount(false);
+  vi.advanceTimersByTime(VISIT_REPEAT_MS);
+  expect(t.visits).toEqual([]);
 
-  vi.advanceTimersByTime(QUIET_VISIT_INTERVAL_MS);
-  expect(t.visits.slice(1)).toEqual([
-    { threadId: t.ref.threadId, visitedAt: clock(360), opened: false },
+  t.setShown(true);
+  expect(t.visits).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(0), opened: true, openedAgoMs: VISIT_REPEAT_MS },
   ]);
-  t.update({ lastVisitedAt: clock(360) });
-  unmount();
-  vi.advanceTimersByTime(10 * QUIET_VISIT_INTERVAL_MS);
+  t.update({ lastVisitedAt: at(1) });
+  vi.advanceTimersByTime(VISIT_REPEAT_MS);
+  expect(t.visits.slice(1)).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(0), opened: false },
+  ]);
+
+  // Covered by Settings or another screen: no visit, and uncovering it is no open.
+  t.update({ lastVisitedAt: at(2) });
+  t.setShown(false);
+  vi.advanceTimersByTime(3 * VISIT_REPEAT_MS);
   expect(t.visits).toHaveLength(2);
+  t.setShown(true);
+  vi.advanceTimersByTime(0);
+  expect(t.visits.slice(2)).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(0), opened: false },
+  ]);
 });
 
-it("leaves a working thread marked unread while it streams on screen, until it comes back", () => {
-  using t = setup("thread-unread-working", {
-    updatedAt: at(1),
-    lastVisitedAt: at(0),
-    latestRun: null,
-    working: true,
-  });
+it("keeps a mark through activity and returning, until the user picks the thread again", () => {
+  using t = setup(
+    "thread-unread-working",
+    { updatedAt: at(1), lastVisitedAt: at(0), latestRun: null },
+    CAPABLE,
+  );
   t.mount();
   t.update({ lastVisitedAt: at(1) });
-  expect(t.visits).toHaveLength(1);
-
   t.update({ lastVisitedAt: NEVER_SEEN });
   for (let second = 2; second < 50; second++) {
     vi.advanceTimersByTime(1_000);
     t.update({ updatedAt: at(second) });
   }
-  t.update({ updatedAt: at(51), latestRun: { completedAt: at(51) }, working: false });
-  vi.advanceTimersByTime(2 * QUIET_VISIT_INTERVAL_MS);
+  t.update({ updatedAt: at(51), latestRun: { completedAt: at(51) } });
+  t.setShown(false);
+  t.setShown(true);
+  vi.advanceTimersByTime(2 * VISIT_REPEAT_MS);
   expect(t.visits).toHaveLength(1);
 
-  t.setOnScreen(false);
-  t.setOnScreen(true);
+  pickThread(t.ref);
   expect(t.visits.slice(1)).toEqual([
-    { threadId: t.ref.threadId, visitedAt: clock(168), opened: true },
+    { threadId: t.ref.threadId, visitedAt: at(51), opened: true },
   ]);
 });
 
-it.each([
-  ["working", { working: true, lastVisitedAt: at(0) }],
-  ["marked unread", { lastVisitedAt: NEVER_SEEN }],
-] as const)("counts opening an idle side chat as seeing its %s parent", (name, parent) => {
-  const parentId = ThreadId.make(`parent-${name}`);
+it("says a restored thread was not opened by the user", () => {
   using t = setup(
-    `side-chat-${name}`,
-    { updatedAt: at(0), lastVisitedAt: at(0), latestRun: null, sideChatOf: parentId },
-    { id: parentId, updatedAt: at(0), latestRun: null, ...parent },
+    "thread-restored",
+    { updatedAt: at(1), lastVisitedAt: NEVER_SEEN, latestRun: null },
+    { ...CAPABLE, restored: true },
   );
-  claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1));
-  vi.advanceTimersByTime(300_000);
   t.mount();
-  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: clock(300), opened: true }]);
+  expect(t.visits).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(1), opened: true, openedAgoMs: null },
+  ]);
+  pickThread(t.ref);
+  expect(t.visits.slice(1)).toEqual([{ threadId: t.ref.threadId, visitedAt: at(1), opened: true }]);
+});
+
+it("retries a failed open of a seen thread with the time the user opened it", async () => {
+  using t = setup(
+    "thread-retry-aged",
+    { updatedAt: at(1), lastVisitedAt: at(1), latestRun: null },
+    CAPABLE,
+  );
+  t.setOnline(false);
+  t.mount();
+  await vi.advanceTimersByTimeAsync(40_000);
+  // Someone marks it unread meanwhile; the server compares the times.
+  t.update({ lastVisitedAt: NEVER_SEEN });
+  t.setOnline(true);
+  t.reconnect();
+  expect(t.visits).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(1), opened: true, openedAgoMs: 40_000 },
+  ]);
+});
+
+it("tells an older server the time, since it records what it is sent", () => {
+  using t = setup("thread-older-server", {
+    updatedAt: at(0),
+    lastVisitedAt: at(0),
+    latestRun: { completedAt: null },
+  });
+  vi.advanceTimersByTime(30_000);
+  t.mount();
+  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(30), opened: true }]);
+  t.update({ lastVisitedAt: at(30) });
+  vi.advanceTimersByTime(3 * VISIT_REPEAT_MS);
+  expect(t.visits).toHaveLength(1);
 });

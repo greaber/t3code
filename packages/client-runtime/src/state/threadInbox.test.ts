@@ -1,6 +1,7 @@
 import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { threadLastSeen } from "./models.ts";
 import {
   canMarkThreadUnread,
   createInboxReturnTracker,
@@ -334,4 +335,21 @@ it("offers mark unread for a working thread only where the server accepts it", (
   expect(offered(true, null)).toEqual([false, false]);
   expect(offered(false, run("completed"))).toEqual([true, true]);
   expect(offered(false, run("interrupted"))).toEqual([false, false]);
+});
+
+it("says a thread was seen only once the user looked at it or a side chat", () => {
+  const visit = "2026-06-01T02:00:00.000Z";
+  const later = "2026-06-01T03:00:00.000Z";
+  const opened = { openedAt: 1, score: 1, picks: [] };
+  const never = { openedAt: 0, score: 0, picks: [] };
+  const read = (lastVisitedAt: string, lastSeenAt: string, opens: typeof opened | null) =>
+    threadLastSeen({ lastVisitedAt, lastSeenAt, opens });
+  expect(read(visit, visit, opened)).toEqual({ kind: "seen", at: visit });
+  expect(read(visit, visit, never)).toEqual({ kind: "never" });
+  expect(read(visit, later, never)).toEqual({ kind: "seen", at: later });
+  // Older than open tracking, or from a server that cannot tell.
+  expect(read(visit, visit, null)).toEqual({ kind: "seen", at: visit });
+  const mark = "1970-01-01T00:00:00.000Z";
+  expect(read(mark, mark, never)).toEqual({ kind: "unread" });
+  expect(threadLastSeen({})).toBeNull();
 });

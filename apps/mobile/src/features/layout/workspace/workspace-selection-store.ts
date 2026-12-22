@@ -1,5 +1,5 @@
 import type { NavigationState } from "@react-navigation/native";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as Linking from "expo-linking";
 import { AppState, Dimensions, Platform } from "react-native";
 
@@ -143,6 +143,17 @@ export function settingsLinkPage() {
   return REMEMBERS && workspaceHasColumns() ? rememberedSettingsPage(selections) : undefined;
 }
 
+/** The chat a cold start is reopening, until its screen asks. */
+let restoredThread: { readonly environmentId: string; readonly threadId: string } | null = null;
+
+/** Whether this chat is on screen because the app reopened it, not because the user chose it. */
+export function isRestoredThread(ref: ScopedThreadRef) {
+  const restored =
+    restoredThread?.environmentId === ref.environmentId && restoredThread.threadId === ref.threadId;
+  restoredThread = null;
+  return restored;
+}
+
 /**
  * Where a cold start without a link opens. A window that starts with columns reopens the last
  * chat beside the list instead of an empty detail column; a compact window opens on the list.
@@ -162,6 +173,7 @@ export async function launchWorkspaceURL(): Promise<string | null> {
   }
   await metrics;
   if (!thread || !workspaceHasColumns() || !workspaceSelectionCheck.thread(thread)) return null;
+  restoredThread = thread;
   // createURL runs encodeURI over its path, which would encode each segment a second time.
   return `${Linking.createURL("/")}threads/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.threadId)}`;
 }

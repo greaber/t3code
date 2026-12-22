@@ -11,7 +11,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it } from "vite-plus/test";
 
 import {
-  claimThreadOpen,
+  noteThreadOpened,
   nextShownOrder,
   createThreadSearchResultsAtomFamily,
   makeThreadSearchKey,
@@ -268,16 +268,16 @@ it("ranks recent threads by this client's own latest open", () => {
     latestUserMessageAt: null,
     opens: { openedAt: 1_000, score: 1, picks: [] },
   };
-  claimThreadOpen(envA, "thread-local", 5_000);
+  noteThreadOpened(envA, "thread-local", 5_000);
   expect(threadSearchSubject(thread, null).opens?.openedAt).toBe(5_000);
   // Also when the server has no record of opens, as an older server would not.
-  claimThreadOpen(envA, "thread-unrecorded", 6_000);
+  noteThreadOpened(envA, "thread-unrecorded", 6_000);
   expect(
     threadSearchSubject({ ...thread, id: ThreadId.make("thread-unrecorded"), opens: null }, null)
       .opens,
   ).toEqual({ openedAt: 6_000, score: 1, picks: [] });
   // A subject built before the open does not hide it.
-  claimThreadOpen(envA, "thread-local", 7_000);
+  noteThreadOpened(envA, "thread-local", 7_000);
   expect(threadSearchSubject(thread, null).opens?.openedAt).toBe(7_000);
   expect(threadSearchSubject(thread, "Project").projectTitle).toBe("Project");
 });
@@ -323,12 +323,4 @@ it("keeps shown message rows in place and leaves room for a slower environment",
   expect(third.keys.slice(0, 13)).toEqual(second.keys.slice(0, 13));
   // A new query starts from its own ranking.
   expect(nextShownOrder(second, "rusty", ["b0"], 10).keys).toEqual(["b0"]);
-});
-
-it("sends one open per thread every ten minutes by this client's clock", () => {
-  const minute = 60_000;
-  expect(claimThreadOpen(envA, "thread-open", 0)).toBe(true);
-  expect(claimThreadOpen(envA, "thread-open", 9 * minute)).toBe(false);
-  expect(claimThreadOpen(envB, "thread-open", 9 * minute)).toBe(true);
-  expect(claimThreadOpen(envA, "thread-open", 10 * minute)).toBe(true);
 });

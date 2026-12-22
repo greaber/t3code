@@ -239,6 +239,7 @@ export function RightPanelSurfaceContent(props: {
           key={surface.id}
           parentRef={threadRef}
           surface={surface}
+          visible={visible && props.activeSurfaceId === surface.id}
           parentPanel={props.sideChatParentPanel}
           onClose={() => onCloseSurface(surface)}
         />

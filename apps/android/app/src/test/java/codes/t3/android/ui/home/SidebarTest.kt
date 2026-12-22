@@ -5,7 +5,6 @@ import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.SNOOZE_INDEFINITELY
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
-import codes.t3.android.ui.thread.ThreadKey
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -122,21 +121,38 @@ class SidebarTest {
             seen("side chat seen", 50), child("chat", "side chat seen", sideChat = true),
             seen("subagent only", 200), child("agent", "subagent only", sideChat = false),
             seen("marked", 0), child("chat before mark", "marked", sideChat = true),
+            // A side chat marked unread says nothing about when the user looked.
+            seen("no visit", null, sentAt = 40),
+            child("marked chat", "no visit", sideChat = true).copy(lastVisitedAt = 0),
         )
         assertEquals(
-            listOf("marked", "neglected", "subagent only", "opened", "side chat seen", "older server"),
+            listOf("marked", "neglected", "subagent only", "opened", "side chat seen", "older server", "no visit"),
             rows.listed.map { it.thread.threadId },
         )
-        assertEquals(listOf(true, false, false, false, false, false), rows.listed.map { it.markedUnread })
-        assertEquals(900L, rows.seenRow(ThreadKey("phone", "chat"))?.seenAt)
-        assertEquals("side chat seen", rows.seenRow(ThreadKey("phone", "chat"))?.thread?.threadId)
+        assertEquals("marked", rows.listed.single { it.markedUnread }.thread.threadId)
+    }
+
+    @Test fun aThreadNobodyOpenedIsNotSeenUntilItsSideChatIs() {
+        fun parsed(opens: String) = T3ProtocolParser.parseThreadShell(
+            Json.parseToJsonElement("""{"id":"root","opens":$opens}""").jsonObject,
+        )!!.sidebar.neverOpened
+        assertEquals(true, parsed("""{"openedAt":0,"score":0,"picks":[]}"""))
+        assertEquals(false, parsed("""{"openedAt":5,"score":1,"picks":[]}"""))
+        // Older than open tracking, or from an older server.
+        assertEquals(null, parsed("null"))
+        val launched = row.copy(status = "running", lastVisitedAt = 50, sidebar = SidebarInfo(neverOpened = true))
+        assertTrue(arrange(launched).listed.single().neverOpened)
+        val chat = row.copy(threadId = "chat", isSubagent = true, lastVisitedAt = 60,
+            sidebar = SidebarInfo(parentThreadId = "root", sideChat = true))
+        assertTrue(!arrange(launched, chat).listed.single().neverOpened)
     }
 
     @Test fun markUnreadNeedsAFinishedRunOrAServerThatTakesWorkingThreads() {
         fun can(thread: ThreadListRow) = arrange(thread).listed.single().let { r ->
             listOf(true, false).map(r::canMarkUnread)
         }
-        assertEquals(listOf(true, false), can(row.copy(status = "running")))
+        assertEquals(listOf(true, false), can(row.copy(status = "running", sidebar = SidebarInfo(requestedAt = 20))))
+        assertEquals("before the first run", listOf(false, false), can(row.copy(status = "running")))
         assertEquals(listOf(true, true), can(row.copy(sidebar = SidebarInfo(completedAt = 20))))
         assertEquals(listOf(false, false), can(row.copy(status = "interrupted", sidebar = SidebarInfo(completedAt = 20))))
         assertEquals("Seen just now", lastSeenLabel(1_000, 500))

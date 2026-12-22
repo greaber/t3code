@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.SystemClock
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
@@ -46,6 +47,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -121,9 +124,24 @@ class T3SyncManager(private val appContext: Context) {
     private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
     internal val snoozePresets = _snoozePresets.asStateFlow()
 
-    /** Servers that can mark a thread unread while it is still working. */
-    private val _marksWorkingUnread = MutableStateFlow(emptySet<String>())
+    /** Whether each server marks working threads unread and records visits itself, once it has said. */
+    private val _marksWorkingUnread = MutableStateFlow(emptyMap<String, Boolean>())
     internal val marksWorkingUnread = _marksWorkingUnread.asStateFlow()
+
+    private val visits = ThreadVisits(
+        scope,
+        SystemClock::elapsedRealtime,
+        awaitServer = { envId ->
+            combine(currentLists, marksWorkingUnread) { lists, servers -> servers[envId].takeIf { envId in lists } }
+                .filterNotNull().first()
+        },
+        isMarkedUnread = { db.threads().getById(it.environmentId, it.threadId)?.lastVisitedAt == MARKED_UNREAD_AT },
+    ) { visit ->
+        val (envId, threadId) = visit.thread
+        // This server adds its own time to the latest change this phone knows. Others record what they are sent.
+        val known = if (visit.serverRecordsTime) db.threads().getById(envId, threadId)?.updatedAt else null
+        dispatchCommand(envId, T3Commands.visitThread(threadId, known ?: System.currentTimeMillis(), visit.openedAgoMs))
+    }
 
     private val _currentThread = MutableStateFlow<SyncedThread?>(null)
     internal val currentThread = _currentThread.asStateFlow()
@@ -366,7 +384,7 @@ class T3SyncManager(private val appContext: Context) {
                     onConnectionCountChanged = { updateConnectionSummary() },
                     onServerEnvironmentId = { preferences.setServerEnvironmentId(id, it) },
                     onSnoozePresets = { presets -> _snoozePresets.update { it + (id to presets) } },
-                    onMarksWorkingUnread = { can -> _marksWorkingUnread.update { if (can) it + id else it - id } },
+                    onMarksWorkingUnread = { can -> _marksWorkingUnread.update { it + (id to can) } },
                     resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
                     val (environment, thread) = focusedThread
@@ -427,16 +445,11 @@ class T3SyncManager(private val appContext: Context) {
             session.setFocusedThread(if (id == envId) threadId else null)
         }
         updateConnectionSummary()
-        if (envId != null && threadId != null) {
-            visit(envId, threadId, opened = true)
-        }
+        visits.show(if (envId != null && threadId != null) VisitedThread(envId, threadId) else null)
     }
 
-    fun visit(envId: String, threadId: String, opened: Boolean) {
-        scope.launch {
-            runCatching { dispatchCommand(envId, T3Commands.visitThread(threadId, opened)) }
-        }
-    }
+    /** The user chose this thread from a list, a search, a link or a notification. */
+    fun openThread(envId: String, threadId: String) = visits.open(VisitedThread(envId, threadId))
 
     suspend fun addServer(
         rawUrl: String,

@@ -12,6 +12,7 @@ import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   OrchestrationV2ThreadShell,
+  THREAD_MARKED_UNREAD_AT,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -420,7 +421,10 @@ export function createEnvironmentThreadShellAtoms(input: {
       const next = new Map<ThreadId, string>();
       for (const [parentId, sideChats] of get(environmentSideChatsByParentAtom(environmentId))) {
         const visits = sideChats.flatMap((thread) =>
-          thread.lastVisitedAt == null ? [] : [DateTime.formatIso(thread.lastVisitedAt)],
+          thread.lastVisitedAt == null ||
+          DateTime.Equivalence(thread.lastVisitedAt, THREAD_MARKED_UNREAD_AT)
+            ? []
+            : [DateTime.formatIso(thread.lastVisitedAt)],
         );
         if (visits.length > 0)
           next.set(
