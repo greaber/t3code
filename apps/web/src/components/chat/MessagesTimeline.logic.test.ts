@@ -36,6 +36,7 @@ import {
   resolveAssistantMessageCopyState,
   resolveTimelineMinimapHitStrip,
   type MessagesTimelineRow,
+  timelineRowHistoryEndOrdinal,
   workEntryDisplayLabel,
   workEntryReadOutput,
 } from "./MessagesTimeline.logic";
@@ -2367,8 +2368,10 @@ describe("deriveMessagesTimelineRows", () => {
     expect(shape(rows(true))).toEqual(["user:prompt", "fold", "user:question", "assistant:answer"]);
     expect(rows(true)[2]).toMatchObject({
       message: { text: "The private one" },
-      answeredRequest: { requestId },
+      replies: [{ questions: ["Which repository?"], text: "The private one" }],
     });
+    // Without its place in the history, "Load skipped turns" would move past the answer.
+    expect(timelineRowHistoryEndOrdinal(rows(true)[2]!)).toBe(2);
     expect(shape(rows(true, new Set([runId])))).toEqual([
       "user:prompt",
       "fold",
@@ -2392,7 +2395,77 @@ describe("deriveMessagesTimelineRows", () => {
       `user:async-answer:${requestId}`,
       "assistant:answer",
     ]);
-    expect(asyncRows[2]).toMatchObject({ answeredRequest: { requestId } });
+    expect(asyncRows[2]).toMatchObject({
+      replies: [{ questions: ["Which repository?"], text: "The private one" }],
+    });
+  });
+
+  it("folds only the work after a steer when nothing before it is hidden", () => {
+    const runId = RunId.make("steered-run");
+    const at = (second: number) => `2026-01-01T00:00:0${second}Z`;
+    const message = (
+      id: string,
+      role: "user" | "assistant",
+      second: number,
+      inputIntent?: "turn_start" | "steer",
+    ) => ({
+      id: MessageId.make(id),
+      role,
+      text: id,
+      runId,
+      ...(inputIntent ? { inputIntent } : {}),
+      createdAt: at(second),
+      updatedAt: at(second),
+      streaming: false,
+    });
+    const messageEntry = (...args: Parameters<typeof message>) => ({
+      id: args[0],
+      kind: "message" as const,
+      createdAt: at(args[2]),
+      message: message(...args),
+    });
+    const workEntry = (id: string, second: number) => ({
+      id,
+      kind: "work" as const,
+      createdAt: at(second),
+      entry: { id, createdAt: at(second), runId, label: id, tone: "tool" as const },
+    });
+    const card = workEntry("card", 1);
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        messageEntry("prompt", "user", 0, "turn_start"),
+        {
+          ...card,
+          entry: {
+            ...card.entry,
+            questionAnswer: {
+              requestId: "card",
+              answers: { q: "Mine" },
+              attachmentsByQuestionId: {},
+            },
+          },
+          answer: {
+            message: message("card", "user", 1),
+            replies: [{ questions: ["Why?"], text: "Mine", attachments: [], typed: true }],
+          },
+        },
+        messageEntry("steer", "user", 2, "steer"),
+        workEntry("command", 3),
+        messageEntry("reply", "assistant", 5),
+      ],
+      latestRun: { runId, status: "completed", startedAt: at(0), completedAt: at(5) },
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows.map((row) => (row.kind === "turn-fold" ? row.label : row.id))).toEqual([
+      "prompt",
+      "card",
+      "steer",
+      "Continued for 3s",
+      "reply",
+    ]);
   });
 
   it("shows images the agent viewed outside their collapsed tool group", () => {
@@ -3343,22 +3416,18 @@ describe("v2 run and attempt history", () => {
             answers: { why: "Mine" },
             attachmentsByQuestionId: {},
           },
-          projectedItem: {
-            item: {
-              id: "superseded-answer",
-              type: "user_input_request",
-              requestId: "old",
-              runId,
-              completedAt: null,
-              updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:04.200Z"),
-              questions: [{ id: "why", header: "Why", question: "Why?", options: [] }],
-              questionAnswer: {
-                requestId: "old",
-                answers: { why: "Mine" },
-                attachmentsByQuestionId: {},
-              },
-            },
-          } as never,
+        },
+        answer: {
+          message: {
+            id: "superseded-answer" as never,
+            role: "user" as const,
+            text: "Mine",
+            runId,
+            createdAt: "2026-01-01T00:00:04.200Z",
+            updatedAt: "2026-01-01T00:00:04.200Z",
+            streaming: false,
+          },
+          replies: [{ questions: ["Why?"], text: "Mine", attachments: [], typed: true }],
         },
       },
       {

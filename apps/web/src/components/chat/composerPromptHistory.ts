@@ -1,13 +1,9 @@
 import type { ThreadHistoryMeta } from "@t3tools/client-runtime/state/threads";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
-  asyncAnswerMessageId,
-  getTypedQuestionAnswers,
-  type UserInputRequestItem,
-} from "@t3tools/client-runtime/work-log/user-input";
-import {
   EnvironmentContextRecord,
   type OrchestrationMessageContext,
+  type OrchestrationV2ConversationMessage,
   ThreadContextRecord,
 } from "@t3tools/contracts";
 import {
@@ -15,9 +11,9 @@ import {
   collectComposerContextReferences,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
-import { Schema } from "effect";
+import { DateTime, Schema } from "effect";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
-import { answeredQuestionRequest, type TimelineEntry } from "../../session-logic";
+import type { TimelineEntry } from "../../session-logic";
 
 const CLAUDE_ULTRATHINK_PREFIX = "Ultrathink:\n";
 const REVIEW_COMMENT_BLOCK_PATTERN = /<review_comment\b[^>]*>[\s\S]*?<\/review_comment>/g;
@@ -235,19 +231,53 @@ export function stepComposerPromptHistory(input: {
   return recall(entry);
 }
 
-function typedAnswerMessages(
-  request: UserInputRequestItem,
-): ReadonlyArray<ComposerPromptHistoryMessage> {
-  return getTypedQuestionAnswers(request).map(({ questionId, text }) => ({
-    id: `${request.id}:${questionId}`,
-    role: "user",
-    text,
-  }));
-}
-
 export interface ComposerPromptHistoryWindow {
   readonly entries: ReadonlyArray<TimelineEntry>;
+  /** The server's records, which keep when a queued message was sent rather than when it started. */
+  readonly messages?:
+    | ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "createdAt">>
+    | undefined;
   readonly history: Pick<ThreadHistoryMeta, "historyCursor" | "gaps">;
+}
+
+/** The user messages the conversation shows, in the order they were sent. */
+function sentMessages(
+  source: ComposerPromptHistoryWindow,
+  oldestOrdinal: number,
+): ReadonlyArray<ComposerPromptHistoryMessage> {
+  const sentAtById = new Map<string, string>(
+    source.messages?.map(({ id, createdAt }) => [id, DateTime.formatIso(createdAt)]),
+  );
+  return source.entries
+    .flatMap((entry) => {
+      const item =
+        entry.kind === "message"
+          ? entry.projectedItem?.item
+          : entry.kind === "work"
+            ? entry.entry.projectedItem?.item
+            : undefined;
+      if (item && item.ordinal < oldestOrdinal) return [];
+      if (entry.kind === "message") {
+        const { message } = entry;
+        return [{ sentAt: sentAtById.get(message.id) ?? message.createdAt, message }];
+      }
+      if (entry.kind !== "work" || !entry.answer) return [];
+      const { message, replies } = entry.answer;
+      return replies.flatMap(({ text, typed }, index) =>
+        typed
+          ? [
+              {
+                sentAt: message.createdAt,
+                message: { id: `${message.id}:${index}`, role: message.role, text },
+              },
+            ]
+          : [],
+      );
+    })
+    .toSorted((left, right) =>
+      left.sentAt < right.sentAt ? -1 : left.sentAt > right.sentAt ? 1 : 0,
+    )
+    .map(({ message }) => message);
 }
 
 // A jump to an old search result can leave a gap. Only the continuous tail is safe to
@@ -259,28 +289,9 @@ export function stepInPromptHistoryWindow(
   currentPrompt: string,
 ) {
   const gap = source.history.gaps?.at(-1);
-  const typedAnswersByMessageId = new Map(
-    source.entries.flatMap((entry) => {
-      const request = answeredQuestionRequest(entry);
-      return request
-        ? [[asyncAnswerMessageId(request.requestId), typedAnswerMessages(request)] as const]
-        : [];
-    }),
+  const entries = buildComposerPromptHistoryEntries(
+    sentMessages(source, gap?.ordinal ?? -Infinity),
   );
-  const entryIds = new Set(source.entries.map((entry) => entry.id));
-  const messages = source.entries.flatMap((entry): ReadonlyArray<ComposerPromptHistoryMessage> => {
-    const request = answeredQuestionRequest(entry);
-    const item = entry.kind === "message" ? entry.projectedItem?.item : request;
-    if (gap !== undefined && item && item.ordinal < gap.ordinal) return [];
-    if (entry.kind === "message") {
-      return typedAnswersByMessageId.get(entry.message.id) ?? [entry.message];
-    }
-    // An async answer has its own message, placed where the user sent it.
-    return request && !entryIds.has(asyncAnswerMessageId(request.requestId))
-      ? typedAnswerMessages(request)
-      : [];
-  });
-  const entries = buildComposerPromptHistoryEntries(messages);
   const step = stepComposerPromptHistory({ direction, entries, position, currentPrompt });
   const cursor = gap?.cursor ?? source.history.historyCursor;
   if (step || direction === "forward" || !cursor) return step;

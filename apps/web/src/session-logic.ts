@@ -32,7 +32,6 @@ import {
   contextCompactionLabel,
   workEntryIndicatesToolFailure,
 } from "@t3tools/client-runtime/work-log/presentation";
-import type { UserInputRequestItem } from "@t3tools/client-runtime/work-log/user-input";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import type { ThreadHistoryGapSeam } from "@t3tools/client-runtime/state/threads";
 import { repositoryCheckpointScopeIds } from "@t3tools/client-runtime/state/thread-repositories";
@@ -55,6 +54,14 @@ import {
   type SessionPhase,
   type TurnDiffSummary,
 } from "./types";
+import {
+  asyncAnswer,
+  asyncAnswerMessageId,
+  blockingAnswer,
+  isAsyncAnswerMessageId,
+  type BlockingAnswer,
+  type QuestionReply,
+} from "./questionAnswers";
 import { m, type MessageResolver } from "./i18n/messages";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
@@ -117,6 +124,8 @@ export type TimelineEntry = (
       readonly createdAt: string;
       readonly message: ChatMessage;
       readonly projectedItem?: OrchestrationV2ProjectedTurnItem;
+      /** Set when the message answers a loaded question card. */
+      readonly replies?: ReadonlyArray<QuestionReply>;
     }
   | {
       readonly id: string;
@@ -153,6 +162,8 @@ export type TimelineEntry = (
       readonly kind: "work";
       readonly createdAt: string;
       readonly entry: WorkLogEntry;
+      /** The user's words, when only the question card holds them. */
+      readonly answer?: BlockingAnswer;
     }
   | {
       readonly id: string;
@@ -399,6 +410,7 @@ export function providerErrorPresentation(
 function projectedWorkEntry(
   row: OrchestrationV2ProjectedTurnItem,
   resolve: MessageResolver,
+  answeredByMessage: boolean,
 ): WorkLogEntry {
   const { item } = row;
   const title = item.title?.trim() || null;
@@ -548,17 +560,16 @@ function projectedWorkEntry(
         detail: item.prompt ?? item.requestKind,
         toolData: item,
       };
-    case "user_input_request":
+    case "user_input_request": {
+      const answer = answeredByMessage ? undefined : item.questionAnswer;
       return {
         ...common,
         label:
-          title ??
-          (item.questionAnswer
-            ? resolve(msg("Answered questions"))
-            : resolve(msg("Input requested"))),
-        ...(item.questionAnswer ? { questionAnswer: item.questionAnswer } : {}),
+          title ?? (answer ? resolve(msg("Answered questions")) : resolve(msg("Input requested"))),
+        ...(answer ? { questionAnswer: answer } : {}),
         toolData: item,
       };
+    }
     default:
       return {
         ...common,
@@ -566,12 +577,6 @@ function projectedWorkEntry(
         toolData: item,
       };
   }
-}
-
-/** The question card behind an entry, once the user has answered it. */
-export function answeredQuestionRequest(entry: TimelineEntry): UserInputRequestItem | undefined {
-  const item = entry.kind === "work" ? entry.entry.projectedItem?.item : undefined;
-  return item?.type === "user_input_request" && item.questionAnswer ? item : undefined;
 }
 
 /** Preserve visibleTurnItems' committed order; interleave client messages by timestamp. */
@@ -619,6 +624,21 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     return undefined;
   };
 
+  // An answer sent as a message is only ever shown by that message, whatever became of it.
+  const cardByAnswerId = new Map(
+    input.visibleTurnItems.flatMap(({ item }) =>
+      item.type === "user_input_request"
+        ? [[asyncAnswerMessageId(item.requestId), item] as const]
+        : [],
+    ),
+  );
+  const asyncAnswerIds = new Set<string>(
+    input.visibleTurnItems.flatMap(({ item }) =>
+      item.type === "user_message" && isAsyncAnswerMessageId(item.messageId)
+        ? [item.messageId]
+        : [],
+    ),
+  );
   for (const row of input.visibleTurnItems) {
     const { item } = row;
     if (turnItemIsWorkspacePreparation(item) && !item.deferredWork) continue;
@@ -653,10 +673,14 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
     if (item.type === "user_message" || item.type === "assistant_message") {
+      const answer =
+        item.type === "user_message" && isAsyncAnswerMessageId(item.messageId)
+          ? asyncAnswer(item, cardByAnswerId.get(item.messageId))
+          : undefined;
       const message: ChatMessage = {
         id: item.messageId,
         role: item.type === "user_message" ? "user" : "assistant",
-        text: item.text,
+        text: answer?.text ?? item.text,
         ...(item.type === "user_message" && item.context ? { context: item.context } : {}),
         ...((item.attachments?.length ?? 0) > 0
           ? {
@@ -691,6 +715,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         createdAt,
         message,
         projectedItem: row,
+        ...(answer?.replies ? { replies: answer.replies } : {}),
         ...attemptMetadata,
       });
       continue;
@@ -762,11 +787,17 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
 
+    const answeredByMessage =
+      item.type === "user_input_request" &&
+      (item.responseMode === "message" || asyncAnswerIds.has(asyncAnswerMessageId(item.requestId)));
+    const answer =
+      item.type === "user_input_request" && !answeredByMessage ? blockingAnswer(item) : null;
     entries.push({
       id: item.id,
       kind: "work",
       createdAt,
-      entry: projectedWorkEntry(row, input.resolve ?? m),
+      entry: projectedWorkEntry(row, input.resolve ?? m, answeredByMessage),
+      ...(answer ? { answer } : {}),
       ...attemptMetadata,
     });
 
@@ -951,8 +982,8 @@ export function isStreamingTurnItemTextUpdate(
 
 /**
  * A changed tool or work item maps to exactly one entry with the item's id.
- * Messages take part in cross-entry dedupe, and anchored messages are placed by
- * createdAt, so those changes rebuild.
+ * Messages and question cards describe each other, and anchored messages are
+ * placed by createdAt, so those changes rebuild.
  */
 function canRederiveInPlace(
   input: TimelineEntriesInput,
@@ -964,6 +995,7 @@ function canRederiveInPlace(
     item.item.type === previousItem.item.type &&
     item.item.type !== "user_message" &&
     item.item.type !== "assistant_message" &&
+    item.item.type !== "user_input_request" &&
     // An app call projects two entries; in-place reuse replaces one.
     (previousItem.item.type !== "dynamic_tool" ||
       mcpAppFromToolItem(previousItem.item) === undefined) &&
@@ -1010,6 +1042,18 @@ function reuseTimelineEntries(
   ) {
     return null;
   }
+  // An answer and its card describe each other, and either can already be in the retained prefix.
+  if (
+    appended &&
+    input.visibleTurnItems
+      .slice(before.visibleTurnItems.length)
+      .some(
+        ({ item }) =>
+          item.type === "user_input_request" ||
+          (item.type === "user_message" && isAsyncAnswerMessageId(item.messageId)),
+      )
+  )
+    return null;
   const replacements = new Map<
     OrchestrationV2ProjectedTurnItem,
     OrchestrationV2ProjectedTurnItem
@@ -1104,7 +1148,8 @@ export function deriveTimelineEntriesFromVisibleTurnItemsWithState(
     entries: entries.map((entry) => {
       if (entry.kind !== "message" || entry.projectedItem === undefined) return entry;
       const before = previousMessages.get(entry.id);
-      if (before?.projectedItem !== entry.projectedItem) return entry;
+      if (before?.projectedItem !== entry.projectedItem || before.replies !== entry.replies)
+        return entry;
       return before.attempt === entry.attempt ? before : { ...entry, message: before.message };
     }),
   };

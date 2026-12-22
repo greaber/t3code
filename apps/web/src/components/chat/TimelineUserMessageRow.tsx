@@ -22,7 +22,15 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
-import { memo, use, useState, type ReactNode } from "react";
+import {
+  memo,
+  use,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   createMessageAttachmentPreviewProjector,
   selectMessageImageResources,
@@ -83,6 +91,7 @@ import {
 } from "@t3tools/shared/composerContextClipboard";
 import { chatMarkdownClipboardPayload } from "../../markdown-clipboard";
 import type { ChatMarkdownContextReference } from "../ChatMarkdown";
+import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
@@ -280,8 +289,45 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
       {modelSwitch ? (
         <ModelSwitchRow environmentId={ctx.activeThreadEnvironmentId} modelSwitch={modelSwitch} />
       ) : null}
-      <UserMessageContent row={row} />
+      {row.replies ? (
+        <AnswerBubbles row={row} replies={row.replies} />
+      ) : (
+        <UserMessageContent row={row} />
+      )}
     </>
+  );
+}
+
+function AnswerBubbles({
+  row,
+  replies,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  replies: NonNullable<Extract<TimelineRow, { kind: "message" }>["replies"]>;
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      {replies.map(({ questions, text, attachments }, index) => {
+        const first = index === 0;
+        const last = index === replies.length - 1;
+        return (
+          <UserTimelineRow
+            // Agents can ask the same question twice, so only the position tells replies apart.
+            // oxlint-disable-next-line react/no-array-index-key -- a card's replies never reorder
+            key={index}
+            questions={questions}
+            row={{
+              ...row,
+              message: { ...row.message, text, attachments },
+              groupedWithPrevious: first && row.groupedWithPrevious === true,
+              groupedWithNext: last && row.groupedWithNext === true,
+              continuesSteer: !first || row.continuesSteer === true,
+              revertTurnCount: last ? row.revertTurnCount : undefined,
+            }}
+          />
+        );
+      })}
+    </div>
   );
 }
 
@@ -511,7 +557,14 @@ function UserMessageProjectedStatus({ row }: { row: Extract<TimelineRow, { kind:
   );
 }
 
-function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+function UserTimelineRow({
+  row,
+  questions = [],
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  /** What the agent asked, when this message answers it. */
+  questions?: ReadonlyArray<string>;
+}) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
   const m = useMessages();
@@ -604,6 +657,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     userMessage.attribution !== "guest" &&
     !mediaOnly &&
     regularImages.length + userVideos.length > 0;
+  const headingLeads = mediaAboveText || questions.length > 0;
   const standaloneMedia = mediaOnly || mediaAboveText;
   // A lone image keeps its own shape; a 4:3 crop hides most of a wide screenshot.
   const loneImage = standaloneMedia && userVideos.length === 0 && regularImages.length === 1;
@@ -985,16 +1039,14 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           unread={row.projectedItem?.item.status === "pending"}
         />
       ) : null}
-      {row.answeredRequest ? <AnsweredQuestions questions={row.answeredRequest.questions} /> : null}
-      {mediaAboveText ? (
-        <div className="flex max-w-[80%] justify-end">
-          {/* The heading leads the media so screen readers reach it before the images. */}
-          <MessageAuthorHeading>
-            {gt("You", { $context: "author of the user's own message" })}
-          </MessageAuthorHeading>
-          {mediaBlock}
-        </div>
+      {/* The heading leads questions and media so screen readers reach it first. */}
+      {headingLeads ? (
+        <MessageAuthorHeading>
+          {gt("You", { $context: "author of the user's own message" })}
+        </MessageAuthorHeading>
       ) : null}
+      {questions.length > 0 ? <AnsweredQuestions questions={questions} /> : null}
+      {mediaAboveText ? <div className="flex max-w-[80%] justify-end">{mediaBlock}</div> : null}
       <div
         className={cn(
           "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
@@ -1010,7 +1062,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         data-user-message-bubble=""
       >
         {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
-        {mediaAboveText ? null : (
+        {headingLeads ? null : (
           <MessageAuthorHeading>
             {folded
               ? senderLabel
@@ -1195,29 +1247,52 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
 }
 
 /** What the agent asked, cut to a couple of lines so the answer below it leads. */
-function AnsweredQuestions({
-  questions,
-}: {
-  questions: NonNullable<Extract<TimelineRow, { kind: "message" }>["answeredRequest"]>["questions"];
-}) {
+function AnsweredQuestions({ questions }: { questions: ReadonlyArray<string> }) {
   const [expanded, setExpanded] = useState(false);
+  const [cutOff, setCutOff] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows whether the clamp hides text
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element || expanded) return;
+    return observeResize(element, () =>
+      setCutOff([...element.children].some((line) => line.scrollHeight > line.clientHeight)),
+    );
+  }, [expanded]);
+  const toggle = () => setExpanded((value) => !value);
   return (
-    <button
-      type="button"
-      aria-expanded={expanded}
-      data-scroll-anchor-ignore
-      onClick={() => setExpanded((value) => !value)}
-      className="me-1 flex max-w-[80%] cursor-pointer flex-col gap-0.5 rounded-sm text-start text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+    <div
+      ref={ref}
+      className={cn(
+        "me-1 flex max-w-[80%] flex-col gap-0.5 text-xs text-muted-foreground",
+        cutOff &&
+          "cursor-pointer rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+      )}
+      {...(cutOff
+        ? {
+            role: "button",
+            tabIndex: 0,
+            "aria-expanded": expanded,
+            "data-scroll-anchor-ignore": "",
+            onClick: toggle,
+            onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault();
+              toggle();
+            },
+          }
+        : {})}
     >
       {questions.map((question, index) => (
         <span
-          key={question.id}
+          // oxlint-disable-next-line react/no-array-index-key -- questions can repeat and never reorder
+          key={index}
           className={cn("wrap-anywhere", expanded ? "whitespace-pre-wrap" : "line-clamp-2")}
         >
-          {questions.length > 1 ? `${index + 1}. ${question.question}` : question.question}
+          {questions.length > 1 ? `${index + 1}. ${question}` : question}
         </span>
       ))}
-    </button>
+    </div>
   );
 }
 

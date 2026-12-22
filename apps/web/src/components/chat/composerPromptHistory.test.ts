@@ -20,6 +20,7 @@ import {
   stepComposerPromptHistory,
   stepInPromptHistoryWindow,
   type ComposerPromptHistoryPosition,
+  type ComposerPromptHistoryWindow,
 } from "./composerPromptHistory";
 import { environmentContextRecord } from "../../lib/composerContextRecords";
 import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
@@ -237,63 +238,62 @@ describe("stepComposerPromptHistory", () => {
 });
 
 describe("stepInPromptHistoryWindow", () => {
-  it("recalls typed question answers where they were sent, without picked options", () => {
-    const at = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
-    const threadId = ThreadId.make("thread");
-    const base = (id: string, ordinal: number) => ({
-      id: TurnItemId.make(id),
-      threadId,
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal,
-      status: "completed" as const,
-      title: null,
-      startedAt: at,
-      completedAt: at,
-      updatedAt: at,
-    });
-    const message = (id: string, ordinal: number, text: string): OrchestrationV2TurnItem => ({
-      ...base(id, ordinal),
-      type: "user_message",
-      messageId: MessageId.make(id),
-      inputIntent: "steer",
-      text,
-      createdBy: "user",
-      creationSource: "web",
-      attachments: [],
-    });
-    const card = (
-      id: string,
-      ordinal: number,
-      answers: Readonly<Record<string, string | ReadonlyArray<string>>>,
-    ): OrchestrationV2TurnItem => ({
-      ...base(id, ordinal),
-      type: "user_input_request",
-      requestId: RuntimeRequestId.make(id),
-      questions: Object.keys(answers).map((questionId) => ({
-        id: questionId,
-        header: questionId,
-        question: `${questionId}?`,
-        options: [
-          { label: "Warm", description: "Warm", value: "1" },
-          { label: "Cold", description: "Cold" },
-        ],
-      })),
-      questionAnswer: { requestId: id, answers, attachmentsByQuestionId: {} },
-    });
-    const items = [
-      message("first", 1, "first"),
-      card("blocking", 2, { start: "Cold", why: "because of the cache", also: ["1", "Cold"] }),
-      card("async", 3, { how: "slowly", when: "1" }),
-      message("second", 4, "second"),
-      message("async-answer:async", 5, "1. slowly\n\n2. 1"),
-      card("picked", 6, { start: "1" }),
-    ];
-    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+  const threadId = ThreadId.make("thread");
+  const at = (second: number) => DateTime.makeUnsafe(Date.UTC(2026, 8, 4, 12, 0, second));
+  const base = (id: string, ordinal: number, startedAt: number, completedAt = startedAt) => ({
+    id: TurnItemId.make(id),
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "completed" as const,
+    title: null,
+    startedAt: at(startedAt),
+    completedAt: at(completedAt),
+    updatedAt: at(completedAt),
+  });
+  const message = (
+    id: string,
+    ordinal: number,
+    text: string,
+    second = ordinal,
+  ): OrchestrationV2TurnItem => ({
+    ...base(id, ordinal, second),
+    type: "user_message",
+    messageId: MessageId.make(id),
+    inputIntent: "steer",
+    text,
+    createdBy: "user",
+    creationSource: "web",
+    attachments: [],
+  });
+  const card = (
+    id: string,
+    ordinal: number,
+    answers: Readonly<Record<string, string | ReadonlyArray<string>>>,
+    options: { readonly answeredAt?: number; readonly responseMode?: "message" } = {},
+  ): OrchestrationV2TurnItem => ({
+    ...base(id, ordinal, ordinal, options.answeredAt),
+    type: "user_input_request",
+    requestId: RuntimeRequestId.make(id),
+    ...(options.responseMode ? { responseMode: options.responseMode } : {}),
+    questions: Object.keys(answers).map((questionId) => ({
+      id: questionId,
+      header: questionId,
+      question: `${questionId}?`,
+      options: [
+        { label: "Warm", description: "Warm", value: "1" },
+        { label: "Cold", description: "Cold" },
+      ],
+    })),
+    questionAnswer: { requestId: id, answers, attachmentsByQuestionId: {} },
+  });
+  const entriesOf = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
+    deriveTimelineEntriesFromVisibleTurnItems({
       visibleTurnItems: items.map((item, position) => ({
         position,
         visibility: "local",
@@ -303,20 +303,72 @@ describe("stepInPromptHistoryWindow", () => {
       })),
       optimisticMessages: [],
     });
-
+  const recallAll = (source: ComposerPromptHistoryWindow) => {
     const recalled: string[] = [];
     let position: ComposerPromptHistoryPosition | null = null;
     for (;;) {
-      const step = stepInPromptHistoryWindow(
-        { entries, history: { historyCursor: null } },
-        "backward",
-        position,
-        recalled.at(-1) ?? "",
-      );
-      if (step === null || "cursor" in step) break;
+      const step = stepInPromptHistoryWindow(source, "backward", position, recalled.at(-1) ?? "");
+      if (step === null || "cursor" in step) return recalled;
       recalled.push(step.prompt);
       position = step.position;
     }
-    expect(recalled).toEqual(["slowly", "second", "because of the cache", "first"]);
+  };
+
+  it("recalls the messages the conversation shows, in the order they were sent", () => {
+    const entries = entriesOf([
+      message("first", 1, "first"),
+      card(
+        "blocking",
+        2,
+        { start: "Cold", why: "because of the cache", also: ["1", "Cold"], who: "the data team" },
+        { answeredAt: 4 },
+      ),
+      message("while-asked", 3, "sent while the card was open"),
+      card("async", 5, { how: "slowly", when: "1" }, { responseMode: "message" }),
+      message("async-answer:async", 6, "1. slowly\n\n2. 1"),
+      card("picked", 7, { start: "1" }),
+      card("attached", 8, { file: 'Attached file "plan.md": "/srv/attachments/plan.md"' }),
+      // Queued before anything else, but its turn started last.
+      message("queued", 9, "queued"),
+    ]);
+    const messages = [{ id: MessageId.make("queued"), createdAt: at(0) }];
+    expect(recallAll({ entries, messages, history: { historyCursor: null } })).toEqual([
+      "1. slowly\n\n2. Warm",
+      "the data team",
+      "because of the cache",
+      "sent while the card was open",
+      "first",
+      "queued",
+    ]);
+  });
+
+  it("keeps its place when an older page brings the card of the recalled answer", () => {
+    const answer = message("async-answer:async", 5, "1. slowly\n\n2. 1");
+    const recent = { entries: entriesOf([answer]), history: { historyCursor: "older" } };
+    const first = stepInPromptHistoryWindow(recent, "backward", null, "");
+    if (first === null || "cursor" in first) throw new Error("Expected a recalled answer");
+    expect(first.prompt).toBe("1. slowly\n\n2. 1");
+    expect(stepInPromptHistoryWindow(recent, "backward", first.position, first.prompt)).toEqual({
+      cursor: "older",
+      gapSeamItemId: undefined,
+    });
+
+    const loaded = {
+      entries: entriesOf([
+        message("first", 1, "first"),
+        card("async", 2, { how: "slowly", when: "1" }, { responseMode: "message" }),
+        answer,
+      ]),
+      history: { historyCursor: null },
+    };
+    const older = stepInPromptHistoryWindow(loaded, "backward", first.position, first.prompt);
+    if (older === null || "cursor" in older) throw new Error("Expected an older prompt");
+    expect(older.prompt).toBe("first");
+    expect(
+      stepInPromptHistoryWindow(loaded, "forward", older.position, older.prompt),
+    ).toMatchObject({
+      position: { entryId: "async-answer:async" },
+      prompt: "1. slowly\n\n2. Warm",
+    });
   });
 });
