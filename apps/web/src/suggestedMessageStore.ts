@@ -1,42 +1,48 @@
-import type { MessageId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2SendSuggestedMessageResult,
+  OrchestrationV2SuggestedMessage,
+} from "@t3tools/contracts";
 import { create } from "zustand";
 
 export interface SuggestedMessageActivity {
   /** The user's edit; null while the suggestion reads as written. */
   readonly draft: string | null;
   readonly sending: boolean;
-  /** What this client sent, shown until the server's own record arrives. */
-  readonly sentText: string | null;
-  readonly error: string | null;
+  /** This client's own answer, until the next read has it. */
+  readonly sent: OrchestrationV2SuggestedMessage["sent"];
+  readonly refused:
+    | Extract<OrchestrationV2SendSuggestedMessageResult, { refused: unknown }>["refused"]
+    | null;
+  /** When a send ended without an answer. Any later read settles whether it arrived. */
+  readonly unconfirmedAt: number | null;
 }
 
 const IDLE: SuggestedMessageActivity = {
   draft: null,
   sending: false,
-  sentText: null,
-  error: null,
+  sent: null,
+  refused: null,
+  unconfirmedAt: null,
 };
 
-interface SuggestedMessageStore {
-  readonly byId: Readonly<Record<MessageId, SuggestedMessageActivity>>;
-}
-
 /** Outside the card, which unmounts when it scrolls away or another thread opens. */
-const useSuggestedMessageStore = create<SuggestedMessageStore>()(() => ({ byId: {} }));
+const useSuggestedMessageStore = create<{
+  readonly byKey: Readonly<Record<string, SuggestedMessageActivity>>;
+}>()(() => ({ byKey: {} }));
 
-export function useSuggestedMessageActivity(id: MessageId): SuggestedMessageActivity {
-  return useSuggestedMessageStore((state) => state.byId[id] ?? IDLE);
+export function useSuggestedMessageActivity(key: string): SuggestedMessageActivity {
+  return useSuggestedMessageStore((state) => state.byKey[key] ?? IDLE);
 }
 
-export function readSuggestedMessageActivity(id: MessageId): SuggestedMessageActivity {
-  return useSuggestedMessageStore.getState().byId[id] ?? IDLE;
+export function readSuggestedMessageActivity(key: string): SuggestedMessageActivity {
+  return useSuggestedMessageStore.getState().byKey[key] ?? IDLE;
 }
 
 export function updateSuggestedMessageActivity(
-  id: MessageId,
+  key: string,
   update: Partial<SuggestedMessageActivity>,
 ): void {
   useSuggestedMessageStore.setState((state) => ({
-    byId: { ...state.byId, [id]: { ...(state.byId[id] ?? IDLE), ...update } },
+    byKey: { ...state.byKey, [key]: { ...(state.byKey[key] ?? IDLE), ...update } },
   }));
 }

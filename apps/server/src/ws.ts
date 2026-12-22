@@ -77,6 +77,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
+  OrchestrationV2SuggestedMessageError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
   type OrchestrationProjectShell,
@@ -258,6 +259,7 @@ import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as SuggestedMessages from "./orchestration-v2/SuggestedMessages.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
@@ -1825,6 +1827,10 @@ export const layerWsRpc = (
         yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+      const suggestedMessagesContext =
+        yield* Effect.context<
+          Effect.Services<ReturnType<typeof SuggestedMessages.readSuggestedMessages>>
+        >();
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2426,17 +2432,33 @@ export const layerWsRpc = (
                 }),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.getSuggestedMessage]: (input) =>
-          threadManagement.getSuggestedMessage(input).pipe(
+        [ORCHESTRATION_V2_WS_METHODS.getSuggestedMessages]: (input) =>
+          SuggestedMessages.readSuggestedMessages(input.messageId).pipe(
+            Effect.provide(suggestedMessagesContext),
             Effect.mapError(
               (cause) =>
-                new OrchestrationV2GetThreadProjectionError({
-                  threadId: input.threadId,
-                  message: "Failed to load the suggested message",
+                new OrchestrationV2SuggestedMessageError({
+                  message: "Failed to load suggested messages",
                   cause,
                 }),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.sendSuggestedMessage]: (input) =>
+          startup
+            .enqueueCommand(
+              SuggestedMessages.sendSuggestedMessage(input).pipe(
+                Effect.provide(suggestedMessagesContext),
+              ),
+            )
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationV2SuggestedMessageError({
+                    message: "Failed to send the suggested message",
+                    cause,
+                  }),
+              ),
+            ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadTitles]: (input) =>
           threadManagement.getThreadTitles(input.threadIds).pipe(
             Effect.mapError(

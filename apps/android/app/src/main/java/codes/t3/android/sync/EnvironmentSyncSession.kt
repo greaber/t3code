@@ -17,7 +17,6 @@ import codes.t3.android.protocol.ParsedTurnItem
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.SnoozePresetSetting
-import codes.t3.android.protocol.SuggestedMessageState
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3AuthException
 import codes.t3.android.protocol.T3LinkNative
@@ -27,7 +26,6 @@ import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.ThreadSteering
 import codes.t3.android.protocol.audioModels
 import codes.t3.android.protocol.parseSnoozePresets
-import codes.t3.android.protocol.parseSuggestedMessageState
 import codes.t3.android.protocol.uploadRecording
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -44,7 +42,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
@@ -127,6 +124,7 @@ internal class EnvironmentSyncSession(
     private val onConnectionCountChanged: () -> Unit,
     private val onServerEnvironmentId: suspend (String) -> Unit,
     private val onSnoozePresets: (List<SnoozePresetSetting>) -> Unit,
+    private val onSuggestedMessages: (supported: Boolean) -> Unit = {},
     private val resolveBaseUrl: (String) -> String? = { it },
 ) {
     private val json: Json = T3AuthClient.DefaultJson
@@ -155,9 +153,6 @@ internal class EnvironmentSyncSession(
 
     @Volatile
     private var liveAudioModels = emptySet<AudioModel>()
-
-    /** Null until this server has sent its configuration. */
-    private val suggestedMessages = MutableStateFlow<Boolean?>(null)
 
     @Volatile
     private var mainLoopJob: Job? = null
@@ -218,16 +213,6 @@ internal class EnvironmentSyncSession(
     suspend fun callRpc(tag: String, payload: JsonElement): JsonElement {
         val sock = activeSocket ?: throw IllegalStateException("Server is currently offline")
         return sock.call(tag, payload)
-    }
-
-    internal suspend fun suggestedMessage(threadId: String, messageId: String): SuggestedMessageState {
-        if (!suggestedMessages.filterNotNull().first()) return SuggestedMessageState.Unsupported
-        val result = callRpc(T3RpcMethods.GET_SUGGESTED_MESSAGE, buildJsonObject {
-            put("threadId", threadId)
-            put("messageId", messageId)
-        })
-        check((result as? JsonObject)?.isFallback() != true) { "Server is currently offline" }
-        return parseSuggestedMessageState(result)
     }
 
     internal suspend fun readUserCard(threadId: String, id: String): LiveUserCard? {
@@ -431,6 +416,7 @@ internal class EnvironmentSyncSession(
                 backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
             } finally {
                 activeSocket = null
+                onSuggestedMessages(false)
                 onConnectionCountChanged()
             }
         }
@@ -460,7 +446,7 @@ internal class EnvironmentSyncSession(
             val providerContainer = when (type) {
                 "snapshot" -> (obj["config"] as? JsonObject)?.also { config ->
                     serverEnvironmentId(config)?.let { onServerEnvironmentId(it) }
-                    suggestedMessages.value = config["suggestedMessages"] == JsonPrimitive(true)
+                    onSuggestedMessages(config["suggestedMessages"] == JsonPrimitive(true))
                 }
                 "providerStatuses" -> (obj["payload"] as? JsonObject) ?: obj
                 else -> null

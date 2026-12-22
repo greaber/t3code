@@ -766,7 +766,7 @@ export const ServerConfig = Schema.Struct({
    */
   shellThreadFamilies: Schema.optionalKey(Schema.Boolean),
   threadLinkMetadata: Schema.optionalKey(Schema.Boolean),
-  /** `getSuggestedMessage` answers, so clients can send suggested messages to threads here. */
+  /** `getSuggestedMessages` and `sendSuggestedMessage` answer. */
   suggestedMessages: Schema.optionalKey(Schema.Boolean),
   /**
    * The shell can leave older settled threads out of snapshots (`omitOlderSettled`), and

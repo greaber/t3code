@@ -199,7 +199,7 @@ data class OutboxEntity(
     val threadId: String,
     val messageId: String,
     val text: String,
-    val dispatchMode: String, // "start_immediately" | "steer" | "steer_active" | "queue_after_active"
+    val dispatchMode: String, // "start_immediately" | "steer_active" | "queue_after_active"
     val targetRunId: String?,
     val modelSelectionJson: String?,
     val status: String = "pending", // pending, sending, confirming, queued, failed, refused, rejected

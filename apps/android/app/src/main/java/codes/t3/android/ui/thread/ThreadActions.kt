@@ -9,10 +9,10 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import codes.t3.android.protocol.SuggestedMessageState
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.sync.CommandQueuedOffline
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
@@ -29,16 +29,6 @@ internal class QuestionDraft(questions: List<UserQuestion>) {
     val custom = mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
 }
 
-internal data class SuggestionActivity(
-    /** The user's edit, or null while the suggestion reads as written. */
-    val draft: String? = null,
-    /** Pressed, and not yet seen in the outbox or confirmed by the server. */
-    val submitted: Boolean = false,
-    /** What this phone last tried to send. */
-    val sentText: String? = null,
-    val state: SuggestedMessageState? = null,
-)
-
 // Owned above the navigation graph. Leaving a screen must not cancel an action the user submitted.
 internal class ThreadActions(private val showError: (String) -> Unit) : ViewModel() {
     private val drafts = mutableStateMapOf<ThreadKey, TextFieldValue>()
@@ -46,7 +36,7 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     private val queueMode = mutableStateMapOf<ThreadKey, Boolean>()
     private val responding = mutableStateMapOf<Pair<ThreadKey, String>, Boolean>()
     private val answers = mutableMapOf<Pair<ThreadKey, String>, QuestionDraft>()
-    private val suggestions = mutableStateMapOf<String, SuggestionActivity>()
+    private val suggestions = mutableMapOf<Pair<String, String>, SuggestedMessages>()
 
     fun questionDraft(key: ThreadKey, requestId: String, questions: List<UserQuestion>): QuestionDraft =
         answers.getOrPut(key to requestId) { QuestionDraft(questions) }
@@ -61,14 +51,11 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
         drafts.keys.filterNot { it.environmentId in ids }.forEach { drafts.remove(it) }
         queueMode.keys.filterNot { it.environmentId in ids }.forEach { queueMode.remove(it) }
         answers.keys.removeAll { it.first.environmentId !in ids }
+        suggestions.keys.removeAll { it.first !in ids }
     }
 
-    /** Kept here by message id, because its card leaves composition when it scrolls away. */
-    fun suggestion(messageId: String) = suggestions[messageId] ?: SuggestionActivity()
-
-    fun updateSuggestion(messageId: String, change: SuggestionActivity.() -> SuggestionActivity) {
-        suggestions[messageId] = suggestion(messageId).change()
-    }
+    fun suggestedMessages(environmentId: String, messageId: String, create: (CoroutineScope) -> SuggestedMessages) =
+        suggestions.getOrPut(environmentId to messageId) { create(viewModelScope) }
 
     fun prefersSteer(key: ThreadKey) = queueMode[key] != true
 

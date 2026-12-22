@@ -57,11 +57,6 @@ internal data class MirrorRoutes(
         }.mapNotNull(byId::get).maxByOrNull { it.connectionState == "connected" }
     }
 
-    /** The paired server that is [environmentId], preferring a connected pairing. */
-    fun destination(environmentId: String, servers: Collection<EnvironmentSummary>): EnvironmentSummary? =
-        servers.filter { it.id in activeIds && sourceId(it.id) == environmentId }
-            .maxByOrNull { it.connectionState == "connected" }
-
     fun resumeTargets(servers: Collection<EnvironmentSummary>, source: String): List<EnvironmentSummary> =
         servers.filter { server ->
             server.id in activeIds && server.connectionState == "connected" &&

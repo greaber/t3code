@@ -24,10 +24,7 @@ import {
   type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2Command,
-  type OrchestrationV2GetSuggestedMessageInput,
   type OrchestrationV2GetTurnItemResult,
-  type OrchestrationV2SuggestedMessage,
-  isProviderNativeSubagentThread,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2CreationSource,
@@ -48,7 +45,6 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
@@ -69,7 +65,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { providerTurnCapabilities, resolveMessageDispatchIntent } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -493,13 +488,6 @@ export interface ThreadManagementServiceShape {
   readonly listAppOwnedChildThreadIds: Orchestrator.OrchestratorV2["Service"]["listAppOwnedChildThreadIds"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
-  /** Null when the thread does not exist here. */
-  readonly getSuggestedMessage: (
-    input: OrchestrationV2GetSuggestedMessageInput,
-  ) => Effect.Effect<
-    OrchestrationV2SuggestedMessage | null,
-    Orchestrator.OrchestratorV2Error | CommandReceiptStore.CommandReceiptStoreV2Error
-  >;
   /** Omit `projectId` to list every project's threads. Side chats are never listed. */
   readonly listProjectThreads: (input: {
     readonly projectId?: ProjectId | undefined;
@@ -690,110 +678,6 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => Option.none()),
       Effect.map(Option.isSome),
     );
-
-  /** How a message sent now with a steering intent joins the thread's work. */
-  const nextDelivery = Effect.fn("ThreadManagementService.nextDelivery")(function* (
-    threadId: ThreadId,
-    runs: ReadonlyArray<OrchestrationV2Run>,
-  ) {
-    const run = runs.findLast(isActiveRun);
-    if (run === undefined) return "start" as const;
-    const records = yield* orchestrator.getThreadRecords(
-      threadId,
-      [
-        "messages",
-        "providerSessions",
-        "providerThreads",
-        "providerTurns",
-        "runtimeRequests",
-        "turnItems",
-      ],
-      {
-        messageIds: [run.userMessageId],
-        providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
-        runtimeRequestStatuses: ["pending"],
-        turnItemRunId: run.id,
-        turnItemTypes: ["run_interrupt_request", "compaction"],
-      },
-    );
-    const steersDuringCompaction =
-      providerTurnCapabilities(records, run)?.activeSteeringDuringCompaction === true;
-    const waits = records.turnItems.some((item) =>
-      item.type === "run_interrupt_request"
-        ? item.status !== "cancelled"
-        : item.status === "running" && !steersDuringCompaction,
-    );
-    const mode = resolveMessageDispatchIntent(
-      { ...records, runs },
-      { type: "start_immediately" },
-      "steer",
-    );
-    return waits || mode.type === "queue_after_active" ? ("queue" as const) : ("steer" as const);
-  });
-
-  const sentMessageState = Effect.fn("ThreadManagementService.sentMessageState")(function* (
-    threadId: ThreadId,
-    messageId: MessageId,
-  ) {
-    const message = (yield* orchestrator.getMessagesById(threadId, [messageId])).get(messageId);
-    const runId = message?.runId ?? null;
-    if (message === undefined || runId === null) return { text: null, state: "removed" as const };
-    const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
-    const run = runs[0];
-    if (run === undefined || cancelledBeforeStart(run)) {
-      return { text: null, state: "removed" as const };
-    }
-    if (run.status === "queued" && run.steerWhenReadyRunId === undefined) {
-      const state = run.queueHeld === true ? ("held" as const) : ("queued" as const);
-      return { text: message.text, state };
-    }
-    const item = yield* orchestrator.getTurnItem({
-      threadId,
-      itemId: IdAllocator.derive.userTurnItem({ messageId }),
-    });
-    const started = item?.type === "user_message" && item.inputIntent === "turn_start";
-    return { text: message.text, state: started ? ("started" as const) : ("steered" as const) };
-  });
-
-  const getSuggestedMessage: ThreadManagementServiceShape["getSuggestedMessage"] = Effect.fn(
-    "ThreadManagementService.getSuggestedMessage",
-  )(function* ({ threadId, messageId }) {
-    const metadata = (yield* orchestrator.getThreadLinkMetadata([threadId]))[threadId];
-    if (metadata === undefined) return null;
-    const { thread, runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"], {
-      runStatuses: ACTIVE_RUN_STATUSES,
-    });
-    // A recorded refusal answers its command id forever, so the next try needs the next id. Every
-    // client gets the same one, and an accepted send ends the sequence.
-    let attempt = 0;
-    let commandId: CommandId;
-    let receipt: Option.Option<CommandReceiptStore.CommandReceiptV2>;
-    do {
-      commandId = CommandId.make(`${messageId}:${attempt}`);
-      receipt = yield* receipts.getByCommandId(commandId);
-      attempt += 1;
-    } while (Option.isSome(receipt) && receipt.value.status === "rejected");
-    const handoff = thread.handoff?.state;
-    return {
-      title: metadata.title,
-      blocked:
-        thread.archivedAt !== null
-          ? "archived"
-          : isProviderNativeSubagentThread(thread)
-            ? "read-only"
-            : handoff === "departing" || handoff === "departed"
-              ? "moved"
-              : null,
-      delivery: yield* nextDelivery(threadId, runs),
-      commandId,
-      sent: Option.isNone(receipt)
-        ? null
-        : {
-            ...(yield* sentMessageState(threadId, messageId)),
-            at: DateTime.formatIso(receipt.value.acceptedAt),
-          },
-    };
-  });
 
   const ensureLegacyTranscript = Effect.fn(
     "orchestrationV2.threadManagement.ensureLegacyTranscript",
@@ -2142,7 +2026,6 @@ const make = Effect.gen(function* () {
     ),
     getThreadTitles: orchestrator.getThreadTitles,
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
-    getSuggestedMessage,
     listProjectThreads,
     sendToThread,
     submitRunOutput,

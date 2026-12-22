@@ -7,7 +7,6 @@ import codes.t3.android.data.T3Database
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3Commands
-import codes.t3.android.protocol.nextSuggestedCommandId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -201,12 +200,11 @@ internal fun OutboxEntity.retry(runningRunId: String?, asFollowUp: Boolean): Out
             "The running turn changed. Check the thread before trying again."
         }
     }
-    val suggested = nextSuggestedCommandId(messageId, commandId)
     return copy(
         status = "pending",
         error = null,
-        commandId = if (status == "rejected") suggested ?: T3Commands.newCommandId() else commandId,
-        messageId = if (status == "rejected" && suggested == null) T3Commands.newMessageId() else messageId,
+        commandId = if (status == "rejected") T3Commands.newCommandId() else commandId,
+        messageId = if (status == "rejected") T3Commands.newMessageId() else messageId,
         dispatchMode = if (asFollowUp) "queue_after_active" else dispatchMode,
         targetRunId = if (asFollowUp) null else targetRunId,
         createdAt = System.currentTimeMillis(),

@@ -1,59 +1,70 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { MessageId, type ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 
-import { PROMPT_LINK_MAX_PROMPT_LENGTH, sanitizeLinkedPrompt } from "./promptLinks.ts";
+import { sanitizeLinkedPrompt, stripHiddenCharacters } from "./promptLinks.ts";
 import { parseThreadLinkHref } from "./threadLinks.ts";
 
-/** The fenced code block language that suggests a message to another thread. */
-export const SUGGESTED_MESSAGE_LANGUAGE = "t3-message";
-export const SUGGESTED_MESSAGE_MAX_LENGTH = PROMPT_LINK_MAX_PROMPT_LENGTH;
+const LANGUAGE = "t3-message";
+const MAX_LABEL_LENGTH = 120;
+const MAX_PER_MESSAGE = 50;
 
-export interface SuggestedMessage {
-  readonly target: ScopedThreadRef;
+const attribute = (meta: string, name: "id" | "to" | "label") =>
+  new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(meta)?.[1];
+
+/**
+ * The suggestion a code block's opening line names, which is all a client reads from the block:
+ * where to draw the card. What the card shows and sends comes from the server.
+ */
+export function suggestedMessageBlockId(
+  language: string | null | undefined,
+  meta: string | null | undefined,
+): string | null {
+  if (language !== LANGUAGE) return null;
+  const id = attribute(meta ?? "", "id");
+  return id !== undefined && /^[A-Za-z0-9_-]{1,40}$/.test(id) ? id : null;
+}
+
+export interface SuggestedMessageBlock {
+  readonly id: string;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
   /** The reply's own words for the suggestion, never the target's title. */
   readonly label: string | null;
   readonly text: string;
   readonly hiddenCharacters: number;
 }
 
-const attribute = (meta: string, name: "to" | "label") =>
-  new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(meta)?.[1];
-
-/** Null when the block names no thread or holds no message, so it stays an ordinary code block. */
-export function parseSuggestedMessage(
-  meta: string | undefined,
-  code: string,
-): SuggestedMessage | null {
-  const link = parseThreadLinkHref(attribute(meta ?? "", "to") ?? "");
-  // A link without an environment could mean a different thread on each device.
-  if (link === null || link.environmentId === null) return null;
-  const message = sanitizeLinkedPrompt(code);
-  if (message.text === "") return null;
-  const label = sanitizeLinkedPrompt(attribute(meta ?? "", "label") ?? "");
-  return {
-    target: { environmentId: link.environmentId, threadId: link.threadId },
-    label: label.text || null,
-    text: message.text,
-    hiddenCharacters: message.hiddenCharacters + label.hiddenCharacters,
-  };
-}
-
 /**
- * The id a suggestion is sent under. Every client derives the same one, so the target's server
- * accepts it once whichever device sends it. It names the suggestion by its content instead of
- * its position, which parsers can count differently, and ignores spacing they can treat differently.
- * `SuggestedMessage.kt` holds the Android copy.
+ * The suggestions in a finished assistant message, for the server alone: clients parse Markdown
+ * differently. Only closed top-level blocks count, so one quoted from another agent does not, and
+ * neither do blocks that share an id.
  */
-export function suggestedMessageId(
-  sourceMessageId: MessageId,
-  { target, text }: Pick<SuggestedMessage, "target" | "text">,
-): MessageId {
-  const key = [
-    sourceMessageId,
-    target.environmentId,
-    target.threadId,
-    text.replace(/[ \t\n]+/g, " "),
-  ].join("\n");
-  return MessageId.make(`suggested-message:${bytesToHex(sha256(utf8ToBytes(key)))}`);
+export function parseSuggestedMessages(markdown: string): ReadonlyArray<SuggestedMessageBlock> {
+  if (!markdown.includes(LANGUAGE)) return [];
+  const blocks: SuggestedMessageBlock[] = [];
+  const seen = new Map<string, number>();
+  for (const node of unified().use(remarkParse).use(remarkGfm).parse(markdown).children) {
+    if (node.type !== "code") continue;
+    const id = suggestedMessageBlockId(node.lang, node.meta);
+    if (id === null) continue;
+    seen.set(id, (seen.get(id) ?? 0) + 1);
+    const source = markdown.slice(node.position!.start.offset, node.position!.end.offset);
+    const fence = /^(?:`+|~+)/.exec(source)?.[0] ?? "";
+    const closing = /[\r\n] {0,3}(`+|~+)[ \t]*$/.exec(source)?.[1];
+    const link = parseThreadLinkHref(attribute(node.meta ?? "", "to") ?? "");
+    const message = stripHiddenCharacters(node.value);
+    if (!closing?.startsWith(fence) || !link?.environmentId || message.text.trim() === "") continue;
+    const label = sanitizeLinkedPrompt(attribute(node.meta ?? "", "label") ?? "");
+    blocks.push({
+      id,
+      environmentId: link.environmentId,
+      threadId: link.threadId,
+      label: Array.from(label.text).slice(0, MAX_LABEL_LENGTH).join("") || null,
+      text: message.text,
+      hiddenCharacters: message.hiddenCharacters + label.hiddenCharacters,
+    });
+  }
+  return blocks.filter(({ id }) => seen.get(id) === 1).slice(0, MAX_PER_MESSAGE);
 }

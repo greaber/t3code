@@ -4330,7 +4330,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getThreadFamily: "orchestration.getThreadFamily",
   getThreadTitles: "orchestration.getThreadTitles",
   getThreadLinkMetadata: "orchestration.getThreadLinkMetadata",
-  getSuggestedMessage: "orchestration.getSuggestedMessage",
+  getSuggestedMessages: "orchestration.getSuggestedMessages",
+  sendSuggestedMessage: "orchestration.sendSuggestedMessage",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
@@ -4490,33 +4491,68 @@ export const OrchestrationV2ThreadLinkMetadata = Schema.Struct({
 });
 export type OrchestrationV2ThreadLinkMetadata = typeof OrchestrationV2ThreadLinkMetadata.Type;
 
-/** `messageId` is the one every client derives for the suggestion; see `suggestedMessages.ts`. */
-export const OrchestrationV2GetSuggestedMessageInput = Schema.Struct({
-  threadId: ThreadId,
-  messageId: MessageId,
-});
-export type OrchestrationV2GetSuggestedMessageInput =
-  typeof OrchestrationV2GetSuggestedMessageInput.Type;
+/** Why the server will not send a suggestion, or an edit of it. */
+export const OrchestrationV2SuggestedMessageProblem = Schema.Literals([
+  "other-machine",
+  "missing",
+  "archived",
+  "moved",
+  "read-only",
+  "command",
+  "context-link",
+  "too-long",
+]);
+export type OrchestrationV2SuggestedMessageProblem =
+  typeof OrchestrationV2SuggestedMessageProblem.Type;
 
-/** What sending a suggested message to its thread would do, and what became of it once sent. */
+const OrchestrationV2SuggestedMessageSent = Schema.Struct({
+  /** What was delivered, which an edit or another device can have changed. */
+  text: Schema.String,
+  at: IsoDateTime,
+  /** `waiting` is still in the thread's queue; `gone` was removed from it or rolled back. */
+  state: Schema.Literals(["delivered", "waiting", "gone"]),
+});
+
+/** A message to another thread that a finished assistant message suggests the user send. */
 export const OrchestrationV2SuggestedMessage = Schema.Struct({
-  title: Schema.String,
-  /** Why the thread takes no message now. */
-  blocked: Schema.NullOr(Schema.Literals(["archived", "read-only", "moved"])),
-  /** How a steering send would join the thread's work; `queue` waits for the current turn. */
-  delivery: Schema.Literals(["start", "steer", "queue"]),
-  /** Send with this id: its receipt is what stops a second delivery. */
-  commandId: CommandId,
-  sent: Schema.NullOr(
-    Schema.Struct({
-      /** Null once the message left the thread, such as a queued one the user removed. */
-      text: Schema.NullOr(Schema.String),
-      state: Schema.Literals(["queued", "held", "steered", "started", "removed"]),
-      at: IsoDateTime,
-    }),
-  ),
+  /** Unique within its message; clients draw the card where a block with this id opens. */
+  id: Schema.String,
+  label: Schema.NullOr(Schema.String),
+  text: Schema.String,
+  hiddenCharacters: NonNegativeInt,
+  threadId: ThreadId,
+  /** Null when this environment has no such thread. */
+  title: Schema.NullOr(Schema.String),
+  problem: Schema.NullOr(OrchestrationV2SuggestedMessageProblem),
+  sent: Schema.NullOr(OrchestrationV2SuggestedMessageSent),
 });
 export type OrchestrationV2SuggestedMessage = typeof OrchestrationV2SuggestedMessage.Type;
+
+/** A message id is unique across threads, and a fork shows its source's messages under theirs. */
+export const OrchestrationV2GetSuggestedMessagesInput = Schema.Struct({ messageId: MessageId });
+
+export const OrchestrationV2SendSuggestedMessageInput = Schema.Struct({
+  messageId: MessageId,
+  suggestionId: Schema.String,
+  text: Schema.String,
+  creationSource: Schema.Literals(["web", "mobile"]),
+});
+export type OrchestrationV2SendSuggestedMessageInput =
+  typeof OrchestrationV2SendSuggestedMessageInput.Type;
+
+/** The first accepted send wins: a later one answers with what that one delivered. */
+export const OrchestrationV2SendSuggestedMessageResult = Schema.Union([
+  Schema.Struct({ sent: OrchestrationV2SuggestedMessageSent }),
+  Schema.Struct({
+    /** Nothing was sent, and the user can try again. */
+    refused: Schema.Union([
+      OrchestrationV2SuggestedMessageProblem,
+      Schema.Struct({ message: Schema.String }),
+    ]),
+  }),
+]);
+export type OrchestrationV2SendSuggestedMessageResult =
+  typeof OrchestrationV2SendSuggestedMessageResult.Type;
 
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
@@ -4784,6 +4820,14 @@ export class OrchestrationV2GetThreadProjectionError extends Schema.TaggedError<
   "OrchestrationV2GetThreadProjectionError",
   {
     threadId: ThreadId,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export class OrchestrationV2SuggestedMessageError extends Schema.TaggedError<OrchestrationV2SuggestedMessageError>()(
+  "OrchestrationV2SuggestedMessageError",
+  {
     message: Schema.String,
     cause: Schema.optional(Schema.Defect()),
   },
@@ -5097,10 +5141,13 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetThreadTitlesInput,
     output: Schema.Record(ThreadId, OrchestrationV2ThreadLinkMetadata),
   },
-  getSuggestedMessage: {
-    input: OrchestrationV2GetSuggestedMessageInput,
-    /** Null when the environment has no such thread. */
-    output: Schema.NullOr(OrchestrationV2SuggestedMessage),
+  getSuggestedMessages: {
+    input: OrchestrationV2GetSuggestedMessagesInput,
+    output: Schema.Array(OrchestrationV2SuggestedMessage),
+  },
+  sendSuggestedMessage: {
+    input: OrchestrationV2SendSuggestedMessageInput,
+    output: OrchestrationV2SendSuggestedMessageResult,
   },
   getWorktreeThreadIds: {
     input: OrchestrationV2GetWorktreeThreadIdsInput,

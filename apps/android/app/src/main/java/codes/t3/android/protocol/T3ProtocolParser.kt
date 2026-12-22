@@ -30,12 +30,13 @@ object T3RpcMethods {
     const val ANSWER_SECRET = "secrets.answerRequest"
     const val DISPATCH_COMMAND = "orchestration.dispatchCommand"
     const val LAUNCH_THREAD = "orchestration.launchThread"
+    const val GET_SUGGESTED_MESSAGES = "orchestration.getSuggestedMessages"
+    const val SEND_SUGGESTED_MESSAGE = "orchestration.sendSuggestedMessage"
     const val CREATE_UPLOAD_URL = "attachments.createUploadUrl"
     const val DELETE_ATTACHMENT = "attachments.delete"
     const val GET_FULL_THREAD_DIFF = "orchestration.getFullThreadDiff"
     const val GET_THREAD_PROJECTION = "orchestration.getThreadProjection"
     const val VCS_LIST_REFS = "vcs.listRefs"
-    const val GET_SUGGESTED_MESSAGE = "orchestration.getSuggestedMessage"
     const val GET_THREAD_FAMILY = "orchestration.getThreadFamily"
     const val GET_ARCHIVED_SHELL_SNAPSHOT = "orchestration.getArchivedShellSnapshot"
     const val PROJECTS_MUTATE = "projects.mutate"
@@ -744,9 +745,12 @@ object T3ProtocolParser {
         // in server order below zero, reserving nonnegative ordinals for live local events.
         val source = row.getValue("sourceThreadId").jsonPrimitive.content
         val id = row.getValue("sourceItemId").jsonPrimitive.content
-        val detail = if (item.type == "command_execution" && item.detailJson != null) {
-            commandOutputRef(source, id)
-        } else item.detailJson
+        val detail = when {
+            item.type == "command_execution" && item.detailJson != null -> commandOutputRef(source, id)
+            // The row ID below replaces the message ID, which names the reply's suggested messages.
+            item.type == "assistant_message" -> item.itemId.removePrefix("msg:")
+            else -> item.detailJson
+        }
         return item.copy(itemId = "inherited:${source.length}:$source:$id", ordinal = index - count, detailJson = detail)
     }
 

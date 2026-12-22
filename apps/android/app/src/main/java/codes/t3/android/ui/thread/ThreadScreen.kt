@@ -115,7 +115,6 @@ import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.ProviderSkillOption
 import codes.t3.android.protocol.ProviderSlashCommandOption
 import codes.t3.android.protocol.RpcFailureException
-import codes.t3.android.protocol.SuggestedMessage
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
@@ -266,6 +265,7 @@ internal fun ThreadScreen(
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showPrSheet by remember { mutableStateOf(false) }
+    val suggestedMessageServers by syncManager.suggestedMessageServers.collectAsStateWithLifecycle()
     var editingSuggestion by remember { mutableStateOf(false) }
     val preferSteer = actions.prefersSteer(key)
 
@@ -690,23 +690,27 @@ internal fun ThreadScreen(
                 when (entry) {
                     is TimelineDisplayEntry.Single -> {
                         val row = entry.item
-                        TimelineItemRow(row, scroll, syncManager::commandOutput) { message, closed ->
-                            SuggestedMessageCard(
-                                message = message,
-                                messageId = message.id(row.itemId.removePrefix("msg:")),
-                                block = when {
-                                    row.streaming -> SuggestionBlock.Writing
-                                    closed -> SuggestionBlock.Complete
-                                    else -> SuggestionBlock.Incomplete
+                        val sourceMessageId = row.detailJson ?: row.itemId.removePrefix("msg:")
+                        TimelineItemRow(
+                            row, scroll, syncManager::commandOutput,
+                            suggestedMessage = if (row.type != "assistant_message" || row.streaming || "t3-message" !in row.text) {
+                                { null }
+                            } else suggestedMessageCards(
+                                messages = actions.suggestedMessages(envId, sourceMessageId) { scope ->
+                                    SuggestedMessages(
+                                        scope,
+                                        read = { syncManager.suggestedMessages(envId, sourceMessageId) },
+                                        deliver = { id, text ->
+                                            syncManager.sendSuggestedMessage(envId, sourceMessageId, id, text)
+                                        },
+                                    )
                                 },
-                                servers = allEnvironments,
-                                routes = routes,
-                                syncManager = syncManager,
-                                actions = actions,
-                                onOpenThread = onOpenLinkedThread,
+                                connected = envId in suggestedMessageServers,
+                                serverLabel = env?.label ?: envId,
+                                onOpenThread = { onOpenLinkedThread(envId, it) },
                                 onEditing = { editingSuggestion = it },
-                            )
-                        }
+                            ),
+                        )
                         val runId = row.detailJson
                         if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
                             val actionKey = "queue:$runId"
@@ -1095,7 +1099,7 @@ private fun TimelineItemRow(
     item: ThreadItemEntity,
     scroll: ThreadScrollState,
     loadOutput: suspend (ThreadItemEntity) -> String?,
-    suggestedMessage: @Composable (message: SuggestedMessage, closed: Boolean) -> Unit,
+    suggestedMessage: (id: String) -> (@Composable () -> Unit)?,
 ) {
     val context = LocalContext.current
     when (item.type) {
@@ -1164,10 +1168,7 @@ private fun TimelineItemRow(
                         color = T3Colors.Accent,
                     )
                 }
-                MarkdownText(
-                    markdown = item.text,
-                    suggestedMessage = suggestedMessage.takeIf { item.type == "assistant_message" },
-                )
+                MarkdownText(markdown = item.text, suggestedMessage = suggestedMessage)
                 if (item.streaming) {
                     Text(
                         text = "Streaming…",

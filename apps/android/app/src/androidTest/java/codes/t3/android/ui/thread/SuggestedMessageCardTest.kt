@@ -3,6 +3,7 @@ package codes.t3.android.ui.thread
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
@@ -11,112 +12,114 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
-import codes.t3.android.data.OutboxEntity
+import codes.t3.android.protocol.SentSuggestion
 import codes.t3.android.protocol.SuggestedMessage
-import codes.t3.android.protocol.SuggestedMessageState
+import codes.t3.android.protocol.SuggestedMessageResult
 import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.theme.T3Theme
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
+/** A reply with one suggestion, over a server the test answers for. */
 class SuggestedMessageCardTest {
     @get:Rule val compose = createComposeRule()
 
-    private val message = SuggestedMessage("env", "thread", "Unblock it", "Use the retry helper.", 0)
-    private val known = SuggestedMessageState.Known("Fix the build", null, "start", "id:0", null)
-    private var activity by mutableStateOf(SuggestionActivity(state = known))
-    private var entry by mutableStateOf<OutboxEntity?>(null)
+    private val reply = "```t3-message id=\"1\" to=\"t3-thread://v2/env/thread\"\nThe block’s own text.\n```"
+    private val unsent = SuggestedMessage("1", "Unblock it", "Use the retry helper.", 0, "thread", "Fix the build", null, null)
+    private var stored = unsent
     private var connected by mutableStateOf(true)
+    private var shown by mutableStateOf(true)
     private var editing = false
-    private val sends = mutableListOf<List<String>>()
+    private var answer = CompletableDeferred<SuggestedMessageResult>()
+    private val sends = mutableListOf<String>()
+    private val scope = MainScope()
+    private val messages = SuggestedMessages(
+        scope,
+        read = { if (connected) listOf(stored) else throw IOException("Socket closed") },
+        deliver = { id, text ->
+            sends.add("$id: $text")
+            answer.await()
+        },
+    )
 
-    private fun show(shown: SuggestedMessage = message) = compose.setContent {
+    @After fun stop() = scope.cancel()
+
+    private fun show() = compose.setContent {
         T3Theme {
-            SuggestedMessageContent(
-                message = shown, block = SuggestionBlock.Complete, serverLabel = "Studio", showServer = false,
-                connected = connected, threadTitle = null, activity = activity, entry = entry, checkError = null,
-                steers = true, onOpen = {}, onDraft = { activity = activity.copy(draft = it) }, onEditing = { editing = it },
-                onSend = { text, commandId, mode ->
-                    sends.add(listOf(text, commandId, mode))
-                    activity = activity.copy(submitted = true)
-                },
+            if (shown) MarkdownText(
+                reply,
+                suggestedMessage = suggestedMessageCards(messages, connected, "Studio", {}, { editing = it }),
             )
         }
     }
 
-    private fun assertCannotSend(reason: String) {
-        compose.onNodeWithText(reason).assertExists()
-        compose.onNodeWithText("Send").assertDoesNotExist()
-        compose.onNodeWithText(message.text).assertExists()
-        compose.onNodeWithContentDescription("Copy message").assertExists()
-    }
+    private fun button(text: String) = compose.onNodeWithText(text)
 
-    @Test fun sendsTheEditOnceAndThenShowsWhatTheServerKept() {
+    @Test fun aRefusedEditStaysAndCanBeSentAgain() {
         show()
-        compose.onNodeWithText("Edit").performClick()
-        compose.onNode(hasSetTextAction()).assertIsFocused().performTextReplacement("Use the new helper.")
+        compose.onNodeWithText("The block’s own text.").assertDoesNotExist()
+        button("Edit").performClick()
+        compose.onNode(hasSetTextAction()).assertIsFocused().performTextReplacement("/compact ")
         compose.runOnIdle { assertEquals(true, editing) }
-        compose.onNodeWithText("Send").performClick()
-        compose.onNodeWithText("Sending…").assertExists()
-        compose.onNodeWithText("Send").assertDoesNotExist()
+        button("Send").performClick()
+        button("Sending…").assertExists()
+        button("Send").assertIsNotEnabled()
+        compose.runOnIdle { answer.complete(SuggestedMessageResult(refused = "command")) }
+        compose.onNodeWithText("Not sent. Text that starts with a slash", substring = true).assertExists()
+        button("/compact ").assertExists()
+
+        // It leaves composition when it scrolls away.
+        compose.runOnIdle { shown = false }
+        compose.runOnIdle { shown = true }
+        compose.onNode(hasSetTextAction()).performTextReplacement(" Use the new helper.")
+        compose.onNodeWithText("Not sent.", substring = true).assertDoesNotExist()
+        answer = CompletableDeferred()
+        button("Send").assertIsEnabled().performClick()
         compose.runOnIdle {
-            assertEquals(false, editing)
-            assertEquals(listOf(listOf("Use the new helper.", "id:0", "steer")), sends)
-            activity = activity.copy(
-                submitted = false,
-                state = known.copy(sent = SuggestedMessageState.Sent("Sent from the desktop.", "queued")),
-            )
+            assertEquals(listOf("1: /compact ", "1:  Use the new helper."), sends)
+            val sent = SentSuggestion("Sent from the desktop.", "2026-01-01T00:00:00.000Z", "delivered")
+            stored = unsent.copy(sent = sent)
+            answer.complete(SuggestedMessageResult(sent = sent))
         }
-        compose.onNodeWithText("Sent from the desktop.").assertExists()
-        compose.onNodeWithText("Queued. The agent gets this when its current turn ends.").assertExists()
-        compose.onNodeWithText("This is the text that was sent. It differs from yours.").assertExists()
+        button("Sent from the desktop.").assertExists()
+        button("This is the text that was sent. It differs from yours.").assertExists()
+        button("Send").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(false, editing) }
     }
 
-    @Test fun saysWhyItCannotSendAndKeepsTheText() {
+    @Test fun aSendCutOffIsSettledByTheReadAfterReconnecting() {
         show()
-        for ((state, reason) in listOf(
-            SuggestedMessageState.Missing to "This thread no longer exists.",
-            SuggestedMessageState.Unsupported to "Update T3 Code on Studio to send this from here.",
-            known.copy(blocked = "archived") to "This thread is archived. Unarchive it to send this.",
-        )) {
-            compose.runOnIdle { activity = SuggestionActivity(state = state) }
-            assertCannotSend(reason)
+        button("Send").performClick()
+        compose.runOnIdle {
+            stored = unsent.copy(sent = SentSuggestion(unsent.text, "2026-01-01T00:00:00.000Z", "waiting"))
+            connected = false
+            answer.completeExceptionally(IOException("Socket closed"))
         }
-        compose.runOnIdle { connected = false }
-        assertCannotSend("Studio is not connected, so this can’t be sent now.")
+        button("Not confirmed. This checks again once the connection is back.").assertExists()
+        button("Send").assertIsNotEnabled()
+        compose.runOnIdle { connected = true }
+        compose.onNodeWithText("Waiting in the thread’s queue.", substring = true).assertExists()
+
+        compose.runOnIdle { stored = stored.copy(sent = stored.sent!!.copy(state = "delivered")) }
+        compose.mainClock.advanceTimeBy(31_000)
+        compose.onNodeWithText("Waiting in the thread’s queue.", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Sent ", substring = true).assertExists()
     }
 
-    @Test fun aRefusedMessageCanBeSentAgainButOneOnItsWayCannot() {
-        val row = OutboxEntity("id:0", "env", "thread", "id", "Use the retry helper.", "steer", null, null)
-        entry = row.copy(status = "confirming", error = "socket closed")
+    @Test fun offersOnlyTheTextAndTheReasonWhenItCannotBeSent() {
+        stored = unsent.copy(title = null, problem = "other-machine", hiddenCharacters = 2)
         show()
-        compose.onNodeWithText("Not confirmed yet. Retrying automatically.").assertExists()
-        compose.onNodeWithText("Send").assertDoesNotExist()
-        compose.runOnIdle { entry = row.copy(status = "rejected", error = "Still preparing its worktree.") }
-        compose.onNodeWithText("Not sent. Still preparing its worktree.").assertExists()
-        compose.onNodeWithText("Send").assertExists()
-    }
-
-    @Test fun warnsAboutHiddenCharactersAndHoldsSendUntilTheServerAnswers() {
-        activity = SuggestionActivity()
-        show(message.copy(hiddenCharacters = 2))
+        button("This thread is on another machine.").assertExists()
+        button(unsent.text).assertExists()
         compose.onNodeWithText("T3 Code removed 2 hidden characters", substring = true).assertExists()
-        compose.onNodeWithText("Send").assertIsNotEnabled()
-    }
-
-    @Test fun onlyMessagesThatCanHoldSuggestionsRenderThem() {
-        val block = "```t3-message to=\"t3-thread://v2/env/thread\"\nUse the retry helper.\n```"
-        var suggestions by mutableStateOf(false)
-        compose.setContent {
-            T3Theme {
-                MarkdownText(block, suggestedMessage = if (suggestions) { shown, _ ->
-                    androidx.compose.material3.Text("card for ${shown.threadId}")
-                } else null)
-            }
-        }
-        compose.onNodeWithText("card for thread").assertDoesNotExist()
-        compose.runOnIdle { suggestions = true }
-        compose.onNodeWithText("card for thread").assertExists()
+        compose.onNodeWithContentDescription("Copy message").assertExists()
+        button("Send").assertDoesNotExist()
+        button("Edit").assertDoesNotExist()
     }
 }

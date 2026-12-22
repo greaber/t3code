@@ -95,14 +95,11 @@ import React, {
 } from "react";
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { parseComposerContextHref } from "@t3tools/shared/composerContextReferences";
+import { suggestedMessageBlockId } from "@t3tools/shared/suggestedMessages";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
-import {
-  parseSuggestedMessage,
-  SUGGESTED_MESSAGE_LANGUAGE,
-} from "@t3tools/shared/suggestedMessages";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
-import { SuggestedMessageCard } from "./chat/SuggestedMessageCard";
+import { SuggestedMessage } from "./chat/SuggestedMessage";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
 import {
   decodeMarkdownLinkEscapes,
@@ -271,7 +268,7 @@ interface ChatMarkdownProps {
   parseRawHtml?: boolean;
   onUseArtifactTemplate?: ((template: CodexArtifactTemplate) => void) | undefined;
   onRunShellCommand?: ((command: string) => void) | undefined;
-  /** The assistant message `text` is, whose suggested messages to other threads can be sent. */
+  /** The assistant message `text` is, whose suggested messages show as cards. */
   suggestedMessageSource?: MessageId | undefined;
   imageBaseDir?: string | undefined;
   workspaceMutationId?: string | null | undefined;
@@ -1885,6 +1882,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
   pre: function MarkdownPre({ node, children, ...props }) {
     const gt = useGT();
     const {
+      environmentId,
       resolvedTheme,
       diffThemeName,
       expandMedia,
@@ -1900,26 +1898,6 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
 
     const language = extractFenceLanguage(codeBlock.className);
-    const suggestedMessage =
-      suggestedMessageSource !== undefined && language === SUGGESTED_MESSAGE_LANGUAGE
-        ? parseSuggestedMessage(extractPreCodeMeta(node), codeBlock.code)
-        : null;
-    if (suggestedMessageSource !== undefined && suggestedMessage !== null) {
-      return (
-        <SuggestedMessageCard
-          message={suggestedMessage}
-          sourceMessageId={suggestedMessageSource}
-          // A streamed fence can look closed before the rest of a longer line arrives.
-          block={
-            isStreaming
-              ? "writing"
-              : isClosedCodeFence(node, text, codeBlock.code)
-                ? "complete"
-                : "incomplete"
-          }
-        />
-      );
-    }
     const fenceTitle = extractFenceTitle(extractPreCodeMeta(node));
     const highlightedCode = (
       <RenderErrorBoundary
@@ -1972,7 +1950,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         </PreviewableMarkdownFence>
       );
     }
-    return (
+    const block = (
       <MarkdownCodeBlock
         code={codeBlock.code}
         language={language}
@@ -1987,6 +1965,19 @@ const CHAT_MARKDOWN_COMPONENTS = {
       >
         {highlightedCode}
       </MarkdownCodeBlock>
+    );
+    const suggestionId = isStreaming
+      ? null
+      : suggestedMessageBlockId(language, extractPreCodeMeta(node));
+    return suggestionId !== null && suggestedMessageSource !== undefined && environmentId ? (
+      <SuggestedMessage
+        environmentId={environmentId}
+        sourceMessageId={suggestedMessageSource}
+        suggestionId={suggestionId}
+        fallback={block}
+      />
+    ) : (
+      block
     );
   },
 } satisfies MarkdownComponents;

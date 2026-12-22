@@ -32,7 +32,7 @@ Each conversation keeps its unsent text, cursor position, dispatch mode and unfi
 
 During a run, **Steer** sends instructions to that run. **Queue** saves a follow-up. If steering is unavailable, the composer switches to **Queue**. **Stop run** interrupts the displayed run. A queued follow-up can start next. If another client paused the queue, choose **Resume queue** to continue or **Cancel message** to drop a follow-up. Sending another message also resumes the queue.
 
-A reply can suggest messages to other threads as cards, in the format [prompt links](../../docs/user/prompt-links.md#suggest-a-message-to-another-thread) describes. **Send** delivers the shown text without leaving the thread, following the target's own **Steer** or **Queue** choice. Edits stay while you scroll or switch threads and are lost when Android closes the app.
+A reply can suggest messages to other threads as cards, in the format [prompt links](../../docs/user/prompt-links.md#suggest-a-message-to-another-thread) describes. **Send** needs a live connection and is not saved for later. Edits stay while you scroll or switch threads and are lost when Android closes the app.
 
 Home follows the desktop sidebar’s default order. **Pinned** keeps your pin order. **Inbox** shows returning threads first. Expand **Working** for ongoing runs, **Snoozed** for reminders and **Settled** for finished conversations. Long-press a parent and choose **Child threads** to find delegated work, including older tasks omitted from the list.
 

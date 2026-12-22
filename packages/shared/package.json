@@ -343,6 +343,7 @@
       "types": "./src/suggestedMessages.ts",
       "import": "./src/suggestedMessages.ts"
     },
+    "./suggestedMessages.fixtures.json": "./src/suggestedMessages.fixtures.json",
     "./composerContextReferences": {
       "types": "./src/composerContextReferences.ts",
       "import": "./src/composerContextReferences.ts"
