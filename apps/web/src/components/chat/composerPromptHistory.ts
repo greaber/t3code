@@ -1,6 +1,11 @@
 import type { ThreadHistoryMeta } from "@t3tools/client-runtime/state/threads";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
+  asyncAnswerMessageId,
+  getTypedQuestionAnswers,
+  type UserInputRequestItem,
+} from "@t3tools/client-runtime/work-log/user-input";
+import {
   EnvironmentContextRecord,
   type OrchestrationMessageContext,
   ThreadContextRecord,
@@ -12,7 +17,7 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { Schema } from "effect";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
-import type { TimelineEntry } from "../../session-logic";
+import { answeredQuestionRequest, type TimelineEntry } from "../../session-logic";
 
 const CLAUDE_ULTRATHINK_PREFIX = "Ultrathink:\n";
 const REVIEW_COMMENT_BLOCK_PATTERN = /<review_comment\b[^>]*>[\s\S]*?<\/review_comment>/g;
@@ -230,6 +235,16 @@ export function stepComposerPromptHistory(input: {
   return recall(entry);
 }
 
+function typedAnswerMessages(
+  request: UserInputRequestItem,
+): ReadonlyArray<ComposerPromptHistoryMessage> {
+  return getTypedQuestionAnswers(request).map(({ questionId, text }) => ({
+    id: `${request.id}:${questionId}`,
+    role: "user",
+    text,
+  }));
+}
+
 export interface ComposerPromptHistoryWindow {
   readonly entries: ReadonlyArray<TimelineEntry>;
   readonly history: Pick<ThreadHistoryMeta, "historyCursor" | "gaps">;
@@ -244,12 +259,27 @@ export function stepInPromptHistoryWindow(
   currentPrompt: string,
 ) {
   const gap = source.history.gaps?.at(-1);
-  const messages = source.entries.flatMap((entry) =>
-    entry.kind === "message" &&
-    (gap === undefined || !entry.projectedItem || entry.projectedItem.item.ordinal >= gap.ordinal)
-      ? [entry.message]
-      : [],
+  const typedAnswersByMessageId = new Map(
+    source.entries.flatMap((entry) => {
+      const request = answeredQuestionRequest(entry);
+      return request
+        ? [[asyncAnswerMessageId(request.requestId), typedAnswerMessages(request)] as const]
+        : [];
+    }),
   );
+  const entryIds = new Set(source.entries.map((entry) => entry.id));
+  const messages = source.entries.flatMap((entry): ReadonlyArray<ComposerPromptHistoryMessage> => {
+    const request = answeredQuestionRequest(entry);
+    const item = entry.kind === "message" ? entry.projectedItem?.item : request;
+    if (gap !== undefined && item && item.ordinal < gap.ordinal) return [];
+    if (entry.kind === "message") {
+      return typedAnswersByMessageId.get(entry.message.id) ?? [entry.message];
+    }
+    // An async answer has its own message, placed where the user sent it.
+    return request && !entryIds.has(asyncAnswerMessageId(request.requestId))
+      ? typedAnswerMessages(request)
+      : [];
+  });
   const entries = buildComposerPromptHistoryEntries(messages);
   const step = stepComposerPromptHistory({ direction, entries, position, currentPrompt });
   const cursor = gap?.cursor ?? source.history.historyCursor;

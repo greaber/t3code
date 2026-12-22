@@ -1,4 +1,13 @@
-import { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MessageId,
+  type OrchestrationV2TurnItem,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import {
   formatComposerContextReference,
   threadContextRecord,
@@ -9,9 +18,11 @@ import {
   buildComposerPromptHistoryEntries,
   recallableComposerPrompt,
   stepComposerPromptHistory,
+  stepInPromptHistoryWindow,
   type ComposerPromptHistoryPosition,
 } from "./composerPromptHistory";
 import { environmentContextRecord } from "../../lib/composerContextRecords";
+import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
 
 const entries = buildComposerPromptHistoryEntries([
   { id: "m1", role: "user", text: "first" },
@@ -222,5 +233,90 @@ describe("stepComposerPromptHistory", () => {
       currentPrompt: "A",
     });
     expect(step?.prompt).toBe("first");
+  });
+});
+
+describe("stepInPromptHistoryWindow", () => {
+  it("recalls typed question answers where they were sent, without picked options", () => {
+    const at = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+    const threadId = ThreadId.make("thread");
+    const base = (id: string, ordinal: number) => ({
+      id: TurnItemId.make(id),
+      threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "completed" as const,
+      title: null,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+    });
+    const message = (id: string, ordinal: number, text: string): OrchestrationV2TurnItem => ({
+      ...base(id, ordinal),
+      type: "user_message",
+      messageId: MessageId.make(id),
+      inputIntent: "steer",
+      text,
+      createdBy: "user",
+      creationSource: "web",
+      attachments: [],
+    });
+    const card = (
+      id: string,
+      ordinal: number,
+      answers: Readonly<Record<string, string | ReadonlyArray<string>>>,
+    ): OrchestrationV2TurnItem => ({
+      ...base(id, ordinal),
+      type: "user_input_request",
+      requestId: RuntimeRequestId.make(id),
+      questions: Object.keys(answers).map((questionId) => ({
+        id: questionId,
+        header: questionId,
+        question: `${questionId}?`,
+        options: [
+          { label: "Warm", description: "Warm", value: "1" },
+          { label: "Cold", description: "Cold" },
+        ],
+      })),
+      questionAnswer: { requestId: id, answers, attachmentsByQuestionId: {} },
+    });
+    const items = [
+      message("first", 1, "first"),
+      card("blocking", 2, { start: "Cold", why: "because of the cache", also: ["1", "Cold"] }),
+      card("async", 3, { how: "slowly", when: "1" }),
+      message("second", 4, "second"),
+      message("async-answer:async", 5, "1. slowly\n\n2. 1"),
+      card("picked", 6, { start: "1" }),
+    ];
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: items.map((item, position) => ({
+        position,
+        visibility: "local",
+        sourceThreadId: threadId,
+        sourceItemId: item.id,
+        item,
+      })),
+      optimisticMessages: [],
+    });
+
+    const recalled: string[] = [];
+    let position: ComposerPromptHistoryPosition | null = null;
+    for (;;) {
+      const step = stepInPromptHistoryWindow(
+        { entries, history: { historyCursor: null } },
+        "backward",
+        position,
+        recalled.at(-1) ?? "",
+      );
+      if (step === null || "cursor" in step) break;
+      recalled.push(step.prompt);
+      position = step.position;
+    }
+    expect(recalled).toEqual(["slowly", "second", "because of the cache", "first"]);
   });
 });

@@ -985,6 +985,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           unread={row.projectedItem?.item.status === "pending"}
         />
       ) : null}
+      {row.answeredRequest ? <AnsweredQuestions questions={row.answeredRequest.questions} /> : null}
       {mediaAboveText ? (
         <div className="flex max-w-[80%] justify-end">
           {/* The heading leads the media so screen readers reach it before the images. */}
@@ -1190,6 +1191,33 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** What the agent asked, cut to a couple of lines so the answer below it leads. */
+function AnsweredQuestions({
+  questions,
+}: {
+  questions: NonNullable<Extract<TimelineRow, { kind: "message" }>["answeredRequest"]>["questions"];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      data-scroll-anchor-ignore
+      onClick={() => setExpanded((value) => !value)}
+      className="me-1 flex max-w-[80%] cursor-pointer flex-col gap-0.5 rounded-sm text-start text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+    >
+      {questions.map((question, index) => (
+        <span
+          key={question.id}
+          className={cn("wrap-anywhere", expanded ? "whitespace-pre-wrap" : "line-clamp-2")}
+        >
+          {questions.length > 1 ? `${index + 1}. ${question.question}` : question.question}
+        </span>
+      ))}
+    </button>
   );
 }
 

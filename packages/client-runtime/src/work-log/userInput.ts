@@ -39,6 +39,49 @@ export function getQuestionAnswerText(
   return nested ? getQuestionAnswerText(nested.answers, question) : "";
 }
 
+export type UserInputRequestItem = Extract<OrchestrationV2TurnItem, { type: "user_input_request" }>;
+
+/** The user message that delivers an answer to an agent that kept working after asking. */
+export function asyncAnswerMessageId(requestId: string): string {
+  return `async-answer:${requestId}`;
+}
+
+/** The card's answers as one reply, numbered like a delivered async answer when it asked several. */
+export function getQuestionReplyText(item: UserInputRequestItem): string {
+  return item.questions
+    .flatMap((question, index) => {
+      const text = getQuestionAnswerText(item.questionAnswer?.answers[question.id], question);
+      if (!text) return [];
+      return [item.questions.length > 1 ? `${index + 1}. ${text}` : text];
+    })
+    .join("\n\n");
+}
+
+function answerValues(value: unknown): ReadonlyArray<string> {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(answerValues);
+  const nested = record(value);
+  return nested ? answerValues(nested.answers) : [];
+}
+
+/** The answers the user wrote themselves, without the options they picked. */
+export function getTypedQuestionAnswers(
+  item: UserInputRequestItem,
+): ReadonlyArray<{ readonly questionId: string; readonly text: string }> {
+  return item.questions.flatMap((question) => {
+    const text = answerValues(item.questionAnswer?.answers[question.id])
+      .filter(
+        (value) =>
+          !question.options.some(
+            (option) => (option.value ?? option.label).trim() === value.trim(),
+          ),
+      )
+      .map(composerContextProviderTextForDisplay)
+      .join(", ");
+    return text.trim() ? [{ questionId: question.id, text }] : [];
+  });
+}
+
 export function getQuestionTextPreview(answer: UserInputAttachmentAnswerPayload): string {
   return Object.values(answer.questionTextById ?? {})
     .map((text) => text.replace(/\s+/g, " ").trim())

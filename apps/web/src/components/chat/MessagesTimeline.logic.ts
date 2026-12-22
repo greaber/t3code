@@ -10,6 +10,11 @@ import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
 import {
+  asyncAnswerMessageId,
+  getQuestionReplyText,
+  type UserInputRequestItem,
+} from "@t3tools/client-runtime/work-log/user-input";
+import {
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
 } from "@t3tools/client-runtime/user-message";
@@ -36,6 +41,7 @@ import {
   workEntryHiddenByToolCallVisibility,
 } from "@t3tools/client-runtime/work-log/presentation";
 import {
+  answeredQuestionRequest,
   deriveRevertTurnCountByUserMessageId,
   isStreamingMessageTextUpdate,
   isStreamingTurnItemTextUpdate,
@@ -52,7 +58,7 @@ import {
   idleCompactionOf,
   isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
-  type MessageId,
+  MessageId,
   type OrchestrationV2IdleCompaction,
   type WorktreeSetupSnapshot,
   type OrchestrationV2ProjectedTurnItem,
@@ -651,6 +657,8 @@ type MessagesTimelineRowContent =
       createdAt: string;
       message: ChatMessage;
       projectedItem?: OrchestrationV2ProjectedTurnItem;
+      /** The agent's question card this message answers. */
+      answeredRequest?: UserInputRequestItem;
       showAssistantMeta: boolean;
       suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
@@ -884,7 +892,8 @@ function deriveSupersededAttemptFolds(
       entry.kind === "sent-message" ||
       timelineEntryIsPersistentResourceCard(entry) ||
       liveSubagentEntryIds.has(entry.id) ||
-      (entry.kind === "work" && entry.entry.itemType === "system_notice")
+      (entry.kind === "work" &&
+        (entry.entry.itemType === "system_notice" || entry.entry.questionAnswer !== undefined))
     ) {
       continue;
     }
@@ -1454,6 +1463,33 @@ function withoutSubagentDelegationRows(entries: ReadonlyArray<TimelineEntry>) {
   });
 }
 
+const questionReplies = new WeakMap<UserInputRequestItem, ChatMessage | null>();
+
+/** The user's answer as a message, for a card whose answer went straight back to the agent. */
+function questionReplyMessage(item: UserInputRequestItem): ChatMessage | null {
+  const known = questionReplies.get(item);
+  if (known !== undefined) return known;
+  const text = getQuestionReplyText(item);
+  const attachments = Object.values(item.questionAnswer?.attachmentsByQuestionId ?? {}).flat();
+  const answeredAt = DateTime.formatIso(item.completedAt ?? item.updatedAt);
+  const reply: ChatMessage | null =
+    text || attachments.length > 0
+      ? {
+          id: MessageId.make(item.id),
+          role: "user",
+          text,
+          attachments,
+          runId: item.runId,
+          streaming: false,
+          createdBy: "user",
+          createdAt: answeredAt,
+          updatedAt: answeredAt,
+        }
+      : null;
+  questionReplies.set(item, reply);
+  return reply;
+}
+
 const supersededReasoningEntries = new WeakMap<TimelineEntry, TimelineEntry>();
 
 function settleSupersededReasoning(entries: ReadonlyArray<TimelineEntry>) {
@@ -1957,6 +1993,12 @@ export function deriveMessagesTimelineRows(
     );
   };
 
+  const answeredRequestByMessageId = new Map<string, UserInputRequestItem>();
+  for (const entry of timelineEntries) {
+    const request = answeredQuestionRequest(entry);
+    if (request) answeredRequestByMessageId.set(asyncAnswerMessageId(request.requestId), request);
+  }
+
   for (let index = 0; index < timelineEntries.length; index += 1) {
     const timelineEntry = timelineEntries[index];
     if (!timelineEntry) {
@@ -2091,6 +2133,26 @@ export function deriveMessagesTimelineRows(
       timelineEntry.entry.questionAnswer !== undefined &&
       claudeResumeCompactionAge(timelineEntry.entry.questionAnswer) !== null
     ) {
+      continue;
+    }
+
+    const answeredRequest = answeredQuestionRequest(timelineEntry);
+    // An async answer has its own message further down; this row then only marks the question.
+    const reply =
+      answeredRequest && !timelineEntryById.has(asyncAnswerMessageId(answeredRequest.requestId))
+        ? questionReplyMessage(answeredRequest)
+        : null;
+    if (answeredRequest && reply) {
+      nextRows.push({
+        kind: "message",
+        id: timelineEntry.id,
+        createdAt: timelineEntry.createdAt,
+        message: reply,
+        answeredRequest,
+        showAssistantMeta: false,
+        showAssistantCopyButton: false,
+        assistantCopyStreaming: false,
+      });
       continue;
     }
 
@@ -2357,6 +2419,7 @@ export function deriveMessagesTimelineRows(
       terminalAssistantMessageIds.has(timelineEntry.message.id) &&
       !assistantResponseStillInProgress;
 
+    const messageAnswers = answeredRequestByMessageId.get(timelineEntry.message.id);
     nextRows.push({
       kind: "message",
       id: timelineEntry.id,
@@ -2365,6 +2428,7 @@ export function deriveMessagesTimelineRows(
       ...(timelineEntry.projectedItem === undefined
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
+      ...(messageAnswers === undefined ? {} : { answeredRequest: messageAnswers }),
       showAssistantMeta,
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
@@ -2959,6 +3023,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.message === bm.message &&
         a.projectedItem === bm.projectedItem &&
+        a.answeredRequest === bm.answeredRequest &&
         a.showAssistantMeta === bm.showAssistantMeta &&
         a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&

@@ -2244,7 +2244,7 @@ describe("deriveMessagesTimelineRows", () => {
     ]);
   });
 
-  it("keeps answered questions in their own row outside tool groups and turn folds", () => {
+  it("keeps answers as your own messages outside tool groups and turn folds", () => {
     const threadId = ThreadId.make("answered-question-thread");
     const runId = RunId.make("answered-question-run");
     const requestId = RuntimeRequestId.make("scope-question");
@@ -2271,7 +2271,7 @@ describe("deriveMessagesTimelineRows", () => {
       type: "command_execution" as const,
       input: `cat ${id}`,
     });
-    const items = (settled: boolean) =>
+    const items = (settled: boolean, async = false) =>
       [
         {
           ...base("prompt", 0, 0),
@@ -2288,7 +2288,14 @@ describe("deriveMessagesTimelineRows", () => {
           ...base("question", 2, 2),
           type: "user_input_request" as const,
           requestId,
-          questions: [],
+          questions: [
+            {
+              id: "scope",
+              header: "Scope",
+              question: "Which repository?",
+              options: [{ label: "The public one", description: "The public one" }],
+            },
+          ],
           questionAnswer: {
             requestId,
             questionTextById: { scope: "Which repository?" },
@@ -2297,6 +2304,20 @@ describe("deriveMessagesTimelineRows", () => {
           },
         },
         command("after", 3, 3),
+        ...(async
+          ? [
+              {
+                ...base("reply", 4, 4),
+                type: "user_message" as const,
+                messageId: MessageId.make(`async-answer:${requestId}`),
+                text: "The private one",
+                attachments: [],
+                inputIntent: "steer" as const,
+                createdBy: "user" as const,
+                creationSource: "server" as const,
+              },
+            ]
+          : []),
         settled
           ? {
               ...base("answer", 4, 5),
@@ -2313,10 +2334,10 @@ describe("deriveMessagesTimelineRows", () => {
         sourceItemId: item.id,
         item,
       }));
-    const rows = (settled: boolean, expandedRunIds?: ReadonlySet<RunId>) =>
+    const rows = (settled: boolean, expandedRunIds?: ReadonlySet<RunId>, async = false) =>
       deriveMessagesTimelineRows({
         timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
-          visibleTurnItems: items(settled),
+          visibleTurnItems: items(settled, async),
           optimisticMessages: [],
         }),
         latestRun: {
@@ -2343,12 +2364,16 @@ describe("deriveMessagesTimelineRows", () => {
               : row.kind,
       );
 
-    expect(shape(rows(true))).toEqual(["user:prompt", "fold", "work:question", "assistant:answer"]);
+    expect(shape(rows(true))).toEqual(["user:prompt", "fold", "user:question", "assistant:answer"]);
+    expect(rows(true)[2]).toMatchObject({
+      message: { text: "The private one" },
+      answeredRequest: { requestId },
+    });
     expect(shape(rows(true, new Set([runId])))).toEqual([
       "user:prompt",
       "fold",
       "work:before",
-      "work:question",
+      "user:question",
       "work:after",
       "assistant:answer",
     ]);
@@ -2356,9 +2381,19 @@ describe("deriveMessagesTimelineRows", () => {
       "user:prompt",
       "working",
       "work:before",
-      "work:question",
+      "user:question",
       "work-live:after + running",
     ]);
+    // An async answer stays where it was sent; the card's own row then only marks the question.
+    const asyncRows = rows(true, undefined, true);
+    expect(shape(asyncRows)).toEqual([
+      "user:prompt",
+      "fold",
+      "work:question",
+      `user:async-answer:${requestId}`,
+      "assistant:answer",
+    ]);
+    expect(asyncRows[3]).toMatchObject({ answeredRequest: { requestId } });
   });
 
   it("shows images the agent viewed outside their collapsed tool group", () => {
@@ -3294,6 +3329,40 @@ describe("v2 run and attempt history", () => {
         },
       },
       {
+        id: "superseded-answer-entry",
+        kind: "work" as const,
+        createdAt: "2026-01-01T00:00:04.200Z",
+        attempt: supersededAttempt,
+        entry: {
+          id: "superseded-answer",
+          createdAt: "2026-01-01T00:00:04.200Z",
+          runId,
+          label: "Answered questions",
+          tone: "tool" as const,
+          questionAnswer: {
+            requestId: "old",
+            answers: { why: "Mine" },
+            attachmentsByQuestionId: {},
+          },
+          projectedItem: {
+            item: {
+              id: "superseded-answer",
+              type: "user_input_request",
+              requestId: "old",
+              runId,
+              completedAt: null,
+              updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:04.200Z"),
+              questions: [{ id: "why", header: "Why", question: "Why?", options: [] }],
+              questionAnswer: {
+                requestId: "old",
+                answers: { why: "Mine" },
+                attachmentsByQuestionId: {},
+              },
+            },
+          } as never,
+        },
+      },
+      {
         id: "superseded-thread-created-entry",
         kind: "event" as const,
         createdAt: "2026-01-01T00:00:04.500Z",
@@ -3354,6 +3423,7 @@ describe("v2 run and attempt history", () => {
       "context-handoff-entry",
       "initial-user-entry",
       `attempt-fold:${supersededAttemptId}`,
+      "superseded-answer-entry",
       "superseded-thread-created-entry",
       "steer-user-entry",
       "active-assistant-entry",
@@ -3376,6 +3446,7 @@ describe("v2 run and attempt history", () => {
       `attempt-fold:${supersededAttemptId}`,
       "superseded-assistant-entry",
       "superseded-work-entry",
+      "superseded-answer-entry",
       "superseded-thread-created-entry",
       "steer-user-entry",
       "active-assistant-entry",

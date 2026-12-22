@@ -1231,7 +1231,7 @@ describe("native provider presentation in the v2 timeline", () => {
     item,
   });
 
-  it("keeps async answers in the question row, including incrementally appended replies", () => {
+  it("keeps async answers as messages where they were sent, including appended replies", () => {
     const requestId = RuntimeRequestId.make("question");
     const question: OrchestrationV2TurnItem = {
       ...base,
@@ -1246,7 +1246,7 @@ describe("native provider presentation in the v2 timeline", () => {
       type: "user_message",
       messageId: MessageId.make(`async-answer:${requestId}`),
       inputIntent: "steer",
-      text: "Which color?\nBlue",
+      text: "Blue",
       createdBy: "user",
       creationSource: "server",
       attachments: [],
@@ -1256,26 +1256,10 @@ describe("native provider presentation in the v2 timeline", () => {
     const nextInput = { ...input, visibleTurnItems: [...input.visibleTurnItems, visible(reply)] };
     const next = deriveTimelineEntriesFromVisibleTurnItemsWithState(nextInput, previous);
     expect(next.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(nextInput));
-    expect(next.entries).toHaveLength(1);
-    const replyFirst = { ...input, visibleTurnItems: [visible(reply)] };
-    const replyProjection = deriveTimelineEntriesFromVisibleTurnItemsWithState(replyFirst);
-    const questionAfterReply = {
-      ...input,
-      visibleTurnItems: [...replyFirst.visibleTurnItems, visible(question)],
-    };
-    expect(
-      deriveTimelineEntriesFromVisibleTurnItemsWithState(questionAfterReply, replyProjection)
-        .entries,
-    ).toEqual(deriveTimelineEntriesFromVisibleTurnItems(questionAfterReply));
-
-    expect(next.entries[0]).toMatchObject({
-      kind: "work",
-      entry: { questionAnswer: question.questionAnswer },
-    });
-    expect(
-      deriveTimelineEntriesFromVisibleTurnItems({ ...input, visibleTurnItems: [visible(reply)] })[0]
-        ?.kind,
-    ).toBe("message");
+    expect(next.entries).toMatchObject([
+      { kind: "work", entry: { questionAnswer: question.questionAnswer } },
+      { kind: "message", message: { id: reply.messageId, text: "Blue" } },
+    ]);
   });
 
   it("shows a late async answer that started a later run where that run begins", () => {

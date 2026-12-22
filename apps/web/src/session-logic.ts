@@ -32,6 +32,7 @@ import {
   contextCompactionLabel,
   workEntryIndicatesToolFailure,
 } from "@t3tools/client-runtime/work-log/presentation";
+import type { UserInputRequestItem } from "@t3tools/client-runtime/work-log/user-input";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import type { ThreadHistoryGapSeam } from "@t3tools/client-runtime/state/threads";
 import { repositoryCheckpointScopeIds } from "@t3tools/client-runtime/state/thread-repositories";
@@ -567,6 +568,12 @@ function projectedWorkEntry(
   }
 }
 
+/** The question card behind an entry, once the user has answered it. */
+export function answeredQuestionRequest(entry: TimelineEntry): UserInputRequestItem | undefined {
+  const item = entry.kind === "work" ? entry.entry.projectedItem?.item : undefined;
+  return item?.type === "user_input_request" && item.questionAnswer ? item : undefined;
+}
+
 /** Preserve visibleTurnItems' committed order; interleave client messages by timestamp. */
 export interface TimelineEntriesInput {
   readonly visibleTurnItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
@@ -587,7 +594,7 @@ export interface TimelineEntriesProjection {
 export function deriveTimelineEntriesFromVisibleTurnItems(
   input: TimelineEntriesInput,
 ): TimelineEntry[] {
-  const committedMessageIds = new Set<string>();
+  const retainedMessageIds = new Set<string>();
   const entries: TimelineEntry[] = [];
   const attemptByRootNodeId = new Map(
     (input.attempts ?? []).map((attempt) => [attempt.rootNodeId, attempt] as const),
@@ -612,14 +619,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     return undefined;
   };
 
-  // An answer that started a later run stays a normal message at that run's position.
-  const foldedAnswerRunIdByMessageId = new Map<string, OrchestrationV2TurnItem["runId"]>(
-    input.visibleTurnItems.flatMap(({ item }) =>
-      item.type === "user_input_request" && item.questionAnswer
-        ? [[`async-answer:${item.questionAnswer.requestId}`, item.runId] as const]
-        : [],
-    ),
-  );
   for (const row of input.visibleTurnItems) {
     const { item } = row;
     if (turnItemIsWorkspacePreparation(item) && !item.deferredWork) continue;
@@ -629,11 +628,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       item.type === "user_message" &&
       item.inputIntent === "queued_turn" &&
       item.status === "pending"
-    )
-      continue;
-    if (
-      item.type === "user_message" &&
-      foldedAnswerRunIdByMessageId.get(item.messageId) === item.runId
     )
       continue;
     const createdAt = projectedItemCreatedAt(row);
@@ -690,7 +684,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         updatedAt: DateTime.formatIso(item.updatedAt),
         ...(item.type === "user_message" ? { inputIntent: item.inputIntent } : {}),
       };
-      committedMessageIds.add(message.id);
+      retainedMessageIds.add(message.id);
       entries.push({
         id: message.id,
         kind: "message",
@@ -793,10 +787,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     }
   }
 
-  const retainedMessageIds = new Set([
-    ...committedMessageIds,
-    ...foldedAnswerRunIdByMessageId.keys(),
-  ]);
   for (const message of input.anchoredMessages ?? []) {
     if (retainedMessageIds.has(message.id)) continue;
     retainedMessageIds.add(message.id);
@@ -961,8 +951,8 @@ export function isStreamingTurnItemTextUpdate(
 
 /**
  * A changed tool or work item maps to exactly one entry with the item's id.
- * Messages and question answers take part in cross-entry dedupe, and anchored
- * messages are placed by createdAt, so those changes rebuild.
+ * Messages take part in cross-entry dedupe, and anchored messages are placed by
+ * createdAt, so those changes rebuild.
  */
 function canRederiveInPlace(
   input: TimelineEntriesInput,
@@ -974,7 +964,6 @@ function canRederiveInPlace(
     item.item.type === previousItem.item.type &&
     item.item.type !== "user_message" &&
     item.item.type !== "assistant_message" &&
-    item.item.type !== "user_input_request" &&
     // An app call projects two entries; in-place reuse replaces one.
     (previousItem.item.type !== "dynamic_tool" ||
       mcpAppFromToolItem(previousItem.item) === undefined) &&
@@ -1021,18 +1010,6 @@ function reuseTimelineEntries(
   ) {
     return null;
   }
-  // Answer rows can replace a message already present in the retained prefix.
-  if (
-    appended &&
-    input.visibleTurnItems
-      .slice(before.visibleTurnItems.length)
-      .some(
-        ({ item }) =>
-          (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
-          (item.type === "user_message" && item.messageId.startsWith("async-answer:")),
-      )
-  )
-    return null;
   const replacements = new Map<
     OrchestrationV2ProjectedTurnItem,
     OrchestrationV2ProjectedTurnItem
