@@ -4443,15 +4443,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const occurredAt = yield* DateTime.now;
-    // Only a visit the user made after Mark unread ends it.
-    const openedAt =
-      command.opened === true && command.openedAgoMs !== null
-        ? DateTime.subtract(occurredAt, { milliseconds: command.openedAgoMs ?? 0 })
-        : null;
-    const keepsMark = (marked: OrchestrationV2AppThread) =>
-      openedAt === null ||
-      (marked.markedUnreadAt != null && DateTime.isGreaterThan(marked.markedUnreadAt, openedAt));
-    if (command.opened !== undefined && isMarkedUnread(thread) && keepsMark(thread)) return;
+    // Being on screen does not end Mark unread. Older clients never say which visit is an open.
+    if (command.opened === false && isMarkedUnread(thread)) return;
     // The user has seen the thread up to now, except a result this client did not have yet.
     const seenAt = Effect.fnUntraced(function* (threadId: ThreadId, knownAt: DateTime.Utc) {
       const shell = yield* projectionStore
@@ -4468,14 +4461,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : yield* seenAt(command.threadId, visitedAt.value);
     const movesForward =
       thread.lastVisitedAt === null || DateTime.isGreaterThan(recordedAt, thread.lastVisitedAt);
-    // Opens are timed by the server clock so devices with skewed clocks agree.
-    const opens = command.opened
-      ? recordThreadOpen(
-          thread.opens?.score === NEVER_OPENED.score ? null : (thread.opens ?? null),
-          DateTime.toEpochMillis(occurredAt),
-          command.searchQuery,
-        )
-      : null;
+    const neverOpened = thread.opens?.score === NEVER_OPENED.score;
+    // Opens are timed by the server clock so devices with skewed clocks agree. A thread on screen
+    // was opened, even if the server missed that.
+    const opens =
+      command.opened || neverOpened
+        ? recordThreadOpen(
+            neverOpened ? null : (thread.opens ?? null),
+            DateTime.toEpochMillis(occurredAt),
+            command.searchQuery,
+          )
+        : null;
     if (!movesForward && opens === null) return;
     // Viewing a thread changes read state only. Loading its transcript, bumping
     // updatedAt, or copying the thread into the event makes a read receipt scale with it.
@@ -4495,16 +4491,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // The user follows a thread through its side chats, so opening one ends the thread's Mark
     // unread. The side chat does not show the thread's result, so that stays unseen.
     const { parentThreadId, sideChat } = thread.lineage;
-    if (openedAt === null || !sideChat || parentThreadId === null) return;
+    if (command.opened !== true || !sideChat || parentThreadId === null) return;
     const parent = yield* findThread(parentThreadId);
-    if (
-      parent === null ||
-      parent.deletedAt !== null ||
-      !isMarkedUnread(parent) ||
-      keepsMark(parent)
-    ) {
-      return;
-    }
+    if (parent === null || parent.deletedAt !== null || !isMarkedUnread(parent)) return;
     yield* emit(
       events,
       command,
@@ -5444,7 +5433,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             lastVisitedAt: THREAD_MARKED_UNREAD_AT,
-            markedUnreadAt: now,
             ...(snoozeExpired
               ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: thread.snoozedUntil }
               : {}),

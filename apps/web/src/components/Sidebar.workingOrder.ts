@@ -33,8 +33,7 @@ export function createWorkingOrderHold(): WorkingOrderHold {
   let walkUntil = 0;
   let openMenus = 0;
   let openRow: string | null = null;
-  // Steps whose navigation has not landed yet; quick presses can queue several.
-  let steps: string[] = [];
+  let stepTarget: string | null = null;
 
   const update = () => {
     clearTimeout(timer);
@@ -70,17 +69,14 @@ export function createWorkingOrderHold(): WorkingOrderHold {
       };
     },
     stepTo: (rowKey) => {
-      steps.push(rowKey);
+      stepTarget = rowKey;
       walkUntil = Date.now() + WALK_HOLD_MS;
       update();
     },
     rowOpened: (rowKey) => {
       if (rowKey === openRow) return;
       openRow = rowKey;
-      const step = rowKey === null ? -1 : steps.indexOf(rowKey);
-      steps = steps.slice(step + 1);
-      if (step !== -1 || walkUntil === 0) return;
-      steps = [];
+      if (rowKey === stepTarget || walkUntil === 0) return;
       walkUntil = 0;
       update();
     },

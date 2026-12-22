@@ -222,14 +222,12 @@ object T3Commands {
         }
     }
 
-    /** [openedAgoMs] is null for a thread that was already on screen, which leaves Mark unread alone. */
-    fun visitThread(threadId: String, visitedAt: Long, openedAgoMs: Long?): JsonObject = buildJsonObject {
+    fun visitThread(threadId: String, visitedAt: Long, opened: Boolean): JsonObject = buildJsonObject {
         put("type", "thread.visit")
         put("commandId", newCommandId())
         put("threadId", threadId)
         put("visitedAt", Instant.ofEpochMilli(visitedAt).toString())
-        put("opened", openedAgoMs != null)
-        if (openedAgoMs != null) put("openedAgoMs", openedAgoMs)
+        put("opened", opened)
     }
 
     fun markThreadUnread(threadId: String): JsonObject = buildJsonObject {

@@ -6,7 +6,6 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.os.SystemClock
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
@@ -47,8 +46,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -130,17 +127,15 @@ class T3SyncManager(private val appContext: Context) {
 
     private val visits = ThreadVisits(
         scope,
-        SystemClock::elapsedRealtime,
-        awaitServer = { envId ->
+        server = { envId ->
             combine(currentLists, marksWorkingUnread) { lists, servers -> servers[envId].takeIf { envId in lists } }
-                .filterNotNull().first()
         },
         isMarkedUnread = { db.threads().getById(it.environmentId, it.threadId)?.lastVisitedAt == MARKED_UNREAD_AT },
     ) { visit ->
         val (envId, threadId) = visit.thread
         // This server adds its own time to the latest change this phone knows. Others record what they are sent.
         val known = if (visit.serverRecordsTime) db.threads().getById(envId, threadId)?.updatedAt else null
-        dispatchCommand(envId, T3Commands.visitThread(threadId, known ?: System.currentTimeMillis(), visit.openedAgoMs))
+        dispatchCommand(envId, T3Commands.visitThread(threadId, known ?: System.currentTimeMillis(), visit.opened))
     }
 
     private val _currentThread = MutableStateFlow<SyncedThread?>(null)

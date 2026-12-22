@@ -144,9 +144,9 @@ it("sends an unseen completion without waiting for the throttle", () => {
 it("sends one open for a palette pick, with its query", () => {
   using t = setup("thread-palette", { updatedAt: at(10), lastVisitedAt: at(0), latestRun: null });
   pickThread(t.ref, "upl");
-  t.mount();
-  // The navigation reports the same pick again.
+  // On mobile the navigation it starts reports the pick too.
   pickThread(t.ref);
+  t.mount();
   expect(t.visits).toEqual([
     { threadId: t.ref.threadId, visitedAt: at(10), opened: true, searchQuery: "upl" },
   ]);
@@ -263,14 +263,7 @@ it("retries a failed visit when the same shell returns after reconnect", async (
   t.setOnline(true);
   t.reconnect();
   await vi.advanceTimersByTimeAsync(VISIT_DISPATCH_THROTTLE_MS);
-  expect(t.visits).toEqual([
-    {
-      threadId: t.ref.threadId,
-      visitedAt: at(10),
-      opened: true,
-      openedAgoMs: VISIT_DISPATCH_THROTTLE_MS,
-    },
-  ]);
+  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(10), opened: false }]);
 });
 
 it("does not retry a failed visit the server already shows as seen", async () => {
@@ -325,14 +318,7 @@ it.each(["unchanged shell", "new shell snapshot"] as const)(
     if (snapshot === "new shell snapshot") t.update({});
     fail();
     await vi.advanceTimersByTimeAsync(VISIT_DISPATCH_THROTTLE_MS);
-    expect(t.visits).toEqual([
-      {
-        threadId: t.ref.threadId,
-        visitedAt: at(10),
-        opened: true,
-        openedAgoMs: VISIT_DISPATCH_THROTTLE_MS,
-      },
-    ]);
+    expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(10), opened: false }]);
   },
 );
 
@@ -375,9 +361,7 @@ it("repeats the visit of a quiet thread only while it shows", () => {
   expect(t.visits).toEqual([]);
 
   t.setShown(true);
-  expect(t.visits).toEqual([
-    { threadId: t.ref.threadId, visitedAt: at(0), opened: true, openedAgoMs: VISIT_REPEAT_MS },
-  ]);
+  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(0), opened: true }]);
   t.update({ lastVisitedAt: at(1) });
   vi.advanceTimersByTime(VISIT_REPEAT_MS);
   expect(t.visits.slice(1)).toEqual([
@@ -421,36 +405,38 @@ it("keeps a mark through activity and returning, until the user picks the thread
   ]);
 });
 
-it("says a restored thread was not opened by the user", () => {
+it("does not count a restored thread as opened", () => {
   using t = setup(
     "thread-restored",
-    { updatedAt: at(1), lastVisitedAt: NEVER_SEEN, latestRun: null },
+    { updatedAt: at(1), lastVisitedAt: at(1), latestRun: null },
     { ...CAPABLE, restored: true },
   );
   t.mount();
-  expect(t.visits).toEqual([
-    { threadId: t.ref.threadId, visitedAt: at(1), opened: true, openedAgoMs: null },
-  ]);
+  vi.advanceTimersByTime(0);
+  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(1), opened: false }]);
   pickThread(t.ref);
   expect(t.visits.slice(1)).toEqual([{ threadId: t.ref.threadId, visitedAt: at(1), opened: true }]);
 });
 
-it("retries a failed open of a seen thread with the time the user opened it", async () => {
+it.each([
+  ["reports a thread whose open failed as on screen once it reconnects", at(1), [false]],
+  ["keeps a mark another device made while this one's open failed", NEVER_SEEN, []],
+] as const)("%s", async (_, lastVisitedAt, opened) => {
   using t = setup(
-    "thread-retry-aged",
+    `thread-failed-open-${opened.length}`,
     { updatedAt: at(1), lastVisitedAt: at(1), latestRun: null },
     CAPABLE,
   );
   t.setOnline(false);
   t.mount();
   await vi.advanceTimersByTimeAsync(40_000);
-  // Someone marks it unread meanwhile; the server compares the times.
-  t.update({ lastVisitedAt: NEVER_SEEN });
+  expect(t.attempts.map((visit) => visit.opened)).toEqual([true]);
+
   t.setOnline(true);
   t.reconnect();
-  expect(t.visits).toEqual([
-    { threadId: t.ref.threadId, visitedAt: at(1), opened: true, openedAgoMs: 40_000 },
-  ]);
+  t.update({ lastVisitedAt });
+  await vi.advanceTimersByTimeAsync(VISIT_REPEAT_MS - 1);
+  expect(t.visits.map((visit) => visit.opened)).toEqual(opened);
 });
 
 it("tells an older server the time, since it records what it is sent", () => {

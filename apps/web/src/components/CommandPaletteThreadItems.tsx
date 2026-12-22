@@ -291,10 +291,8 @@ export function useCommandPaletteThreadItems(input: {
     // The thread view sends the open with this query. The open thread is no search pick.
     const isOpen =
       activeThread?.environmentId === thread.environmentId && activeThread.id === thread.id;
-    pickThread(
-      threadRef,
-      isOpen || threadSearchQuery.startsWith(">") ? undefined : pickedQuery(threadSearchQuery),
-    );
+    if (!isOpen && !threadSearchQuery.startsWith(">"))
+      pickThread(threadRef, pickedQuery(threadSearchQuery));
     await navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(threadRef),

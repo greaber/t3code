@@ -116,15 +116,6 @@ it("ends a walk ten minutes after its last step", () => {
   expect(t.rows()).toEqual(["b", "a"]);
 });
 
-it("keeps quick steps whose navigations have not landed in one walk", () => {
-  const t = sidebar("a", "b", "c");
-  t.hold.stepTo("a");
-  t.hold.stepTo("b");
-  t.open("a");
-  t.open("b");
-  expect(t.rows()).toEqual(["a", "b", "c"]);
-});
-
 it("holds after a click for ten seconds, and previous goes to the row shown above", () => {
   const t = sidebar("a", "b", "c");
   t.click("b");

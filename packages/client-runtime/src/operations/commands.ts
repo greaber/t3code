@@ -148,7 +148,6 @@ export interface VisitThreadInput extends ThreadCommandInput {
   readonly visitedAt: string;
   /** Counts toward search frecency; `searchQuery` is the palette query that picked it. */
   readonly opened?: boolean;
-  readonly openedAgoMs?: number | null;
   readonly searchQuery?: string;
 }
 
@@ -736,7 +735,6 @@ export const visitThread = Effect.fn("EnvironmentCommands.visitThread")(function
     threadId: input.threadId,
     visitedAt: input.visitedAt,
     ...(input.opened === undefined ? {} : { opened: input.opened }),
-    ...(input.openedAgoMs === undefined ? {} : { openedAgoMs: input.openedAgoMs }),
     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
   });
 });
