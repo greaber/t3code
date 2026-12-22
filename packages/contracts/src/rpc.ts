@@ -302,6 +302,7 @@ import {
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2CommandOutputError,
   OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2SuggestedMessageError,
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadHandoff,
@@ -2354,6 +2355,24 @@ const WsOrchestrationV2GetThreadLinkMetadataRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2GetSuggestedMessagesRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.getSuggestedMessages,
+  {
+    payload: OrchestrationV2RpcSchemas.getSuggestedMessages.input,
+    success: OrchestrationV2RpcSchemas.getSuggestedMessages.output,
+    error: Schema.Union([OrchestrationV2SuggestedMessageError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsOrchestrationV2SendSuggestedMessageRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.sendSuggestedMessage,
+  {
+    payload: OrchestrationV2RpcSchemas.sendSuggestedMessage.input,
+    success: OrchestrationV2RpcSchemas.sendSuggestedMessage.output,
+    error: Schema.Union([OrchestrationV2SuggestedMessageError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsOrchestrationV2GetWorktreeThreadIdsRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   {
@@ -2920,6 +2939,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetThreadFamilyRpc,
   WsOrchestrationV2GetThreadTitlesRpc,
   WsOrchestrationV2GetThreadLinkMetadataRpc,
+  WsOrchestrationV2GetSuggestedMessagesRpc,
+  WsOrchestrationV2SendSuggestedMessageRpc,
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,

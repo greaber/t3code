@@ -38,14 +38,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import codes.t3.android.protocol.suggestedMessageBlockId
 import codes.t3.android.ui.theme.T3Colors
 
-private sealed interface MarkdownBlock {
+internal sealed interface MarkdownBlock {
     data class Prose(val text: String) : MarkdownBlock
     data class Code(val language: String, val code: String) : MarkdownBlock
 }
 
-private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
+/** Whether [fence] ends the block [language] opened. A suggested message can hold shorter fences of its own. */
+private fun closesBlock(fence: String, language: String): Boolean =
+    suggestedMessageBlockId(language) == null ||
+        Regex(" {0,3}```${language.takeWhile { it == '`' }}`*\\s*").matches(fence)
+
+internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     val blocks = mutableListOf<MarkdownBlock>()
     val lines = raw.lines()
     val proseBuf = StringBuilder()
@@ -61,7 +67,7 @@ private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
 
     for (line in lines) {
         val trimmed = line.trimStart()
-        if (trimmed.startsWith("```")) {
+        if (trimmed.startsWith("```") && (!inCode || closesBlock(line, codeLang))) {
             if (!inCode) {
                 flushProse()
                 inCode = true
@@ -177,6 +183,7 @@ fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     textColor: Color = T3Colors.Foreground,
+    suggestedMessage: (id: String) -> (@Composable () -> Unit)? = { null },
 ) {
     val context = LocalContext.current
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
@@ -194,6 +201,11 @@ fun MarkdownText(
                         )
                     }
                     is MarkdownBlock.Code -> {
+                        val card = suggestedMessageBlockId(block.language)?.let(suggestedMessage)
+                        if (card != null) {
+                            card()
+                            continue
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

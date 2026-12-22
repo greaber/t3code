@@ -84,6 +84,23 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     });
   };
   return {
+    /** One read for a whole message; its cards share it. A send refreshes it. */
+    suggestedMessages: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:orchestration:suggested-messages",
+      tag: ORCHESTRATION_V2_WS_METHODS.getSuggestedMessages,
+      staleTimeMs: Number.POSITIVE_INFINITY,
+      refreshIntervalMs: 30_000,
+      isFinal: (suggestions) =>
+        suggestions.every(({ problem, sent }) =>
+          sent === null
+            ? problem !== null && problem !== "archived" && problem !== "moved"
+            : sent.state !== "waiting",
+        ),
+    }),
+    sendSuggestedMessage: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:send-suggested-message",
+      tag: ORCHESTRATION_V2_WS_METHODS.sendSuggestedMessage,
+    }),
     threadTitles: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:thread-titles",
       tag: ORCHESTRATION_V2_WS_METHODS.getThreadTitles,

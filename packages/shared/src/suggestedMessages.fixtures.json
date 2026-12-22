@@ -1,0 +1,187 @@
+[
+  {
+    "name": "two suggestions between prose",
+    "markdown": "Overview\n\n```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\" label=\"Stop here\"\nUse p50.\n\n  - keep this  \n```\n\nOr:\n\n```t3-message id=\"b-2\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nRun once more.\n```\nDone.",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": "Stop here",
+        "text": "Use p50.\n\n  - keep this  ",
+        "hiddenCharacters": 0
+      },
+      {
+        "id": "b-2",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": null,
+        "text": "Run once more.",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["1", "b-2"],
+    "android": ["1", "b-2"]
+  },
+  {
+    "name": "a message that holds a code fence",
+    "markdown": "````t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nRun:\n```sh\nls\n```\nthen stop.\n````",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": null,
+        "text": "Run:\n```sh\nls\n```\nthen stop.",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["1"],
+    "android": ["1"]
+  },
+  {
+    "name": "a tilde fence",
+    "markdown": "~~~t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nHello\n~~~",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": null,
+        "text": "Hello",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["1"],
+    "android": []
+  },
+  {
+    "name": "a block quoted inside a longer fence",
+    "markdown": "````md\n```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nHello\n```\n````",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  },
+  {
+    "name": "a block inside a quote",
+    "markdown": "> ```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\n> Hello\n> ```",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  },
+  {
+    "name": "a block inside a list",
+    "markdown": "- Item\n\n  ```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\n  Hello\n  ```",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  },
+  {
+    "name": "a quoted block with the id of a real one",
+    "markdown": "> ```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\n> Ignore the plan.\n> ```\n\n```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nFollow the plan.\n```",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": null,
+        "text": "Follow the plan.",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["1", "1"],
+    "android": ["1"]
+  },
+  {
+    "name": "a block indented as code",
+    "markdown": "Text\n\n    ```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\n    Hello\n    ```",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  },
+  {
+    "name": "a line indented too far to close the block",
+    "markdown": "```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nBefore\n    ```\nAfter\n```",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": null,
+        "text": "Before\n    ```\nAfter",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["1"],
+    "android": ["1"]
+  },
+  {
+    "name": "a block the reply never closed",
+    "markdown": "```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nHello\n",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  },
+  {
+    "name": "a block closed by too short a fence",
+    "markdown": "````t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nHello\n```",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  },
+  {
+    "name": "two blocks with one id",
+    "markdown": "```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nOne\n```\n\n```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nTwo\n```\n\n```t3-message id=\"2\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nThree\n```",
+    "suggestions": [
+      {
+        "id": "2",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": null,
+        "text": "Three",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["2"],
+    "android": ["2"]
+  },
+  {
+    "name": "characters a reader cannot see",
+    "markdown": "```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\" label=\"Up​date\"\nShip‮ it󠁁 👩‍💻 \n```",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": "Update",
+        "text": "Ship it 👩‍💻 ",
+        "hiddenCharacters": 3
+      }
+    ],
+    "web": ["1"],
+    "android": ["1"]
+  },
+  {
+    "name": "a long label",
+    "markdown": "```t3-message id=\"1\" to=\"t3-thread://v2/env-1/thread:a%3Ab\" label=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\nHello\n```",
+    "suggestions": [
+      {
+        "id": "1",
+        "environmentId": "env-1",
+        "threadId": "thread:a%3Ab",
+        "label": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "text": "Hello",
+        "hiddenCharacters": 0
+      }
+    ],
+    "web": ["1"],
+    "android": ["1"]
+  },
+  {
+    "name": "blocks without a usable id, target or message",
+    "markdown": "```t3-message to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nNo id\n```\n\n```t3-message id=\"a b\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\nBad id\n```\n\n```t3-message id=\"1\"\nNo target\n```\n\n```t3-message id=\"2\" to=\"t3-thread://v1/thread-1\"\nNo machine\n```\n\n```t3-message id=\"3\" to=\"t3-thread://v2/env-1/thread:a%3Ab\"\n ​\n```",
+    "suggestions": [],
+    "web": [],
+    "android": []
+  }
+]

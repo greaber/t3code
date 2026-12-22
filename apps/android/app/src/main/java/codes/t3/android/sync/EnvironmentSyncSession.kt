@@ -53,6 +53,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -123,6 +124,7 @@ internal class EnvironmentSyncSession(
     private val onConnectionCountChanged: () -> Unit,
     private val onServerEnvironmentId: suspend (String) -> Unit,
     private val onSnoozePresets: (List<SnoozePresetSetting>) -> Unit,
+    private val onSuggestedMessages: (supported: Boolean) -> Unit = {},
     private val resolveBaseUrl: (String) -> String? = { it },
 ) {
     private val json: Json = T3AuthClient.DefaultJson
@@ -414,6 +416,7 @@ internal class EnvironmentSyncSession(
                 backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
             } finally {
                 activeSocket = null
+                onSuggestedMessages(false)
                 onConnectionCountChanged()
             }
         }
@@ -443,6 +446,7 @@ internal class EnvironmentSyncSession(
             val providerContainer = when (type) {
                 "snapshot" -> (obj["config"] as? JsonObject)?.also { config ->
                     serverEnvironmentId(config)?.let { onServerEnvironmentId(it) }
+                    onSuggestedMessages(config["suggestedMessages"] == JsonPrimitive(true))
                 }
                 "providerStatuses" -> (obj["payload"] as? JsonObject) ?: obj
                 else -> null

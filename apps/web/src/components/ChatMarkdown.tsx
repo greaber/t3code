@@ -53,6 +53,7 @@ import {
   AuthPreviewOperateScope,
   type EditorId,
   type EnvironmentId,
+  type MessageId,
   type ServerConfig,
   type ScopedThreadRef,
   type ServerProviderSkill,
@@ -94,9 +95,11 @@ import React, {
 } from "react";
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { parseComposerContextHref } from "@t3tools/shared/composerContextReferences";
+import { suggestedMessageBlockId } from "@t3tools/shared/suggestedMessages";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
+import { SuggestedMessage } from "./chat/SuggestedMessage";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
 import {
   decodeMarkdownLinkEscapes,
@@ -265,6 +268,8 @@ interface ChatMarkdownProps {
   parseRawHtml?: boolean;
   onUseArtifactTemplate?: ((template: CodexArtifactTemplate) => void) | undefined;
   onRunShellCommand?: ((command: string) => void) | undefined;
+  /** The assistant message `text` is, whose suggested messages show as cards. */
+  suggestedMessageSource?: MessageId | undefined;
   imageBaseDir?: string | undefined;
   workspaceMutationId?: string | null | undefined;
   onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
@@ -597,6 +602,7 @@ function useChatMarkdownState(
     skills = EMPTY_MARKDOWN_SKILLS,
     onUseArtifactTemplate,
     onRunShellCommand,
+    suggestedMessageSource,
     imageBaseDir,
     workspaceMutationId,
     onImageExpand,
@@ -1140,6 +1146,7 @@ function useChatMarkdownState(
     onTaskListChange,
     onUseArtifactTemplate,
     onRunShellCommand,
+    suggestedMessageSource,
     openChangeRequestLink,
     openIssueLink,
     openDeferredMarkdownLink,
@@ -1875,12 +1882,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
   pre: function MarkdownPre({ node, children, ...props }) {
     const gt = useGT();
     const {
+      environmentId,
       resolvedTheme,
       diffThemeName,
       expandMedia,
       isStreaming,
       onRunShellCommand,
       previewMarkdownFences,
+      suggestedMessageSource,
     } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
     const codeBlock = extractCodeBlock(children);
@@ -1941,7 +1950,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         </PreviewableMarkdownFence>
       );
     }
-    return (
+    const block = (
       <MarkdownCodeBlock
         code={codeBlock.code}
         language={language}
@@ -1956,6 +1965,19 @@ const CHAT_MARKDOWN_COMPONENTS = {
       >
         {highlightedCode}
       </MarkdownCodeBlock>
+    );
+    const suggestionId = isStreaming
+      ? null
+      : suggestedMessageBlockId(language, extractPreCodeMeta(node));
+    return suggestionId !== null && suggestedMessageSource !== undefined && environmentId ? (
+      <SuggestedMessage
+        environmentId={environmentId}
+        sourceMessageId={suggestedMessageSource}
+        suggestionId={suggestionId}
+        fallback={block}
+      />
+    ) : (
+      block
     );
   },
 } satisfies MarkdownComponents;

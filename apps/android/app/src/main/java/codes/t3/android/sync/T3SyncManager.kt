@@ -17,6 +17,7 @@ import codes.t3.android.protocol.AudioPrompt
 import codes.t3.android.protocol.FilesystemBrowseResult
 import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.SnoozePresetSetting
+import codes.t3.android.protocol.SuggestedMessage
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3LinkNative
@@ -28,6 +29,7 @@ import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.ThreadSteering
 import codes.t3.android.protocol.WorkspaceCatalog
+import codes.t3.android.protocol.parseSuggestedMessageResult
 import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
 import java.util.UUID
@@ -56,6 +58,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -120,6 +123,10 @@ class T3SyncManager(private val appContext: Context) {
 
     private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
     internal val snoozePresets = _snoozePresets.asStateFlow()
+
+    /** The connected servers that take suggested messages. */
+    private val _suggestedMessageServers = MutableStateFlow(emptySet<String>())
+    internal val suggestedMessageServers = _suggestedMessageServers.asStateFlow()
 
     private val _currentThread = MutableStateFlow<SyncedThread?>(null)
     internal val currentThread = _currentThread.asStateFlow()
@@ -362,6 +369,7 @@ class T3SyncManager(private val appContext: Context) {
                     onConnectionCountChanged = { updateConnectionSummary() },
                     onServerEnvironmentId = { preferences.setServerEnvironmentId(id, it) },
                     onSnoozePresets = { presets -> _snoozePresets.update { it + (id to presets) } },
+                    onSuggestedMessages = { on -> _suggestedMessageServers.update { if (on) it + id else it - id } },
                     resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
                     val (environment, thread) = focusedThread
@@ -657,6 +665,19 @@ class T3SyncManager(private val appContext: Context) {
         return result.jsonObject["threadId"]?.jsonPrimitive?.contentOrNull
             ?: throw IllegalStateException("Server did not return a threadId")
     }
+
+    internal suspend fun suggestedMessages(envId: String, messageId: String): List<SuggestedMessage> =
+        T3AuthClient.DefaultJson.decodeFromJsonElement(
+            callRpc(envId, T3RpcMethods.GET_SUGGESTED_MESSAGES, buildJsonObject { put("messageId", messageId) }),
+        )
+
+    internal suspend fun sendSuggestedMessage(envId: String, messageId: String, suggestionId: String, text: String) =
+        parseSuggestedMessageResult(callRpc(envId, T3RpcMethods.SEND_SUGGESTED_MESSAGE, buildJsonObject {
+            put("messageId", messageId)
+            put("suggestionId", suggestionId)
+            put("text", text)
+            put("creationSource", "mobile")
+        }))
 
     internal fun workspace(envId: String) = WorkspaceQueries { method, payload ->
         callRpc(envId, method, payload)

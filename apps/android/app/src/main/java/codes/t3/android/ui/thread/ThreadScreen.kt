@@ -171,6 +171,7 @@ internal fun ThreadScreen(
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
     onOpenThread: (envId: String, threadId: String) -> Unit = { _, _ -> },
+    onOpenLinkedThread: (envId: String, threadId: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -264,6 +265,8 @@ internal fun ThreadScreen(
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showPrSheet by remember { mutableStateOf(false) }
+    val suggestedMessageServers by syncManager.suggestedMessageServers.collectAsStateWithLifecycle()
+    var editingSuggestion by remember { mutableStateOf(false) }
     val preferSteer = actions.prefersSteer(key)
 
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
@@ -561,7 +564,8 @@ internal fun ThreadScreen(
         },
         floatingActionButtonPosition = FabPosition.Center,
         floatingActionButton = {
-            if (!scroll.following && listState.canScrollForward) {
+            // It would cover the text being edited in a card.
+            if (!scroll.following && listState.canScrollForward && !editingSuggestion) {
                 FloatingActionButton(
                     onClick = scroll::jumpToBottom,
                     modifier = Modifier.size(48.dp).border(1.dp, T3Colors.Border, CircleShape),
@@ -686,7 +690,27 @@ internal fun ThreadScreen(
                 when (entry) {
                     is TimelineDisplayEntry.Single -> {
                         val row = entry.item
-                        TimelineItemRow(row, scroll, syncManager::commandOutput)
+                        val sourceMessageId = row.detailJson ?: row.itemId.removePrefix("msg:")
+                        TimelineItemRow(
+                            row, scroll, syncManager::commandOutput,
+                            suggestedMessage = if (row.type != "assistant_message" || row.streaming || "t3-message" !in row.text) {
+                                { null }
+                            } else suggestedMessageCards(
+                                messages = actions.suggestedMessages(envId, sourceMessageId) { scope ->
+                                    SuggestedMessages(
+                                        scope,
+                                        read = { syncManager.suggestedMessages(envId, sourceMessageId) },
+                                        deliver = { id, text ->
+                                            syncManager.sendSuggestedMessage(envId, sourceMessageId, id, text)
+                                        },
+                                    )
+                                },
+                                connected = envId in suggestedMessageServers,
+                                serverLabel = env?.label ?: envId,
+                                onOpenThread = { onOpenLinkedThread(envId, it) },
+                                onEditing = { editingSuggestion = it },
+                            ),
+                        )
                         val runId = row.detailJson
                         if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
                             val actionKey = "queue:$runId"
@@ -1075,6 +1099,7 @@ private fun TimelineItemRow(
     item: ThreadItemEntity,
     scroll: ThreadScrollState,
     loadOutput: suspend (ThreadItemEntity) -> String?,
+    suggestedMessage: (id: String) -> (@Composable () -> Unit)?,
 ) {
     val context = LocalContext.current
     when (item.type) {
@@ -1143,7 +1168,7 @@ private fun TimelineItemRow(
                         color = T3Colors.Accent,
                     )
                 }
-                MarkdownText(markdown = item.text)
+                MarkdownText(markdown = item.text, suggestedMessage = suggestedMessage)
                 if (item.streaming) {
                     Text(
                         text = "Streaming…",

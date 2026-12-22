@@ -31,4 +31,32 @@
     <string name="audio_send_failed">Couldn’t confirm delivery. Your recording is here. Tap Send to retry.</string>
     <string name="audio_model_changed">Switch back to the original audio model or discard the recording.</string>
     <string name="audio_start_thread">Start Thread with Audio</string>
+    <string name="suggestion_to">To</string>
+    <string name="suggestion_unknown_thread">Unknown thread</string>
+    <string name="suggestion_open">Open %1$s</string>
+    <string name="suggestion_edit">Edit</string>
+    <string name="suggestion_discard_edit">Discard edit</string>
+    <string name="suggestion_send">Send</string>
+    <string name="suggestion_send_to">Send to %1$s</string>
+    <string name="suggestion_sending">Sending…</string>
+    <string name="suggestion_copy">Copy message</string>
+    <plurals name="suggestion_hidden_characters">
+        <item quantity="one">T3 Code removed %1$d hidden character. Read the message before you send it.</item>
+        <item quantity="other">T3 Code removed %1$d hidden characters. Read the message before you send it.</item>
+    </plurals>
+    <string name="suggestion_other_machine">This thread is on another machine.</string>
+    <string name="suggestion_missing">This thread no longer exists.</string>
+    <string name="suggestion_archived">This thread is archived. Unarchive it to send this.</string>
+    <string name="suggestion_moved">This thread moved to another machine.</string>
+    <string name="suggestion_read_only">This thread belongs to a provider’s own subagent and takes no messages.</string>
+    <string name="suggestion_command">Text that starts with a slash can run a command, so it can’t be sent from here.</string>
+    <string name="suggestion_context_link">This has a T3 Code context link, which the agent would read differently, so it can’t be sent from here.</string>
+    <string name="suggestion_too_long">This is longer than 8,000 characters, so it can’t be sent from here.</string>
+    <string name="suggestion_disconnected">%1$s is not connected, so this can’t be sent now.</string>
+    <string name="suggestion_unconfirmed">Not confirmed. This checks again once the connection is back.</string>
+    <string name="suggestion_not_sent">Not sent. %1$s</string>
+    <string name="suggestion_differs">This is the text that was sent. It differs from yours.</string>
+    <string name="suggestion_sent">Sent %1$s</string>
+    <string name="suggestion_sent_waiting">Sent %1$s. Waiting in the thread’s queue.</string>
+    <string name="suggestion_sent_gone">Sent %1$s. No longer in the thread.</string>
 </resources>
