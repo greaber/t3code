@@ -53,6 +53,7 @@ import {
   AuthPreviewOperateScope,
   type EditorId,
   type EnvironmentId,
+  type MessageId,
   type ServerConfig,
   type ScopedThreadRef,
   type ServerProviderSkill,
@@ -95,8 +96,13 @@ import React, {
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { parseComposerContextHref } from "@t3tools/shared/composerContextReferences";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
+import {
+  parseSuggestedMessage,
+  SUGGESTED_MESSAGE_LANGUAGE,
+} from "@t3tools/shared/suggestedMessages";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
+import { SuggestedMessageCard } from "./chat/SuggestedMessageCard";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
 import {
   decodeMarkdownLinkEscapes,
@@ -265,6 +271,8 @@ interface ChatMarkdownProps {
   parseRawHtml?: boolean;
   onUseArtifactTemplate?: ((template: CodexArtifactTemplate) => void) | undefined;
   onRunShellCommand?: ((command: string) => void) | undefined;
+  /** The assistant message `text` is, whose suggested messages to other threads can be sent. */
+  suggestedMessageSource?: MessageId | undefined;
   imageBaseDir?: string | undefined;
   workspaceMutationId?: string | null | undefined;
   onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
@@ -597,6 +605,7 @@ function useChatMarkdownState(
     skills = EMPTY_MARKDOWN_SKILLS,
     onUseArtifactTemplate,
     onRunShellCommand,
+    suggestedMessageSource,
     imageBaseDir,
     workspaceMutationId,
     onImageExpand,
@@ -1140,6 +1149,7 @@ function useChatMarkdownState(
     onTaskListChange,
     onUseArtifactTemplate,
     onRunShellCommand,
+    suggestedMessageSource,
     openChangeRequestLink,
     openIssueLink,
     openDeferredMarkdownLink,
@@ -1881,6 +1891,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       isStreaming,
       onRunShellCommand,
       previewMarkdownFences,
+      suggestedMessageSource,
     } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
     const codeBlock = extractCodeBlock(children);
@@ -1889,6 +1900,26 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
 
     const language = extractFenceLanguage(codeBlock.className);
+    const suggestedMessage =
+      suggestedMessageSource !== undefined && language === SUGGESTED_MESSAGE_LANGUAGE
+        ? parseSuggestedMessage(extractPreCodeMeta(node), codeBlock.code)
+        : null;
+    if (suggestedMessageSource !== undefined && suggestedMessage !== null) {
+      return (
+        <SuggestedMessageCard
+          message={suggestedMessage}
+          sourceMessageId={suggestedMessageSource}
+          // A streamed fence can look closed before the rest of a longer line arrives.
+          block={
+            isStreaming
+              ? "writing"
+              : isClosedCodeFence(node, text, codeBlock.code)
+                ? "complete"
+                : "incomplete"
+          }
+        />
+      );
+    }
     const fenceTitle = extractFenceTitle(extractPreCodeMeta(node));
     const highlightedCode = (
       <RenderErrorBoundary

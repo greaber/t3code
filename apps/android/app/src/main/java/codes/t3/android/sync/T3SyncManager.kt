@@ -506,6 +506,44 @@ class T3SyncManager(private val appContext: Context) {
         sessions[envId]?.notifyOutboxChanged()
     }
 
+    internal suspend fun suggestedMessage(envId: String, threadId: String, messageId: String) =
+        (sessions[envId] ?: error("Server is not connected")).suggestedMessage(threadId, messageId)
+
+    /**
+     * Sends under the suggestion's own ids. A second press finds the first one's entry, and the
+     * server accepts the command id once, so neither delivers twice.
+     */
+    internal suspend fun sendSuggestedMessage(
+        envId: String,
+        threadId: String,
+        messageId: String,
+        commandId: String,
+        text: String,
+        dispatchMode: String,
+    ) {
+        db.withTransaction {
+            check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
+                "This server is unavailable. Check Servers & Settings."
+            }
+            val previous = db.outbox().getMessage(messageId)
+            // Only a refused or failed entry gives way; any other is on its way.
+            if (previous != null && (previous.status == "pending" ||
+                    db.outbox().discard(previous.commandId, previous.status) != 1)
+            ) return@withTransaction
+            db.outbox().upsert(OutboxEntity(
+                commandId = commandId,
+                environmentId = envId,
+                threadId = threadId,
+                messageId = messageId,
+                text = text,
+                dispatchMode = dispatchMode,
+                targetRunId = null,
+                modelSelectionJson = null,
+            ))
+        }
+        sessions[envId]?.notifyOutboxChanged()
+    }
+
     suspend fun retryOutboxMessage(entry: OutboxEntity, asFollowUp: Boolean) {
         val envId = entry.environmentId
         db.withTransaction {

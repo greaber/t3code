@@ -198,6 +198,17 @@ class TextOutboxTest {
     }
 
     @Test
+    fun aRefusedSuggestionIsTriedAgainAsTheSameSuggestion() {
+        val rejected = first.copy(
+            commandId = "suggested-message:a:0", messageId = "suggested-message:a",
+            dispatchMode = "steer", targetRunId = null, status = "rejected",
+        )
+        val fresh = rejected.retry(null, asFollowUp = false)
+        assertEquals("suggested-message:a:1", fresh.commandId)
+        assertEquals("suggested-message:a", fresh.messageId)
+    }
+
+    @Test
     fun invalidReceiptsKeepTheLocalCopyWhileValidServerSequencesComplete() = runTest {
         rows.upsert(first.copy(commandId = "three", messageId = "msg:three"))
         start { command ->
@@ -287,5 +298,7 @@ class TextOutboxTest {
         override suspend fun deleteByEnvironment(envId: String) = error("Unexpected server removal")
         override fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>> =
             error("Unexpected UI subscription")
+        override fun observeMessage(messageId: String): Flow<OutboxEntity?> = error("Unexpected UI subscription")
+        override suspend fun getMessage(messageId: String) = entries.values.find { it.messageId == messageId }
     }
 }

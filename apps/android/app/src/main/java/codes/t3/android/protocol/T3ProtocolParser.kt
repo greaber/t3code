@@ -35,6 +35,7 @@ object T3RpcMethods {
     const val GET_FULL_THREAD_DIFF = "orchestration.getFullThreadDiff"
     const val GET_THREAD_PROJECTION = "orchestration.getThreadProjection"
     const val VCS_LIST_REFS = "vcs.listRefs"
+    const val GET_SUGGESTED_MESSAGE = "orchestration.getSuggestedMessage"
     const val GET_THREAD_FAMILY = "orchestration.getThreadFamily"
     const val GET_ARCHIVED_SHELL_SNAPSHOT = "orchestration.getArchivedShellSnapshot"
     const val PROJECTS_MUTATE = "projects.mutate"

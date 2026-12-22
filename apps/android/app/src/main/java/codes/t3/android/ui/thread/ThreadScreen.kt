@@ -115,6 +115,7 @@ import codes.t3.android.protocol.ProviderOptionSelection
 import codes.t3.android.protocol.ProviderSkillOption
 import codes.t3.android.protocol.ProviderSlashCommandOption
 import codes.t3.android.protocol.RpcFailureException
+import codes.t3.android.protocol.SuggestedMessage
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
@@ -171,6 +172,7 @@ internal fun ThreadScreen(
     onOpenDiff: (envId: String, threadId: String) -> Unit,
     onOpenFiles: (envId: String, cwd: String, title: String) -> Unit,
     onOpenThread: (envId: String, threadId: String) -> Unit = { _, _ -> },
+    onOpenLinkedThread: (envId: String, threadId: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -686,7 +688,22 @@ internal fun ThreadScreen(
                 when (entry) {
                     is TimelineDisplayEntry.Single -> {
                         val row = entry.item
-                        TimelineItemRow(row, scroll, syncManager::commandOutput)
+                        TimelineItemRow(row, scroll, syncManager::commandOutput) { message, closed ->
+                            SuggestedMessageCard(
+                                message = message,
+                                messageId = message.id(row.itemId.removePrefix("msg:")),
+                                block = when {
+                                    row.streaming -> SuggestionBlock.Writing
+                                    closed -> SuggestionBlock.Complete
+                                    else -> SuggestionBlock.Incomplete
+                                },
+                                servers = allEnvironments,
+                                routes = routes,
+                                syncManager = syncManager,
+                                actions = actions,
+                                onOpenThread = onOpenLinkedThread,
+                            )
+                        }
                         val runId = row.detailJson
                         if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
                             val actionKey = "queue:$runId"
@@ -1075,6 +1092,7 @@ private fun TimelineItemRow(
     item: ThreadItemEntity,
     scroll: ThreadScrollState,
     loadOutput: suspend (ThreadItemEntity) -> String?,
+    suggestedMessage: @Composable (message: SuggestedMessage, closed: Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     when (item.type) {
@@ -1143,7 +1161,10 @@ private fun TimelineItemRow(
                         color = T3Colors.Accent,
                     )
                 }
-                MarkdownText(markdown = item.text)
+                MarkdownText(
+                    markdown = item.text,
+                    suggestedMessage = suggestedMessage.takeIf { item.type == "assistant_message" },
+                )
                 if (item.streaming) {
                     Text(
                         text = "Streaming…",

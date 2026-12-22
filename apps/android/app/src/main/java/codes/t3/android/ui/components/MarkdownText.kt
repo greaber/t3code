@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -38,19 +39,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import codes.t3.android.protocol.SuggestedMessage
+import codes.t3.android.protocol.parseSuggestedMessage
 import codes.t3.android.ui.theme.T3Colors
 
-private sealed interface MarkdownBlock {
+internal sealed interface MarkdownBlock {
     data class Prose(val text: String) : MarkdownBlock
-    data class Code(val language: String, val code: String) : MarkdownBlock
+    /** [closed] is false while the closing fence has not arrived. */
+    data class Code(val language: String, val code: String, val closed: Boolean) : MarkdownBlock
 }
 
-private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
+private val FENCE = Regex("^[ \\t]*(`{3,}|~{3,})(.*)$")
+
+internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     val blocks = mutableListOf<MarkdownBlock>()
-    val lines = raw.lines()
     val proseBuf = StringBuilder()
     val codeBuf = StringBuilder()
-    var inCode = false
+    var fence: String? = null
     var codeLang = ""
 
     fun flushProse() {
@@ -59,31 +64,28 @@ private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
         proseBuf.setLength(0)
     }
 
-    for (line in lines) {
-        val trimmed = line.trimStart()
-        if (trimmed.startsWith("```")) {
-            if (!inCode) {
+    fun flushCode(closed: Boolean) {
+        blocks.add(MarkdownBlock.Code(codeLang, codeBuf.toString().trimEnd(), closed))
+        codeBuf.setLength(0)
+        fence = null
+    }
+
+    for (line in raw.lines()) {
+        val (marks, info) = FENCE.find(line)?.destructured?.let { (marks, info) -> marks to info.trim() } ?: ("" to "")
+        val open = fence
+        when {
+            // Only a fence at least as long closes a block, so one quoted inside it stays code.
+            open != null && marks.startsWith(open) && info.isEmpty() -> flushCode(closed = true)
+            open != null -> codeBuf.appendLine(line)
+            marks.isNotEmpty() && !(marks[0] == '`' && '`' in info) -> {
                 flushProse()
-                inCode = true
-                codeLang = trimmed.removePrefix("```").trim()
-                codeBuf.setLength(0)
-            } else {
-                blocks.add(MarkdownBlock.Code(codeLang, codeBuf.toString().trimEnd()))
-                codeBuf.setLength(0)
-                inCode = false
-                codeLang = ""
+                fence = marks
+                codeLang = info
             }
-        } else if (inCode) {
-            codeBuf.appendLine(line)
-        } else {
-            proseBuf.appendLine(line)
+            else -> proseBuf.appendLine(line)
         }
     }
-    if (inCode) {
-        blocks.add(MarkdownBlock.Code(codeLang, codeBuf.toString().trimEnd()))
-    } else {
-        flushProse()
-    }
+    if (fence != null) flushCode(closed = false) else flushProse()
     return blocks
 }
 
@@ -173,10 +175,11 @@ private fun renderInlineMarkdown(text: String): AnnotatedString = buildAnnotated
 }
 
 @Composable
-fun MarkdownText(
+internal fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     textColor: Color = T3Colors.Foreground,
+    suggestedMessage: (@Composable (message: SuggestedMessage, closed: Boolean) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
@@ -194,6 +197,14 @@ fun MarkdownText(
                         )
                     }
                     is MarkdownBlock.Code -> {
+                        val message = remember(block, suggestedMessage != null) {
+                            if (suggestedMessage == null) null else parseSuggestedMessage(block.language, block.code)
+                        }
+                        if (suggestedMessage != null && message != null) {
+                            // Its text field and buttons take their own touches.
+                            DisableSelection { suggestedMessage(message, block.closed) }
+                            continue
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

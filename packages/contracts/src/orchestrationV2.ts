@@ -4330,6 +4330,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getThreadFamily: "orchestration.getThreadFamily",
   getThreadTitles: "orchestration.getThreadTitles",
   getThreadLinkMetadata: "orchestration.getThreadLinkMetadata",
+  getSuggestedMessage: "orchestration.getSuggestedMessage",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
@@ -4488,6 +4489,34 @@ export const OrchestrationV2ThreadLinkMetadata = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
 });
 export type OrchestrationV2ThreadLinkMetadata = typeof OrchestrationV2ThreadLinkMetadata.Type;
+
+/** `messageId` is the one every client derives for the suggestion; see `suggestedMessages.ts`. */
+export const OrchestrationV2GetSuggestedMessageInput = Schema.Struct({
+  threadId: ThreadId,
+  messageId: MessageId,
+});
+export type OrchestrationV2GetSuggestedMessageInput =
+  typeof OrchestrationV2GetSuggestedMessageInput.Type;
+
+/** What sending a suggested message to its thread would do, and what became of it once sent. */
+export const OrchestrationV2SuggestedMessage = Schema.Struct({
+  title: Schema.String,
+  /** Why the thread takes no message now. */
+  blocked: Schema.NullOr(Schema.Literals(["archived", "read-only", "moved"])),
+  /** How a steering send would join the thread's work; `queue` waits for the current turn. */
+  delivery: Schema.Literals(["start", "steer", "queue"]),
+  /** Send with this id: its receipt is what stops a second delivery. */
+  commandId: CommandId,
+  sent: Schema.NullOr(
+    Schema.Struct({
+      /** Null once the message left the thread, such as a queued one the user removed. */
+      text: Schema.NullOr(Schema.String),
+      state: Schema.Literals(["queued", "held", "steered", "started", "removed"]),
+      at: IsoDateTime,
+    }),
+  ),
+});
+export type OrchestrationV2SuggestedMessage = typeof OrchestrationV2SuggestedMessage.Type;
 
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
@@ -5067,6 +5096,11 @@ export const OrchestrationV2RpcSchemas = {
   getThreadLinkMetadata: {
     input: OrchestrationV2GetThreadTitlesInput,
     output: Schema.Record(ThreadId, OrchestrationV2ThreadLinkMetadata),
+  },
+  getSuggestedMessage: {
+    input: OrchestrationV2GetSuggestedMessageInput,
+    /** Null when the environment has no such thread. */
+    output: Schema.NullOr(OrchestrationV2SuggestedMessage),
   },
   getWorktreeThreadIds: {
     input: OrchestrationV2GetWorktreeThreadIdsInput,

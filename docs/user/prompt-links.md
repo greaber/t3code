@@ -36,6 +36,30 @@ Opening a link on `app.t3.codes` asks whether to use the desktop/mobile app, the
 
 T3 Code strips invisible characters (such as zero-width and hidden tag characters) and warns you if a prompt contained them.
 
+## Suggest a message to another thread
+
+An agent's reply can include a message for you to send to another thread. It shows as a card with that thread's title, the full message, and **Edit** and **Send** buttons, so you can answer several threads from one overview. Click the title to open the thread.
+
+Write the message in a fenced code block:
+
+````text
+```t3-message to="t3-thread://v2/<environment>/<thread>" label="Ask for a rollback plan"
+Before you run the migration on staging, write down how to roll it back.
+```
+````
+
+| Part    | Description                                                                                    |
+| ------- | ---------------------------------------------------------------------------------------------- |
+| `to`    | The thread to send to, as `t3-thread://v2/<environment>/<thread>`. Required.                   |
+| `label` | A short heading for the card. Optional. It cannot contain double quotes or backticks.          |
+| Message | Plain text, up to 8,000 characters. If it contains a code fence, use a longer fence around it. |
+
+- Nothing is sent until you press **Send**, and each card sends once, even from two devices. Two cards for the same thread are separate suggestions.
+- If the thread is working, the card says whether your message joins the current turn or waits for it to end, the same as a message from that thread's composer. After you send it, the card shows whether it is still queued.
+- If the message cannot be sent, for example because the thread is archived or its machine is offline, the card says why and you can still copy the text.
+- T3 Code strips invisible characters from the message and warns you if it had any.
+- Cards appear in agent replies on desktop, web, and the native Android app. Other clients show the code block.
+
 ## Share a thread
 
 **Copy thread** copies a link (`https://app.t3.codes/threads/<environment>/<thread>`) that opens in T3 Code on desktop, web, or mobile and pastes into any composer as a thread chip. Only someone connected to the machine running that thread can view it.

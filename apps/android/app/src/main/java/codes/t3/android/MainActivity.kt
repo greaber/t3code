@@ -226,6 +226,12 @@ private fun T3NavApp(
                         )
                     },
                     onOpenThread = ::openThread,
+                    onOpenLinkedThread = { e, t ->
+                        // Back returns to this thread, and a second tap finds it already covered.
+                        if (navController.currentBackStackEntry == backStack) {
+                            navController.navigate("thread/${NavArgCodec.encode(e)}/${NavArgCodec.encode(t)}")
+                        }
+                    },
                 )
             }
         }

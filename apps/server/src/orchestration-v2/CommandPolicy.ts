@@ -60,6 +60,11 @@ type MessageDispatchMode = Extract<
   { readonly type: "message.dispatch" }
 >["dispatchMode"];
 
+type DispatchProjection = Pick<
+  OrchestrationV2ThreadProjection,
+  "messages" | "providerSessions" | "providerThreads" | "providerTurns" | "runs" | "runtimeRequests"
+>;
+
 /**
  * A message that signs a provider account out at turn start, as `providerAuthLogout` does.
  * With attachments the same text is an ordinary prompt.
@@ -122,7 +127,7 @@ export function resolveMessageDispatch(
 
 /** How a message joins active work when it is free to steer. */
 export function resolveMessageDispatchIntent(
-  projection: OrchestrationV2ThreadProjection,
+  projection: DispatchProjection,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
 ): MessageDispatchMode {
@@ -233,7 +238,7 @@ export function providerTurnCapabilities(
 }
 
 function resolveDeliveryIntent(
-  projection: OrchestrationV2ThreadProjection,
+  projection: DispatchProjection,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
 ): MessageDispatchMode {

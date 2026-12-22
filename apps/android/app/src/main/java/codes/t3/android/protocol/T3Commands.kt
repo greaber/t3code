@@ -92,6 +92,7 @@ object T3Commands {
         put("messageId", messageId)
         put("text", text)
         put("attachments", buildJsonArray { audio?.let { add(it) } })
+        if (dispatchMode == "steer") put("deliveryIntent", "steer")
         if (!modelSelectionJson.isNullOrBlank()) {
             runCatching { json.parseToJsonElement(modelSelectionJson) }
                 .getOrNull()
@@ -101,6 +102,8 @@ object T3Commands {
             "dispatchMode",
             buildJsonObject {
                 when (dispatchMode) {
+                    // The server picks the running turn, or starts one when none runs.
+                    "steer" -> put("type", "start_immediately")
                     "steer_active" -> {
                         put("type", "steer_active")
                         put("targetRunId", targetRunId ?: "")

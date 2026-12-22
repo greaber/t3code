@@ -339,6 +339,10 @@
       "types": "./src/threadLinks.ts",
       "import": "./src/threadLinks.ts"
     },
+    "./suggestedMessages": {
+      "types": "./src/suggestedMessages.ts",
+      "import": "./src/suggestedMessages.ts"
+    },
     "./composerContextReferences": {
       "types": "./src/composerContextReferences.ts",
       "import": "./src/composerContextReferences.ts"

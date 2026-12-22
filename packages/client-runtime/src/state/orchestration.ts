@@ -6,7 +6,10 @@ import {
   type ThreadId,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationGetTurnDiffResult,
+  type OrchestrationV2GetSuggestedMessageInput,
   type OrchestrationV2GetTurnItemInput,
+  type OrchestrationV2ThreadShell,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -44,6 +47,10 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     readonly shellState?: (
       environmentId: EnvironmentId,
     ) => Atom.Atom<Pick<EnvironmentShellState, "removedAt">>;
+    /** Re-reads `suggestedMessage` when its thread's work or availability changes. */
+    readonly threadShell?: (
+      ref: ScopedThreadRef,
+    ) => Atom.Atom<{ readonly source: OrchestrationV2ThreadShell } | null>;
     /** Runs on each turn-range and full-thread diff the server answers. */
     readonly onCheckpointDiffAnswer?: QueryAnswerHandler<
       { readonly ignoreWhitespace?: boolean },
@@ -83,7 +90,38 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       return Math.max(-1, ...input.threadIds.map((threadId) => removedAt.get(threadId) ?? -1));
     });
   };
+  const suggestedMessageRevision = ({
+    environmentId,
+    input,
+  }: {
+    readonly environmentId: EnvironmentId;
+    readonly input: OrchestrationV2GetSuggestedMessageInput;
+  }) => {
+    if (options.threadShell === undefined) return undefined;
+    return Atom.map(options.threadShell({ environmentId, threadId: input.threadId }), (shell) => {
+      if (shell === null) return null;
+      const { source } = shell;
+      // Not the timestamps every streamed chunk moves.
+      return JSON.stringify([
+        source.status,
+        source.activeRunId,
+        source.latestRunId,
+        source.activityRunStatus,
+        source.latestRunStopRequested,
+        source.latestUserMessageAt,
+        source.pendingRuntimeRequest?.id,
+        source.archivedAt,
+        source.handoff?.state,
+      ]);
+    });
+  };
   return {
+    suggestedMessage: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:orchestration:suggested-message",
+      tag: ORCHESTRATION_V2_WS_METHODS.getSuggestedMessage,
+      staleTimeMs: 0,
+      refreshTrigger: suggestedMessageRevision,
+    }),
     threadTitles: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:thread-titles",
       tag: ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
