@@ -1,3 +1,5 @@
+import * as Path from "effect/Path";
+import * as FileSystem from "effect/FileSystem";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it, assert } from "@effect/vitest";
 import {
@@ -1138,6 +1140,14 @@ describe("providerMaintenanceRunner", () => {
     const updateStarted = Deferred.makeUnsafe<void>();
     const log: Array<string> = [];
     return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "t3-shared-install-" });
+      const path = yield* Path.Path;
+      const real = path.join(prefix, "codex");
+      // Windows symlinks require privileges the test user may not have.
+      const linked = path.sep === "\\" ? real : path.join(prefix, "on-path");
+      yield* fs.writeFileString(real, "");
+      if (linked !== real) yield* fs.symlink(real, linked);
       const { registry } = yield* makeRegistry(
         [
           baseProvider,
@@ -1154,7 +1164,9 @@ describe("providerMaintenanceRunner", () => {
           Effect.succeed({
             ...lifecycleFor(provider),
             ...(instanceId === localAccount ? { update: null } : {}),
-            ...(instanceId === CODEX_WORK_INSTANCE_ID ? {} : { installPath: "/bin/codex" }),
+            ...(instanceId === CODEX_WORK_INSTANCE_ID
+              ? {}
+              : { installPath: instanceId === localAccount ? linked : real }),
           }),
       });
       const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
@@ -1191,6 +1203,7 @@ describe("providerMaintenanceRunner", () => {
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
+          NodeServices.layer,
           ProviderInstallationGate.layer,
           layerNonWindowsPlatform,
           layerLatestVersionHttpClient("1.0.0"),

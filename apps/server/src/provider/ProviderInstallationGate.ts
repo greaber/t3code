@@ -1,6 +1,6 @@
 import type { ProviderInstanceId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as Latch from "effect/Latch";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
 import * as Deferred from "effect/Deferred";
@@ -16,7 +16,7 @@ interface DrainOptions<A, E, R> {
 
 interface RunningSession {
   readonly scope: Scope.Scope;
-  readonly requestIdleRelease: Latch.Latch;
+  readonly requestIdleRelease: SubscriptionRef.SubscriptionRef<symbol | undefined>;
   readonly closed: Deferred.Deferred<void>;
 }
 
@@ -101,8 +101,8 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
           const sessions = instanceGates.flatMap((gate) => [...gate.sessions]);
           for (const session of sessions) {
             yield* Effect.acquireRelease(
-              session.requestIdleRelease.open,
-              () => session.requestIdleRelease.close,
+              SubscriptionRef.set(session.requestIdleRelease, Symbol()),
+              () => SubscriptionRef.set(session.requestIdleRelease, undefined),
             );
           }
           for (const session of sessions) yield* Deferred.await(session.closed);

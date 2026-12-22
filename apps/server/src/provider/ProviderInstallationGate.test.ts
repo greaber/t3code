@@ -2,7 +2,7 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Latch from "effect/Latch";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as Fiber from "effect/Fiber";
@@ -55,7 +55,7 @@ it.effect("releases the gate on drain timeout and never times out a started inst
   Effect.gen(function* () {
     const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
     const sessionScope = yield* Scope.make();
-    const requestIdleRelease = yield* Latch.make();
+    const requestIdleRelease = yield* SubscriptionRef.make<symbol | undefined>(undefined);
     const sessionClosed = yield* Deferred.make<void>();
     yield* gate.execute(INSTANCE_ID, Effect.void, {
       scope: sessionScope,
@@ -74,7 +74,7 @@ it.effect("releases the gate on drain timeout and never times out a started inst
       .pipe(Effect.forkScoped({ startImmediately: true }));
     yield* TestClock.adjust("5 seconds");
     assert.strictEqual(yield* Fiber.join(timedOut), "timed-out");
-    assert.isFalse(Latch.isOpen(requestIdleRelease));
+    assert.isUndefined(yield* SubscriptionRef.get(requestIdleRelease));
     assert.strictEqual(yield* Fiber.join(queued), "later");
 
     yield* Scope.close(sessionScope, yield* Effect.exit(Effect.void));

@@ -1,3 +1,4 @@
+import { realPathWithoutNativeResolver } from "../assets/MediaFile.ts";
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
@@ -324,21 +325,27 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     installPath: string | undefined,
   ) {
     const providers = yield* providerRegistry.getProviders;
+    // Resolve only for comparison. The launcher path can determine the CLI's install home.
+    const realPath = installPath && (yield* realPathWithoutNativeResolver(installPath));
     const shared = yield* Effect.forEach(
       providers.filter(
         (candidate) => candidate.instanceId !== instanceId && candidate.driver === provider,
       ),
       (candidate) =>
-        providerRegistry
-          .getProviderMaintenanceCapabilitiesForInstance(candidate.instanceId, candidate.driver)
-          .pipe(
-            Effect.map((capabilities) =>
-              capabilities.update?.lockKey === lockKey ||
-              (installPath !== undefined && capabilities.installPath === installPath)
-                ? [candidate.instanceId]
-                : [],
-            ),
-          ),
+        Effect.gen(function* () {
+          const capabilities =
+            yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
+              candidate.instanceId,
+              candidate.driver,
+            );
+          const other = capabilities.installPath;
+          const matches =
+            capabilities.update?.lockKey === lockKey ||
+            (other !== undefined &&
+              (other === installPath ||
+                (realPath && (yield* realPathWithoutNativeResolver(other)) === realPath)));
+          return matches ? [candidate.instanceId] : [];
+        }),
       { concurrency: "unbounded" },
     );
     return [instanceId, ...shared.flat()];

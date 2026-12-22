@@ -28,7 +28,6 @@ import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Latch from "effect/Latch";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -420,7 +419,7 @@ interface LiveSessionEntry {
   /** Increases with every open, so a late release can tell a replacement took its session id. */
   readonly openGeneration: number;
   readonly idleGeneration: symbol;
-  readonly requestIdleRelease: Latch.Latch | undefined;
+  readonly requestIdleRelease: SubscriptionRef.SubscriptionRef<symbol | undefined> | undefined;
   readonly pendingAttachments: number;
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<void, never> | null;
@@ -1992,10 +1991,18 @@ export const layerWithOptions = (
         const sleep = Effect.sleep(Duration.millis(idleTimeoutFor(entry.runtime)));
         const timer = Effect.gen(function* () {
           const request = entry.requestIdleRelease;
+          // Probe once per update per timer. Delivery installs a new timer that must
+          // still see a pending update even if the previous probe found pinned work.
+          let seen: symbol | undefined;
+          const wake =
+            request &&
+            SubscriptionRef.changes(request).pipe(
+              Stream.filter((value) => value !== undefined && value !== seen),
+              Stream.runHead,
+            );
           do {
-            // An update can wake an existing idle timer, never override a busy or pinned session.
-            if (request === undefined) yield* sleep;
-            else yield* Effect.raceFirst(sleep, request.await.pipe(Effect.andThen(request.close)));
+            const update = yield* wake === undefined ? sleep : Effect.raceFirst(sleep, wake);
+            if (update !== undefined) seen = Option.getOrUndefined(update);
           } while ((yield* releaseIfStillIdle({ providerSessionId, generation })) === "retry");
         });
         const obsolete = yield* timer.pipe(
@@ -3765,7 +3772,7 @@ export const layerWithOptions = (
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
               yield* agentScope.clear(input.threadId);
               const requestIdleRelease = adapter.requiresInstallationWhileRunning
-                ? yield* Latch.make()
+                ? yield* SubscriptionRef.make<symbol | undefined>(undefined)
                 : undefined;
               const runtime = yield* installationGate
                 .execute(

@@ -839,7 +839,11 @@ export const layer = Layer.effect(
           ),
         );
 
-    const markRunning = (id: ScheduledTaskId, startedAtIso: string, webhookDeliveryId?: string) =>
+    const markRunning = (
+      { task, modelJson }: TaskSnapshot,
+      startedAtIso: string,
+      webhookDeliveryId?: string,
+    ) =>
       sql<{ task_id: string }>`
         UPDATE scheduled_tasks
         SET updated_at = ${startedAtIso},
@@ -849,14 +853,24 @@ export const layer = Layer.effect(
             last_run_error = NULL,
             pending_outcome_thread_id = NULL,
             pending_outcome_message_id = NULL
-        WHERE task_id = ${id}
+        -- Recovery uses updated_at to detect edits after reservation. Don't overwrite
+        -- an edit between the dispatch read and this write, even on the same clock tick.
+        WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+          AND updated_at = ${task.updatedAt} AND project_id = ${task.projectId}
+          AND thread_id IS ${task.threadId} AND thread_mode = ${task.threadMode}
+          AND model_selection_json = ${modelJson} AND runtime_mode = ${task.runtimeMode}
+          AND enabled = ${task.enabled ? 1 : 0}
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
-          taskError("Could not mark schedule task as running.", { taskId: id, cause }),
+          taskError("Could not mark schedule task as running.", { taskId: task.id, cause }),
         ),
         Effect.flatMap((rows) =>
-          rows.length > 0 ? Effect.void : taskError("Schedule task not found.", { taskId: id }),
+          rows.length > 0
+            ? Effect.void
+            : taskError("Scheduled task was removed or changed before dispatch.", {
+                taskId: task.id,
+              }),
         ),
       );
 
@@ -1210,12 +1224,12 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
+        if (webhook === undefined) yield* markRunning(snapshot, startedAtIso);
         else
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
-                yield* markRunning(active.id, startedAtIso, webhook.deliveryId);
+                yield* markRunning(snapshot, startedAtIso, webhook.deliveryId);
                 // Recovery must distinguish this delivery from other windows waiting on the same task.
                 const pending =
                   yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running'

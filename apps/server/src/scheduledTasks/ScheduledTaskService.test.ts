@@ -416,6 +416,51 @@ it.effect("a server stop before a one-time run is dispatched still sends it afte
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("a target changed after the dispatch read cannot be reserved for a stale launch", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const at = "2026-09-09T12:00:00.000Z";
+    const id = ScheduledTaskId.make("task:retarget");
+    yield* insertRow(sql, { id, next: null, enabled: 1, status: "never" }, at);
+    yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue'`;
+    yield* TestClock.setTime(Date.parse(at) + 1_000);
+    let reads = 0;
+    let launches = 0;
+    // Origin resolution follows the row read. Edit the target after Run now's second read.
+    const origin = Effect.gen(function* () {
+      if (++reads === 2) {
+        yield* sql`UPDATE scheduled_tasks SET model_selection_json =
+          '{"instanceId":"codex","model":"new-model"}', updated_at = '2026-09-09T12:00:00.500Z'`.pipe(
+          Effect.orDie,
+        );
+      }
+      return { relayHookBaseUrl: null };
+    });
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+      const result = yield* Effect.exit(tasks.runNow({ id }));
+      assert.equal(reads >= 2, true);
+      assert.equal(launches, 0);
+      assert.isTrue(Exit.isFailure(result));
+      const [row] =
+        yield* sql`SELECT last_run_status, last_run_at, updated_at FROM scheduled_tasks`;
+      assert.deepEqual(row, {
+        last_run_status: "never",
+        last_run_at: null,
+        updated_at: "2026-09-09T12:00:00.500Z",
+      });
+    }).pipe(
+      Effect.provide(
+        restartLayer(() => {
+          launches++;
+          return Effect.die("stale launch");
+        }),
+      ),
+      Effect.provideService(ScheduledTaskService.ScheduledTaskWebhookOrigin, origin),
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect.each(["scheduled", "manual"] as const)(
   "a restart recovers the first thread accepted for a %s continue task",
   (trigger) =>

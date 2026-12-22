@@ -1421,6 +1421,7 @@ it.effect("an update waits for a busy shared runtime to close before replacing i
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
     const backgroundWork = yield* Ref.make(false);
+    const probes = yield* Queue.unbounded<boolean>();
     const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
     yield* Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
@@ -1492,15 +1493,34 @@ it.effect("an update waits for a busy shared runtime to close before replacing i
       yield* Ref.set(backgroundWork, true);
       yield* TestClock.adjust("1 minute");
       assert.isTrue(yield* manager.isLive(providerSessionId));
+      assert.isTrue(yield* Queue.take(probes));
+      const next = yield* gate
+        .update([modelSelection.instanceId], Effect.succeed("installed"), {
+          drainTimeout: "5 seconds",
+          onTimeout: Effect.succeed("busy"),
+        })
+        .pipe(Effect.forkScoped);
+      assert.isTrue(yield* Queue.take(probes));
+      assert.isUndefined(next.pollUnsafe());
       yield* Ref.set(backgroundWork, false);
-      yield* gate.update([modelSelection.instanceId], Effect.void);
+      const events = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+      assert.isDefined(events);
+      yield* Queue.offer(events!, {
+        type: "provider_thread.updated",
+        driver: CODEX_DRIVER,
+        providerThread,
+      });
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(yield* Fiber.join(next), "installed");
       assert.equal((yield* Ref.get(state)).closeCount, 2);
     }).pipe(
       Effect.provide(
         layerTest({
           state,
           idleTimeoutMs: 60_000,
-          hasPendingBackgroundWork: Ref.get(backgroundWork),
+          hasPendingBackgroundWork: Ref.get(backgroundWork).pipe(
+            Effect.tap((pending) => (pending ? Queue.offer(probes, pending) : Effect.void)),
+          ),
           installationGateLayer: Layer.succeed(
             ProviderInstallationGate.ProviderInstallationGate,
             gate,
