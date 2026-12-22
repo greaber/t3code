@@ -61,6 +61,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     options.config,
   );
   const homePath = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
+  const leases = new Set<{ readonly path: string }>();
   const resolve = Effect.gen(function* () {
     // Establish renewal availability before auth.access can consume a refresh token.
     const endpoint = yield* broker.endpoint.pipe(
@@ -85,6 +86,14 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
           }),
       ),
     );
+    // A compatibility change can withdraw this launcher before the process exits.
+    if (executable.source === "local") {
+      const lease = { path: executable.executablePath };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => leases.add(lease)),
+        () => Effect.sync(() => leases.delete(lease)),
+      );
+    }
     const credentials = yield* auth.access;
     const profileKey = yield* auth.profileKey(credentials);
     const authArgs = selfInvocationArgs(invocation, [
@@ -137,5 +146,12 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       revision: profileKey,
     } satisfies CodexEffectiveRuntime;
   });
-  return { auth, resolve, installation, homePath, homeLayout };
+  return {
+    auth,
+    resolve,
+    installation,
+    homePath,
+    homeLayout,
+    leasedInstallPaths: () => Array.from(leases, (lease) => lease.path),
+  };
 });

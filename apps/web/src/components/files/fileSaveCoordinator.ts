@@ -9,6 +9,7 @@ export interface FileSaveCoordinatorOptions<A, E> {
   readonly onConfirmed: (contents: string) => boolean | void;
   /** Called when a write pass ends with nothing further scheduled. */
   readonly onSettled?: () => void;
+  readonly onFailed?: (result: AtomCommandResult<A, E>) => void;
 }
 
 export class FileSaveCoordinator<A = unknown, E = unknown> {
@@ -47,6 +48,13 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     void this.persistLatest();
   }
 
+  /** Forgets the draft, so no later flush writes it. */
+  discard(): void {
+    this.clearTimer();
+    this.confirmedRevision = this.latestRevision;
+    this.options.onPendingChange(false);
+  }
+
   dispose(): void {
     this.disposed = true;
     this.clearTimer();
@@ -77,13 +85,18 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
 
     this.saving = true;
     const contents = this.latestContents;
-    const revision = this.latestRevision;
+    const sentRevision = this.latestRevision;
     const result = await this.options.persist(contents);
     const succeeded = result._tag === "Success";
+    // An undo back to the text that was just saved leaves nothing to send.
+    const revision =
+      succeeded && contents === this.latestContents ? this.latestRevision : sentRevision;
     let confirmed = false;
     if (succeeded) {
       this.confirmedRevision = revision;
       confirmed = this.options.onConfirmed(contents) !== false;
+    } else {
+      this.options.onFailed?.(result);
     }
 
     this.saving = false;

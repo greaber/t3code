@@ -1199,6 +1199,7 @@ export const layer: Layer.Layer<
         !(yield* providerSessions.isLive(providerSessionId));
       const sessionResult = yield* Effect.result(
         providerSessions.open({
+          useScope: yield* Effect.scope,
           threadId: projection.thread.id,
           providerSessionId,
           modelSelection: run.modelSelection,
@@ -3060,6 +3061,7 @@ export const layer: Layer.Layer<
             );
           }
         }).pipe(
+          Effect.scoped,
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -3156,6 +3158,7 @@ export const layer: Layer.Layer<
           policy,
         } = context;
         const session = yield* providerSessions.open({
+          useScope: yield* Effect.scope,
           threadId,
           providerSessionId,
           expectedDriver: providerThread.driver,
@@ -3208,6 +3211,7 @@ export const layer: Layer.Layer<
       },
       (effect, target) =>
         effect.pipe(
+          Effect.scoped,
           Effect.catchCause((cause) =>
             Effect.logWarning("Could not rejoin a live provider turn", {
               threadId: target.threadId,

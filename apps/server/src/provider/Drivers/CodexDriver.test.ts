@@ -166,6 +166,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
         > = [];
 
+        let withdrawn = false;
         let interruptedChecks = 0;
         let failAcquire = false;
         const startupChecksInterrupted = yield* Deferred.make<void>();
@@ -207,7 +208,15 @@ it.layer(layerTest)("CodexDriver", (it) => {
             CodexInstallation.CodexInstallation.of({
               ...installation,
               managedDirectory: "unused-managed-installation",
-              resolve: () => Effect.succeed(executable),
+              resolve: () =>
+                withdrawn
+                  ? Effect.fail(
+                      new CodexInstallation.CodexInstallationError({
+                        operation: "resolve",
+                        detail: "The compatibility manifest withdrew the local CLI",
+                      }),
+                    )
+                  : Effect.succeed(executable),
               acquire,
             }),
           ),
@@ -240,9 +249,17 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Effect.forkScoped,
         );
         yield* Deferred.await(startupChecksInterrupted);
+        expect(yield* instance.snapshot.resolveMaintenance()).toMatchObject({
+          update: null,
+          installPath: executable.executablePath,
+        });
         const refresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
         if (replacementTiming === "during-probe") {
           yield* Deferred.await(probeEntered);
+          withdrawn = true;
+          const maintenance = yield* instance.snapshot.resolveMaintenance();
+          expect(maintenance.installPath).toBeUndefined();
+          expect(maintenance.leasedInstallPaths).toContain(executable.executablePath);
           yield* replaceAccount;
           yield* Deferred.succeed(resumeProbe, undefined);
         }

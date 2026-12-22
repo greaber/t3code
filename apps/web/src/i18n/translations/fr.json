@@ -12958,6 +12958,7 @@
   ],
   "d94eb9ab3201b641": "Supprimer",
   "84c900d1ae72adc6": "Enregistrer",
+  "5c1095124930fa19": "{path} a changé sur le disque pendant votre modification. Rouvrez-le pour choisir la version à conserver.",
   "5912d817be03247a": "Le fichier a changé sur le disque pendant votre modification. L’enregistrement remplace ce changement.",
   "0b1e6f5608826387": "Charger le fichier et abandonner mes modifications",
   "f47b4c06aeb77c1c": "Chargement des fichiers de workflow…",

@@ -1,3 +1,4 @@
+import { realPathWithoutNativeResolver } from "../assets/MediaFile.ts";
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
@@ -42,6 +43,7 @@ const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
 
 const UPDATE_OUTPUT_MAX_BYTES = 10_000;
 // Sample installer output because every progress update resends the provider list to all clients.
+const UPDATE_DRAIN_TIMEOUT = Duration.seconds(5);
 const UPDATE_PROGRESS_INTERVAL = Duration.seconds(1);
 const UPDATE_PROGRESS_MAX_LENGTH = 200;
 // An installer may write for minutes without a line ending; only its tail matters.
@@ -316,20 +318,41 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   // lock key names the package manager location, so other drivers there keep their own package.
   const instancesSharingInstallation = Effect.fn(
     "ProviderMaintenanceRunner.instancesSharingInstallation",
-  )(function* (instanceId: ProviderInstanceId, provider: ProviderDriverKind, lockKey: string) {
+  )(function* (
+    instanceId: ProviderInstanceId,
+    provider: ProviderDriverKind,
+    lockKey: string,
+    installPath: string | undefined,
+  ) {
     const providers = yield* providerRegistry.getProviders;
+    // Resolve only for comparison. The launcher path can determine the CLI's install home.
+    const realPath = installPath && (yield* realPathWithoutNativeResolver(installPath));
     const shared = yield* Effect.forEach(
       providers.filter(
         (candidate) => candidate.instanceId !== instanceId && candidate.driver === provider,
       ),
       (candidate) =>
-        providerRegistry
-          .getProviderMaintenanceCapabilitiesForInstance(candidate.instanceId, candidate.driver)
-          .pipe(
-            Effect.map((capabilities) =>
-              capabilities.update?.lockKey === lockKey ? [candidate.instanceId] : [],
-            ),
-          ),
+        Effect.gen(function* () {
+          const capabilities =
+            yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
+              candidate.instanceId,
+              candidate.driver,
+            );
+          if (capabilities.update?.lockKey === lockKey) return [candidate.instanceId];
+          if (!installPath) return [];
+          for (const other of [
+            capabilities.installPath,
+            ...(capabilities.leasedInstallPaths ?? []),
+          ]) {
+            if (
+              other &&
+              (other === installPath ||
+                (realPath && (yield* realPathWithoutNativeResolver(other)) === realPath))
+            )
+              return [candidate.instanceId];
+          }
+          return [];
+        }),
       { concurrency: "unbounded" },
     );
     return [instanceId, ...shared.flat()];
@@ -560,6 +583,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               instanceId,
               provider,
               update.lockKey,
+              fresh.installPath,
             );
             yield* setRunningMessage("Waiting for running provider work to finish.");
             const result = yield* installationGate.update(
@@ -567,8 +591,20 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               setRunningMessage(`Running ${describeCommand(command)}`).pipe(
                 Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
               ),
+              { drainTimeout: UPDATE_DRAIN_TIMEOUT, onTimeout: Effect.succeed(null) },
             );
             const finishedAt = yield* nowIso;
+            if (result === null) {
+              return yield* finish(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt,
+                  finishedAt,
+                  message:
+                    "Active turns or a running server are using this provider. Finish or stop them, then try updating again.",
+                }),
+              );
+            }
             if (result.exitCode !== 0) {
               yield* Effect.logWarning("Provider update command failed", {
                 provider,

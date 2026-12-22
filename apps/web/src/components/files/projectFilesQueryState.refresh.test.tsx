@@ -162,6 +162,41 @@ describe("project query refresh", () => {
     }
   });
 
+  it("only exposes a conflicting draft in an enabled, readable editor", () => {
+    const registry = AtomRegistry.make();
+    atomHooks.registry = registry;
+    projectMocks.readFile.mockReturnValue(Atom.make(AsyncResult.success(file("theirs"))));
+    projectMocks.optimisticFile.mockReturnValue(
+      Atom.make({
+        data: file("ours"),
+        saved: false,
+        replaces: [],
+        changedOnDisk: true,
+      }),
+    );
+    try {
+      const current = (enabled = true) =>
+        useProjectFileQuery(environmentId, "/repo", "src/preview.ts", enabled);
+      expect(current()).toMatchObject({
+        changedOnDisk: true,
+        isOverwriting: false,
+        data: file("ours"),
+      });
+      expect(current(false)).toMatchObject({
+        changedOnDisk: false,
+        isOverwriting: false,
+        data: null,
+      });
+      authorizationMocks.sessionAtom = Atom.make(
+        AsyncResult.success({ authenticated: true, scopes: [] }),
+      );
+      expect(current()).toMatchObject({ changedOnDisk: false, isOverwriting: false, data: null });
+    } finally {
+      registry.dispose();
+      atomHooks.registry = null;
+    }
+  });
+
   it("refetches a listing when the workspace mutation changes, not when it is first read", async () => {
     let fetches = 0;
     const listing = Atom.make(() => {
@@ -261,6 +296,24 @@ describe("project query refresh", () => {
       ["read success", success, true, false, contents],
       ["pending refresh", AsyncResult.waiting(success), true, false, contents],
       ["transient refresh failure", failure("operation_failed", true), true, false, contents],
+      [
+        "deleted during editing",
+        AsyncResult.failure(
+          Cause.fail(
+            new ProjectReadFileError({
+              cwd: "/repo",
+              relativePath: "src/preview.ts",
+              failure: "operation_failed",
+              operation: "realpath-target",
+              resolvedPath: "/repo/src/preview.ts",
+            }),
+          ),
+          { previousSuccess: Option.some(success) },
+        ),
+        false,
+        false,
+        null,
+      ],
       ["became a folder", failure("path_not_file", true), false, true, contents],
     ] as const;
     const readAtom = Atom.make<
@@ -277,6 +330,13 @@ describe("project query refresh", () => {
         registry.set(readAtom, result);
         reactHooks.beginRender();
         const query = useProjectFileQuery(environmentId, "/repo", "src/preview.ts");
+        if (label === "deleted during editing") {
+          expect(projectMocks.readFile).toHaveBeenLastCalledWith({
+            environmentId,
+            input: { cwd: "/repo", relativePath: "src/preview.ts" },
+          });
+          expect(query.readError?.resolvedPath).toBe("/repo/src/preview.ts");
+        }
         expect(query.isFile, label).toBe(isFile);
         expect(query.isNotFile, label).toBe(isNotFile);
         expect(query.data, label).toBe(data);

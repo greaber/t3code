@@ -115,6 +115,10 @@ it.live.each(
         yield* Effect.gen(function* () {
           const effective = yield* runtime.resolve;
           assert.strictEqual(leases, 1);
+          assert.deepStrictEqual(
+            runtime.leasedInstallPaths(),
+            source === "local" ? [executable.executablePath] : [],
+          );
           assert.strictEqual(effective.config.binaryPath, executable.executablePath);
           assert.notStrictEqual(effective.config.homePath, ambient.CODEX_HOME);
           assert.equal(runtime.homeLayout.sharedHomePath, sharedHome);
@@ -211,6 +215,7 @@ it.live.each(
           assert.strictEqual(ambient.CODEX_HOME, "/user/.codex");
         }).pipe(Effect.scoped);
         assert.strictEqual(leases, 0);
+        assert.deepStrictEqual(runtime.leasedInstallPaths(), []);
         yield* runtime.auth.controller.logout(Effect.void);
         assert.equal(
           yield* fs.readFileString(path.join(sharedHome, "auth.json")),

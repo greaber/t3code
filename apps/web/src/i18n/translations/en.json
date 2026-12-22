@@ -12967,6 +12967,7 @@
   ],
   "d94eb9ab3201b641": "Delete",
   "84c900d1ae72adc6": "Save",
+  "5c1095124930fa19": "{path} changed on disk while you were editing. Open it again to choose which version to keep.",
   "5912d817be03247a": "The file changed on disk while you were editing. Saving replaces that change.",
   "0b1e6f5608826387": "Load the file and drop my changes",
   "f47b4c06aeb77c1c": "Loading the workflow files…",

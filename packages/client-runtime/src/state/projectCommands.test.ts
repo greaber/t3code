@@ -11,6 +11,7 @@ import {
   type ScopedProjectRef,
   WS_METHODS,
 } from "@t3tools/contracts";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { vi } from "vite-plus/test";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -217,7 +218,12 @@ describe("writeFile metadata", () => {
       expect(refreshed).toBe(original);
       expect(h.registry.get(overlay)).toBeNull();
 
-      h.registry.set(overlay, { data: { ...saved, contents: "newer draft" }, saved: false });
+      h.registry.set(overlay, {
+        data: { ...saved, contents: "newer draft" },
+        saved: false,
+        replaces: [fileContentRevision(original.contents)],
+        changedOnDisk: false,
+      });
       h.registry.refresh(query);
       yield* read();
       expect(h.registry.get(overlay)?.data.contents).toBe("newer draft");

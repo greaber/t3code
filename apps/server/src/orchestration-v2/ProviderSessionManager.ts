@@ -312,6 +312,8 @@ export interface ProviderSessionManagerV2Shape {
     sessionId: ProviderSessionId,
   ) => Effect.Effect<boolean>;
   readonly open: (input: {
+    /** Keep an installation-dependent runtime live through preparation, until its turn takes over. */
+    readonly useScope?: Scope.Scope;
     readonly adopt?: true;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -419,7 +421,8 @@ interface LiveSessionEntry {
   /** Increases with every open, so a late release can tell a replacement took its session id. */
   readonly openGeneration: number;
   readonly idleGeneration: symbol;
-  readonly pendingAttachments: number;
+  readonly requestIdleRelease: SubscriptionRef.SubscriptionRef<symbol | undefined> | undefined;
+  readonly pendingUses: number;
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<void, never> | null;
   readonly idleDeferralLoggedAtMs: number | null;
@@ -1649,7 +1652,7 @@ export const layerWithOptions = (
                 if (
                   input.onlyIfIdleGeneration !== undefined &&
                   (existing.busyTurns.size > 0 ||
-                    existing.pendingAttachments > 0 ||
+                    existing.pendingUses > 0 ||
                     existing.idleGeneration !== input.onlyIfIdleGeneration)
                 ) {
                   return ["kept", current] as const;
@@ -1854,14 +1857,14 @@ export const layerWithOptions = (
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
           readonly generation: symbol;
-        }): Effect.fn.Return<void> {
+        }): Effect.fn.Return<void | "retry"> {
           const current = yield* Ref.get(sessions);
           const key = sessionKey(input.providerSessionId);
           const entry = current.get(key);
           if (
             entry === undefined ||
             entry.busyTurns.size > 0 ||
-            entry.pendingAttachments > 0 ||
+            entry.pendingUses > 0 ||
             entry.idleGeneration !== input.generation
           ) {
             return;
@@ -1898,7 +1901,7 @@ export const layerWithOptions = (
                 if (
                   latestEntry === undefined ||
                   latestEntry.busyTurns.size > 0 ||
-                  latestEntry.pendingAttachments > 0 ||
+                  latestEntry.pendingUses > 0 ||
                   latestEntry.idleGeneration !== input.generation ||
                   latestEntry.runtime !== probedRuntime
                 ) {
@@ -1922,9 +1925,7 @@ export const layerWithOptions = (
                   pinnedForMs: now - pinnedSinceMs,
                 });
               }
-              // Recheck on this fiber; scheduleIdleReleaseInternal would interrupt it and self-deadlock.
-              yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
-              return yield* releaseIfStillIdle(input);
+              return "retry";
             }
             yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
               providerSessionId: input.providerSessionId,
@@ -1983,14 +1984,30 @@ export const layerWithOptions = (
         const key = sessionKey(providerSessionId);
         const current = yield* Ref.get(sessions);
         const entry = current.get(key);
-        if (entry === undefined || entry.busyTurns.size > 0 || entry.pendingAttachments > 0) {
+        if (entry === undefined || entry.busyTurns.size > 0 || entry.pendingUses > 0) {
           return;
         }
 
         // A timer that loses to a concurrent attachment or reset must never match its winner.
         const generation = Symbol();
-        const obsolete = yield* Effect.sleep(Duration.millis(idleTimeoutFor(entry.runtime))).pipe(
-          Effect.andThen(releaseIfStillIdle({ providerSessionId, generation })),
+        const sleep = Effect.sleep(Duration.millis(idleTimeoutFor(entry.runtime)));
+        const timer = Effect.gen(function* () {
+          const request = entry.requestIdleRelease;
+          // Probe once per update per timer. Delivery installs a new timer that must
+          // still see a pending update even if the previous probe found pinned work.
+          let seen: symbol | undefined;
+          const wake =
+            request &&
+            SubscriptionRef.changes(request).pipe(
+              Stream.filter((value) => value !== undefined && value !== seen),
+              Stream.runHead,
+            );
+          do {
+            const update = yield* wake === undefined ? sleep : Effect.raceFirst(sleep, wake);
+            if (update !== undefined) seen = Option.getOrUndefined(update);
+          } while ((yield* releaseIfStillIdle({ providerSessionId, generation })) === "retry");
+        });
+        const obsolete = yield* timer.pipe(
           Effect.forkIn(layerScope),
           Effect.flatMap((idleFiber) =>
             Ref.modify(sessions, (latest) => {
@@ -1998,7 +2015,7 @@ export const layerWithOptions = (
               if (
                 latestEntry?.runtime !== entry.runtime ||
                 latestEntry.busyTurns.size > 0 ||
-                latestEntry.pendingAttachments > 0 ||
+                latestEntry.pendingUses > 0 ||
                 latestEntry.idleGeneration !== entry.idleGeneration
               )
                 return [idleFiber, latest] as const;
@@ -2014,6 +2031,40 @@ export const layerWithOptions = (
 
       const scheduleIdleRelease = (providerSessionId: ProviderSessionId) =>
         withActivityError(providerSessionId, scheduleIdleReleaseInternal(providerSessionId));
+
+      const finishUse = Effect.fnUntraced(function* (runtime: LiveSessionEntry["runtime"]) {
+        const key = sessionKey(runtime.providerSessionId);
+        const last = yield* Ref.modify(sessions, (current) => {
+          const entry = current.get(key);
+          if (entry?.runtime !== runtime) return [false, current] as const;
+          const pendingUses = entry.pendingUses - 1;
+          const updated = new Map(current);
+          updated.set(key, { ...entry, pendingUses });
+          return [pendingUses === 0, updated] as const;
+        });
+        if (last) yield* scheduleIdleReleaseInternal(runtime.providerSessionId);
+      });
+
+      // The update request can arrive before native resume or between resume and markBusy.
+      // Keep that whole interval under the same idle exclusion as a pending attachment.
+      const holdForUse = (session: LiveSessionEntry, useScope: Scope.Scope | undefined) => {
+        if (useScope === undefined || session.requestIdleRelease === undefined) return Effect.void;
+        const key = sessionKey(session.runtime.providerSessionId);
+        return Effect.acquireRelease(
+          Ref.modify(sessions, (current) => {
+            const entry = current.get(key);
+            if (entry?.runtime !== session.runtime) return [false, current] as const;
+            const updated = new Map(current);
+            updated.set(key, {
+              ...entry,
+              idleGeneration: Symbol(),
+              pendingUses: entry.pendingUses + 1,
+            });
+            return [true, updated] as const;
+          }),
+          (held) => (held ? finishUse(session.runtime) : Effect.void),
+        ).pipe(Effect.provideService(Scope.Scope, useScope));
+      };
 
       const attachThread = (input: {
         readonly providerSessionId: ProviderSessionId;
@@ -2033,7 +2084,7 @@ export const layerWithOptions = (
               // Invalidate a release already probing the provider. Other turns can go idle
               // while the attachment is persisted, so cancelling the old timer alone is unsafe.
               idleGeneration: Symbol(),
-              pendingAttachments: entry.pendingAttachments + 1,
+              pendingUses: entry.pendingUses + 1,
             });
             return [entry.runtime, updated] as const;
           }),
@@ -2225,20 +2276,9 @@ export const layerWithOptions = (
                   ),
             ),
             Effect.ensuring(
-              Effect.gen(function* () {
-                if (attachedTo === undefined) return;
-                const key = sessionKey(input.providerSessionId);
-                const last = yield* Ref.modify(sessions, (current) => {
-                  const entry = current.get(key);
-                  if (entry === undefined || entry.runtime !== attachedTo)
-                    return [false, current] as const;
-                  const pendingAttachments = entry.pendingAttachments - 1;
-                  const updated = new Map(current);
-                  updated.set(key, { ...entry, pendingAttachments });
-                  return [pendingAttachments === 0, updated] as const;
-                });
-                if (last) yield* scheduleIdleReleaseInternal(input.providerSessionId);
-              }),
+              Effect.suspend(() =>
+                attachedTo === undefined ? Effect.void : finishUse(attachedTo),
+              ),
             ),
           );
           return threadAttachment
@@ -3406,20 +3446,7 @@ export const layerWithOptions = (
               lastSessionStatus = event.providerSession.status;
               if (lastSessionStatus === "stopped") stoppedByProvider = true;
             }
-            return observeActivity(
-              entry.runtime.providerSessionId,
-              event.type === "turn.terminal"
-                ? markIdle(
-                    entry.runtime.providerSessionId,
-                    event.providerThreadId,
-                    event.runOrdinal,
-                    entry.runtime,
-                  )
-                : metadataOnly
-                  ? Effect.void
-                  : scheduleIdleRelease(entry.runtime.providerSessionId),
-            ).pipe(
-              Effect.andThen(armRetryStall),
+            return armRetryStall.pipe(
               Effect.andThen(
                 event.type === "provider_session.updated"
                   ? persistProviderSessionUpdate(entry, event)
@@ -3480,12 +3507,30 @@ export const layerWithOptions = (
                           ),
                         );
                     }).pipe(entry.requestEventPermit.withPermits(1));
-                    yield* releaseLiveOutput;
-                    return;
+                  } else {
+                    yield* publishToSubscribers(entry.eventSubscribers, { type: "event", event });
                   }
-                  yield* publishToSubscribers(entry.eventSubscribers, { type: "event", event });
                   yield* releaseLiveOutput;
+                  if (nativeEvent.type === "turn_item.updated") {
+                    entry.runtime.onTurnItemDelivered?.(nativeEvent.turnItem);
+                  }
                 }),
+              ),
+              // A waiting installer can release the runtime as soon as the last event is delivered.
+              Effect.andThen(
+                observeActivity(
+                  entry.runtime.providerSessionId,
+                  event.type === "turn.terminal"
+                    ? markIdle(
+                        entry.runtime.providerSessionId,
+                        event.providerThreadId,
+                        event.runOrdinal,
+                        entry.runtime,
+                      )
+                    : metadataOnly
+                      ? Effect.void
+                      : scheduleIdleRelease(entry.runtime.providerSessionId),
+                ),
               ),
             );
           }),
@@ -3724,6 +3769,7 @@ export const layerWithOptions = (
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
                 });
+                yield* holdForUse(existing, input.useScope);
                 if (attached) yield* scheduleIdleRelease(input.providerSessionId);
                 // The old timer can still win before the new attachment claims the session.
                 if ((yield* Ref.get(sessions)).get(key)?.runtime === existing.runtime) {
@@ -3751,6 +3797,9 @@ export const layerWithOptions = (
               const sessionClosed = yield* Deferred.make<void>();
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
               yield* agentScope.clear(input.threadId);
+              const requestIdleRelease = adapter.requiresInstallationWhileRunning
+                ? yield* SubscriptionRef.make<symbol | undefined>(undefined)
+                : undefined;
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
@@ -3774,6 +3823,11 @@ export const layerWithOptions = (
                             input.initialProviderItemIdentityVersion,
                         }),
                   }),
+                  requestIdleRelease && {
+                    scope: sessionScope,
+                    requestIdleRelease,
+                    closed: sessionClosed,
+                  },
                 )
                 .pipe(
                   Effect.provideService(Scope.Scope, sessionScope),
@@ -3829,7 +3883,8 @@ export const layerWithOptions = (
                 scope: sessionScope,
                 openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
                 idleGeneration: Symbol(),
-                pendingAttachments: 0,
+                requestIdleRelease,
+                pendingUses: 0,
                 busyTurns: new Set(),
                 idleFiber: null,
                 idleDeferralLoggedAtMs: null,
@@ -3871,6 +3926,7 @@ export const layerWithOptions = (
                   }).pipe(logReleaseFailure(input.providerSessionId));
                 }),
               );
+              yield* holdForUse(entry, input.useScope);
               yield* startEventPump(entry, sessionClosed);
               if (adapter.retired !== undefined) {
                 yield* releaseWhenRetired(entry, adapter.retired, sessionClosed);
