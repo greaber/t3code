@@ -2137,11 +2137,11 @@ export function deriveMessagesTimelineRows(
     }
 
     const answeredRequest = answeredQuestionRequest(timelineEntry);
-    // An async answer has its own message further down; this row then only marks the question.
-    const reply =
-      answeredRequest && !timelineEntryById.has(asyncAnswerMessageId(answeredRequest.requestId))
-        ? questionReplyMessage(answeredRequest)
-        : null;
+    // An async answer has its own message, which shows the question where the user sent it.
+    if (answeredRequest && timelineEntryById.has(asyncAnswerMessageId(answeredRequest.requestId))) {
+      continue;
+    }
+    const reply = answeredRequest ? questionReplyMessage(answeredRequest) : null;
     if (answeredRequest && reply) {
       nextRows.push({
         kind: "message",

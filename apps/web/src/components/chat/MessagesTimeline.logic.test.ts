@@ -2384,16 +2384,15 @@ describe("deriveMessagesTimelineRows", () => {
       "user:question",
       "work-live:after + running",
     ]);
-    // An async answer stays where it was sent; the card's own row then only marks the question.
+    // An async answer shows once, with its question, where it was sent.
     const asyncRows = rows(true, undefined, true);
     expect(shape(asyncRows)).toEqual([
       "user:prompt",
       "fold",
-      "work:question",
       `user:async-answer:${requestId}`,
       "assistant:answer",
     ]);
-    expect(asyncRows[3]).toMatchObject({ answeredRequest: { requestId } });
+    expect(asyncRows[2]).toMatchObject({ answeredRequest: { requestId } });
   });
 
   it("shows images the agent viewed outside their collapsed tool group", () => {
