@@ -638,6 +638,12 @@ export const OrchestrationV2AppThread = Schema.Struct({
 });
 export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
 
+/**
+ * The `lastVisitedAt` a thread has after Mark unread. It predates every real visit, so clients that
+ * only compare timestamps read the thread as unseen too.
+ */
+export const THREAD_MARKED_UNREAD_AT = DateTime.makeUnsafe(0);
+
 /** A visit changes read state only, so its event leaves the rest of the thread out. */
 export const OrchestrationV2ThreadVisit = Schema.Struct({
   lastVisitedAt: OrchestrationV2AppThread.fields.lastVisitedAt,
@@ -3648,7 +3654,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     visitedAt: IsoDateTime,
-    // The user opened the thread, as opposed to new activity on an open one.
+    // True when the user opened the thread, false for new activity on an open one, which leaves a
+    // thread the user marked unread alone. Clients that predate the distinction omit it.
     // Older servers ignore both fields and only move the read watermark.
     opened: Schema.optional(Schema.Boolean),
     searchQuery: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),

@@ -14,6 +14,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { threadArrangementOpenAtom } from "../../state/thread-order";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useNowMinuteMs } from "../../lib/clock";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import type { ThreadMoveDestination } from "./threadOrder";
 import type {
@@ -22,7 +23,12 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import {
+  canMarkThreadUnread,
+  formatLastSeenLabel,
+} from "@t3tools/client-runtime/state/thread-inbox";
+import {
   formatWorkingDurationLabel,
+  isThreadMarkedUnread,
   resolveThreadWorkingStartedAt,
 } from "@t3tools/client-runtime/state/models";
 import {
@@ -218,6 +224,18 @@ function ThreadListV2Duration(props: {
   );
 }
 
+function ThreadListV2LastSeen(props: {
+  readonly environmentId: EnvironmentId;
+  readonly seenAt: string;
+}) {
+  const messages = useMessages();
+  const nowMs = useNowMinuteMs();
+  return formatLastSeenLabel(
+    toServerClock(props.environmentId, nowMs) - Date.parse(props.seenAt),
+    messages,
+  );
+}
+
 /** The status a row with `status` shows, or undefined when it shows none. */
 export function threadRowStatusLabel(
   status: ThreadListV2Status,
@@ -237,6 +255,8 @@ export type ThreadRowStatusValue =
       readonly label: StatusLabel;
       /** When the timer after the label started, or null for no timer. */
       readonly timerStartedAt: string | null;
+      /** Shown in place of the timer: when the user last saw the thread, or that it is unread. */
+      readonly lastSeen?: { readonly at: string; readonly markedUnread: boolean } | null;
     };
 
 /** A thread row's run status, shared by the thread list and the Thread rows preview. */
@@ -297,7 +317,19 @@ export function ThreadRowStatus(props: {
         )}
       >
         {label.label === null ? null : m(label.label)}
-        {value.timerStartedAt === null ? null : (
+        {value.lastSeen ? (
+          <>
+            {label.label === null ? null : " "}
+            {value.lastSeen.markedUnread ? (
+              gt("Unread", { $context: "thread status: marked unread" })
+            ) : (
+              <ThreadListV2LastSeen
+                environmentId={props.environmentId}
+                seenAt={value.lastSeen.at}
+              />
+            )}
+          </>
+        ) : value.timerStartedAt === null ? null : (
           <ThreadListV2Duration
             environmentId={props.environmentId}
             startedAt={value.timerStartedAt}
@@ -907,6 +939,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly hasQueuedMessages?: boolean;
   readonly snoozed?: boolean;
   readonly pinned?: boolean;
+  readonly inWorkingSection?: boolean | undefined;
   readonly wokeAt: string | null;
   readonly snoozeWakeLabelText?: string;
   readonly timeLabel: string;
@@ -944,6 +977,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly snoozePresets: ReadonlyArray<SnoozePresetSetting> | undefined;
   readonly pinningSupported: boolean;
   readonly autoSettleOptOutSupported: boolean;
+  readonly workingMarkUnreadSupported: boolean;
   readonly titleRegenerationSupported: boolean;
   readonly canOperateThread: boolean;
   readonly triageOnly: boolean;
@@ -1036,7 +1070,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ...statusEntry,
     label: statusEntry.label === null ? null : m(statusEntry.label),
   };
-  const recede = shouldRecedeThreadRow({ status, selected });
+  const markedUnread = isThreadMarkedUnread(thread);
+  const lastSeen =
+    props.inWorkingSection && thread.lastSeenAt != null
+      ? { at: thread.lastSeenAt, markedUnread }
+      : null;
+  const recede = !markedUnread && shouldRecedeThreadRow({ status, selected });
   const pendingSync = useAtomValue(
     threadEnvironment.pendingSyncAtom(thread.environmentId),
     (threads) => threads.has(thread.id),
@@ -1047,18 +1086,22 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const snoozeWakeLabelText =
     props.snoozeWakeLabelText === undefined ? undefined : m(props.snoozeWakeLabelText);
   const hostPressure = useThreadHostPressureNote(thread.environmentId, thread.id);
+  // Working and waiting rows show only an icon and a time, so name them for speech.
+  const spokenStatus =
+    statusLabel &&
+    (statusLabel.label ??
+      (status === "waiting"
+        ? gt("Waiting", { $context: "thread status" })
+        : gt("Working", { $context: "thread status" })));
   const baseAccessibilityLabel = threadListV2RowAccessibilityLabel(
     {
       title: thread.title,
       variant,
       woke: showsWoke,
-      // Working and waiting rows show only an icon and a duration, so name them for speech.
       statusLabel:
-        statusLabel &&
-        (statusLabel.label ??
-          (status === "waiting"
-            ? gt("Waiting", { $context: "thread status" })
-            : gt("Working", { $context: "thread status" }))),
+        spokenStatus && lastSeen?.markedUnread
+          ? gt("{status}, unread", { status: spokenStatus })
+          : spokenStatus,
       timeLabel,
       snoozeWakeLabel: snoozedRow && !pendingSync ? snoozeWakeLabelText : undefined,
       providerNameLabel,
@@ -1226,6 +1269,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     [gt, props.autoSettleOptOutSupported, thread.autoSettleDisabledAt],
   );
   const canTurnIntoProject = canTurnThreadIntoProject(thread);
+  const canMarkUnread = canMarkThreadUnread(thread, {
+    whileWorking: props.workingMarkUnreadSupported,
+  });
   const titleMenuItems = useMemo<MenuAction[]>(
     () => [
       {
@@ -1240,7 +1286,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         },
         m,
       ),
-      ...(thread.latestRun?.completedAt != null && threadCanArchive(thread.runtime)
+      ...(canMarkUnread
         ? [{ id: "mark-unread", title: gt("Mark unread"), image: "envelope.badge" }]
         : []),
       ...(canTurnIntoProject
@@ -1255,11 +1301,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         : []),
     ],
     [
+      canMarkUnread,
       canTurnIntoProject,
       gt,
       m,
       props.titleRegenerationSupported,
-      thread.latestRun,
       thread.runtime,
       isRegeneratingTitle,
     ],
@@ -1655,6 +1701,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                   : status === "waiting"
                     ? (thread.latestRun?.completedAt ?? null)
                     : null,
+              lastSeen: status === "working" || status === "waiting" ? lastSeen : null,
             }}
           />
         ) : undefined

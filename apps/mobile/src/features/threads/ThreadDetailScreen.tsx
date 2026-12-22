@@ -23,7 +23,7 @@ import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import { ThreadHandoffCard } from "./ThreadHandoffCard";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
-import { useAppActive } from "../../lib/appState";
+import { isAppForeground, subscribeAppState, useAppActive } from "../../lib/appState";
 import {
   effectiveSnoozed,
   threadWokeAt,
@@ -406,7 +406,14 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
 });
 
+const appOnScreenAtom = Atom.make((get) => {
+  get.addFinalizer(subscribeAppState(() => get.setSelf(isAppForeground())));
+  return isAppForeground();
+}).pipe(Atom.withLabel("mobile-app-on-screen"));
+
 const threadVisitTracker = createThreadVisitTracker({
+  viewingAtom: appOnScreenAtom,
+  onScreenAtom: appOnScreenAtom,
   threadShellAtom: (ref) => wakeAwareVisitShell(threadKey(ref)),
   sessionGenerationAtom: environmentCatalog.sessionGenerationAtom,
   visit: threadEnvironment.visit,

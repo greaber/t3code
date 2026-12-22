@@ -53,6 +53,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -123,6 +124,7 @@ internal class EnvironmentSyncSession(
     private val onConnectionCountChanged: () -> Unit,
     private val onServerEnvironmentId: suspend (String) -> Unit,
     private val onSnoozePresets: (List<SnoozePresetSetting>) -> Unit,
+    private val onMarksWorkingUnread: (Boolean) -> Unit = {},
     private val resolveBaseUrl: (String) -> String? = { it },
 ) {
     private val json: Json = T3AuthClient.DefaultJson
@@ -443,6 +445,8 @@ internal class EnvironmentSyncSession(
             val providerContainer = when (type) {
                 "snapshot" -> (obj["config"] as? JsonObject)?.also { config ->
                     serverEnvironmentId(config)?.let { onServerEnvironmentId(it) }
+                    val capabilities = (config["environment"] as? JsonObject)?.get("capabilities") as? JsonObject
+                    onMarksWorkingUnread(capabilities?.get("threadWorkingMarkUnread") == JsonPrimitive(true))
                 }
                 "providerStatuses" -> (obj["payload"] as? JsonObject) ?: obj
                 else -> null

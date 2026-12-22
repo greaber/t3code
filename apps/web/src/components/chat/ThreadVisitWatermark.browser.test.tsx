@@ -45,6 +45,7 @@ function setShell(ref: ScopedThreadRef, updatedAt: string) {
     updatedAt,
     lastVisitedAt: "2026-01-01T00:00:00.000Z",
     latestRun: null,
+    lineage: { parentThreadId: null },
   });
 }
 
@@ -117,6 +118,7 @@ it("does not mark a run that finishes in a background window as seen", async () 
     updatedAt: completedAt,
     lastVisitedAt: "2026-01-02T00:00:00.000Z",
     latestRun: { completedAt },
+    lineage: { parentThreadId: null },
   });
   vi.advanceTimersByTime(60_000);
 

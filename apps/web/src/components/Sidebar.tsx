@@ -38,8 +38,10 @@ import {
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
   asLaunchingThread,
+  canMarkThreadUnread,
   createInboxReturnTracker,
   isThreadWorking,
+  sortWorkingThreadsByLastSeen,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
@@ -51,9 +53,11 @@ import {
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
+  isThreadMarkedUnread,
   threadRuntimeCanArchive,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
   parseScopedThreadKey,
   scopeProjectRef,
@@ -154,6 +158,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
+  readEnvironmentMarksWorkingUnread,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
@@ -165,6 +170,7 @@ import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentProjects } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
+import { useAtomCommand } from "../state/use-atom-command";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -192,7 +198,6 @@ import { ProjectRowActions } from "./ProjectComboboxRow";
 import {
   buildDraftActionMenuItems,
   buildThreadActionMenuItems,
-  canMarkLatestRunUnread,
   isThreadTriageAction,
   threadActionRequiresOperate,
 } from "./threadActionMenu.logic";
@@ -403,6 +408,12 @@ function scrollSidebarToTop(content: HTMLElement | null) {
   content?.closest("[data-slot=scroll-area-viewport]")?.scrollTo({ top: 0 });
 }
 
+function canMarkUnread(thread: EnvironmentThreadShell): boolean {
+  return canMarkThreadUnread(thread, {
+    whileWorking: readEnvironmentMarksWorkingUnread(thread.environmentId),
+  });
+}
+
 function threadShellKey(thread: Pick<SidebarThreadSummary, "environmentId" | "id">): string {
   return scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
 }
@@ -463,6 +474,8 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
+  /** Keeps working rows where they are, since opening one would move it to the end. */
+  readonly holdWorkingOrder: boolean;
 }) {
   const {
     projectScopeKey,
@@ -476,6 +489,7 @@ function useSidebarThreads(input: {
     departingThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
+    holdWorkingOrder,
   } = input;
   const shelfRouteThreadKey = routeRowThreadKey === departingThreadKey ? null : routeRowThreadKey;
   // Folders already separate the work, so boring mode has no Working shelf.
@@ -529,8 +543,20 @@ function useSidebarThreads(input: {
     clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
-  const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
-    partition;
+  const { pinnedThreads, activeThreads, snoozedThreads, settledThreads } = partition;
+  const [shownWorkingKeys, setShownWorkingKeys] = useState<readonly string[]>([]);
+  const workingThreads = holdWorkingOrder
+    ? orderItemsByPreferredIds({
+        items: partition.workingThreads,
+        preferredIds: [
+          ...partition.workingThreads.filter(isThreadMarkedUnread).map(threadShellKey),
+          ...shownWorkingKeys,
+        ],
+        getId: threadShellKey,
+      })
+    : partition.workingThreads;
+  const workingKeys = workingThreads.map(threadShellKey);
+  if (workingKeys.join("\n") !== shownWorkingKeys.join("\n")) setShownWorkingKeys(workingKeys);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
@@ -758,7 +784,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
             preferredIds: optimisticDrop.order,
             getId: (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
           }),
-    workingThreads: sortWorkingThreadsBySend(working),
+    workingThreads: sortWorkingThreadsByLastSeen(working),
     snoozedThreads: snoozed.toSorted(
       (left, right) =>
         firstValidTimestampMs(left.snoozedUntil ?? null) -
@@ -1053,6 +1079,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
   const acknowledgeWoke = useAcknowledgeThreadWoke();
+  const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   // A Settings or Usage modal keeps the thread behind it current.
   const routeTarget = useShownThreadRouteTarget().shownTarget;
   const routeDraftThread = useComposerDraftStore((store) =>
@@ -1096,6 +1123,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? scopedThreadKey(renamingThreadRef)
       : null;
   const [renamingTitle, setRenamingTitle] = useState("");
+  const [pointerInList, setPointerInList] = useState(false);
+  // Opening a working thread moves it to the end of its section, where next has nowhere to go. Next
+  // and previous walk the order shown when the user last opened a thread any other way.
+  const workingWalkRef = useRef<{
+    readonly routeKey: string | null;
+    readonly order: readonly string[];
+    readonly stepping: boolean;
+  }>({ routeKey: null, order: [], stepping: false });
   const renamingOriginalTitleRef = useRef("");
   const settlingThreadKeysRef = useRef(new Set<string>());
   const threadListRef = useRef<HTMLUListElement | null>(null);
@@ -1426,6 +1461,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+    holdWorkingOrder: pointerInList,
   });
 
   // Ranked across environments as the palette ranks them, so one
@@ -1532,6 +1568,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   })();
 
   const navigateToThread = (threadRef: ScopedThreadRef) => {
+    // Nothing remounts for the thread already on screen, so its visit tracker sees no open.
+    const shell = readThreadShell(threadRef);
+    if (routeThreadKey === scopedThreadKey(threadRef) && shell && isThreadMarkedUnread(shell)) {
+      const visitedAt = new Date(toServerClock(threadRef.environmentId, Date.now())).toISOString();
+      void visitThread({
+        environmentId: threadRef.environmentId,
+        input: { threadId: threadRef.threadId, visitedAt, opened: true },
+      });
+    }
     if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
       clearSelection();
     }
@@ -1905,6 +1950,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     settledThreadKeysRef.current = settledThreadKeys;
     snoozedThreadKeysRef.current = snoozedThreadKeys;
     sectionByThreadKeyRef.current = sectionByThreadKey;
+    const walk = workingWalkRef.current;
+    if (walk.routeKey !== routeRowKey) {
+      workingWalkRef.current = {
+        routeKey: routeRowKey,
+        order: walk.stepping ? walk.order : workingThreads.map(threadShellKey),
+        stepping: false,
+      };
+    }
   });
   const startActionSweep = useStableCallback(
     (threadRef: ScopedThreadRef, action: SidebarSweepAction, event: PointerEvent) => {
@@ -2437,11 +2490,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const unpinMenuItem = buildBulkUnpinContextMenuItem({
         pinnedCount: pinnedSelectedThreads.length,
       });
-      // Same rule as the single-thread menu: only a settled, completed run can be marked unread.
-      const markUnreadThreads = selectedThreads.filter(
-        (thread) =>
-          canMarkLatestRunUnread(thread.latestRun) && threadRuntimeCanArchive(thread.runtime),
-      );
+      const markUnreadThreads = selectedThreads.filter(canMarkUnread);
       // Presets sync across environments, so the first selected thread's stand for all.
       const menuOpenedAt = new Date();
       const snoozePresets = resolveSnoozePresets(
@@ -2796,7 +2845,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
               isRegeneratingTitle,
               isRunning: !threadRuntimeCanArchive(thread.runtime),
-              hasCompletedRun: canMarkLatestRunUnread(thread.latestRun),
+              canMarkUnread: canMarkUnread(thread),
               canShareWithGuest: appAtomRegistry.get(
                 canShareWithGuestAtom(threadRef.environmentId),
               ),
@@ -3084,13 +3133,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return;
       }
       if (traversalDirection !== null) {
-        navigateToRowKey(
-          resolveAdjacentThreadId({
-            threadIds: orderedRowKeys,
-            currentThreadId: routeRowKey,
-            direction: traversalDirection,
-          }),
-        );
+        const walk = workingWalkRef.current;
+        const inWorking = (key: string) => sectionByThreadKey.get(key) === "working";
+        const working = orderItemsByPreferredIds({
+          items: orderedRowKeys.filter(inWorking),
+          preferredIds: walk.order,
+          getId: (key) => key,
+        });
+        const target = resolveAdjacentThreadId({
+          threadIds: orderedRowKeys.map((key) => (inWorking(key) ? working.shift()! : key)),
+          currentThreadId: routeRowKey,
+          direction: traversalDirection,
+        });
+        if (navigateToRowKey(target)) workingWalkRef.current = { ...walk, stepping: true };
         return;
       }
       if (jumpIndex === null) return;
@@ -3106,6 +3161,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     orderedRowKeys,
     routeRowKey,
     routeThreadRef,
+    sectionByThreadKey,
     threadByKey,
   ]);
 
@@ -3165,6 +3221,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       <SidebarChromeHeader isElectron={isElectron} />
       <SidebarContent
         ref={sidebarContentRef}
+        onPointerEnter={(event) => {
+          if (event.pointerType === "mouse") setPointerInList(true);
+        }}
+        onPointerLeave={() => setPointerInList(false)}
         className="min-h-full"
         fixedHeader={
           <SidebarGroup className="z-[1]">
@@ -3655,6 +3715,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           thread={thread}
                           variant={rowVariant}
                           layout={rowLayout}
+                          inWorkingSection={section === "working"}
                           navigationParent={
                             folderRow ??
                             (section === "working" || section === "snoozed" || section === "settled"

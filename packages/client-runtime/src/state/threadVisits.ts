@@ -4,6 +4,9 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { type AtomCommand, runAtomCommand } from "./runtime.ts";
+import { toServerClock } from "../clock.ts";
+import { type EnvironmentThreadShell, isThreadMarkedUnread } from "./models.ts";
+import { isThreadWorking } from "./threadInbox.ts";
 import { claimThreadOpen } from "./threadSearch.ts";
 import type { VisitThreadInput } from "../operations/commands.ts";
 
@@ -12,24 +15,27 @@ import type { VisitThreadInput } from "../operations/commands.ts";
 // broadcast to all shell subscribers.
 export const VISIT_DISPATCH_THROTTLE_MS = 10_000;
 
+// Lists of working threads show when the user last saw each one, to the minute.
+export const QUIET_VISIT_INTERVAL_MS = 60_000;
+
 const IDLE_TRACKER: Atom.Atom<void> = Atom.make(undefined).pipe(
   Atom.withLabel("thread-visit-tracker:idle"),
 );
 
-interface VisitedShell {
-  readonly environmentId: EnvironmentId;
-  readonly id: ThreadId;
-  readonly updatedAt: string;
-  readonly lastVisitedAt?: string | null | undefined;
-  readonly latestRun: { readonly completedAt: string | null } | null;
-  /**
-   * When a scheduled wake the user is looking at took effect. A wake later
-   * than `updatedAt` is an update the server never sent, so the watermark
-   * advances to it, and at once: leaving within the throttle would cancel
-   * the dispatch and keep the thread marked Woke.
-   */
-  readonly wokeAt?: string | null | undefined;
-}
+type VisitedShell = Parameters<typeof isThreadWorking>[0] &
+  Pick<EnvironmentThreadShell, "lineage"> & {
+    readonly environmentId: EnvironmentId;
+    readonly id: ThreadId;
+    readonly updatedAt: string;
+    readonly lastVisitedAt?: string | null | undefined;
+    /**
+     * When a scheduled wake the user is looking at took effect. A wake later
+     * than `updatedAt` is an update the server never sent, so the watermark
+     * advances to it, and at once: leaving within the throttle would cancel
+     * the dispatch and keep the thread marked Woke.
+     */
+    readonly wokeAt?: string | null | undefined;
+  };
 
 export interface ThreadVisitTrackerOptions {
   readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<VisitedShell | null>;
@@ -49,6 +55,11 @@ export interface ThreadVisitTrackerOptions {
    * recorded; the open and the watermark catch up when it turns true.
    */
   readonly viewingAtom?: Atom.Atom<boolean>;
+  /**
+   * Whether the app is showing at all. Coming back counts as opening the thread again. Focus alone
+   * must not: a native menu takes it, so choosing Mark unread there would undo itself.
+   */
+  readonly onScreenAtom?: Atom.Atom<boolean>;
 }
 
 /**
@@ -66,6 +77,8 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
       // Recorded even when the server cannot take opens, so recents follow
       // it. A palette pick already sent the open with its query.
       let openPending = claimThreadOpen(ref.environmentId, ref.threadId, Date.now());
+      // Set from the moment the thread comes on screen until a shell is seen there.
+      let opening = true;
       // Dedupe per watermark: the shell updates again before the command's echo
       // lands. It also keeps a mark-unread on the open thread sticky, since the
       // rewind leaves updatedAt untouched.
@@ -76,6 +89,16 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
       let lastDispatchGeneration = registry.get(sessionGenerationAtom);
       let active = true;
       let lastDispatchAt = 0;
+      // The thread the user follows by looking at this one: a side chat stands in for its parent.
+      const followed = (shell: VisitedShell) => {
+        const parentId = shell.lineage.sideChat === true ? shell.lineage.parentThreadId : null;
+        return parentId === null
+          ? shell
+          : registry.get(
+              options.threadShellAtom({ environmentId: ref.environmentId, threadId: parentId }),
+            );
+      };
+      const serverNow = () => new Date(toServerClock(ref.environmentId, Date.now())).toISOString();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const clearTimer = () => {
         if (timer === undefined) return;
@@ -108,7 +131,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
             input: {
               threadId: shell.id,
               visitedAt,
-              ...(opened ? { opened: true } : {}),
+              opened,
             },
           },
           { reportFailure: false },
@@ -125,7 +148,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           )
             return;
           if (lastDispatchedUpdatedAt !== visitedAt) return;
-          if (opened) openPending = true;
+          if (opened) opening = openPending = true;
           retryPending = true;
           onShell(registry.get(options.threadShellAtom(ref)));
         });
@@ -154,7 +177,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           Date.parse(lastAcceptedUpdatedAt) >= Date.parse(lastDispatchedUpdatedAt)
         ) {
           retryPending = false;
-          openPending = false;
+          openPending = opening = false;
         }
         // A rejected visit waits for a new session, even if streaming changes the shell.
         if (retryPending && registry.get(sessionGenerationAtom) === lastDispatchGeneration) return;
@@ -166,18 +189,31 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           );
           return;
         }
+        const markedUnread = isThreadMarkedUnread(shell);
+        const row = followed(shell);
+        const working = row !== null && isThreadWorking(row);
+        // A working thread can be quiet for hours, so its updates do not say when the user looked.
+        const reopened =
+          opening && (working || markedUnread || (row !== null && isThreadMarkedUnread(row)));
+        opening = false;
         // The open rides on the first visit the server hears, however late
         // the shell arrives, so it still counts toward search ranking.
-        if (openPending) {
+        if (openPending || reopened) {
           openPending = false;
-          dispatch(shell, visitedAt, true);
+          dispatch(shell, reopened ? serverNow() : visitedAt, true);
           return;
         }
+        if (markedUnread) return;
         const lastVisitedAtMs = shell.lastVisitedAt ? Date.parse(shell.lastVisitedAt) : NaN;
         if (!Number.isNaN(lastVisitedAtMs) && lastVisitedAtMs >= updatedAtMs) {
           // Already seen, so a later mark-unread stays sticky even when no open was sent.
           if (lastDispatchedUpdatedAt === null || Date.parse(lastDispatchedUpdatedAt) < updatedAtMs)
             lastDispatchedUpdatedAt = visitedAt;
+          if (working)
+            timer = setTimeout(
+              () => dispatch(shell, serverNow(), false),
+              Math.max(0, QUIET_VISIT_INTERVAL_MS - elapsed),
+            );
           return;
         }
         if (
@@ -213,6 +249,12 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
         get.subscribe(options.viewingAtom, () =>
           onShell(registry.get(options.threadShellAtom(ref))),
         );
+      if (options.onScreenAtom)
+        get.subscribe(options.onScreenAtom, (onScreen) => {
+          if (!onScreen) return;
+          opening = true;
+          onShell(registry.get(options.threadShellAtom(ref)));
+        });
     }).pipe(Atom.withLabel(`thread-visit-tracker:${key}`));
   });
   return (ref: ScopedThreadRef | null) => (ref === null ? IDLE_TRACKER : family(threadKey(ref)));

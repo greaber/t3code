@@ -5,6 +5,7 @@ import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.SNOOZE_INDEFINITELY
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
+import codes.t3.android.ui.thread.ThreadKey
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -108,6 +109,39 @@ class SidebarTest {
         """).jsonObject)!!.sidebar
         assertEquals(parsed("").requestedAt, parsed("").sentAt)
         assertEquals(null, parsed(""","latestUserAuthoredMessageAt":null""").sentAt)
+    }
+
+    @Test fun workingPutsTheThreadUnseenForLongestFirstAndCountsItsSideChats() {
+        val working = row.copy(status = "running")
+        fun seen(id: String, at: Long?, sentAt: Long = 0) =
+            working.copy(threadId = id, lastVisitedAt = at, sidebar = SidebarInfo(sentAt = sentAt))
+        fun child(id: String, parent: String, sideChat: Boolean) = row.copy(threadId = id, isSubagent = true,
+            lastVisitedAt = 900, sidebar = SidebarInfo(parentThreadId = parent, sideChat = sideChat, childRunLive = false))
+        val rows = arrange(
+            seen("opened", 800), seen("older server", null, sentAt = 50), seen("neglected", 100),
+            seen("side chat seen", 50), child("chat", "side chat seen", sideChat = true),
+            seen("subagent only", 200), child("agent", "subagent only", sideChat = false),
+            seen("marked", 0), child("chat before mark", "marked", sideChat = true),
+        )
+        assertEquals(
+            listOf("marked", "neglected", "subagent only", "opened", "side chat seen", "older server"),
+            rows.listed.map { it.thread.threadId },
+        )
+        assertEquals(listOf(true, false, false, false, false, false), rows.listed.map { it.markedUnread })
+        assertEquals(900L, rows.seenRow(ThreadKey("phone", "chat"))?.seenAt)
+        assertEquals("side chat seen", rows.seenRow(ThreadKey("phone", "chat"))?.thread?.threadId)
+    }
+
+    @Test fun markUnreadNeedsAFinishedRunOrAServerThatTakesWorkingThreads() {
+        fun can(thread: ThreadListRow) = arrange(thread).listed.single().let { r ->
+            listOf(true, false).map(r::canMarkUnread)
+        }
+        assertEquals(listOf(true, false), can(row.copy(status = "running")))
+        assertEquals(listOf(true, true), can(row.copy(sidebar = SidebarInfo(completedAt = 20))))
+        assertEquals(listOf(false, false), can(row.copy(status = "interrupted", sidebar = SidebarInfo(completedAt = 20))))
+        assertEquals("Seen just now", lastSeenLabel(1_000, 500))
+        assertEquals("Seen 59m ago", lastSeenLabel(0, 3_599_999))
+        assertEquals("Seen 3h ago", lastSeenLabel(0, 3 * 3_600_000L))
     }
 
     @Test fun anIndefiniteSnoozeStaysOnTheShelfAfterDatedOnesAndNeverSchedulesAWakeInThePast() {

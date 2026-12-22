@@ -20,6 +20,11 @@ const documentViewedAtom = Atom.make((get) => {
   return isDocumentViewed();
 }).pipe(Atom.withLabel("document-viewed"));
 
+const documentVisibleAtom = Atom.make((get) => {
+  get.addFinalizer(subscribeDocumentActivity(() => get.setSelf(getDocumentActivity().visible)));
+  return getDocumentActivity().visible;
+}).pipe(Atom.withLabel("document-visible"));
+
 const threadVisitTracker = createThreadVisitTracker({
   threadShellAtom: environmentThreadShells.threadShellAtom,
   sessionGenerationAtom: environmentCatalog.sessionGenerationAtom,
@@ -27,6 +32,7 @@ const threadVisitTracker = createThreadVisitTracker({
   markLocalVisit: (ref, visitedAt) =>
     useUiStateStore.getState().markThreadVisited(scopedThreadKey(ref), visitedAt),
   viewingAtom: documentViewedAtom,
+  onScreenAtom: documentVisibleAtom,
 });
 
 // The visit watermark is the one part of the chat view that follows the

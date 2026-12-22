@@ -98,6 +98,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.R
@@ -133,6 +134,8 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.BindComposerAudio
+import codes.t3.android.ui.home.MarkUnreadMenuItem
+import codes.t3.android.ui.home.SEEN_INTERVAL_MS
 import codes.t3.android.ui.home.SnoozeMenuItem
 import codes.t3.android.ui.home.SnoozeTimesMenu
 import codes.t3.android.ui.review.PullRequestSheet
@@ -140,6 +143,7 @@ import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -195,6 +199,16 @@ internal fun ThreadScreen(
     val home = (context.applicationContext as T3Application).home
     // Starts the list when this screen is restored without Home, so the menu opens with its row.
     LaunchedEffect(home) { home.sidebar.collect {} }
+    // The visit on opening says nothing about how long the thread stays on screen.
+    LifecycleResumeEffect(home, key) {
+        val seen = lifecycleScope.launch {
+            while (true) {
+                delay(SEEN_INTERVAL_MS)
+                if (home.sidebar.value.seenRow(key)?.working == true) syncManager.visit(envId, threadId, opened = false)
+            }
+        }
+        onPauseOrDispose { seen.cancel() }
+    }
     fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
         syncManager.setSnooze(envId, threadId, until)
     }
@@ -518,6 +532,12 @@ internal fun ThreadScreen(
                             )
                             // Read here, not in the screen: a row changes with every child thread's update.
                             home.sidebar.collectAsStateWithLifecycle().value.row(key)?.let { row ->
+                                MarkUnreadMenuItem(row, syncManager.marksWorkingUnread) {
+                                    headerMenuExpanded = false
+                                    actions.perform("Could not mark the thread unread.") {
+                                        syncManager.markUnread(envId, threadId)
+                                    }
+                                }
                                 SnoozeMenuItem(
                                     row = row,
                                     onSnooze = {

@@ -14,7 +14,7 @@ import {
   runRanAfter,
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadIssueKeysEqual } from "@t3tools/contracts";
+import { THREAD_MARKED_UNREAD_AT, threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -240,6 +240,10 @@ import {
 import { deletionCascadeIds, planDeletionCascade, planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+
+const isMarkedUnread = (thread: Pick<OrchestrationV2AppThread, "lastVisitedAt">) =>
+  thread.lastVisitedAt !== null &&
+  DateTime.toEpochMillis(thread.lastVisitedAt) === DateTime.toEpochMillis(THREAD_MARKED_UNREAD_AT);
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
@@ -4437,6 +4441,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} visit time ${command.visitedAt} is not a valid timestamp.`,
       });
     }
+    // New activity on a thread still open on some screen must not undo Mark unread.
+    if (command.opened === false && isMarkedUnread(thread)) return;
     const movesForward =
       thread.lastVisitedAt === null ||
       DateTime.toEpochMillis(visitedAt.value) > DateTime.toEpochMillis(thread.lastVisitedAt);
@@ -4464,6 +4470,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         lastVisitedAt: movesForward ? visitedAt.value : thread.lastVisitedAt,
         ...(opens ? { opens } : {}),
       },
+    });
+    // The user follows a thread through its side chats, so opening one ends the thread's Mark unread.
+    const { parentThreadId, sideChat } = thread.lineage;
+    if (!command.opened || !sideChat || parentThreadId === null) return;
+    const parent = yield* findThread(parentThreadId);
+    if (parent === null || parent.deletedAt !== null || !isMarkedUnread(parent)) return;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.visit-recorded",
+      threadId: parent.id,
+      providerInstanceId: parent.providerInstanceId,
+      occurredAt,
+      payload: { lastVisitedAt: visitedAt.value },
     });
   });
 
@@ -5239,7 +5260,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       snoozedUntil = parsedSnoozedUntil.value;
     }
-    let markUnreadVisitedAt: DateTime.Utc | null = null;
     if (command.type === "thread.mark-unread") {
       const shell = yield* projectionStore
         .getThreadShell(command.threadId)
@@ -5248,15 +5268,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
           ),
         );
-      const latestRunCompletedAt = shell?.latestRunCompletedAt ?? null;
-      if (latestRunCompletedAt === null) {
+      if (shell === null || shell.latestRunId === null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Thread ${command.threadId} has no completed run to mark unread.`,
+          cause: `Thread ${command.threadId} has no run to mark unread.`,
         });
       }
-      markUnreadVisitedAt = DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 });
     }
     const updatedThread: OrchestrationV2AppThread = (() => {
       switch (command.type) {
@@ -5396,7 +5414,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             DateTime.toEpochMillis(thread.snoozedUntil) <= DateTime.toEpochMillis(now);
           return {
             ...thread,
-            lastVisitedAt: markUnreadVisitedAt,
+            lastVisitedAt: THREAD_MARKED_UNREAD_AT,
             ...(snoozeExpired
               ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: thread.snoozedUntil }
               : {}),
@@ -7743,10 +7761,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
-    if (projection.thread.lastVisitedAt === null && !isNativeMaintenanceCommand(command)) {
+    if (
+      !isNativeMaintenanceCommand(command) &&
+      (projection.thread.lastVisitedAt === null ||
+        (command.createdBy === "user" &&
+          command.scheduledTaskId === undefined &&
+          isMarkedUnread(projection.thread)))
+    ) {
       const now = yield* DateTime.now;
       // Null keeps imported history read. The first fresh dispatch establishes
       // a read watermark so its completion can be unread on every client.
+      // Replying from the open thread also ends Mark unread.
       // Offset it so a completion in the same millisecond is still unread.
       const event = yield* emit(
         events,

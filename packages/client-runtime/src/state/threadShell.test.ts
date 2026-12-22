@@ -3,6 +3,7 @@ import {
   ProjectId,
   RunId,
   RuntimeRequestId,
+  THREAD_MARKED_UNREAD_AT,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadShell,
@@ -389,6 +390,53 @@ describe("v2 thread shell lists", () => {
     disposeNavigation();
     disposeInputs();
     disposeParent();
+    registry.dispose();
+  });
+
+  it("counts a side chat's visits as seeing its parent, but not a subagent's or before a mark", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const at = (minutes: number) => DateTime.add(v2Now, { minutes });
+    const root = {
+      ...v2ThreadShell,
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      latestRunId: RunId.make("root-run"),
+      lastVisitedAt: at(10),
+    };
+    const child = (id: string, lineage: Partial<typeof root.lineage>, minutes: number) => ({
+      ...v2ThreadShell,
+      id: ThreadId.make(id),
+      lineage: { ...root.lineage, parentThreadId: root.id, ...lineage },
+      lastVisitedAt: at(minutes),
+    });
+    const list = threads.navigationThreadShellsAtom;
+    const quiet = threads.quietThreadShellAtom({ environmentId, threadId: root.id });
+    const disposers = [registry.mount(list), registry.mount(quiet)];
+    const show = (
+      lastVisitedAt: DateTime.Utc,
+      ...children: ReadonlyArray<OrchestrationV2ThreadShell>
+    ) => {
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [{ ...root, lastVisitedAt }, ...children],
+      });
+      expect(registry.get(list).map((thread) => thread.id)).toEqual([root.id]);
+      expect(registry.get(quiet)?.lastSeenAt).toBe(registry.get(list)[0]?.lastSeenAt);
+      return registry.get(quiet)?.lastSeenAt;
+    };
+    const fork = { relationshipToParent: "fork" as const, sideChat: true };
+    const subagent = child("subagent", { relationshipToParent: "subagent" }, 60);
+
+    expect(show(at(10), subagent)).toBe(DateTime.formatIso(at(10)));
+    expect(show(at(10), subagent, child("a", fork, 30), child("b", fork, 20))).toBe(
+      DateTime.formatIso(at(30)),
+    );
+    expect(show(at(10), child("a", fork, 40))).toBe(DateTime.formatIso(at(40)));
+    expect(show(at(50), child("a", fork, 40))).toBe(DateTime.formatIso(at(50)));
+    expect(show(THREAD_MARKED_UNREAD_AT, child("a", fork, 40))).toBe(
+      DateTime.formatIso(THREAD_MARKED_UNREAD_AT),
+    );
+    for (const dispose of disposers) dispose();
     registry.dispose();
   });
 

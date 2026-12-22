@@ -528,6 +528,12 @@ internal fun HomeScreen(
                                             )
                                         }
                                     },
+                                    marksWorkingUnread = syncManager.marksWorkingUnread,
+                                    onMarkUnread = {
+                                        actions.perform("Could not mark the thread unread.") {
+                                            syncManager.markUnread(thread.environmentId, thread.threadId)
+                                        }
+                                    },
                                     snoozePresets = syncManager.snoozePresets,
                                     latestRow = { home.sidebar.value.row(thread.key) },
                                     onSnooze = { until ->
@@ -595,6 +601,8 @@ private fun ThreadRowCard(
     onCopyId: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleSettle: () -> Unit,
+    marksWorkingUnread: StateFlow<Set<String>>,
+    onMarkUnread: () -> Unit,
     snoozePresets: StateFlow<Map<String, List<SnoozePresetSetting>>>,
     latestRow: () -> SidebarRow?,
     onSnooze: (until: Long?) -> Unit,
@@ -704,15 +712,28 @@ private fun ThreadRowCard(
                             modifier = Modifier.size(13.dp),
                         )
                     }
+                    // The Working shelf orders by this time, so its rows show it.
+                    val seenAt = row.seenAt.takeIf { row.shelf == Shelf.Working }
+                    val unread = seenAt != null && row.markedUnread
                     Text(
                         text = if (row.shelf == Shelf.Snoozed) {
                             val labels = remember(row.timestamp) { snoozeWakeLabels(row.timestamp) }
                             labels.collectAsStateWithLifecycle(snoozeWakeLabel(row.timestamp, System.currentTimeMillis())).value
+                        } else if (unread) {
+                            "Unread"
+                        } else if (seenAt != null) {
+                            val labels = remember(seenAt) { lastSeenLabels(seenAt) }
+                            labels.collectAsStateWithLifecycle(lastSeenLabel(seenAt, System.currentTimeMillis())).value
                         } else {
                             formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt)
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (row.shelf == Shelf.Snoozed) T3Colors.Info else T3Colors.Subtle,
+                        fontWeight = if (unread) FontWeight.Bold else null,
+                        color = when {
+                            row.shelf == Shelf.Snoozed -> T3Colors.Info
+                            unread -> T3Colors.Foreground
+                            else -> T3Colors.Subtle
+                        },
                     )
                 }
             }
@@ -809,6 +830,10 @@ private fun ThreadRowCard(
                     onToggleSettle()
                 },
             )
+            MarkUnreadMenuItem(row, marksWorkingUnread) {
+                menuExpanded = false
+                onMarkUnread()
+            }
             SnoozeMenuItem(
                 row = row,
                 onSnooze = {

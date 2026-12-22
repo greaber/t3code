@@ -2,9 +2,11 @@ import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/con
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  canMarkThreadUnread,
   createInboxReturnTracker,
   isThreadWorking,
   sortInboxThreadsByReturn,
+  sortWorkingThreadsByLastSeen,
   sortWorkingThreadsBySend,
 } from "./threadInbox.ts";
 
@@ -290,4 +292,46 @@ describe("sortWorkingThreadsBySend", () => {
       sortWorkingThreadsBySend([launched, sentFirst, sentLast]).map((thread) => thread.id),
     ).toEqual(["sent-last", "sent-first", "launched"]);
   });
+});
+
+it("puts the working thread unseen for longest first, then those without a visit time", () => {
+  const seen = (id: string, lastSeenAt: string | null | undefined, sentAt: string) => ({
+    ...thread(id, true),
+    ...(lastSeenAt === undefined ? {} : { lastSeenAt }),
+    latestUserAuthoredMessageAt: sentAt,
+  });
+  expect(
+    sortWorkingThreadsByLastSeen([
+      seen("older-server", undefined, "2026-06-01T01:00:00.000Z"),
+      seen("just-opened", "2026-06-01T09:00:00.000Z", "2026-06-01T01:00:00.000Z"),
+      seen("older-server-sent-later", undefined, "2026-06-01T08:00:00.000Z"),
+      seen("neglected", "2026-06-01T02:00:00.000Z", "2026-06-01T01:30:00.000Z"),
+      seen("marked-unread", "1970-01-01T00:00:00.000Z", "2026-06-01T07:00:00.000Z"),
+    ]).map((thread) => thread.id),
+  ).toEqual([
+    "marked-unread",
+    "neglected",
+    "just-opened",
+    "older-server-sent-later",
+    "older-server",
+  ]);
+});
+
+it("offers mark unread for a working thread only where the server accepts it", () => {
+  const run = (status: "running" | "completed" | "interrupted") => ({
+    runId: RunId.make("run"),
+    status,
+    requestedAt: null,
+    startedAt: null,
+    completedAt: status === "running" ? null : "2026-06-01T01:00:00.000Z",
+    assistantMessageId: null,
+  });
+  const offered = (working: boolean, latestRun: ReturnType<typeof run> | null) =>
+    [true, false].map((whileWorking) =>
+      canMarkThreadUnread({ ...thread("a", working), latestRun }, { whileWorking }),
+    );
+  expect(offered(true, run("running"))).toEqual([true, false]);
+  expect(offered(true, null)).toEqual([false, false]);
+  expect(offered(false, run("completed"))).toEqual([true, true]);
+  expect(offered(false, run("interrupted"))).toEqual([false, false]);
 });

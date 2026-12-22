@@ -121,6 +121,10 @@ class T3SyncManager(private val appContext: Context) {
     private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
     internal val snoozePresets = _snoozePresets.asStateFlow()
 
+    /** Servers that can mark a thread unread while it is still working. */
+    private val _marksWorkingUnread = MutableStateFlow(emptySet<String>())
+    internal val marksWorkingUnread = _marksWorkingUnread.asStateFlow()
+
     private val _currentThread = MutableStateFlow<SyncedThread?>(null)
     internal val currentThread = _currentThread.asStateFlow()
 
@@ -362,6 +366,7 @@ class T3SyncManager(private val appContext: Context) {
                     onConnectionCountChanged = { updateConnectionSummary() },
                     onServerEnvironmentId = { preferences.setServerEnvironmentId(id, it) },
                     onSnoozePresets = { presets -> _snoozePresets.update { it + (id to presets) } },
+                    onMarksWorkingUnread = { can -> _marksWorkingUnread.update { if (can) it + id else it - id } },
                     resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
                     val (environment, thread) = focusedThread
@@ -423,9 +428,13 @@ class T3SyncManager(private val appContext: Context) {
         }
         updateConnectionSummary()
         if (envId != null && threadId != null) {
-            scope.launch {
-                runCatching { dispatchCommand(envId, T3Commands.visitThread(threadId)) }
-            }
+            visit(envId, threadId, opened = true)
+        }
+    }
+
+    fun visit(envId: String, threadId: String, opened: Boolean) {
+        scope.launch {
+            runCatching { dispatchCommand(envId, T3Commands.visitThread(threadId, opened)) }
         }
     }
 
@@ -605,6 +614,10 @@ class T3SyncManager(private val appContext: Context) {
 
     suspend fun toggleSettle(envId: String, threadId: String, settle: Boolean) {
         dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
+    }
+
+    suspend fun markUnread(envId: String, threadId: String) {
+        dispatchCommand(envId, T3Commands.markThreadUnread(threadId))
     }
 
     /** Wakes the thread when [until] is null. */

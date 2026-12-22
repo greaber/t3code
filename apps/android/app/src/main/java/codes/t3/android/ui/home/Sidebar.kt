@@ -17,6 +17,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlin.math.abs
 
+/** The visit time a server stores for Mark unread. */
+private const val MARKED_UNREAD_AT = 0L
+
 internal enum class Shelf { Pinned, Active, Working, Snoozed, Settled, Archived, Offline }
 
 internal val ThreadListRow.key get() = ThreadKey(environmentId, threadId)
@@ -58,8 +61,19 @@ internal data class SidebarRow(
     val nested: Boolean,
     val childRequest: Boolean,
     val moved: Boolean = false,
+    val working: Boolean = false,
+    /** When the user last saw the thread or one of its side chats. 0 once marked unread, null when the server doesn't say. */
+    val seenAt: Long? = null,
 ) {
     val needsAttention get() = thread.needsAttention(nested)
+    val markedUnread get() = thread.lastVisitedAt == MARKED_UNREAD_AT
+
+    /** Mirrors client-runtime's canMarkThreadUnread. Older servers refuse a thread that is still working. */
+    fun canMarkUnread(whileWorking: Boolean): Boolean = when {
+        shelf == Shelf.Archived || shelf == Shelf.Offline -> false
+        working && whileWorking -> true
+        else -> thread.sidebar.completedAt != null && thread.runtime in setOf("completed", "failed", "idle")
+    }
 
     /** Mirrors client-runtime's canSnooze: nothing here may be waiting to wake the thread at once. */
     fun canSnooze(now: Long): Boolean {
@@ -86,6 +100,13 @@ internal data class Sidebar(
     val attention = searchable.filter { it.needsAttention }
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
+
+    /** The row that shows when the user last saw [key]. A side chat counts for its parent. */
+    fun seenRow(key: ThreadKey): SidebarRow? {
+        val row = row(key)
+        val parent = row?.thread?.sidebar?.takeIf { it.sideChat == true }?.parentThreadId ?: return row
+        return row(ThreadKey(key.environmentId, parent))
+    }
 }
 
 private data class InboxState(
@@ -112,6 +133,7 @@ internal class SidebarOrder {
         val nested = mutableSetOf<ThreadKey>()
         val children = mutableMapOf<ThreadKey, MutableList<ThreadListRow>>()
         val remote = mutableSetOf<ThreadKey>()
+        val sideChatsSeenAt = mutableMapOf<ThreadKey, Long>()
         for (thread in enabled) {
             if (thread.archivedAt != null) continue
             if (thread.isSubagent) nested.add(thread.key)
@@ -121,6 +143,9 @@ internal class SidebarOrder {
             if (parent.key == thread.key) continue
             nested.add(thread.key)
             children.getOrPut(parent.key) { mutableListOf() }.add(thread)
+            if (thread.sidebar.sideChat == true && thread.lastVisitedAt != null) {
+                sideChatsSeenAt.merge(parent.key, thread.lastVisitedAt, ::maxOf)
+            }
             // A cached child still holds the parent until a fresh list confirms its return.
             if (thread.sidebar.parentEnvironmentId != null && thread.sidebar.blockedOnThreadWait != true &&
                 (thread.running || thread.runtime == "idle")
@@ -187,10 +212,14 @@ internal class SidebarOrder {
             val related = children[key].orEmpty().sortedWith(
                 compareByDescending<ThreadListRow> { it.needsAttention() }.thenByDescending { it.createdAt },
             )
-            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved)
+            val seenAt = if (t.lastVisitedAt == MARKED_UNREAD_AT) t.lastVisitedAt
+                else listOfNotNull(t.lastVisitedAt, sideChatsSeenAt[key]).maxOrNull()
+            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, working, seenAt)
         }
         val ordered = rows.sortedWith(compareBy<SidebarRow> { it.shelf }
             .thenBy(nullsLast()) { if (it.shelf == Shelf.Pinned) it.thread.sidebar.pinOrderKey else null }
+            // The working thread unseen for longest leads.
+            .thenBy(nullsLast()) { if (it.shelf == Shelf.Working) it.seenAt else null }
             .thenByDescending {
                 when {
                     it.shelf == Shelf.Snoozed -> -it.timestamp

@@ -49,6 +49,7 @@ import {
   ProviderTurnId,
   RunId,
   ScheduledTaskId,
+  THREAD_MARKED_UNREAD_AT,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -14543,7 +14544,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {
     }),
   );
 
-  it.effect("marks unread before the user's last turn when an automatic compaction followed", () =>
+  it.effect("marks a completed thread unread when an automatic compaction followed", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threadId = ThreadId.make("runtime-layer-mark-unread-compacted");
@@ -14632,10 +14633,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {
         threadId,
       });
       const projection = yield* orchestrator.getThreadProjection(threadId);
-      assert.deepEqual(
-        projection.thread.lastVisitedAt,
-        DateTime.subtract(turnCompletedAt, { milliseconds: 1 }),
-      );
+      assert.deepEqual(projection.thread.lastVisitedAt, THREAD_MARKED_UNREAD_AT);
       const shell = yield* orchestrator.getThreadShell(threadId);
       assert.deepEqual(shell!.latestRunCompletedAt, turnCompletedAt);
       assert.deepEqual(shell!.lastVisitedAt, projection.thread.lastVisitedAt);
