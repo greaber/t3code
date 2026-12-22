@@ -21,13 +21,13 @@ vi.mock(import("@t3tools/client-runtime/state/thread-visits"), async (original) 
 import { isPageRestored, startThreadPicks } from "./threadPicks";
 
 /** Starts the way main.tsx does: services first, then a load, then the first render. */
-async function startOn(path: string) {
+async function startOn(path: string, hash = "") {
   mocks.pickThread.mockReset();
   const root = createRootRoute();
   const thread = createRoute({ getParentRoute: () => root, path: "/$environmentId/$threadId" });
   const router = createRouter({
     routeTree: root.addChildren([thread]),
-    history: createMemoryHistory({ initialEntries: [path] }),
+    history: createMemoryHistory({ initialEntries: [path + hash] }),
   });
   const stop = startThreadPicks(router as unknown as AppRouter);
   await router.load();
@@ -55,8 +55,8 @@ it("does not take the page's own startup for a choice", async () => {
   expect(isPageRestored()).toBe(true);
 });
 
-it("reports a navigation to the thread already open, and only that one", async () => {
-  await using app = await startOn("/env/thread-a");
+it.each(["", "#quote"])("reports only a navigation to the thread open at '%s'", async (hash) => {
+  await using app = await startOn("/env/thread-a", hash);
 
   await app.goTo("/env/thread-a");
   expect(mocks.pickThread.mock.calls).toEqual([[{ environmentId: "env", threadId: "thread-a" }]]);

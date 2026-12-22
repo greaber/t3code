@@ -14,7 +14,8 @@ export const isPageRestored = () => restored;
 
 /**
  * Follows which threads the user chooses. A navigation to the page already shown, such as clicking
- * the open thread's row, a link to it, or its notification, does not remount the thread view.
+ * the open thread's row, a link to it, or its notification, does not remount the thread view. A
+ * citation link leaves its hash in the address, so only the path tells.
  */
 export function startThreadPicks(router: AppRouter): () => void {
   const touch = () => {
@@ -23,11 +24,11 @@ export function startThreadPicks(router: AppRouter): () => void {
   restored = true;
   window.addEventListener("pointerdown", touch, true);
   window.addEventListener("keydown", touch, true);
-  const unsubscribe = router.subscribe("onBeforeLoad", ({ fromLocation, hrefChanged }) => {
+  const unsubscribe = router.subscribe("onBeforeLoad", ({ fromLocation, pathChanged }) => {
     // Startup loads its page more than once, with no page to come from.
     if (!fromLocation) return;
     touch();
-    if (hrefChanged) return;
+    if (pathChanged) return;
     const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
     if (target?.kind === "server") pickThread(target.threadRef);
   });
