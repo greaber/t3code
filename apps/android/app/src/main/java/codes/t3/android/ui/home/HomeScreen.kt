@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
@@ -85,6 +86,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.T3Application
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ProjectEntity
+import codes.t3.android.protocol.SnoozePresetSetting
+import codes.t3.android.protocol.snoozeWakeLabel
+import codes.t3.android.protocol.snoozeWakeLabels
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.thread.ThreadActions
 import codes.t3.android.ui.thread.ThreadKey
@@ -94,6 +98,7 @@ import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 enum class ThreadFilter(val label: String) {
@@ -523,6 +528,13 @@ internal fun HomeScreen(
                                             )
                                         }
                                     },
+                                    snoozePresets = syncManager.snoozePresets,
+                                    latestRow = { home.sidebar.value.row(thread.key) },
+                                    onSnooze = { until ->
+                                        actions.perform("Could not confirm the snooze change.") {
+                                            syncManager.setSnooze(thread.environmentId, thread.threadId, until)
+                                        }
+                                    },
                                     onToggleArchive = {
                                         actions.perform("Could not confirm the archive state change.") {
                                             syncManager.toggleArchive(
@@ -583,9 +595,13 @@ private fun ThreadRowCard(
     onCopyId: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleSettle: () -> Unit,
+    snoozePresets: StateFlow<Map<String, List<SnoozePresetSetting>>>,
+    latestRow: () -> SidebarRow?,
+    onSnooze: (until: Long?) -> Unit,
     onToggleArchive: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var snoozeExpanded by remember { mutableStateOf(false) }
     val thread = row.thread
     val attention = row.shelf != Shelf.Offline && (row.needsAttention || row.childRequest)
     val working = row.remoteWorking || thread.runtime in setOf("running", "starting", "preparing", "waiting", "queued", "idle")
@@ -679,10 +695,24 @@ private fun ThreadRowCard(
                             modifier = Modifier.size(13.dp),
                         )
                     }
+                    if (row.shelf == Shelf.Snoozed) {
+                        // The clock tells a wake time from an age at a glance.
+                        Icon(
+                            imageVector = Icons.Outlined.Schedule,
+                            contentDescription = "Snoozed",
+                            tint = T3Colors.Info,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
                     Text(
-                        text = formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt),
+                        text = if (row.shelf == Shelf.Snoozed) {
+                            val labels = remember(row.timestamp) { snoozeWakeLabels(row.timestamp) }
+                            labels.collectAsStateWithLifecycle(snoozeWakeLabel(row.timestamp, System.currentTimeMillis())).value
+                        } else {
+                            formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt)
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = T3Colors.Subtle,
+                        color = if (row.shelf == Shelf.Snoozed) T3Colors.Info else T3Colors.Subtle,
                     )
                 }
             }
@@ -779,6 +809,17 @@ private fun ThreadRowCard(
                     onToggleSettle()
                 },
             )
+            SnoozeMenuItem(
+                row = row,
+                onSnooze = {
+                    menuExpanded = false
+                    snoozeExpanded = true
+                },
+                onWake = {
+                    menuExpanded = false
+                    onSnooze(null)
+                },
+            )
             DropdownMenuItem(
                 text = { Text(if (thread.archivedAt != null) "Unarchive" else "Archive") },
                 leadingIcon = {
@@ -794,6 +835,14 @@ private fun ThreadRowCard(
                 },
             )
         }
+        SnoozeTimesMenu(
+            expanded = snoozeExpanded,
+            environmentId = thread.environmentId,
+            presets = snoozePresets,
+            row = latestRow,
+            onDismiss = { snoozeExpanded = false },
+            onPick = onSnooze,
+        )
     }
 }
 

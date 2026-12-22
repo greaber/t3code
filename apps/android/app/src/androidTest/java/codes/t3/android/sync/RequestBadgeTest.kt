@@ -25,7 +25,7 @@ class RequestBadgeTest {
     private val db = Room.inMemoryDatabaseBuilder(context, T3Database::class.java).build()
     private val session = EnvironmentSyncSession(
         "env", db, { error("No network") }, T3AuthClient({ _, _ -> error("No network") }),
-        T3Notifier(context), { false }, { null to null }, {}, {},
+        T3Notifier(context), { false }, { null to null }, {}, {}, {},
     )
     private val approval = """{"id":"B","kind":"command","status":"pending"}"""
     private val question = """{"id":"A","kind":"user_input","status":"pending"}"""

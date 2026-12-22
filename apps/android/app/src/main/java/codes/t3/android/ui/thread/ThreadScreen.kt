@@ -101,6 +101,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.R
+import codes.t3.android.T3Application
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.data.PendingRequestEntity
@@ -132,6 +133,8 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.BindComposerAudio
+import codes.t3.android.ui.home.SnoozeMenuItem
+import codes.t3.android.ui.home.SnoozeTimesMenu
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
@@ -189,6 +192,12 @@ internal fun ThreadScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
+    val home = (context.applicationContext as T3Application).home
+    // Starts the list when this screen is restored without Home, so the menu opens with its row.
+    LaunchedEffect(home) { home.sidebar.collect {} }
+    fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
+        syncManager.setSnooze(envId, threadId, until)
+    }
     val rows by remember(db, envId, threadId) {
         combine(
             db.threadItems().observeByThread(envId, threadId).distinctUntilChanged(),
@@ -249,6 +258,7 @@ internal fun ThreadScreen(
         Toast.makeText(context, R.string.audio_sending, Toast.LENGTH_SHORT).show()
     }
     var headerMenuExpanded by remember { mutableStateOf(false) }
+    var snoozeExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showResumeMirrorDialog by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
@@ -506,6 +516,20 @@ internal fun ThreadScreen(
                                     }
                                 },
                             )
+                            // Read here, not in the screen: a row changes with every child thread's update.
+                            home.sidebar.collectAsStateWithLifecycle().value.row(key)?.let { row ->
+                                SnoozeMenuItem(
+                                    row = row,
+                                    onSnooze = {
+                                        headerMenuExpanded = false
+                                        snoozeExpanded = true
+                                    },
+                                    onWake = {
+                                        headerMenuExpanded = false
+                                        setSnooze(null)
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(if (thread?.archivedAt != null) "Unarchive" else "Archive") },
                                 leadingIcon = {
@@ -523,6 +547,14 @@ internal fun ThreadScreen(
                                 },
                             )
                         }
+                        SnoozeTimesMenu(
+                            expanded = snoozeExpanded,
+                            environmentId = envId,
+                            presets = syncManager.snoozePresets,
+                            row = { home.sidebar.value.row(key) },
+                            onDismiss = { snoozeExpanded = false },
+                            onPick = ::setSnooze,
+                        )
                     }
                 },
             )

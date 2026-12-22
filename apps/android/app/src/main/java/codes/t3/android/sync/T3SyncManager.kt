@@ -16,6 +16,7 @@ import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.AudioPrompt
 import codes.t3.android.protocol.FilesystemBrowseResult
 import codes.t3.android.protocol.ProviderOptionSelection
+import codes.t3.android.protocol.SnoozePresetSetting
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3LinkNative
@@ -46,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -115,6 +117,9 @@ class T3SyncManager(private val appContext: Context) {
 
     private val _currentLists = MutableStateFlow(emptySet<String>())
     val currentLists = _currentLists.asStateFlow()
+
+    private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
+    internal val snoozePresets = _snoozePresets.asStateFlow()
 
     private val _currentThread = MutableStateFlow<SyncedThread?>(null)
     internal val currentThread = _currentThread.asStateFlow()
@@ -356,6 +361,7 @@ class T3SyncManager(private val appContext: Context) {
                     focusedThreadProvider = { focusedThread },
                     onConnectionCountChanged = { updateConnectionSummary() },
                     onServerEnvironmentId = { preferences.setServerEnvironmentId(id, it) },
+                    onSnoozePresets = { presets -> _snoozePresets.update { it + (id to presets) } },
                     resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
                     val (environment, thread) = focusedThread
@@ -599,6 +605,11 @@ class T3SyncManager(private val appContext: Context) {
 
     suspend fun toggleSettle(envId: String, threadId: String, settle: Boolean) {
         dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
+    }
+
+    /** Wakes the thread when [until] is null. */
+    suspend fun setSnooze(envId: String, threadId: String, until: Long?) {
+        dispatchCommand(envId, T3Commands.snoozeThread(threadId, until))
     }
 
     suspend fun setModelSelection(

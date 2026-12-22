@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
+import kotlin.math.abs
 
 internal enum class Shelf { Pinned, Active, Working, Snoozed, Settled, Archived, Offline }
 
@@ -36,11 +37,13 @@ internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean 
         (sidebar.childRunLive ?: (runtime in ThreadRuntime.activeStatuses))
 }
 
+private val questionKinds = setOf("user_input", "user_only")
+
 private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
     val until = sidebar.snoozedUntil ?: return false
     if (until <= now || childRequest || sidebar.hasGuestRequest == true) return false
     val since = sidebar.snoozedAt
-    if (hasPendingRequest && (pendingRequestKind !in setOf("user_input", "user_only") ||
+    if (hasPendingRequest && (pendingRequestKind !in questionKinds ||
             since == null || sidebar.questionAt == null || sidebar.questionAt > since)
     ) return false
     return runtime != "failed" || (since != null && (sidebar.completedAt ?: updatedAt) <= since)
@@ -57,6 +60,19 @@ internal data class SidebarRow(
     val moved: Boolean = false,
 ) {
     val needsAttention get() = thread.needsAttention(nested)
+
+    /** Mirrors client-runtime's canSnooze: nothing here may be waiting to wake the thread at once. */
+    fun canSnooze(now: Long): Boolean {
+        val info = thread.sidebar
+        if (childRequest || info.hasGuestRequest == true ||
+            thread.hasPendingRequest && thread.pendingRequestKind !in questionKinds ||
+            thread.runtime in setOf("preparing", "queued", "starting")
+        ) return false
+        // Your message may be waiting for its run. activityAt includes the run's start time.
+        val sent = info.sentAt ?: return true
+        val waiting = sent == info.activityAt && sent > (info.requestedAt ?: 0L) && sent > (info.completedAt ?: 0L)
+        return !waiting || abs(now - sent) > 2 * 60_000
+    }
 }
 
 internal data class Sidebar(
@@ -68,6 +84,8 @@ internal data class Sidebar(
     val listed = rows.filter { !it.nested && it.shelf != Shelf.Archived }
     val searchable = rows.filter { !it.moved }
     val attention = searchable.filter { it.needsAttention }
+
+    fun row(key: ThreadKey) = rows.find { it.thread.key == key }
 }
 
 private data class InboxState(

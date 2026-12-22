@@ -211,6 +211,17 @@ object T3Commands {
         }
     }
 
+    fun snoozeThread(threadId: String, until: Long?): JsonObject = buildJsonObject {
+        put("type", if (until != null) "thread.snooze" else "thread.unsnooze")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        if (until != null) {
+            put("snoozedUntil", Instant.ofEpochMilli(until).toString())
+        } else {
+            put("reason", "user")
+        }
+    }
+
     fun visitThread(threadId: String): JsonObject = buildJsonObject {
         put("type", "thread.visit")
         put("commandId", newCommandId())
