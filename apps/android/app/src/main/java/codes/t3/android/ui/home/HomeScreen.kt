@@ -75,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -83,6 +84,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import codes.t3.android.R
 import codes.t3.android.T3Application
 import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ProjectEntity
@@ -127,7 +129,7 @@ internal fun HomeScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val home = (LocalContext.current.applicationContext as T3Application).home
     val sidebar by home.sidebar.collectAsStateWithLifecycle()
-    var expanded by rememberSaveable { mutableStateOf(listOf(Shelf.Pinned, Shelf.Active)) }
+    var expanded by rememberSaveable { mutableStateOf(listOf(Shelf.NeedsYou, Shelf.Pinned, Shelf.Active)) }
     var childrenOf by remember { mutableStateOf<ThreadKey?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -478,7 +480,11 @@ internal fun HomeScreen(
                             val collapsible = selectedFilter == ThreadFilter.All && searchQuery.isBlank()
                             val open = !collapsible || section in expanded
                             item(key = "section:$section") {
-                                val label = if (section == Shelf.Active) "Inbox" else section.name
+                                val label = when (section) {
+                                    Shelf.NeedsYou -> stringResource(R.string.home_needs_you)
+                                    Shelf.Active -> "Inbox"
+                                    else -> section.name
+                                }
                                 Row(
                                     Modifier.fillMaxWidth().clickable(enabled = collapsible) {
                                         expanded = if (open) expanded - section else expanded + section
@@ -488,7 +494,7 @@ internal fun HomeScreen(
                                     Text(
                                         text = "$label (${sectionThreads.size})",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = T3Colors.Muted,
+                                        color = if (section == Shelf.NeedsYou) T3Colors.Accent else T3Colors.Muted,
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (collapsible) Icon(
@@ -726,7 +732,8 @@ private fun ThreadRowCard(
                 overflow = TextOverflow.Ellipsis,
             )
 
-            val label = when {
+            val headline = row.suggestion?.headline?.takeIf { row.shelf == Shelf.NeedsYou }
+            val label = headline ?: when {
                 row.shelf == Shelf.Offline -> "Offline"
                 row.needsAttention && thread.hasPendingRequest -> when (thread.pendingRequestKind) {
                     "user_input", "user_only" -> "Needs input"
@@ -753,7 +760,11 @@ private fun ThreadRowCard(
                     if (label != null) Text(
                         text = label,
                         style = MaterialTheme.typography.labelSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                         color = when {
+                            headline != null -> T3Colors.Foreground
                             attention -> T3Colors.Warning
                             isLive -> T3Colors.Accent
                             label == "Failed" -> T3Colors.Destructive

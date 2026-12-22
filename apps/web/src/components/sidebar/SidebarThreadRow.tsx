@@ -658,6 +658,8 @@ type SidebarThreadRowProps = {
   layout: SidebarRowLayout;
   navigationParent?: string | undefined;
   variantAction: SidebarSweepAction;
+  /** Why the thread is in Needs you. It takes the place of the card's last line. */
+  need?: string | undefined;
   settlementSupported: boolean;
   snoozeSupported: boolean;
   pinningSupported: boolean;
@@ -883,13 +885,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
-  const shouldRecede = shouldRecedeSidebarThread({
-    status,
-    isUnread,
-    isWoke,
-    isActive: props.isActive,
-    isSelected,
-  });
+  const shouldRecede =
+    props.need === undefined &&
+    shouldRecedeSidebarThread({
+      status,
+      isUnread,
+      isWoke,
+      isActive: props.isActive,
+      isSelected,
+    });
   const runStatus =
     status === "preparing" || status === "working"
       ? {
@@ -1186,7 +1190,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: pendingSync ? gt("Pending") : (topStatus?.label ?? null),
+    statusLabel: pendingSync ? gt("Pending") : (props.need ?? topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -1665,8 +1669,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           hasContent: (token) => nodeFor(token) !== null,
         },
   );
-  const middleFolds = resolvedLines.middle === null;
-  const bottomFolds = resolvedLines.bottom === null;
+  const needLine = props.need === undefined ? null : titleLine === "bottom" ? "middle" : "bottom";
+  const need = <span className="min-w-0 truncate text-sidebar-foreground">{props.need}</span>;
+  const middleFolds = resolvedLines.middle === null && needLine !== "middle";
+  const bottomFolds = resolvedLines.bottom === null && needLine !== "bottom";
   const tokensFor = (line: "top" | "middle" | "bottom") => resolvedLines[line] ?? [];
   // A time that ends the top line sits in the status slot, where hover swaps it for row controls.
   // Read from the layout: agents folded in from another line join after it.
@@ -1689,10 +1695,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           (titleWraps ? (titleGrows ? "min-h-5 items-start" : "h-10 items-start") : "h-5"),
       )}
     >
-      {renderLine("bottom", tokensFor("bottom"))}
+      {needLine === "bottom" ? need : renderLine("bottom", tokensFor("bottom"))}
     </div>
   );
-  const titleLineItems = renderLine("middle", tokensFor("middle"));
+  const titleLineItems = needLine === "middle" ? need : renderLine("middle", tokensFor("middle"));
   // Matches the rendered height so content-visibility reserves the right space before a row paints.
   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
   // Summed in px at the 16px default, then set in rem so the card grows with the interface font

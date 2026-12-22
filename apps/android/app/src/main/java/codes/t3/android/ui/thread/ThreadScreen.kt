@@ -92,6 +92,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -120,6 +121,7 @@ import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadRuntime
+import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.protocol.steerTarget
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.protocol.audioModel
@@ -133,6 +135,7 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.BindComposerAudio
+import codes.t3.android.ui.home.Shelf
 import codes.t3.android.ui.home.SnoozeMenuItem
 import codes.t3.android.ui.home.SnoozeTimesMenu
 import codes.t3.android.ui.review.PullRequestSheet
@@ -193,8 +196,9 @@ internal fun ThreadScreen(
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
     val home = (context.applicationContext as T3Application).home
-    // Starts the list when this screen is restored without Home, so the menu opens with its row.
-    LaunchedEffect(home) { home.sidebar.collect {} }
+    val sidebar by home.sidebar.collectAsStateWithLifecycle()
+    val sendFailure = stringResource(R.string.suggestion_send_failed)
+    val dismissFailure = stringResource(R.string.suggestion_dismiss_failed)
     fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
         syncManager.setSnooze(envId, threadId, until)
     }
@@ -574,71 +578,118 @@ internal fun ThreadScreen(
             }
         },
         bottomBar = {
-            ThreadComposerBar(
-                thread = thread,
-                isLive = isLive,
-                audio = audio,
-                audioModel = audioModel,
-                sendingAudio = sendingAudio,
-                value = composerValue,
-                onValueChange = { actions.edit(key, it) },
-                sendingText = actions.isSending(key),
-                canSendHere = canSendHere,
-                skills = mergedCatalog.skills,
-                slashCommands = mergedCatalog.slashCommands,
-                catalogLoading = catalogLoading || mergedCatalog.slashCommandsPending,
-                activeDispatchMode = activeDispatchMode,
-                canSteer = availableTarget != null,
-                onToggleDispatchMode = { actions.toggleDispatch(key) },
-                onOpenModelPicker = { showModelSheet = true },
-                onOpenModePicker = { showModeSheet = true },
-                canStop = canSendHere && syncStatus == null && !stopping && runtime.interruptTargetRunId != null,
-                onStop = {
-                    val runId = runtime.interruptTargetRunId ?: return@ThreadComposerBar
-                    actions.perform("Could not confirm Stop. Check the current run.") {
-                        syncManager.stopRun(envId, threadId, runId)
+            Column {
+                val suggestion = remember(thread?.sidebar?.suggestionJson) {
+                    ThreadSuggestion.parse(thread?.sidebar?.suggestionJson)
+                }
+                // Its draft waits in the outbox, which shows it, until the server has it and clears this.
+                if (suggestion != null && outbox.none { queued ->
+                        suggestion.drafts.indices.any { suggestion.messageId(it) == queued.messageId }
                     }
-                },
-                onSend = {
-                    if (!canSendHere || actions.isSending(key) || sendingAudio || !audio.canSubmit(audioModel)) return@ThreadComposerBar
-                    val textToSend = composerValue.text.trim()
-                    val recording = audio.prompt
-                    if (recording != null) {
-                        audio.stop()
-                        sendingAudio = true
-                        val options = thread?.modelOptionsJson
-                        val appContext = context.applicationContext
-                        draft.viewModelScope.launch {
-                            try {
-                                val queuedOffline = syncManager.sendAudio(envId, threadId, textToSend, options, recording)
-                                if (queuedOffline) Toast.makeText(appContext, R.string.audio_queued, Toast.LENGTH_LONG).show()
-                                if (actions.value(key).text == composerValue.text) actions.edit(key, TextFieldValue())
-                                audio.discard()
-                            } catch (err: Exception) {
-                                ensureActive()
-                                val message = (err as? RpcFailureException)?.message
-                                    ?: appContext.getString(R.string.audio_send_failed)
-                                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
-                            } finally {
-                                sendingAudio = false
+                ) {
+                    ThreadSuggestionCard(
+                        suggestion = suggestion,
+                        enabled = canSendHere && !actions.isResponding(key, suggestion.id),
+                        hasDraft = composerValue.text.isNotBlank(),
+                        onSend = { index ->
+                            // The card answers no open request, so its message waits behind one.
+                            val mode = when {
+                                !isLive -> "start_immediately"
+                                thread?.hasPendingRequest == true -> "queue_after_active"
+                                else -> activeDispatchMode
                             }
+                            val target = steerTargetRunId
+                            actions.respond(key, suggestion.id, sendFailure) {
+                                syncManager.sendMessage(
+                                    envId = envId,
+                                    threadId = threadId,
+                                    text = suggestion.drafts[index].text,
+                                    dispatchMode = mode,
+                                    targetRunId = target.takeIf { mode == "steer_active" },
+                                    messageId = suggestion.messageId(index),
+                                )
+                            }
+                        },
+                        onEdit = { text -> actions.edit(key, TextFieldValue(text, TextRange(text.length))) },
+                        onDismiss = {
+                            actions.respond(key, suggestion.id, dismissFailure) {
+                                syncManager.dismissSuggestion(envId, threadId, suggestion.id)
+                            }
+                        },
+                    )
+                }
+                val next = sidebar.nextNeedingUser(after = key)?.thread
+                NextNeedsYou(
+                    needsUser = sidebar.row(key)?.shelf == Shelf.NeedsYou,
+                    nextTitle = next?.title,
+                    onOpenNext = { if (next != null) onOpenThread(next.environmentId, next.threadId) },
+                )
+                ThreadComposerBar(
+                    thread = thread,
+                    isLive = isLive,
+                    audio = audio,
+                    audioModel = audioModel,
+                    sendingAudio = sendingAudio,
+                    value = composerValue,
+                    onValueChange = { actions.edit(key, it) },
+                    sendingText = actions.isSending(key),
+                    canSendHere = canSendHere,
+                    skills = mergedCatalog.skills,
+                    slashCommands = mergedCatalog.slashCommands,
+                    catalogLoading = catalogLoading || mergedCatalog.slashCommandsPending,
+                    activeDispatchMode = activeDispatchMode,
+                    canSteer = availableTarget != null,
+                    onToggleDispatchMode = { actions.toggleDispatch(key) },
+                    onOpenModelPicker = { showModelSheet = true },
+                    onOpenModePicker = { showModeSheet = true },
+                    canStop = canSendHere && syncStatus == null && !stopping && runtime.interruptTargetRunId != null,
+                    onStop = {
+                        val runId = runtime.interruptTargetRunId ?: return@ThreadComposerBar
+                        actions.perform("Could not confirm Stop. Check the current run.") {
+                            syncManager.stopRun(envId, threadId, runId)
                         }
-                        return@ThreadComposerBar
-                    }
-                    if (textToSend.isEmpty()) return@ThreadComposerBar
-                    val mode = if (isLive) activeDispatchMode else "start_immediately"
-                    val target = steerTargetRunId
-                    actions.send(key) { text ->
-                        syncManager.sendMessage(
-                            envId = envId,
-                            threadId = threadId,
-                            text = text,
-                            dispatchMode = mode,
-                            targetRunId = target,
-                        )
-                    }
-                },
-            )
+                    },
+                    onSend = {
+                        if (!canSendHere || actions.isSending(key) || sendingAudio || !audio.canSubmit(audioModel)) return@ThreadComposerBar
+                        val textToSend = composerValue.text.trim()
+                        val recording = audio.prompt
+                        if (recording != null) {
+                            audio.stop()
+                            sendingAudio = true
+                            val options = thread?.modelOptionsJson
+                            val appContext = context.applicationContext
+                            draft.viewModelScope.launch {
+                                try {
+                                    val queuedOffline = syncManager.sendAudio(envId, threadId, textToSend, options, recording)
+                                    if (queuedOffline) Toast.makeText(appContext, R.string.audio_queued, Toast.LENGTH_LONG).show()
+                                    if (actions.value(key).text == composerValue.text) actions.edit(key, TextFieldValue())
+                                    audio.discard()
+                                } catch (err: Exception) {
+                                    ensureActive()
+                                    val message = (err as? RpcFailureException)?.message
+                                        ?: appContext.getString(R.string.audio_send_failed)
+                                    Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+                                } finally {
+                                    sendingAudio = false
+                                }
+                            }
+                            return@ThreadComposerBar
+                        }
+                        if (textToSend.isEmpty()) return@ThreadComposerBar
+                        val mode = if (isLive) activeDispatchMode else "start_immediately"
+                        val target = steerTargetRunId
+                        actions.send(key) { text ->
+                            syncManager.sendMessage(
+                                envId = envId,
+                                threadId = threadId,
+                                text = text,
+                                dispatchMode = mode,
+                                targetRunId = target,
+                            )
+                        }
+                    },
+                )
+            }
         },
     ) { innerPadding ->
         LazyColumn(

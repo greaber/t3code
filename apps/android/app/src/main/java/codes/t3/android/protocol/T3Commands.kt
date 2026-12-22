@@ -222,6 +222,14 @@ object T3Commands {
         }
     }
 
+    /** Names the suggestion the user saw, so one that replaced it meanwhile stays. */
+    fun dismissSuggestion(threadId: String, suggestionId: String): JsonObject = buildJsonObject {
+        put("type", "thread.suggestion.dismiss")
+        put("commandId", newCommandId())
+        put("threadId", threadId)
+        put("suggestionId", suggestionId)
+    }
+
     fun visitThread(threadId: String): JsonObject = buildJsonObject {
         put("type", "thread.visit")
         put("commandId", newCommandId())

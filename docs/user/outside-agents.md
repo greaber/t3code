@@ -53,3 +53,32 @@ t3 thread list
 
 - Pass `--worktree <base-branch>`, `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.
+
+### Suggest a message
+
+`t3 thread suggest` offers you a message to send in a thread, which then appears in [Needs you](./thread-sidebar.md#needs-you). Nothing is sent until you press **Send**.
+
+```sh
+t3 thread suggest "$id" suggestion.json   # or - to read stdin
+t3 thread suggest "$id" --clear
+```
+
+```json
+{
+  "headline": "Merge the retry fix?",
+  "reason": "Both reviews are in and checks passed.",
+  "recommendation": "Merge now. The staging run won't test this change.",
+  "drafts": [
+    { "label": "Merge now", "text": "Merge it, then watch the next run." },
+    { "label": "Wait", "text": "Hold off until tonight's staging run is done." }
+  ],
+  "recommendedDraft": "Merge now",
+  "order": 1
+}
+```
+
+- `recommendation` and `recommendedDraft` are optional. `recommendedDraft` is the label of the draft you recommend: it comes first and gets the main button.
+- Every other field is required. Pass one or two drafts with different labels. Lower `order` numbers come first.
+- Limits: headline 120 characters, reason 500, recommendation 300, label 40, text 4,000. Headlines and labels are one line.
+- A new suggestion replaces the thread's last one.
+- The command exits `1` and says why when the server refuses it: hidden characters, a draft that starts with `/`, mentions a `$skill` or links a citation or attached context, or a thread that is settled, snoozed, archived or a subagent's.

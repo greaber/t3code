@@ -41,6 +41,7 @@ import {
   createInboxReturnTracker,
   isThreadWorking,
 } from "@t3tools/client-runtime/state/thread-inbox";
+import { threadsNeedingUser } from "@t3tools/client-runtime/state/thread-needs-you";
 import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   nextShownOrder,
@@ -229,6 +230,7 @@ import {
   sortThreadsForSidebar,
   sortWorkingThreadsBySend,
   useSnoozeWakeClock,
+  threadNeedLabel,
   threadShortcutContext,
   useThreadJumpHintsVisible,
   type SidebarListItem,
@@ -529,8 +531,14 @@ function useSidebarThreads(input: {
     clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
-  const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
-    partition;
+  const {
+    needsYouThreads,
+    pinnedThreads,
+    activeThreads,
+    workingThreads,
+    snoozedThreads,
+    settledThreads,
+  } = partition;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
@@ -591,6 +599,7 @@ function useSidebarThreads(input: {
           };
         });
   const orderedThreads = [
+    ...needsYouThreads,
     ...pinnedThreads,
     ...(projectFolders === null
       ? activeThreads
@@ -614,6 +623,7 @@ function useSidebarThreads(input: {
     threads,
     workingShelfEnabled,
     searchableThreads: [
+      ...needsYouThreads,
       ...pinnedThreads,
       ...activeThreads,
       ...workingThreads,
@@ -691,6 +701,10 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
       : active;
   const snoozed: EnvironmentThreadShell[] = [];
   const settled: EnvironmentThreadShell[] = [];
+  const needsYouThreads = threadsNeedingUser(visible, { now: preciseNow }).filter(
+    (thread) => threadShellKey(thread) !== optimisticDrop?.key,
+  );
+  const needsYouKeys = new Set(needsYouThreads.map(threadShellKey));
   const { draggableThreadKeys, activeReorderableThreadKeys } = resolveSidebarReorderableThreadKeys({
     threads: visible,
     serverConfigs,
@@ -699,6 +713,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
   for (const thread of visible) {
     const configLoaded = serverConfigs.has(thread.environmentId);
     const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (needsYouKeys.has(threadKey)) continue;
     if (optimisticDrop?.key === threadKey) {
       const projected = applySidebarThreadDrop(
         thread,
@@ -740,6 +755,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
       ? sortInboxThreadsByReturn(active, inboxObservation.returnedAt)
       : sortThreadsForSidebar(active);
   return {
+    needsYouThreads,
     pinnedThreads:
       optimisticDrop?.section !== "pinned" || optimisticDrop.order === null
         ? sortedPinned
@@ -1373,6 +1389,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
 
   const {
     workingShelfEnabled,
+    needsYouThreads,
     pinnedThreads,
     draggableThreadKeys,
     activeReorderableThreadKeys,
@@ -2044,7 +2061,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
     if (
       !hasProjectFolders &&
-      pinnedThreads.length +
+      needsYouThreads.length +
+        pinnedThreads.length +
         activeThreads.length +
         workingThreads.length +
         snoozedThreads.length +
@@ -2098,6 +2116,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   }, [cancelThreadDrag, dragState, sidebarListItems]);
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
+    needsYouThreads.map(threadShellKey).join("\n"),
     sidebarListItemsKey,
     projectFolders
       ?.map(
@@ -3548,7 +3567,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {!isSearchingThreads &&
           !hasProjectFolders &&
           visibleDraftSessionCount === 0 &&
-          pinnedThreads.length +
+          needsYouThreads.length +
+            pinnedThreads.length +
             activeThreads.length +
             workingThreads.length +
             snoozedThreads.length ===
@@ -3629,6 +3649,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       section: SidebarSection,
                       // The tree row of the project folder this row sits in.
                       folderRow?: string,
+                      // Set in Needs you: its rows have no place to be dragged from or to.
+                      need?: string,
                     ) => {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
@@ -3650,9 +3672,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           sortableDisabled={
                             renamingThreadKey === threadKey ||
                             !draggableThreadKeys.has(threadKey) ||
-                            optimisticDrop !== null
+                            optimisticDrop !== null ||
+                            need !== undefined
                           }
                           thread={thread}
+                          need={need}
                           variant={rowVariant}
                           layout={rowLayout}
                           navigationParent={
@@ -3749,6 +3773,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onDraftContextMenu={handleDraftContextMenu}
                       />,
                     ];
+                    if (needsYouThreads.length > 0) {
+                      items.push(
+                        <li
+                          key="needs-you-header"
+                          data-testid="sidebar-needs-you-header"
+                          className="mx-0.5 flex h-8 list-none items-center gap-2 px-2 text-xs font-medium text-primary"
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            <T>Needs you</T>
+                          </span>
+                          <span className="font-normal tabular-nums">{needsYouThreads.length}</span>
+                        </li>,
+                      );
+                      for (const thread of needsYouThreads) {
+                        items.push(
+                          renderThreadRow(
+                            thread,
+                            "active",
+                            undefined,
+                            threadNeedLabel(thread, snoozeNow, messages),
+                          ),
+                        );
+                      }
+                      items.push(
+                        <li
+                          key="needs-you-end"
+                          aria-hidden
+                          className="mx-2.5 my-1.5 h-px list-none bg-sidebar-border/50"
+                        />,
+                      );
+                    }
                     for (const item of sidebarListItems) {
                       if (item.kind === "thread") {
                         // Folders draw active rows in their own place below.

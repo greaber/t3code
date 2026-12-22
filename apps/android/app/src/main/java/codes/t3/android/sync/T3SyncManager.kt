@@ -477,6 +477,7 @@ class T3SyncManager(private val appContext: Context) {
         dispatchMode: String = "start_immediately",
         targetRunId: String? = null,
         modelSelectionJson: String? = null,
+        messageId: String = T3Commands.newMessageId(),
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
@@ -484,7 +485,7 @@ class T3SyncManager(private val appContext: Context) {
             commandId = T3Commands.newCommandId(),
             environmentId = envId,
             threadId = threadId,
-            messageId = T3Commands.newMessageId(),
+            messageId = messageId,
             text = trimmed,
             dispatchMode = dispatchMode,
             targetRunId = targetRunId,
@@ -610,6 +611,10 @@ class T3SyncManager(private val appContext: Context) {
     /** Wakes the thread when [until] is null. */
     suspend fun setSnooze(envId: String, threadId: String, until: Long?) {
         dispatchCommand(envId, T3Commands.snoozeThread(threadId, until))
+    }
+
+    internal suspend fun dismissSuggestion(envId: String, threadId: String, suggestionId: String) {
+        dispatchCommand(envId, T3Commands.dismissSuggestion(threadId, suggestionId))
     }
 
     suspend fun setModelSelection(

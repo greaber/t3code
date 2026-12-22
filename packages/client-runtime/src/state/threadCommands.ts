@@ -50,6 +50,7 @@ import {
   linkThreadIssue,
   respondToThreadApproval,
   respondToThreadUserInput,
+  dismissThreadSuggestion,
   dismissThreadUserInput,
   revertThreadCheckpoint,
   setThreadInteractionMode,
@@ -317,6 +318,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     snooze: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:snooze",
       execute: withShellReceipt(snoozeThread),
+      scheduler,
+      concurrency,
+    }),
+    dismissSuggestion: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:dismiss-suggestion",
+      execute: dismissThreadSuggestion,
       scheduler,
       concurrency,
     }),

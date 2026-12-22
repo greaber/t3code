@@ -79,6 +79,7 @@ import {
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
   OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadSuggestionInput,
   OrchestrationV2ThreadTranscript,
 } from "./orchestrationV2.ts";
 import { Project, ProjectMutation, ProjectSnapshot } from "./project.ts";
@@ -819,6 +820,17 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 
+class EnvironmentThreadSuggestionsHttpApi extends HttpApiGroup.make("threadSuggestions").add(
+  // `null` removes the thread's suggestion.
+  HttpApiEndpoint.post("set", "/api/orchestration/threads/:threadId/suggestion", {
+    headers: OptionalBearerHeaders,
+    params: EnvironmentOrchestrationThreadSnapshotParams,
+    payload: Schema.Struct({ suggestion: Schema.NullOr(OrchestrationV2ThreadSuggestionInput) }),
+    success: HttpApiSchema.NoContent,
+    error: [EnvironmentHttpBadRequestError, ...EnvironmentOrchestrationThreadSnapshotErrors],
+  }).middleware(EnvironmentAuthenticatedAuth),
+) {}
+
 class EnvironmentProjectsHttpApi extends HttpApiGroup.make("projects")
   .add(
     HttpApiEndpoint.get("snapshot", "/api/projects", {
@@ -1110,6 +1122,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentAuthHttpApi)
   .add(EnvironmentMcpOAuthHttpApi)
   .add(EnvironmentOrchestrationHttpApi)
+  .add(EnvironmentThreadSuggestionsHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)

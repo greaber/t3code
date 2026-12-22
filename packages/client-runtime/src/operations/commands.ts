@@ -140,6 +140,10 @@ export interface SnoozeThreadInput extends ThreadCommandInput {
   readonly snoozedUntil: string;
 }
 
+export interface DismissThreadSuggestionInput extends ThreadCommandInput {
+  readonly suggestionId: string;
+}
+
 export interface UnsnoozeThreadInput extends ThreadCommandInput {
   readonly reason: "user";
 }
@@ -714,6 +718,17 @@ export const snoozeThread = Effect.fn("EnvironmentCommands.snoozeThread")(functi
     snoozedUntil: input.snoozedUntil,
   });
 });
+
+export const dismissThreadSuggestion = Effect.fn("EnvironmentCommands.dismissThreadSuggestion")(
+  function* (input: DismissThreadSuggestionInput) {
+    return yield* dispatch({
+      type: "thread.suggestion.dismiss",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      suggestionId: input.suggestionId,
+    });
+  },
+);
 
 export const unsnoozeThread = Effect.fn("EnvironmentCommands.unsnoozeThread")(function* (
   input: UnsnoozeThreadInput,

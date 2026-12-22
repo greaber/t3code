@@ -428,7 +428,7 @@ export const layerExecutor: Layer.Layer<
                     yield* threads
                       .dispatch({
                         type: "message.dispatch",
-                        commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
+                        commandId: EffectOutbox.steerFollowUpCommandId(effect.id),
                         threadId: effect.threadId,
                         messageId: message.id,
                         ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),

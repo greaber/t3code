@@ -538,6 +538,42 @@ const LenientThreadOpens = Schema.NullOr(OrchestrationV2ThreadOpens).pipe(
   Schema.catchDecoding(() => Effect.succeedSome(null)),
 );
 
+const ThreadSuggestionContent = {
+  headline: Schema.String,
+  reason: Schema.String,
+  recommendation: Schema.optional(Schema.String),
+  /** One or two messages the user could send, each with the label its Send button shows. */
+  drafts: Schema.Array(Schema.Struct({ label: Schema.String, text: Schema.String })).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(2),
+  ),
+  /** The label of the draft the recommendation favours. The server stores that draft first. */
+  recommendedDraft: Schema.optional(Schema.String),
+  /** Lower numbers come first in Needs you. */
+  order: Schema.Int,
+};
+
+/** What `t3 thread suggest` sends. The server checks the text once, before it stores it. */
+export const OrchestrationV2ThreadSuggestionInput = Schema.Struct(ThreadSuggestionContent);
+export type OrchestrationV2ThreadSuggestionInput = typeof OrchestrationV2ThreadSuggestionInput.Type;
+
+/** A message to this thread that the user may want to send. Clients show and send it as stored. */
+export const OrchestrationV2ThreadSuggestion = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  ...ThreadSuggestionContent,
+  createdAt: IsoDateTime,
+});
+export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSuggestion.Type;
+
+const SUGGESTION_MESSAGE_ID_PREFIX = "suggestion:";
+
+/** Every device sends a draft under this id, and the server accepts it once. */
+export const threadSuggestionMessageId = (suggestionId: string, draftIndex: number): MessageId =>
+  MessageId.make(`${SUGGESTION_MESSAGE_ID_PREFIX}${suggestionId}:${draftIndex}`);
+
+export const isThreadSuggestionMessageId = (messageId: MessageId): boolean =>
+  messageId.startsWith(SUGGESTION_MESSAGE_ID_PREFIX);
+
 const OrchestrationV2LastTitleRegeneration = Schema.Struct({
   ...ThreadTitleRegenerationOutcome.fields,
   requestId: CommandId,
@@ -592,6 +628,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2633,6 +2670,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -3601,6 +3639,13 @@ export const OrchestrationV2Command = Schema.Union([
     reason: Schema.Literal("user"),
   }),
   Schema.Struct({
+    type: Schema.Literal("thread.suggestion.dismiss"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    /** A newer suggestion stays: only the one the user saw is dismissed. */
+    suggestionId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
     type: Schema.Literal("thread.auto-settle.set"),
     commandId: CommandId,
     threadId: ThreadId,
@@ -4024,6 +4069,13 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  // The server issues this after checking the text; null removes the suggestion.
+  Schema.Struct({
+    type: Schema.Literal("thread.suggestion.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    suggestion: Schema.NullOr(OrchestrationV2ThreadSuggestion),
+  }),
   // The server issues this after checking the value against the run's declared schema.
   Schema.Struct({
     type: Schema.Literal("run.output.submit"),

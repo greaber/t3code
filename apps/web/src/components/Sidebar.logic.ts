@@ -43,6 +43,8 @@ import {
   toSortableTimestamp,
   type ThreadSortInput,
 } from "@t3tools/client-runtime/state/thread-sort";
+import { threadNeed } from "@t3tools/client-runtime/state/thread-needs-you";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { SidebarThreadSummary, Thread } from "../types";
 import { normalizeSearchText } from "../lib/utils";
 import { isLatestRunSettled } from "../session-logic";
@@ -213,6 +215,20 @@ export function resolveSidebarThreadSection(input: {
   if (input.settled) return "settled";
   if (input.pinned) return "pinned";
   return "active";
+}
+
+/** The line a row in Needs you shows: the suggestion's headline, or what the thread waits for. */
+export function threadNeedLabel(
+  thread: EnvironmentThreadShell,
+  now: string,
+  resolve: MessageResolver = m,
+): string | undefined {
+  const need = threadNeed(thread, { now });
+  if (need === null) return undefined;
+  if (need.kind === "suggestion") return need.suggestion.headline;
+  return need.kind === "approval"
+    ? resolve(msg("Waiting for your approval"))
+    : resolve(msg("Waiting for your answer"));
 }
 
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";

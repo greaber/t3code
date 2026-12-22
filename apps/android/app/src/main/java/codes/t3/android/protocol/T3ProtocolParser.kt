@@ -627,6 +627,7 @@ object T3ProtocolParser {
                     task is JsonObject && task.string("kind") == "monitor" &&
                         task.string("taskId")?.startsWith("pull-request-watch:") != true
                 },
+            suggestionJson = (obj["suggestion"] as? JsonObject)?.toString(),
         )
     }
 

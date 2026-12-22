@@ -2,6 +2,9 @@ import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+import { ThreadSuggestionCard } from "./chat/ThreadSuggestionCard";
+import { resolveComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
+import { readLocalApi } from "../localApi";
 import {
   draftRuntimeModeLimitsInstance,
   draftSupportedRuntimeModes,
@@ -3225,7 +3228,7 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
-  const { onSend, captureDetachedSend } = useComposerSend({
+  const { onSend, captureDetachedSend, sendSuggestedDraft } = useComposerSend({
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3376,6 +3379,36 @@ export default function ChatView(props: ChatViewProps) {
     scheduleComposerFocusStable();
   };
   const editOutboxMessageStable = useStableCallback(editOutboxMessage);
+  const sendSuggestion = (text: string, messageId: MessageId) =>
+    sendSuggestedDraft(
+      text,
+      messageId,
+      // The card answers no open request, so its message waits behind one instead of steering.
+      pendingApprovals.length > 0 || pendingUserInputs.length > 0
+        ? "queue"
+        : resolveComposerDispatchMode({
+            running: phase === "running" || phase === "connecting",
+            alternateModifier: false,
+            activeTurnDefault: settings.followUpBehavior,
+            canSteer,
+          }),
+    );
+  const sendSuggestionStable = useStableCallback(sendSuggestion);
+  const editSuggestion = async (text: string) => {
+    const draftStore = useComposerDraftStore.getState();
+    if (composerDraftHasUserContent(draftStore.getComposerDraft(composerDraftTarget))) {
+      const replace = await readLocalApi()?.dialogs.confirm(
+        gt("Replace your unsent draft with this suggestion?"),
+      );
+      if (replace !== true || currentRouteThreadKeyRef.current !== routeThreadKey) return;
+      draftStore.clearComposerContent(composerDraftTarget);
+    }
+    promptRef.current = text;
+    draftStore.setPrompt(composerDraftTarget, text);
+    composerRef.current?.resetCursorState({ cursor: text.length, prompt: text });
+    scheduleComposerFocusStable();
+  };
+  const editSuggestionStable = useStableCallback(editSuggestion);
   const onExpandTimelineImage = (preview: ExpandedImagePreview) => {
     openExpandedImagePreview(routeThreadKey, preview);
   };
@@ -3952,6 +3985,25 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {isServerThread && activeThreadRef !== null ? (
+                      <ThreadSuggestionCard
+                        key={activeThreadKey}
+                        threadRef={activeThreadRef}
+                        offersNext={!embedded}
+                        onSend={
+                          canOperateThread && !threadDetailLoading && !isSendBusy
+                            ? sendSuggestionStable
+                            : null
+                        }
+                        onEdit={
+                          canOperateThread &&
+                          !queuedRunEdit.isEditing &&
+                          pendingUserInputs.length === 0
+                            ? editSuggestionStable
+                            : null
+                        }
+                      />
+                    ) : null}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

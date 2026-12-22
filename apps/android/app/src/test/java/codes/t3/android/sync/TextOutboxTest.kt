@@ -195,6 +195,10 @@ class TextOutboxTest {
         assertEquals("queue_after_active", fresh.dispatchMode)
         assertEquals(null, fresh.targetRunId)
         assertEquals("run", rejected.retry("run", asFollowUp = false).targetRunId)
+        // A suggested draft keeps its id, so a copy another device sent meanwhile still counts as this one.
+        val suggested = rejected.copy(messageId = "suggestion:s1:0").retry("different", asFollowUp = true)
+        assertEquals("suggestion:s1:0", suggested.messageId)
+        assertTrue(suggested.commandId != rejected.commandId)
     }
 
     @Test

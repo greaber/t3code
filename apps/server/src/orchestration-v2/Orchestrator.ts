@@ -31,7 +31,9 @@ import {
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
+  isListedThreadLineage,
   isProviderNativeSubagentThread,
+  isThreadSuggestionMessageId,
   MessageId,
   type NodeId,
   type ModelSelection,
@@ -701,6 +703,8 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.unsettle":
     case "thread.snooze":
     case "thread.unsnooze":
+    case "thread.suggestion.set":
+    case "thread.suggestion.dismiss":
     case "thread.auto-settle.set":
     case "thread.pin":
     case "thread.unpin":
@@ -4635,6 +4639,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // Emitted before the message so the send and the status change commit together, and so
   // `dispatchMessage`, which reads pending events, keeps the updated share.
+  /** Runs before a command's own events, so a later one that carries the whole thread agrees. */
+  const clearThreadSuggestion = Effect.fnUntraced(function* (
+    command: OrchestrationV2Command,
+    thread: OrchestrationV2AppThread,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    if (thread.suggestion == null) return thread;
+    const cleared = { ...thread, suggestion: null };
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.metadata-updated",
+      threadId: thread.id,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: yield* DateTime.now,
+      payload: cleared,
+    });
+    return cleared;
+  });
+
   const emitGuestMessageSent = Effect.fn("orchestrationV2.dispatch.guestMessageSent")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     guestMessageId: GuestMessageId,
@@ -4674,6 +4699,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.unsettle"
           | "thread.snooze"
           | "thread.unsnooze"
+          | "thread.suggestion.set"
+          | "thread.suggestion.dismiss"
           | "thread.auto-settle.set"
           | "thread.pin"
           | "thread.unpin"
@@ -4806,6 +4833,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
+    }
+    if (command.type === "thread.suggestion.set" && command.suggestion !== null) {
+      yield* refuseMovedThread(command, thread.handoff);
+      const problem =
+        thread.archivedAt !== null
+          ? "is archived"
+          : thread.settledOverride === "settled"
+            ? "is settled"
+            : thread.snoozedUntil != null &&
+                DateTime.isGreaterThan(thread.snoozedUntil, yield* DateTime.now)
+              ? "is snoozed"
+              : isListedThreadLineage(thread.lineage)
+                ? null
+                : "is shown under its parent, not in the thread list";
+      if (problem !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} ${problem}, so it cannot hold a suggestion.`,
+        });
+      }
     }
     if (command.type === "thread.archive" && thread.archivedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -5264,6 +5312,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             archivedAt: now,
+            suggestion: null,
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -5285,6 +5334,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             activeOrderKey: null,
             snoozedUntil: null,
             snoozedAt: null,
+            suggestion: null,
             updatedAt:
               alreadySettled && thread.snoozedUntil == null && thread.snoozedAt == null
                 ? thread.updatedAt
@@ -5312,9 +5362,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             snoozedUntil,
             limitRecovery: thread.limitRecovery ? { ...thread.limitRecovery, snooze: false } : null,
             snoozedAt: now,
+            suggestion: null,
             updatedAt: now,
           };
         }
+        // A suggestion is not activity, so neither case moves updatedAt.
+        case "thread.suggestion.set":
+          return { ...thread, suggestion: command.suggestion };
+        case "thread.suggestion.dismiss":
+          return thread.suggestion?.id === command.suggestionId
+            ? { ...thread, suggestion: null }
+            : thread;
         case "thread.unsnooze": {
           const alreadyAwake = thread.snoozedUntil == null;
           return {
@@ -5869,6 +5927,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.marked-unread" as const;
         case "thread.metadata.update":
         case "thread.title.regeneration.complete":
+        // Older clients cannot decode a new event type, and this one carries the whole thread.
+        case "thread.suggestion.set":
+        case "thread.suggestion.dismiss":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
         case "thread.pull-request.unlink":
@@ -12516,7 +12577,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId: command.threadId,
             providerInstanceId: thread.providerInstanceId,
             occurredAt: now,
-            payload: { ...thread, snoozedUntil: null, snoozedAt: null, updatedAt: now },
+            payload: {
+              ...thread,
+              suggestion: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              updatedAt: now,
+            },
           });
         }
       }
@@ -16720,6 +16787,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
         if (
           thread.settledOverride !== null ||
+          thread.suggestion != null ||
           DateTime.toEpochMillis(thread.updatedAt) > DateTime.toEpochMillis(command.snapshotAt)
         ) {
           return yield* new OrchestratorDispatchError({
@@ -16841,6 +16909,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.unsettle":
       case "thread.snooze":
       case "thread.unsnooze":
+      case "thread.suggestion.set":
+      case "thread.suggestion.dismiss":
       case "thread.auto-settle.set":
       case "thread.pin":
       case "thread.unpin":
@@ -16896,8 +16966,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
       case "message.dispatch": {
-        const thread = yield* refuseNativeSubagentMessage(command);
+        let thread = yield* refuseNativeSubagentMessage(command);
         yield* refuseMovedThread(command, thread.handoff);
+        if (
+          command.createdBy === "user" &&
+          command.scheduledTaskId === undefined &&
+          command.idleCompaction === undefined &&
+          (thread.suggestion != null || isThreadSuggestionMessageId(command.messageId))
+        ) {
+          const known = yield* projectionStore
+            .getMessagesById(command.threadId, [command.messageId])
+            .pipe(mapDispatchError(command));
+          if (known.size === 0) {
+            thread = yield* clearThreadSuggestion(command, thread, events);
+          } else if (
+            isThreadSuggestionMessageId(command.messageId) &&
+            !EffectOutbox.isSteerFollowUpCommandId(command.commandId)
+          ) {
+            // Another press or device already sent this draft; the unchanged row is the receipt.
+            yield* emit(
+              events,
+              command,
+            )({
+              type: "thread.metadata-updated",
+              threadId: command.threadId,
+              occurredAt: yield* DateTime.now,
+              payload: thread,
+            });
+            break;
+          }
+        }
         const guestSend =
           command.guestMessageId === undefined
             ? undefined
@@ -16929,9 +17027,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "prepared-run.retry":
         yield* dispatchPreparedRunRetry(command, events);
         break;
-      case "runtime-request.respond":
+      case "runtime-request.respond": {
+        const thread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(mapDispatchError(command));
+        yield* clearThreadSuggestion(command, thread, events);
         yield* dispatchRuntimeRequestRespond(command, events, effects);
         break;
+      }
       case "thread.user-input.dismiss":
         yield* dispatchThreadUserInputDismiss(command, events, effects);
         break;

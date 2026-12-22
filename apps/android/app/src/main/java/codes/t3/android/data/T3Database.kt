@@ -11,7 +11,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 class RefreshSidebar : AutoMigrationSpec {
     override fun onPostMigrate(db: SupportSQLiteDatabase) {
-        // Replay alone would leave unchanged threads without ordering or parent information.
+        // Replay alone would leave unchanged threads without the fields these versions add.
         db.execSQL("UPDATE environments SET lastShellSequence = NULL")
     }
 }
@@ -26,8 +26,11 @@ class RefreshSidebar : AutoMigrationSpec {
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 10,
-    autoMigrations = [AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class)],
+    version = 11,
+    autoMigrations = [
+        AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class),
+        AutoMigration(from = 10, to = 11, spec = RefreshSidebar::class),
+    ],
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {

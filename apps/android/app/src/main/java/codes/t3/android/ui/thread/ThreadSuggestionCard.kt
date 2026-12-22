@@ -1,0 +1,248 @@
+package codes.t3.android.ui.thread
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import codes.t3.android.R
+import codes.t3.android.protocol.ThreadSuggestion
+import codes.t3.android.ui.theme.T3Colors
+
+private const val DRAFT_LINE_LENGTH = 44
+private const val TALL_DRAFT_LINES = 10
+
+/** Judged from the text, so the card never changes height after it is drawn. */
+private val List<ThreadSuggestion.Draft>.areTall
+    get() = flatMap { it.text.lines() }.sumOf { 1 + it.length / DRAFT_LINE_LENGTH } > TALL_DRAFT_LINES
+
+/** `hasDraft` is whether Edit would replace something the user wrote. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ThreadSuggestionCard(
+    suggestion: ThreadSuggestion,
+    enabled: Boolean,
+    hasDraft: Boolean,
+    onSend: (draft: Int) -> Unit,
+    onEdit: (text: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val recommended = stringResource(R.string.suggestion_recommended)
+    var replacing by remember(suggestion.id) { mutableStateOf<String?>(null) }
+    // The keyboard leaves little room, and the message box needs it more.
+    val maxHeight = if (WindowInsets.isImeVisible) 132.dp else 360.dp
+    val scroll = rememberScrollState()
+    Column(Modifier.fillMaxWidth().background(T3Colors.Surface)) {
+        HorizontalDivider(color = T3Colors.Accent.copy(alpha = 0.45f))
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                suggestion.headline,
+                style = MaterialTheme.typography.titleSmall,
+                color = T3Colors.Foreground,
+                modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+            )
+            IconButton(onClick = onDismiss, enabled = enabled) {
+                Icon(
+                    Icons.Outlined.Close,
+                    stringResource(R.string.suggestion_dismiss),
+                    Modifier.size(18.dp),
+                    tint = T3Colors.Muted,
+                )
+            }
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight)
+                .verticalScroll(scroll)
+                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(suggestion.reason, style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+            suggestion.recommendation?.let {
+                Text(
+                    buildAnnotatedString {
+                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                            append(recommended)
+                        }
+                        append(" ")
+                        append(it)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = T3Colors.Foreground,
+                )
+            }
+            suggestion.drafts.forEachIndexed { index, draft ->
+                val preferred = draft.label == suggestion.recommendedDraft
+                val collapses = suggestion.recommendedDraft != null && !preferred && suggestion.drafts.areTall
+                // Nothing in a closed draft can be sent before the user has opened it.
+                var opened by rememberSaveable(suggestion.id, index) { mutableStateOf(false) }
+                var top by remember { mutableIntStateOf(0) }
+                // The card scrolls at its full height, so the text would open below what shows.
+                LaunchedEffect(opened) { if (opened) scroll.animateScrollTo(top) }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { top = it.positionInParent().y.toInt() }
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp))
+                        .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
+                ) {
+                    if (collapses) Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) { opened = !opened }
+                            .padding(bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            draft.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = T3Colors.Foreground,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            if (opened) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            stringResource(if (opened) R.string.suggestion_close else R.string.suggestion_open),
+                            tint = T3Colors.Muted,
+                        )
+                    }
+                    if (collapses && !opened) return@Column
+                    Text(draft.text, style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = { if (hasDraft) replacing = draft.text else onEdit(draft.text) },
+                            enabled = enabled,
+                        ) { Text(stringResource(R.string.suggestion_edit)) }
+                        val label: @Composable RowScope.() -> Unit = {
+                            Text(
+                                if (suggestion.drafts.size == 1) stringResource(R.string.suggestion_send)
+                                else stringResource(R.string.suggestion_send_labelled, draft.label),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (preferred || suggestion.drafts.size == 1) {
+                            Button(onClick = { onSend(index) }, enabled = enabled, content = label)
+                        } else {
+                            OutlinedButton(onClick = { onSend(index) }, enabled = enabled, content = label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    replacing?.let { text ->
+        AlertDialog(
+            onDismissRequest = { replacing = null },
+            title = { Text(stringResource(R.string.suggestion_replace_draft)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    replacing = null
+                    onEdit(text)
+                }) { Text(stringResource(R.string.suggestion_replace)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { replacing = null }) { Text(stringResource(R.string.suggestion_keep_draft)) }
+            },
+            containerColor = T3Colors.SurfaceElevated,
+        )
+    }
+}
+
+/** Offers the next thread once `needsUser` turns false while this thread is open. It never opens one itself. */
+@Composable
+internal fun NextNeedsYou(needsUser: Boolean, nextTitle: String?, onOpenNext: () -> Unit) {
+    var needed by rememberSaveable { mutableStateOf(needsUser) }
+    var offered by rememberSaveable { mutableStateOf(false) }
+    if (needed != needsUser) {
+        needed = needsUser
+        offered = !needsUser
+    }
+    if (!offered) return
+    Column(Modifier.fillMaxWidth().background(T3Colors.Surface)) {
+        HorizontalDivider(color = T3Colors.Border)
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (nextTitle == null) stringResource(R.string.suggestion_nothing_else)
+                else stringResource(R.string.suggestion_next, nextTitle),
+                style = MaterialTheme.typography.labelLarge,
+                color = if (nextTitle == null) T3Colors.Muted else T3Colors.Accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .clickable(enabled = nextTitle != null, onClick = onOpenNext)
+                    .padding(vertical = 14.dp),
+            )
+            IconButton(onClick = { offered = false }) {
+                Icon(
+                    Icons.Outlined.Close,
+                    stringResource(R.string.suggestion_hide_next),
+                    Modifier.size(18.dp),
+                    tint = T3Colors.Muted,
+                )
+            }
+        }
+    }
+}

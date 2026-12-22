@@ -1,5 +1,7 @@
 import {
+  AuthOrchestrationOperateScope,
   NonNegativeInt,
+  OrchestrationV2ThreadSuggestionInput,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadResult,
@@ -22,6 +24,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
@@ -37,6 +40,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import * as RunningServer from "./runningServer.ts";
 
 /**
  * Short enough that a run which stops to ask the user something is noticed
@@ -1184,6 +1188,105 @@ const threadShowCommand = Command.make("show", {
   ),
 );
 
+const decodeSuggestion = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2ThreadSuggestionInput),
+);
+
+const readSuggestion = Effect.fn("cli.thread.readSuggestion")(function* (source: string) {
+  const text =
+    source === "-"
+      ? yield* readMessageArgument(source)
+      : yield* FileSystem.FileSystem.pipe(
+          Effect.flatMap((fileSystem) =>
+            Effect.flatMap(expandHomePath(source), (path) => fileSystem.readFileString(path)),
+          ),
+          Effect.mapError(() => new ThreadUsageError({ detail: `Could not read ${source}.` })),
+        );
+  return yield* decodeSuggestion(text).pipe(
+    Effect.mapError(
+      (error) =>
+        new ThreadUsageError({
+          detail: `The suggestion is not valid: ${error.message.replaceAll(/\s*\n\s*/g, " ")}`,
+        }),
+    ),
+  );
+});
+
+/** Not an MCP tool call: agents are not told about suggestions, so only this command sets them. */
+const sendSuggestion = Effect.fn("cli.thread.sendSuggestion")(function* (
+  flags: { readonly baseDir: Option.Option<string> },
+  threadId: ThreadId,
+  suggestion: OrchestrationV2ThreadSuggestionInput | null,
+) {
+  const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel);
+  yield* Effect.gen(function* () {
+    const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+    if (Option.isNone(runtimeState)) {
+      return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+    }
+    const { origin } = runtimeState.value;
+    const failed = (detail: string) => new ThreadToolFailedError({ tool: "suggest", detail });
+    yield* RunningServer.serverClient(origin, [AuthOrchestrationOperateScope]).pipe(
+      Effect.flatMap((client) =>
+        client.threadSuggestions.set({
+          headers: {},
+          params: { threadId },
+          payload: { suggestion },
+        }),
+      ),
+      Effect.timeout("30 seconds"),
+      Effect.scoped,
+      Effect.mapError((cause) =>
+        Predicate.isTagged(cause, "EnvironmentHttpBadRequestError")
+          ? failed(cause.message)
+          : Predicate.isTagged(cause, "EnvironmentResourceNotFoundError")
+            ? failed(`This server has no thread ${threadId}.`)
+            : new ThreadServerUnreachableError({ origin, cause }),
+      ),
+    );
+  }).pipe(
+    Effect.provide(
+      EnvironmentAuth.layerRuntime.pipe(
+        Layer.provide(ServerConfig.layer(config)),
+        Layer.provide(Layer.succeed(References.MinimumLogLevel, config.logLevel)),
+      ),
+    ),
+    Effect.provideService(References.MinimumLogLevel, config.logLevel),
+  );
+});
+
+const threadSuggestCommand = Command.make("suggest", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  suggestion: Argument.String("file").pipe(
+    Argument.withDescription(
+      "JSON file, or - for stdin: headline, reason, drafts (one or two of label and text), order.",
+    ),
+    Argument.optional,
+  ),
+  clear: Flag.Boolean("clear").pipe(
+    Flag.withDescription("Remove the thread's suggestion instead of setting one."),
+    Flag.withDefault(false),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Suggest a message for the user to send in a thread. It replaces the thread's last suggestion.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      if (flags.clear === Option.isSome(flags.suggestion)) {
+        return yield* new ThreadUsageError({ detail: "Pass either a JSON file or --clear." });
+      }
+      const suggestion = Option.isSome(flags.suggestion)
+        ? yield* readSuggestion(flags.suggestion.value)
+        : null;
+      yield* sendSuggestion(flags, threadId, suggestion);
+      yield* Console.log(suggestion === null ? "Cleared." : "Suggested.");
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
@@ -1191,5 +1294,6 @@ export const threadCommand = Command.make("thread").pipe(
     threadStartCommand,
     threadSendCommand,
     threadShowCommand,
+    threadSuggestCommand,
   ]),
 );

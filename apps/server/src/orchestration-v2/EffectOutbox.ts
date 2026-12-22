@@ -34,6 +34,15 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { RestartAdmission, type makeRestartAdmission } from "./RestartAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
 
+const STEER_FOLLOW_UP_PREFIX = "command:steer-follow-up:";
+
+/** Resends a message the running turn did not take, under the message's own id. */
+export const steerFollowUpCommandId = (effectId: string): CommandId =>
+  CommandId.make(`${STEER_FOLLOW_UP_PREFIX}${effectId}`);
+
+export const isSteerFollowUpCommandId = (commandId: CommandId): boolean =>
+  commandId.startsWith(STEER_FOLLOW_UP_PREFIX);
+
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-runtime.continue"),
