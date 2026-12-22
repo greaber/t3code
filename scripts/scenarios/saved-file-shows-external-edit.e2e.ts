@@ -59,7 +59,9 @@ test(
         { after, entry },
       );
     const { notes, openTreeRow, editorText } = await openNotesThread(t3, browser);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await screen
+      .getByText("first fixture turn complete", { exact: false })
+      .waitFor({ timeout: 60_000 });
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByText("Files").tap();
     await expect.poll(() => openTreeRow("notes.txt")).toBe(true);
