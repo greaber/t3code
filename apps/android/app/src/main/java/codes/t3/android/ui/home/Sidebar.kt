@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlin.math.abs
@@ -85,6 +84,8 @@ internal data class Sidebar(
     val listed = rows.filter { !it.nested && it.shelf != Shelf.Archived }
     val searchable = rows.filter { !it.moved }
     val attention = searchable.filter { it.needsAttention }
+
+    fun row(key: ThreadKey) = rows.find { it.thread.key == key }
 }
 
 private data class InboxState(
@@ -218,8 +219,4 @@ internal class HomeThreads(sync: T3SyncManager, scope: CoroutineScope) {
         }
         .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.Lazily, Sidebar())
-
-    fun row(key: ThreadKey) = sidebar.map { list -> list.rows.find { it.thread.key == key } }
-        .distinctUntilChanged()
-        .flowOn(Dispatchers.Default)
 }

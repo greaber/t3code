@@ -193,8 +193,8 @@ internal fun ThreadScreen(
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
     val home = (context.applicationContext as T3Application).home
-    val listRow by remember(home, key) { home.row(key) }.collectAsStateWithLifecycle(initialValue = null)
-    val snoozePresets by syncManager.snoozePresets.collectAsStateWithLifecycle()
+    // Starts the list when this screen is restored without Home, so the menu opens with its row.
+    LaunchedEffect(home) { home.sidebar.collect {} }
     fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
         syncManager.setSnooze(envId, threadId, until)
     }
@@ -516,7 +516,8 @@ internal fun ThreadScreen(
                                     }
                                 },
                             )
-                            listRow?.let { row ->
+                            // Read here, not in the screen: a row changes with every child thread's update.
+                            home.sidebar.collectAsStateWithLifecycle().value.row(key)?.let { row ->
                                 SnoozeMenuItem(
                                     row = row,
                                     onSnooze = {
@@ -546,9 +547,14 @@ internal fun ThreadScreen(
                                 },
                             )
                         }
-                        listRow?.let { row ->
-                            SnoozeTimesMenu(snoozeExpanded, row, snoozePresets[envId], { snoozeExpanded = false }, ::setSnooze)
-                        }
+                        SnoozeTimesMenu(
+                            expanded = snoozeExpanded,
+                            environmentId = envId,
+                            presets = syncManager.snoozePresets,
+                            row = { home.sidebar.value.row(key) },
+                            onDismiss = { snoozeExpanded = false },
+                            onPick = ::setSnooze,
+                        )
                     }
                 },
             )

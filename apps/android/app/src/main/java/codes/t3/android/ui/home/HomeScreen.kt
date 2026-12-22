@@ -98,6 +98,7 @@ import codes.t3.android.ui.palette.CommandPaletteSheet
 import codes.t3.android.ui.theme.T3Colors
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 enum class ThreadFilter(val label: String) {
@@ -128,7 +129,6 @@ internal fun HomeScreen(
     val sidebar by home.sidebar.collectAsStateWithLifecycle()
     var expanded by rememberSaveable { mutableStateOf(listOf(Shelf.Pinned, Shelf.Active)) }
     var childrenOf by remember { mutableStateOf<ThreadKey?>(null) }
-    val snoozePresets by syncManager.snoozePresets.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -528,7 +528,8 @@ internal fun HomeScreen(
                                             )
                                         }
                                     },
-                                    snoozePresets = snoozePresets[thread.environmentId],
+                                    snoozePresets = syncManager.snoozePresets,
+                                    latestRow = { home.sidebar.value.row(thread.key) },
                                     onSnooze = { until ->
                                         actions.perform("Could not confirm the snooze change.") {
                                             syncManager.setSnooze(thread.environmentId, thread.threadId, until)
@@ -594,7 +595,8 @@ private fun ThreadRowCard(
     onCopyId: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleSettle: () -> Unit,
-    snoozePresets: List<SnoozePresetSetting>?,
+    snoozePresets: StateFlow<Map<String, List<SnoozePresetSetting>>>,
+    latestRow: () -> SidebarRow?,
     onSnooze: (until: Long?) -> Unit,
     onToggleArchive: () -> Unit,
 ) {
@@ -833,7 +835,14 @@ private fun ThreadRowCard(
                 },
             )
         }
-        SnoozeTimesMenu(snoozeExpanded, row, snoozePresets, { snoozeExpanded = false }, onSnooze)
+        SnoozeTimesMenu(
+            expanded = snoozeExpanded,
+            environmentId = thread.environmentId,
+            presets = snoozePresets,
+            row = latestRow,
+            onDismiss = { snoozeExpanded = false },
+            onPick = onSnooze,
+        )
     }
 }
 
