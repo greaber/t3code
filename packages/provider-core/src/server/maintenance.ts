@@ -17,6 +17,8 @@ export interface ProviderMaintenanceCapabilities {
   readonly compareVersions?: (current: string, latest: string) => number;
   /** Resolved executable path for advisories when no update command is proven. */
   readonly installPath?: string;
+  /** Local launchers still in use, including ones no longer selected for new sessions. */
+  readonly leasedInstallPaths?: ReadonlyArray<string>;
   /** Displayed for manual updates; never executed by T3 Code. */
   readonly manualCommand?: string;
 }

@@ -466,6 +466,8 @@ it.effect.each([
   "manual",
   "paused manual",
   "changed model",
+  "changed options",
+  "same options",
   "changed permissions",
   "paused scheduled",
 ] as const)("recovers only an unchanged continue target after an accepted launch (%s)", (mode) =>
@@ -484,11 +486,18 @@ it.effect.each([
       at,
     );
     yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue', last_run_at = ${at}`;
+    const model = {
+      instanceId: "codex",
+      model: "gpt-5",
+      ...(mode.endsWith("options") ? { options: [{ id: "reasoningEffort", value: "high" }] } : {}),
+    };
+    if (mode.endsWith("options"))
+      yield* sql`UPDATE scheduled_tasks SET model_selection_json = ${JSON.stringify(model)}`;
     yield* sql`
         INSERT INTO orchestration_v2_projection_threads (
           thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
           created_at, updated_at, payload_json
-        ) VALUES ('thread:first', 'project:test', 'First', 'codex', 'full-access', 'default', ${at}, ${at}, '{"modelSelection":{"instanceId":"codex","model":"gpt-5"}}')
+        ) VALUES ('thread:first', 'project:test', 'First', 'codex', 'full-access', 'default', ${at}, ${at}, ${JSON.stringify({ modelSelection: model })})
       `;
     yield* sql`
         INSERT INTO orchestration_command_receipts
@@ -499,6 +508,8 @@ it.effect.each([
     // A settings change can have the same timestamp as dispatch.
     if (mode === "changed permissions")
       yield* sql`UPDATE scheduled_tasks SET runtime_mode = 'approval-required'`;
+    if (mode === "changed options")
+      yield* sql`UPDATE scheduled_tasks SET model_selection_json = json_set(model_selection_json, '$.options[0].value', 'medium')`;
     if (mode === "changed model")
       yield* sql`UPDATE scheduled_tasks SET model_selection_json = '{"instanceId":"codex","model":"new-model"}'`;
     yield* TestClock.setTime(Date.parse(at) + 1_000);

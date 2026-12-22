@@ -338,13 +338,20 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               candidate.instanceId,
               candidate.driver,
             );
-          const other = capabilities.installPath;
-          const matches =
-            capabilities.update?.lockKey === lockKey ||
-            (other !== undefined &&
+          if (capabilities.update?.lockKey === lockKey) return [candidate.instanceId];
+          if (!installPath) return [];
+          for (const other of [
+            capabilities.installPath,
+            ...(capabilities.leasedInstallPaths ?? []),
+          ]) {
+            if (
+              other &&
               (other === installPath ||
-                (realPath && (yield* realPathWithoutNativeResolver(other)) === realPath)));
-          return matches ? [candidate.instanceId] : [];
+                (realPath && (yield* realPathWithoutNativeResolver(other)) === realPath))
+            )
+              return [candidate.instanceId];
+          }
+          return [];
         }),
       { concurrency: "unbounded" },
     );

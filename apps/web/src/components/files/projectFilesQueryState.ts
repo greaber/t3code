@@ -6,6 +6,7 @@ import {
   type ProjectListEntriesResult,
   ProjectReadFileError,
   type ProjectReadFileResult,
+  T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -83,8 +84,7 @@ export function getProjectFileQueryAtom(
     input: {
       cwd,
       relativePath: relativePath ?? EMPTY_PROJECT_FILE_PATH,
-      // Deletion must replace stale text in the cache. A transient read failure retains it.
-      allowMissing: true,
+      ...(relativePath === T3_PROJECT_FILE_NAME ? { allowMissing: true } : {}),
     },
   });
 }
@@ -314,7 +314,13 @@ export function useProjectFileQuery(
   const cause = failureCause(result);
   const readError = isProjectReadFileError(cause) ? cause : null;
   const optimisticFile = enabled && canReadFiles && relativePath !== null ? optimisticResult : null;
-  const data = canReadFiles ? (optimisticFile?.data ?? (isMissing ? null : readData)) : null;
+  // After dropping a draft, a failed path lookup must show the attempted path, not cached text.
+  const unresolved =
+    readError?.operation === "realpath-target" ||
+    readError?.operation === "realpath-workspace-root";
+  const data = canReadFiles
+    ? (optimisticFile?.data ?? (isMissing || unresolved ? null : readData))
+    : null;
   const isNotFile = readError?.failure === "path_not_file";
 
   return {

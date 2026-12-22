@@ -1134,90 +1134,95 @@ describe("providerMaintenanceRunner", () => {
     );
   });
 
-  it.effect("holds every instance that shares the updated installation", () => {
-    const CODEX_WORK_INSTANCE_ID = ProviderInstanceId.make("codex_work");
-    const localAccount = ProviderInstanceId.make("codex_local_account");
-    const updateStarted = Deferred.makeUnsafe<void>();
-    const log: Array<string> = [];
-    return Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "t3-shared-install-" });
-      const path = yield* Path.Path;
-      const real = path.join(prefix, "codex");
-      // Windows symlinks require privileges the test user may not have.
-      const linked = path.sep === "\\" ? real : path.join(prefix, "on-path");
-      yield* fs.writeFileString(real, "");
-      if (linked !== real) yield* fs.symlink(real, linked);
-      const { registry } = yield* makeRegistry(
-        [
-          baseProvider,
-          { ...baseProvider, instanceId: CODEX_WORK_INSTANCE_ID },
-          { ...baseProvider, instanceId: localAccount },
-          baseOpenCodeProvider,
-        ],
-        { installedVersionAfterUpdate: "1.0.0" },
-      );
-      // OpenCode installs into the same npm prefix, so it shares the lock key but not the package.
-      const updater = yield* makeTestRunner({
-        ...registry,
-        getProviderMaintenanceCapabilitiesForInstance: (instanceId, provider) =>
-          Effect.succeed({
-            ...lifecycleFor(provider),
-            ...(instanceId === localAccount ? { update: null } : {}),
-            ...(instanceId === CODEX_WORK_INSTANCE_ID
-              ? {}
-              : { installPath: instanceId === localAccount ? linked : real }),
-          }),
-      });
-      const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
+  it.effect.each(["available", "withdrawn"] as const)(
+    "holds every instance that shares the updated installation (%s)",
+    (status) => {
+      const CODEX_WORK_INSTANCE_ID = ProviderInstanceId.make("codex_work");
+      const localAccount = ProviderInstanceId.make("codex_local_account");
+      const updateStarted = Deferred.makeUnsafe<void>();
+      const log: Array<string> = [];
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "t3-shared-install-" });
+        const path = yield* Path.Path;
+        const real = path.join(prefix, "codex");
+        // Windows symlinks require privileges the test user may not have.
+        const linked = path.sep === "\\" ? real : path.join(prefix, "on-path");
+        yield* fs.writeFileString(real, "");
+        if (linked !== real) yield* fs.symlink(real, linked);
+        const { registry } = yield* makeRegistry(
+          [
+            baseProvider,
+            { ...baseProvider, instanceId: CODEX_WORK_INSTANCE_ID },
+            { ...baseProvider, instanceId: localAccount },
+            baseOpenCodeProvider,
+          ],
+          { installedVersionAfterUpdate: "1.0.0" },
+        );
+        // OpenCode installs into the same npm prefix, so it shares the lock key but not the package.
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: (instanceId, provider) =>
+            Effect.succeed({
+              ...lifecycleFor(provider),
+              ...(instanceId === localAccount ? { update: null } : {}),
+              ...(instanceId === CODEX_WORK_INSTANCE_ID
+                ? {}
+                : instanceId === localAccount && status === "withdrawn"
+                  ? { leasedInstallPaths: [linked] }
+                  : { installPath: instanceId === localAccount ? linked : real }),
+            }),
+        });
+        const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
 
-      const update = yield* updater.updateProvider(CODEX_DRIVER).pipe(Effect.forkScoped);
-      yield* Deferred.await(updateStarted);
-      const shared = yield* gate
-        .execute(
-          CODEX_WORK_INSTANCE_ID,
-          Effect.sync(() => log.push("shared installation ran")),
-        )
-        .pipe(Effect.forkScoped);
-      const account = yield* gate
-        .execute(
-          localAccount,
-          Effect.sync(() => log.push("account ran")),
-        )
-        .pipe(Effect.forkScoped({ startImmediately: true }));
-      assert.deepStrictEqual(log, []);
-      const other = yield* gate
-        .execute(
-          OPENCODE_INSTANCE_ID,
-          Effect.sync(() => log.push("other driver ran")),
-        )
-        .pipe(Effect.forkScoped);
-      yield* TestClock.adjust("1 minute");
-      yield* Fiber.join(update);
-      yield* Fiber.join(shared);
-      yield* Fiber.join(other);
-      yield* Fiber.join(account);
+        const update = yield* updater.updateProvider(CODEX_DRIVER).pipe(Effect.forkScoped);
+        yield* Deferred.await(updateStarted);
+        const shared = yield* gate
+          .execute(
+            CODEX_WORK_INSTANCE_ID,
+            Effect.sync(() => log.push("shared installation ran")),
+          )
+          .pipe(Effect.forkScoped);
+        const account = yield* gate
+          .execute(
+            localAccount,
+            Effect.sync(() => log.push("account ran")),
+          )
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        assert.deepStrictEqual(log, []);
+        const other = yield* gate
+          .execute(
+            OPENCODE_INSTANCE_ID,
+            Effect.sync(() => log.push("other driver ran")),
+          )
+          .pipe(Effect.forkScoped);
+        yield* TestClock.adjust("1 minute");
+        yield* Fiber.join(update);
+        yield* Fiber.join(shared);
+        yield* Fiber.join(other);
+        yield* Fiber.join(account);
 
-      assert.deepStrictEqual(log.slice(0, 2), ["other driver ran", "update command exited"]);
-      assert.sameMembers(log.slice(2), ["shared installation ran", "account ran"]);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          ProviderInstallationGate.layer,
-          layerNonWindowsPlatform,
-          layerLatestVersionHttpClient("1.0.0"),
-          layerMockSpawner(() => ({
-            exitCode: Deferred.succeed(updateStarted, undefined).pipe(
-              Effect.andThen(Effect.sleep("1 minute")),
-              Effect.andThen(Effect.sync(() => log.push("update command exited"))),
-              Effect.as(ChildProcessSpawner.ExitCode(0)),
-            ),
-          })),
+        assert.deepStrictEqual(log.slice(0, 2), ["other driver ran", "update command exited"]);
+        assert.sameMembers(log.slice(2), ["shared installation ran", "account ran"]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            ProviderInstallationGate.layer,
+            layerNonWindowsPlatform,
+            layerLatestVersionHttpClient("1.0.0"),
+            layerMockSpawner(() => ({
+              exitCode: Deferred.succeed(updateStarted, undefined).pipe(
+                Effect.andThen(Effect.sleep("1 minute")),
+                Effect.andThen(Effect.sync(() => log.push("update command exited"))),
+                Effect.as(ChildProcessSpawner.ExitCode(0)),
+              ),
+            })),
+          ),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
   it.effect("finishes a queued update whose caller is interrupted", () =>
     Effect.gen(function* () {

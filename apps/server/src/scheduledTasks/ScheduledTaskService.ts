@@ -929,6 +929,8 @@ export const layer = Layer.effect(
           AND t.runtime_mode = scheduled_tasks.runtime_mode
           AND json_extract(t.payload_json, '$.modelSelection.model') =
             json_extract(scheduled_tasks.model_selection_json, '$.model')
+          AND coalesce(json_extract(t.payload_json, '$.modelSelection.options'), '[]') =
+            coalesce(json_extract(scheduled_tasks.model_selection_json, '$.options'), '[]')
           AND json_extract(t.payload_json, '$.modelSelection.instanceId') = coalesce(
             json_extract(scheduled_tasks.model_selection_json, '$.instanceId'),
             json_extract(scheduled_tasks.model_selection_json, '$.provider')

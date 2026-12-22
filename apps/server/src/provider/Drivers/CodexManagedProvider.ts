@@ -225,6 +225,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           provider: DRIVER,
           packageName: null,
           update: null,
+          leasedInstallPaths: runtime.leasedInstallPaths(),
           ...(Option.isSome(executable) && executable.value.source === "local"
             ? { installPath: executable.value.executablePath }
             : {}),

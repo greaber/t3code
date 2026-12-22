@@ -298,7 +298,18 @@ describe("project query refresh", () => {
       ["transient refresh failure", failure("operation_failed", true), true, false, contents],
       [
         "deleted during editing",
-        AsyncResult.success({ ...contents, contents: "", exists: false }),
+        AsyncResult.failure(
+          Cause.fail(
+            new ProjectReadFileError({
+              cwd: "/repo",
+              relativePath: "src/preview.ts",
+              failure: "operation_failed",
+              operation: "realpath-target",
+              resolvedPath: "/repo/src/preview.ts",
+            }),
+          ),
+          { previousSuccess: Option.some(success) },
+        ),
         false,
         false,
         null,
@@ -322,9 +333,9 @@ describe("project query refresh", () => {
         if (label === "deleted during editing") {
           expect(projectMocks.readFile).toHaveBeenLastCalledWith({
             environmentId,
-            input: { cwd: "/repo", relativePath: "src/preview.ts", allowMissing: true },
+            input: { cwd: "/repo", relativePath: "src/preview.ts" },
           });
-          expect(query.error).toContain("does not exist");
+          expect(query.readError?.resolvedPath).toBe("/repo/src/preview.ts");
         }
         expect(query.isFile, label).toBe(isFile);
         expect(query.isNotFile, label).toBe(isNotFile);
