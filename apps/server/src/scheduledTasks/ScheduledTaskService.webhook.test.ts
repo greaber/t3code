@@ -1637,6 +1637,82 @@ it.effect("guards bad-signature floods separately from valid run admission", () 
   ),
 );
 
+it.effect("a paused coalesced webhook keeps the replay key of its accepted launch on restart", () =>
+  withService(({ service, sql }) =>
+    Effect.gen(function* () {
+      const { task } = yield* service.upsert(
+        yield* webhookTaskInput({
+          schedule: {
+            type: "webhook",
+            dedupe: { replayKey: "{{body}}", coalesceKey: "{{body}}", coalesceWindowSeconds: 10 },
+          },
+        }),
+      );
+      const request = requestFor(task);
+      const accepted = yield* service.triggerWebhook(request);
+      assert.equal(accepted._tag, "accepted");
+      if (accepted._tag !== "accepted") return;
+      const command = `scheduled-task:${task.id}:webhook:${accepted.deliveryId}`;
+      yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running'`;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 0, last_run_status = 'running', last_run_at = ${task.createdAt},
+        last_run_webhook_delivery_id = ${accepted.deliveryId}`;
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (${command}, 'thread', 'thread-1', 'thread.create', ${task.createdAt}, 1, 'accepted', NULL)
+      `;
+      const workers = new Map<string, Effect.Effect<void>>();
+      yield* withService(
+        ({ service: restarted, launches }) =>
+          Effect.gen(function* () {
+            yield* drainPendingDispatch(workers);
+            assert.equal(yield* Queue.size(launches), 0);
+            assert.isEmpty(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`);
+            assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys`, 1);
+            const [recovered] = (yield* restarted.list()).tasks;
+            assert.equal(recovered?.runCount, 1);
+            assert.isFalse(recovered?.enabled);
+          }),
+        { sql, workers },
+      );
+    }),
+  ),
+);
+
+it.effect("a lost launch reply keeps the accepted webhook's replay key", () =>
+  Effect.gen(function* () {
+    const gate = yield* Deferred.make<void>();
+    yield* withService(
+      ({ service, sql, launches }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({
+              schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
+            }),
+          );
+          const request = requestFor(task);
+          const delivery = yield* waitForSpan(
+            service.triggerWebhook(request),
+            "ScheduledTaskService.runWebhookDelivery",
+          ).pipe(Effect.forkChild);
+          const { commandId } = yield* Queue.take(launches);
+          yield* sql`
+            INSERT INTO orchestration_command_receipts
+              (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+            VALUES (${commandId}, 'thread', 'thread-1', 'thread.create', ${task.createdAt}, 1, 'accepted', NULL)
+          `;
+          yield* Deferred.succeed(gate, undefined);
+          yield* Fiber.join(delivery);
+          const retry = yield* service.triggerWebhook(request);
+          assert.equal(retry._tag === "accepted" && retry.outcome, "duplicate");
+          assert.equal((yield* service.list()).tasks[0]!.runCount, 1);
+          assert.equal(yield* Queue.size(launches), 0);
+        }),
+      { gate, failLaunches: { remaining: 1 } },
+    );
+  }),
+);
+
 it.effect("start failures release both replay keys and relay claims for redelivery", () =>
   withService(
     ({ service, sql, launches }) =>

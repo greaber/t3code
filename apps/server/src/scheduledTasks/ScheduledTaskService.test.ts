@@ -416,6 +416,33 @@ it.effect("a server stop before a one-time run is dispatched still sends it afte
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each(["scheduled", "manual"] as const)(
+  "a restart recovers the first thread accepted for a %s continue task",
+  (trigger) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const at = "2026-09-09T12:00:00.000Z";
+      yield* insertRow(sql, { id: "interrupted", next: at, enabled: 1, status: "running" }, at);
+      yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue', last_run_at = ${at}`;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, payload_json
+        ) VALUES ('thread:first', 'project:test', 'First', 'codex', 'full-access', 'default', ${at}, ${at}, '{}')
+      `;
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (${`scheduled-task:interrupted:${Date.parse(at)}:${trigger}`}, 'thread',
+          'thread:first', 'thread.create', ${at}, 1, 'accepted', NULL)
+      `;
+      yield* TestClock.setTime(Date.parse(at) + 1_000);
+      assert.isEmpty(yield* captureRestartDispatches());
+      const [row] = yield* sql<{ thread_id: string | null }>`SELECT thread_id FROM scheduled_tasks`;
+      assert.equal(row?.thread_id, "thread:first");
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 const restartAfterInterruptedFixedTimeRun = (options: {
   readonly accepted: boolean;
   readonly slotAlreadyCompleted?: boolean;
