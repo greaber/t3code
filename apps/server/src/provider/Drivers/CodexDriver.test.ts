@@ -240,6 +240,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Effect.forkScoped,
         );
         yield* Deferred.await(startupChecksInterrupted);
+        expect(yield* instance.snapshot.resolveMaintenance()).toMatchObject({
+          update: null,
+          installPath: executable.executablePath,
+        });
         const refresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
         if (replacementTiming === "during-probe") {
           yield* Deferred.await(probeEntered);

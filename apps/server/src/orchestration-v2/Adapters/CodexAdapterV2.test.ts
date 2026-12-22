@@ -35,7 +35,7 @@ import {
   TurnItemId,
   type ServerProviderModel,
 } from "@t3tools/contracts";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as CodexClient from "effect-codex-app-server/client";
 import type { CodexHostConnection } from "../../process/codexHostClient.ts";
 import * as CodexReplay from "effect-codex-app-server/replay";
@@ -2201,6 +2201,7 @@ describe("CodexAdapterV2 session initialize", () => {
           )
             return Deferred.succeed(active, event.providerTurn);
           if (event.type === "turn_item.updated") {
+            session.runtime.onTurnItemDelivered?.(event.turnItem);
             if (event.turnItem.type === "error" && event.turnItem.retry?.retryDelayMs != null)
               return Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs);
             if (
@@ -2488,22 +2489,38 @@ describe("CodexAdapterV2 session initialize", () => {
         return;
       }
       yield* rejoin;
-      if (liveCompletion) {
+      if (liveCompletion || uncommitted || capture) {
         const idle = { ...turn, runningCommandIds: [] };
-        assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([idle]));
-        assert.isTrue(yield* resumed.runtime.parkForRestart!([idle]));
-        assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, []);
-        return;
+        if (liveCompletion)
+          assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([idle]));
+        const expected = liveCompletion ? command.id : uncommitted ? saved.id : app.id;
+        const delivered = yield* resumed.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === expected &&
+              event.turnItem.status === "completed",
+          ),
+          Stream.runHead,
+        );
+        const event = Option.getOrThrow(delivered);
+        if (event.type === "turn_item.updated")
+          resumed.runtime.onTurnItemDelivered?.(event.turnItem);
+        if (liveCompletion) {
+          assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([idle]));
+          assert.isTrue(yield* resumed.runtime.parkForRestart!([idle]));
+          assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, []);
+          return;
+        }
       }
-      if (reasoning || capture) {
+      if (reasoning) {
         const observed = yield* resumed.events.pipe(
           Stream.filter(
             (event) =>
               event.type === "turn_item.updated" &&
               event.turnItem.status === "completed" &&
-              (reasoning
-                ? event.turnItem.type === "reasoning" && event.turnItem.text === "final summary"
-                : event.turnItem.nativeItemRef?.nativeId === app.id),
+              event.turnItem.type === "reasoning" &&
+              event.turnItem.text === "final summary",
           ),
           Stream.runHead,
         );
@@ -3415,6 +3432,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Stream.runForEach((event) =>
           Effect.sync(() => {
             events.push(event);
+            if (event.type === "turn_item.updated") runtime.onTurnItemDelivered?.(event.turnItem);
           }).pipe(
             Effect.andThen(
               event.type === "turn.terminal"
@@ -15190,6 +15208,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ? Deferred.succeed(appCaptured, event.turnItem)
           : Effect.void,
       );
+      const acknowledge = harness.runtime.onTurnItemDelivered!;
+      using delivery = vi
+        .spyOn(harness.runtime, "onTurnItemDelivered")
+        .mockImplementation((item) => {
+          if (item.type !== "dynamic_tool" || item.status !== "completed") acknowledge(item);
+        });
       const now = yield* DateTime.now;
 
       yield* harness.runtime.startTurn(
@@ -15202,6 +15226,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         }),
       );
       const item = yield* Deferred.await(appCaptured);
+      assert.isTrue(yield* harness.hasPendingBackgroundWork);
+      assert.isTrue(delivery.mock.calls.some(([update]) => update === item));
+      acknowledge(item);
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
 
       const completedRows = harness.events.filter(
