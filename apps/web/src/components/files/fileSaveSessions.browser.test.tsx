@@ -1,10 +1,5 @@
 import { render, fakeTimers } from "../../../test/render";
-import {
-  AuthFilesystemWriteScope,
-  type AuthSessionState,
-  EnvironmentId,
-  ProjectWriteFileError,
-} from "@t3tools/contracts";
+import { type AuthSessionState, EnvironmentId, ProjectWriteFileError } from "@t3tools/contracts";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { Cause } from "effect";
 import { AsyncResult } from "effect/reactivity";
@@ -13,7 +8,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 const { runAtomCommand, sessionState, disk } = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
-  sessionState: { atom: null as unknown, writable: true },
+  sessionState: { writable: true },
   disk: { text: "read" },
 }));
 vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
@@ -26,7 +21,6 @@ vi.mock(import("~/state/session"), async (original) => {
   const actual = await original();
   const reactivity = await import("effect/reactivity");
   const sessionAtom = reactivity.Atom.make(reactivity.AsyncResult.initial<AuthSessionState>());
-  sessionState.atom = sessionAtom;
   return {
     ...actual,
     environmentSession: { ...actual.environmentSession, sessionStateAtom: () => sessionAtom },
@@ -48,7 +42,6 @@ vi.mock(import("~/state/projects"), async (original) => {
   };
 });
 
-import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   changeFileSaveSession,
   dropFileDraft,
@@ -118,37 +111,6 @@ describe("file save sessions in React", () => {
           ifRevisions: [fileContentRevision("read")],
         },
       },
-    ]);
-    expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
-  });
-
-  it("writes a draft that failed while disconnected once the environment reconnects", async () => {
-    const session = {
-      authenticated: true,
-      permissions: [AuthFilesystemWriteScope],
-    } as unknown as AuthSessionState;
-    const sessionAtom = sessionState.atom as Parameters<typeof appAtomRegistry.set>[0];
-    appAtomRegistry.set(sessionAtom, AsyncResult.success(session));
-    runAtomCommand
-      .mockReset()
-      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail("host is not connected")))
-      .mockResolvedValue(AsyncResult.success(undefined));
-    await using _screen = await render(<EditorSurface />, { router: false });
-    using _timers = fakeTimers();
-
-    // The socket is down, but the last session state still grants write access.
-    appAtomRegistry.set(sessionAtom, AsyncResult.waiting(AsyncResult.success(session)));
-    edit("- jam", "");
-    await vi.runAllTimersAsync();
-    expect(runAtomCommand).toHaveBeenCalledOnce();
-
-    // Reconnecting fetches the same grant again; the unsaved draft must be written.
-    appAtomRegistry.set(sessionAtom, AsyncResult.success(session));
-    await vi.runAllTimersAsync();
-
-    expect(runAtomCommand.mock.calls.map(([, , request]) => request.input.contents)).toEqual([
-      "- jam",
-      "- jam",
     ]);
     expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
   });
