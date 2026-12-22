@@ -47,6 +47,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../../session-logic";
+import { isAsyncAnswerMessageId, type QuestionReply } from "../../questionAnswers";
 import { type ChatMessage, type ProposedPlan, type TurnDiffSummary } from "../../types";
 import {
   idleCompactionOf,
@@ -527,7 +528,7 @@ export type MessagesTimelineRow = MessagesTimelineRowContent & {
 export function timelineRowHistoryEndOrdinal(row: MessagesTimelineRow): number | undefined {
   switch (row.kind) {
     case "message":
-      return row.projectedItem?.item.ordinal;
+      return row.projectedItem?.item.ordinal ?? row.historyEndOrdinal;
     case "event":
       return row.subagents?.at(-1)?.item.ordinal ?? row.projectedItem.item.ordinal;
     case "work":
@@ -651,6 +652,8 @@ type MessagesTimelineRowContent =
       createdAt: string;
       message: ChatMessage;
       projectedItem?: OrchestrationV2ProjectedTurnItem;
+      /** Set when the message answers an agent's questions, one bubble each. */
+      replies?: ReadonlyArray<QuestionReply>;
       showAssistantMeta: boolean;
       suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
@@ -757,6 +760,11 @@ export function resolveAssistantMessageCopyState({
     text: hasText ? (visible ? renderCodexDirectivesForCopy(text) : text) : null,
     visible,
   };
+}
+
+/** An answer to a question can read `/compact` without being one. */
+function isCompactionPrompt(message: ChatMessage): boolean {
+  return isCompactionCommandMessage(message) && !isAsyncAnswerMessageId(message.id);
 }
 
 function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<TimelineEntry>) {
@@ -884,7 +892,8 @@ function deriveSupersededAttemptFolds(
       entry.kind === "sent-message" ||
       timelineEntryIsPersistentResourceCard(entry) ||
       liveSubagentEntryIds.has(entry.id) ||
-      (entry.kind === "work" && entry.entry.itemType === "system_notice")
+      (entry.kind === "work" &&
+        (entry.entry.itemType === "system_notice" || entry.answer !== undefined))
     ) {
       continue;
     }
@@ -1294,14 +1303,16 @@ function deriveTurnFolds(input: {
     const segmentHiddenIds = (entries: ReadonlyArray<TimelineEntry>) =>
       new Set(entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])));
     const firstSegment = group.entries.slice(0, group.steerSegments[0]?.startIndex);
-    foldsByAnchorEntryId.set(group.anchorEntryId, {
-      runId,
-      anchorEntryId: group.anchorEntryId,
-      createdAt: group.startBoundary ?? firstEntry.createdAt,
-      hiddenEntryIds: segmentHiddenIds(firstSegment),
-      entryIds: new Set(firstSegment.map((entry) => entry.id)),
-      label,
-    });
+    if (hidesNonCompactionWork(firstSegment)) {
+      foldsByAnchorEntryId.set(group.anchorEntryId, {
+        runId,
+        anchorEntryId: group.anchorEntryId,
+        createdAt: group.startBoundary ?? firstEntry.createdAt,
+        hiddenEntryIds: segmentHiddenIds(firstSegment),
+        entryIds: new Set(firstSegment.map((entry) => entry.id)),
+        label,
+      });
+    }
     for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
       const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
       const anchorEntry = entries[0];
@@ -1852,7 +1863,7 @@ export function deriveMessagesTimelineRows(
     if (
       entry.kind === "message" &&
       entry.message.runId !== null &&
-      isCompactionCommandMessage(entry.message)
+      isCompactionPrompt(entry.message)
     ) {
       compactionRuns.set(entry.message.runId, idleCompactionOf(entry.message));
     } else if (entry.kind === "work" && entry.entry.runId) {
@@ -1896,7 +1907,7 @@ export function deriveMessagesTimelineRows(
       (entry) =>
         timelineEntryRunId(entry) === unsettledRunId &&
         !timelineEntryIsCompaction(entry) &&
-        !(entry.kind === "message" && isCompactionCommandMessage(entry.message)),
+        !(entry.kind === "message" && isCompactionPrompt(entry.message)),
     );
   const runningCompactionRunId =
     activeRunIsCompaction && !compactionRunFinished ? unsettledRunId : null;
@@ -2091,6 +2102,20 @@ export function deriveMessagesTimelineRows(
       timelineEntry.entry.questionAnswer !== undefined &&
       claudeResumeCompactionAge(timelineEntry.entry.questionAnswer) !== null
     ) {
+      continue;
+    }
+
+    if (timelineEntry.kind === "work" && timelineEntry.answer) {
+      nextRows.push({
+        kind: "message",
+        id: timelineEntry.id,
+        createdAt: timelineEntry.createdAt,
+        historyEndOrdinal: timelineEntryHistoryOrdinal(timelineEntry),
+        ...timelineEntry.answer,
+        showAssistantMeta: false,
+        showAssistantCopyButton: false,
+        assistantCopyStreaming: false,
+      });
       continue;
     }
 
@@ -2325,8 +2350,7 @@ export function deriveMessagesTimelineRows(
     }
 
     const compactionRunId = timelineEntry.message.runId;
-    const compactionRun =
-      compactionRunId !== null && isCompactionCommandMessage(timelineEntry.message);
+    const compactionRun = compactionRunId !== null && isCompactionPrompt(timelineEntry.message);
     if (compactionRun) {
       if (!compactedRunIds.has(compactionRunId) && compactionRunId !== activeCompactionRunId) {
         const pending = compactionRunId === runningCompactionRunId;
@@ -2365,6 +2389,7 @@ export function deriveMessagesTimelineRows(
       ...(timelineEntry.projectedItem === undefined
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
+      ...(timelineEntry.replies === undefined ? {} : { replies: timelineEntry.replies }),
       showAssistantMeta,
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
@@ -2674,6 +2699,7 @@ function replaceStreamingMessageRows(
       continue;
     }
     if (entry.kind !== "message" || previousEntry.kind !== "message") return null;
+    if (entry.replies !== previousEntry.replies) return null;
     if (
       entry.projectedItem !== previousEntry.projectedItem &&
       (entry.projectedItem === undefined ||
@@ -2959,6 +2985,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.message === bm.message &&
         a.projectedItem === bm.projectedItem &&
+        a.replies === bm.replies &&
         a.showAssistantMeta === bm.showAssistantMeta &&
         a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&

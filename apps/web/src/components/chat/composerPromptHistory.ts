@@ -235,6 +235,16 @@ export interface ComposerPromptHistoryWindow {
   readonly history: Pick<ThreadHistoryMeta, "historyCursor" | "gaps">;
 }
 
+/** The messages an entry shows; a blocking answer counts only where the user typed it. */
+function shownMessages(entry: TimelineEntry): ReadonlyArray<ComposerPromptHistoryMessage> {
+  if (entry.kind === "message") return [entry.message];
+  if (entry.kind !== "work" || !entry.answer) return [];
+  const { message, replies } = entry.answer;
+  return replies.flatMap(({ text, typed }, index) =>
+    typed ? [{ id: `${message.id}:${index}`, role: message.role, text }] : [],
+  );
+}
+
 // A jump to an old search result can leave a gap. Only the continuous tail is safe to
 // walk until the gap is filled, even if an older prompt is already on screen.
 export function stepInPromptHistoryWindow(
@@ -244,12 +254,15 @@ export function stepInPromptHistoryWindow(
   currentPrompt: string,
 ) {
   const gap = source.history.gaps?.at(-1);
-  const messages = source.entries.flatMap((entry) =>
-    entry.kind === "message" &&
-    (gap === undefined || !entry.projectedItem || entry.projectedItem.item.ordinal >= gap.ordinal)
-      ? [entry.message]
-      : [],
-  );
+  const messages = source.entries.flatMap((entry) => {
+    const row =
+      entry.kind === "message"
+        ? entry.projectedItem
+        : entry.kind === "work"
+          ? entry.entry.projectedItem
+          : undefined;
+    return gap === undefined || !row || row.item.ordinal >= gap.ordinal ? shownMessages(entry) : [];
+  });
   const entries = buildComposerPromptHistoryEntries(messages);
   const step = stepComposerPromptHistory({ direction, entries, position, currentPrompt });
   const cursor = gap?.cursor ?? source.history.historyCursor;

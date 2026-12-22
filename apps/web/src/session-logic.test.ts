@@ -1231,13 +1231,13 @@ describe("native provider presentation in the v2 timeline", () => {
     item,
   });
 
-  it("keeps async answers in the question row, including incrementally appended replies", () => {
+  it("shows an async answer only as its message, whichever of the two arrives first", () => {
     const requestId = RuntimeRequestId.make("question");
     const question: OrchestrationV2TurnItem = {
       ...base,
       type: "user_input_request",
       requestId,
-      questions: [],
+      questions: [{ id: "color", header: "Color", question: "Which color?", options: [] }],
       questionAnswer: { requestId, answers: { color: "Blue" }, attachmentsByQuestionId: {} },
     };
     const reply: OrchestrationV2TurnItem = {
@@ -1246,36 +1246,106 @@ describe("native provider presentation in the v2 timeline", () => {
       type: "user_message",
       messageId: MessageId.make(`async-answer:${requestId}`),
       inputIntent: "steer",
-      text: "Which color?\nBlue",
+      text: "Blue",
       createdBy: "user",
       creationSource: "server",
       attachments: [],
     };
     const input = { visibleTurnItems: [visible(question)], optimisticMessages: [] };
+    // Older servers do not mark the card, so until its message loads the card holds the only copy.
     const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
+    expect(previous.entries).toMatchObject([
+      { kind: "work", answer: { replies: [{ questions: ["Which color?"], text: "Blue" }] } },
+    ]);
     const nextInput = { ...input, visibleTurnItems: [...input.visibleTurnItems, visible(reply)] };
     const next = deriveTimelineEntriesFromVisibleTurnItemsWithState(nextInput, previous);
     expect(next.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(nextInput));
-    expect(next.entries).toHaveLength(1);
+    expect(next.entries).toMatchObject([
+      { kind: "work" },
+      { kind: "message", replies: [{ questions: ["Which color?"], text: "Blue" }] },
+    ]);
+    expect(next.entries[0]).not.toHaveProperty("answer");
+    expect(next.entries[0]).not.toHaveProperty("entry.questionAnswer");
+
     const replyFirst = { ...input, visibleTurnItems: [visible(reply)] };
     const replyProjection = deriveTimelineEntriesFromVisibleTurnItemsWithState(replyFirst);
+    expect(replyProjection.entries).toMatchObject([
+      { kind: "message", id: reply.messageId, message: { text: "Blue" } },
+    ]);
     const questionAfterReply = {
       ...input,
       visibleTurnItems: [...replyFirst.visibleTurnItems, visible(question)],
     };
-    expect(
-      deriveTimelineEntriesFromVisibleTurnItemsWithState(questionAfterReply, replyProjection)
-        .entries,
-    ).toEqual(deriveTimelineEntriesFromVisibleTurnItems(questionAfterReply));
+    const both = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      questionAfterReply,
+      replyProjection,
+    );
+    expect(both.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(questionAfterReply));
+    expect(both.entries).toMatchObject([
+      { kind: "message", id: reply.messageId, replies: [{ text: "Blue" }] },
+      { kind: "work" },
+    ]);
+    expect(both.entries[1]).not.toHaveProperty("answer");
+  });
 
-    expect(next.entries[0]).toMatchObject({
-      kind: "work",
-      entry: { questionAnswer: question.questionAnswer },
+  it("never answers from a card whose answer was sent as a message", () => {
+    const requestId = RuntimeRequestId.make("question");
+    const card: OrchestrationV2TurnItem = {
+      ...base,
+      type: "user_input_request",
+      requestId,
+      responseMode: "message",
+      questions: [{ id: "color", header: "Color", question: "Which color?", options: [] }],
+      questionAnswer: { requestId, answers: { color: "Blue" }, attachmentsByQuestionId: {} },
+    };
+    // Queued, cancelled, rewound and forked-away answers have no message here.
+    const [entry] = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [visible(card)],
+      optimisticMessages: [],
     });
-    expect(
-      deriveTimelineEntriesFromVisibleTurnItems({ ...input, visibleTurnItems: [visible(reply)] })[0]
-        ?.kind,
-    ).toBe("message");
+    expect(entry?.kind).toBe("work");
+    expect(entry).not.toHaveProperty("answer");
+    expect(entry).not.toHaveProperty("entry.questionAnswer");
+  });
+
+  it("keeps an answer that reads like a compaction command as an answer", () => {
+    const requestId = RuntimeRequestId.make("question");
+    const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base,
+        type: "user_input_request",
+        requestId,
+        responseMode: "message",
+        questions: [{ id: "next", header: "Next", question: "What next?", options: [] }],
+        questionAnswer: { requestId, answers: { next: "/compact" }, attachmentsByQuestionId: {} },
+      },
+      {
+        ...base,
+        id: TurnItemId.make("answer"),
+        type: "user_message",
+        messageId: MessageId.make(`async-answer:${requestId}`),
+        inputIntent: "turn_start",
+        // The server numbers a leading command so the provider does not run it.
+        text: "1. /compact",
+        createdBy: "user",
+        creationSource: "server",
+        attachments: [],
+      },
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: items.map(visible),
+        optimisticMessages: [],
+      }),
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows.at(-1)).toMatchObject({
+      kind: "message",
+      replies: [{ questions: ["What next?"], text: "/compact" }],
+    });
   });
 
   it("shows a late async answer that started a later run where that run begins", () => {

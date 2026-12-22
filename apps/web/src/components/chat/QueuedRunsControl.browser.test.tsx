@@ -256,6 +256,36 @@ it("links queued assistant quotes to their source and preserves the citation whe
   );
 });
 
+it("names the file when it is the whole queued answer to a question", async () => {
+  setup();
+  const attachments = [
+    { type: "file", id: "plan", name: "rollout-plan.md", mimeType: "text/markdown", sizeBytes: 1 },
+  ];
+  const text = "[Attachment]";
+  state.workflow = {
+    activeRun: { id: "run:active" },
+    queuedRuns: [
+      {
+        run: { id: "run:answer", userMessageId: "async-answer:request" },
+        text,
+        attachments,
+        message: {
+          id: "async-answer:request",
+          role: "user",
+          text,
+          attachments,
+          createdBy: "user",
+          creationSource: "server",
+          createdAt: DateTime.makeUnsafe("2026-07-01T00:00:00Z"),
+        },
+      },
+    ],
+  };
+  await using _screen = await renderQueue();
+  await expect.element(page.getByText("rollout-plan.md", { exact: true })).toBeVisible();
+  await expect.element(page.getByText(text, { exact: true })).not.toBeInTheDocument();
+});
+
 it("shows who sent a queued message and folds automation and agent prompts", async () => {
   setup();
   const message = (id: string, fields: Record<string, unknown>) => ({

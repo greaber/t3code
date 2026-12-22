@@ -1,4 +1,15 @@
-import { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts";
+import {
+  ChatAttachmentId,
+  type ChatFileAttachment,
+  EnvironmentId,
+  MessageId,
+  type OrchestrationV2TurnItem,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import {
   formatComposerContextReference,
   threadContextRecord,
@@ -9,9 +20,12 @@ import {
   buildComposerPromptHistoryEntries,
   recallableComposerPrompt,
   stepComposerPromptHistory,
+  stepInPromptHistoryWindow,
   type ComposerPromptHistoryPosition,
+  type ComposerPromptHistoryWindow,
 } from "./composerPromptHistory";
 import { environmentContextRecord } from "../../lib/composerContextRecords";
+import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
 
 const entries = buildComposerPromptHistoryEntries([
   { id: "m1", role: "user", text: "first" },
@@ -222,5 +236,158 @@ describe("stepComposerPromptHistory", () => {
       currentPrompt: "A",
     });
     expect(step?.prompt).toBe("first");
+  });
+});
+
+describe("stepInPromptHistoryWindow", () => {
+  const threadId = ThreadId.make("thread");
+  const at = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+  const base = (id: string, ordinal: number) => ({
+    id: TurnItemId.make(id),
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "completed" as const,
+    title: null,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+  });
+  const message = (id: string, ordinal: number, text: string): OrchestrationV2TurnItem => ({
+    ...base(id, ordinal),
+    type: "user_message",
+    messageId: MessageId.make(id),
+    inputIntent: "steer",
+    text,
+    createdBy: "user",
+    creationSource: "web",
+    attachments: [],
+  });
+  const card = (
+    id: string,
+    ordinal: number,
+    answers: Readonly<Record<string, string | ReadonlyArray<string>>>,
+    options: {
+      readonly responseMode?: "message";
+      readonly attachment?: ChatFileAttachment;
+    } = {},
+  ): OrchestrationV2TurnItem => ({
+    ...base(id, ordinal),
+    type: "user_input_request",
+    requestId: RuntimeRequestId.make(id),
+    ...(options.responseMode ? { responseMode: options.responseMode } : {}),
+    questions: Object.keys(answers).map((questionId) => ({
+      id: questionId,
+      header: questionId,
+      question: `${questionId}?`,
+      options: [
+        { label: "Warm", description: "Warm", value: "1" },
+        { label: "Cold", description: "Cold" },
+      ],
+    })),
+    questionAnswer: {
+      requestId: id,
+      answers,
+      attachmentsByQuestionId: options.attachment
+        ? Object.fromEntries(Object.keys(answers).map((key) => [key, [options.attachment!]]))
+        : {},
+    },
+  });
+  const entriesOf = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
+    deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: items.map((item, position) => ({
+        position,
+        visibility: "local",
+        sourceThreadId: threadId,
+        sourceItemId: item.id,
+        item,
+      })),
+      optimisticMessages: [],
+    });
+  const recallAll = (source: ComposerPromptHistoryWindow) => {
+    const recalled: string[] = [];
+    let position: ComposerPromptHistoryPosition | null = null;
+    for (;;) {
+      const step = stepInPromptHistoryWindow(source, "backward", position, recalled.at(-1) ?? "");
+      if (step === null || "cursor" in step) return recalled;
+      recalled.push(step.prompt);
+      position = step.position;
+    }
+  };
+
+  it("recalls the messages the conversation shows, in the order it shows them", () => {
+    const plan = 'Attached file "plan.md": "/srv/attachments/plan.md"';
+    const entries = entriesOf([
+      message("first", 1, "first"),
+      card("blocking", 2, {
+        start: "Cold",
+        why: "because of the cache",
+        also: ["1", "Cold"],
+        who: "the data team",
+      }),
+      message("while-asked", 3, "sent while the card was open"),
+      card("async", 4, { how: "slowly", when: "1" }, { responseMode: "message" }),
+      message("async-answer:async", 5, "1. slowly\n\n2. 1"),
+      card("picked", 6, { start: "1" }),
+      card(
+        "attached",
+        7,
+        { file: plan, start: `1\n\n${plan}` },
+        {
+          attachment: {
+            type: "file",
+            id: ChatAttachmentId.make("plan"),
+            name: "plan.md",
+            mimeType: "text/plain",
+            sizeBytes: 1,
+          },
+        },
+      ),
+      // Its turn started after the card was answered, whenever it was sent.
+      message("queued", 8, "queued"),
+    ]);
+    expect(recallAll({ entries, history: { historyCursor: null } })).toEqual([
+      "queued",
+      "1. slowly\n\n2. Warm",
+      "sent while the card was open",
+      "the data team",
+      "because of the cache",
+      "first",
+    ]);
+  });
+
+  it("keeps its place when an older page brings the card of the recalled answer", () => {
+    const answer = message("async-answer:async", 5, "1. slowly\n\n2. 1");
+    const recent = { entries: entriesOf([answer]), history: { historyCursor: "older" } };
+    const first = stepInPromptHistoryWindow(recent, "backward", null, "");
+    if (first === null || "cursor" in first) throw new Error("Expected a recalled answer");
+    expect(first.prompt).toBe("1. slowly\n\n2. 1");
+    expect(stepInPromptHistoryWindow(recent, "backward", first.position, first.prompt)).toEqual({
+      cursor: "older",
+      gapSeamItemId: undefined,
+    });
+
+    const loaded = {
+      entries: entriesOf([
+        message("first", 1, "first"),
+        card("async", 2, { how: "slowly", when: "1" }, { responseMode: "message" }),
+        answer,
+      ]),
+      history: { historyCursor: null },
+    };
+    const older = stepInPromptHistoryWindow(loaded, "backward", first.position, first.prompt);
+    if (older === null || "cursor" in older) throw new Error("Expected an older prompt");
+    expect(older.prompt).toBe("first");
+    expect(
+      stepInPromptHistoryWindow(loaded, "forward", older.position, older.prompt),
+    ).toMatchObject({
+      position: { entryId: "async-answer:async" },
+      prompt: "1. slowly\n\n2. Warm",
+    });
   });
 });

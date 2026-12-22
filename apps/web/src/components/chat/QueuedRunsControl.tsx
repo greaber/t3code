@@ -45,6 +45,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { asyncAnswer, findQuestionCard, isAsyncAnswerMessageId } from "../../questionAnswers";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
 import { cn } from "~/lib/utils";
 import { Button, InlineButton } from "../ui/button";
@@ -305,10 +306,22 @@ export function QueuedRunsControl({
       </span>
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
-          const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
+          const { message } = item;
+          const answer =
+            message && isAsyncAnswerMessageId(message.id)
+              ? asyncAnswer(message, findQuestionCard(message.id, projection?.visibleTurnItems))
+              : undefined;
+          // Images show as thumbnails; any other file sent as the whole answer needs its name.
+          const text = answer
+            ? answer.text ||
+              item.attachments
+                .flatMap((file) => (isImageAttachment(file) ? [] : file.name))
+                .join(", ")
+            : item.text;
+          const previewText = isAttachmentOnlyBootstrapPrompt(text)
             ? ""
             : composerFileLinksToPlainText(
-                replaceComposerContextReferences(item.text, (reference) => reference.label),
+                replaceComposerContextReferences(text, (reference) => reference.label),
               ).trim();
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
           // The server decides on the agent's text, and a goal command can stop the turn.

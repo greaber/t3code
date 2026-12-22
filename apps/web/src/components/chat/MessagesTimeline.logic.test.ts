@@ -36,6 +36,7 @@ import {
   resolveAssistantMessageCopyState,
   resolveTimelineMinimapHitStrip,
   type MessagesTimelineRow,
+  timelineRowHistoryEndOrdinal,
   workEntryDisplayLabel,
   workEntryReadOutput,
 } from "./MessagesTimeline.logic";
@@ -2244,7 +2245,7 @@ describe("deriveMessagesTimelineRows", () => {
     ]);
   });
 
-  it("keeps answered questions in their own row outside tool groups and turn folds", () => {
+  it("keeps answers as your own messages outside tool groups and turn folds", () => {
     const threadId = ThreadId.make("answered-question-thread");
     const runId = RunId.make("answered-question-run");
     const requestId = RuntimeRequestId.make("scope-question");
@@ -2271,7 +2272,7 @@ describe("deriveMessagesTimelineRows", () => {
       type: "command_execution" as const,
       input: `cat ${id}`,
     });
-    const items = (settled: boolean) =>
+    const items = (settled: boolean, async = false) =>
       [
         {
           ...base("prompt", 0, 0),
@@ -2288,7 +2289,14 @@ describe("deriveMessagesTimelineRows", () => {
           ...base("question", 2, 2),
           type: "user_input_request" as const,
           requestId,
-          questions: [],
+          questions: [
+            {
+              id: "scope",
+              header: "Scope",
+              question: "Which repository?",
+              options: [{ label: "The public one", description: "The public one" }],
+            },
+          ],
           questionAnswer: {
             requestId,
             questionTextById: { scope: "Which repository?" },
@@ -2297,6 +2305,20 @@ describe("deriveMessagesTimelineRows", () => {
           },
         },
         command("after", 3, 3),
+        ...(async
+          ? [
+              {
+                ...base("reply", 4, 4),
+                type: "user_message" as const,
+                messageId: MessageId.make(`async-answer:${requestId}`),
+                text: "The private one",
+                attachments: [],
+                inputIntent: "steer" as const,
+                createdBy: "user" as const,
+                creationSource: "server" as const,
+              },
+            ]
+          : []),
         settled
           ? {
               ...base("answer", 4, 5),
@@ -2313,10 +2335,10 @@ describe("deriveMessagesTimelineRows", () => {
         sourceItemId: item.id,
         item,
       }));
-    const rows = (settled: boolean, expandedRunIds?: ReadonlySet<RunId>) =>
+    const rows = (settled: boolean, expandedRunIds?: ReadonlySet<RunId>, async = false) =>
       deriveMessagesTimelineRows({
         timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
-          visibleTurnItems: items(settled),
+          visibleTurnItems: items(settled, async),
           optimisticMessages: [],
         }),
         latestRun: {
@@ -2343,12 +2365,18 @@ describe("deriveMessagesTimelineRows", () => {
               : row.kind,
       );
 
-    expect(shape(rows(true))).toEqual(["user:prompt", "fold", "work:question", "assistant:answer"]);
+    expect(shape(rows(true))).toEqual(["user:prompt", "fold", "user:question", "assistant:answer"]);
+    expect(rows(true)[2]).toMatchObject({
+      message: { text: "The private one" },
+      replies: [{ questions: ["Which repository?"], text: "The private one" }],
+    });
+    // Without its place in the history, "Load skipped turns" would move past the answer.
+    expect(timelineRowHistoryEndOrdinal(rows(true)[2]!)).toBe(2);
     expect(shape(rows(true, new Set([runId])))).toEqual([
       "user:prompt",
       "fold",
       "work:before",
-      "work:question",
+      "user:question",
       "work:after",
       "assistant:answer",
     ]);
@@ -2356,8 +2384,87 @@ describe("deriveMessagesTimelineRows", () => {
       "user:prompt",
       "working",
       "work:before",
-      "work:question",
+      "user:question",
       "work-live:after + running",
+    ]);
+    // An async answer shows once, with its question, where it was sent.
+    const asyncRows = rows(true, undefined, true);
+    expect(shape(asyncRows)).toEqual([
+      "user:prompt",
+      "fold",
+      `user:async-answer:${requestId}`,
+      "assistant:answer",
+    ]);
+    expect(asyncRows[2]).toMatchObject({
+      replies: [{ questions: ["Which repository?"], text: "The private one" }],
+    });
+  });
+
+  it("folds only the work after a steer when nothing before it is hidden", () => {
+    const runId = RunId.make("steered-run");
+    const at = (second: number) => `2026-01-01T00:00:0${second}Z`;
+    const message = (
+      id: string,
+      role: "user" | "assistant",
+      second: number,
+      inputIntent?: "turn_start" | "steer",
+    ) => ({
+      id: MessageId.make(id),
+      role,
+      text: id,
+      runId,
+      ...(inputIntent ? { inputIntent } : {}),
+      createdAt: at(second),
+      updatedAt: at(second),
+      streaming: false,
+    });
+    const messageEntry = (...args: Parameters<typeof message>) => ({
+      id: args[0],
+      kind: "message" as const,
+      createdAt: at(args[2]),
+      message: message(...args),
+    });
+    const workEntry = (id: string, second: number) => ({
+      id,
+      kind: "work" as const,
+      createdAt: at(second),
+      entry: { id, createdAt: at(second), runId, label: id, tone: "tool" as const },
+    });
+    const card = workEntry("card", 1);
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        messageEntry("prompt", "user", 0, "turn_start"),
+        {
+          ...card,
+          entry: {
+            ...card.entry,
+            questionAnswer: {
+              requestId: "card",
+              answers: { q: "Mine" },
+              attachmentsByQuestionId: {},
+            },
+          },
+          answer: {
+            message: message("card", "user", 1),
+            replies: [{ questions: ["Why?"], text: "Mine", attachments: [], typed: true }],
+          },
+        },
+        messageEntry("steer", "user", 2, "steer"),
+        workEntry("command", 3),
+        messageEntry("reply", "assistant", 5),
+      ],
+      latestRun: { runId, status: "completed", startedAt: at(0), completedAt: at(5) },
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows.map((row) => (row.kind === "turn-fold" ? row.label : row.id))).toEqual([
+      "prompt",
+      "card",
+      "steer",
+      "Continued for 3s",
+      "reply",
     ]);
   });
 
@@ -3294,6 +3401,36 @@ describe("v2 run and attempt history", () => {
         },
       },
       {
+        id: "superseded-answer-entry",
+        kind: "work" as const,
+        createdAt: "2026-01-01T00:00:04.200Z",
+        attempt: supersededAttempt,
+        entry: {
+          id: "superseded-answer",
+          createdAt: "2026-01-01T00:00:04.200Z",
+          runId,
+          label: "Answered questions",
+          tone: "tool" as const,
+          questionAnswer: {
+            requestId: "old",
+            answers: { why: "Mine" },
+            attachmentsByQuestionId: {},
+          },
+        },
+        answer: {
+          message: {
+            id: "superseded-answer" as never,
+            role: "user" as const,
+            text: "Mine",
+            runId,
+            createdAt: "2026-01-01T00:00:04.200Z",
+            updatedAt: "2026-01-01T00:00:04.200Z",
+            streaming: false,
+          },
+          replies: [{ questions: ["Why?"], text: "Mine", attachments: [], typed: true }],
+        },
+      },
+      {
         id: "superseded-thread-created-entry",
         kind: "event" as const,
         createdAt: "2026-01-01T00:00:04.500Z",
@@ -3354,6 +3491,7 @@ describe("v2 run and attempt history", () => {
       "context-handoff-entry",
       "initial-user-entry",
       `attempt-fold:${supersededAttemptId}`,
+      "superseded-answer-entry",
       "superseded-thread-created-entry",
       "steer-user-entry",
       "active-assistant-entry",
@@ -3376,6 +3514,7 @@ describe("v2 run and attempt history", () => {
       `attempt-fold:${supersededAttemptId}`,
       "superseded-assistant-entry",
       "superseded-work-entry",
+      "superseded-answer-entry",
       "superseded-thread-created-entry",
       "steer-user-entry",
       "active-assistant-entry",

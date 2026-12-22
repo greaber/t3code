@@ -54,6 +54,14 @@ import {
   type SessionPhase,
   type TurnDiffSummary,
 } from "./types";
+import {
+  asyncAnswer,
+  asyncAnswerMessageId,
+  blockingAnswer,
+  isAsyncAnswerMessageId,
+  type BlockingAnswer,
+  type QuestionReply,
+} from "./questionAnswers";
 import { m, type MessageResolver } from "./i18n/messages";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
@@ -116,6 +124,8 @@ export type TimelineEntry = (
       readonly createdAt: string;
       readonly message: ChatMessage;
       readonly projectedItem?: OrchestrationV2ProjectedTurnItem;
+      /** Set when the message answers a loaded question card. */
+      readonly replies?: ReadonlyArray<QuestionReply>;
     }
   | {
       readonly id: string;
@@ -152,6 +162,8 @@ export type TimelineEntry = (
       readonly kind: "work";
       readonly createdAt: string;
       readonly entry: WorkLogEntry;
+      /** The user's words, when only the question card holds them. */
+      readonly answer?: BlockingAnswer;
     }
   | {
       readonly id: string;
@@ -398,6 +410,7 @@ export function providerErrorPresentation(
 function projectedWorkEntry(
   row: OrchestrationV2ProjectedTurnItem,
   resolve: MessageResolver,
+  answeredByMessage: boolean,
 ): WorkLogEntry {
   const { item } = row;
   const title = item.title?.trim() || null;
@@ -547,17 +560,16 @@ function projectedWorkEntry(
         detail: item.prompt ?? item.requestKind,
         toolData: item,
       };
-    case "user_input_request":
+    case "user_input_request": {
+      const answer = answeredByMessage ? undefined : item.questionAnswer;
       return {
         ...common,
         label:
-          title ??
-          (item.questionAnswer
-            ? resolve(msg("Answered questions"))
-            : resolve(msg("Input requested"))),
-        ...(item.questionAnswer ? { questionAnswer: item.questionAnswer } : {}),
+          title ?? (answer ? resolve(msg("Answered questions")) : resolve(msg("Input requested"))),
+        ...(answer ? { questionAnswer: answer } : {}),
         toolData: item,
       };
+    }
     default:
       return {
         ...common,
@@ -587,7 +599,7 @@ export interface TimelineEntriesProjection {
 export function deriveTimelineEntriesFromVisibleTurnItems(
   input: TimelineEntriesInput,
 ): TimelineEntry[] {
-  const committedMessageIds = new Set<string>();
+  const retainedMessageIds = new Set<string>();
   const entries: TimelineEntry[] = [];
   const attemptByRootNodeId = new Map(
     (input.attempts ?? []).map((attempt) => [attempt.rootNodeId, attempt] as const),
@@ -612,11 +624,18 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     return undefined;
   };
 
-  // An answer that started a later run stays a normal message at that run's position.
-  const foldedAnswerRunIdByMessageId = new Map<string, OrchestrationV2TurnItem["runId"]>(
+  // An answer sent as a message is only ever shown by that message, whatever became of it.
+  const cardByAnswerId = new Map(
     input.visibleTurnItems.flatMap(({ item }) =>
-      item.type === "user_input_request" && item.questionAnswer
-        ? [[`async-answer:${item.questionAnswer.requestId}`, item.runId] as const]
+      item.type === "user_input_request"
+        ? [[asyncAnswerMessageId(item.requestId), item] as const]
+        : [],
+    ),
+  );
+  const asyncAnswerIds = new Set<string>(
+    input.visibleTurnItems.flatMap(({ item }) =>
+      item.type === "user_message" && isAsyncAnswerMessageId(item.messageId)
+        ? [item.messageId]
         : [],
     ),
   );
@@ -629,11 +648,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       item.type === "user_message" &&
       item.inputIntent === "queued_turn" &&
       item.status === "pending"
-    )
-      continue;
-    if (
-      item.type === "user_message" &&
-      foldedAnswerRunIdByMessageId.get(item.messageId) === item.runId
     )
       continue;
     const createdAt = projectedItemCreatedAt(row);
@@ -659,10 +673,14 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
     if (item.type === "user_message" || item.type === "assistant_message") {
+      const answer =
+        item.type === "user_message" && isAsyncAnswerMessageId(item.messageId)
+          ? asyncAnswer(item, cardByAnswerId.get(item.messageId))
+          : undefined;
       const message: ChatMessage = {
         id: item.messageId,
         role: item.type === "user_message" ? "user" : "assistant",
-        text: item.text,
+        text: answer?.text ?? item.text,
         ...(item.type === "user_message" && item.context ? { context: item.context } : {}),
         ...((item.attachments?.length ?? 0) > 0
           ? {
@@ -690,13 +708,14 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         updatedAt: DateTime.formatIso(item.updatedAt),
         ...(item.type === "user_message" ? { inputIntent: item.inputIntent } : {}),
       };
-      committedMessageIds.add(message.id);
+      retainedMessageIds.add(message.id);
       entries.push({
         id: message.id,
         kind: "message",
         createdAt,
         message,
         projectedItem: row,
+        ...(answer?.replies ? { replies: answer.replies } : {}),
         ...attemptMetadata,
       });
       continue;
@@ -768,11 +787,17 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
 
+    const answeredByMessage =
+      item.type === "user_input_request" &&
+      (item.responseMode === "message" || asyncAnswerIds.has(asyncAnswerMessageId(item.requestId)));
+    const answer =
+      item.type === "user_input_request" && !answeredByMessage ? blockingAnswer(item) : null;
     entries.push({
       id: item.id,
       kind: "work",
       createdAt,
-      entry: projectedWorkEntry(row, input.resolve ?? m),
+      entry: projectedWorkEntry(row, input.resolve ?? m, answeredByMessage),
+      ...(answer ? { answer } : {}),
       ...attemptMetadata,
     });
 
@@ -793,10 +818,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     }
   }
 
-  const retainedMessageIds = new Set([
-    ...committedMessageIds,
-    ...foldedAnswerRunIdByMessageId.keys(),
-  ]);
   for (const message of input.anchoredMessages ?? []) {
     if (retainedMessageIds.has(message.id)) continue;
     retainedMessageIds.add(message.id);
@@ -961,8 +982,8 @@ export function isStreamingTurnItemTextUpdate(
 
 /**
  * A changed tool or work item maps to exactly one entry with the item's id.
- * Messages and question answers take part in cross-entry dedupe, and anchored
- * messages are placed by createdAt, so those changes rebuild.
+ * Messages and question cards describe each other, and anchored messages are
+ * placed by createdAt, so those changes rebuild.
  */
 function canRederiveInPlace(
   input: TimelineEntriesInput,
@@ -1021,15 +1042,15 @@ function reuseTimelineEntries(
   ) {
     return null;
   }
-  // Answer rows can replace a message already present in the retained prefix.
+  // An answer and its card describe each other, and either can already be in the retained prefix.
   if (
     appended &&
     input.visibleTurnItems
       .slice(before.visibleTurnItems.length)
       .some(
         ({ item }) =>
-          (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
-          (item.type === "user_message" && item.messageId.startsWith("async-answer:")),
+          item.type === "user_input_request" ||
+          (item.type === "user_message" && isAsyncAnswerMessageId(item.messageId)),
       )
   )
     return null;
@@ -1127,7 +1148,8 @@ export function deriveTimelineEntriesFromVisibleTurnItemsWithState(
     entries: entries.map((entry) => {
       if (entry.kind !== "message" || entry.projectedItem === undefined) return entry;
       const before = previousMessages.get(entry.id);
-      if (before?.projectedItem !== entry.projectedItem) return entry;
+      if (before?.projectedItem !== entry.projectedItem || before.replies !== entry.replies)
+        return entry;
       return before.attempt === entry.attempt ? before : { ...entry, message: before.message };
     }),
   };
