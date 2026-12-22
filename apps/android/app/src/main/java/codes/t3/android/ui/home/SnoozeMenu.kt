@@ -39,6 +39,7 @@ internal fun SnoozeMenuItem(row: SidebarRow, onSnooze: () -> Unit, onWake: () ->
 @Composable
 internal fun SnoozeTimesMenu(
     expanded: Boolean,
+    row: SidebarRow,
     settings: List<SnoozePresetSetting>?,
     onDismiss: () -> Unit,
     onPick: (Long) -> Unit,
@@ -55,12 +56,15 @@ internal fun SnoozeTimesMenu(
                 trailingIcon = { Text(preset.whenLabel, style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted) },
                 onClick = {
                     onDismiss()
-                    val wakeAt = preset.wakeAt(System.currentTimeMillis())
-                    if (wakeAt != null) {
-                        onPick(wakeAt)
-                    } else {
-                        Toast.makeText(context, "That snooze time has passed. Choose another time.", Toast.LENGTH_LONG).show()
+                    val now = System.currentTimeMillis()
+                    val wakeAt = preset.wakeAt(now)
+                    val problem = when {
+                        // A request or message can arrive while the times are open.
+                        !row.canSnooze(now) -> "Can’t snooze: this thread is waiting for you or starting work."
+                        wakeAt == null -> "That snooze time has passed. Choose another time."
+                        else -> return@DropdownMenuItem onPick(wakeAt)
                     }
+                    Toast.makeText(context, problem, Toast.LENGTH_LONG).show()
                 },
             )
         }

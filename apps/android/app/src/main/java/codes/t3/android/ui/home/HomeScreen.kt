@@ -88,6 +88,7 @@ import codes.t3.android.data.EnvironmentSummary
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.protocol.SnoozePresetSetting
 import codes.t3.android.protocol.snoozeWakeLabel
+import codes.t3.android.protocol.snoozeWakeLabels
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.thread.ThreadActions
 import codes.t3.android.ui.thread.ThreadKey
@@ -703,7 +704,8 @@ private fun ThreadRowCard(
                     }
                     Text(
                         text = if (row.shelf == Shelf.Snoozed) {
-                            snoozeWakeLabel(row.timestamp, System.currentTimeMillis())
+                            val labels = remember(row.timestamp) { snoozeWakeLabels(row.timestamp) }
+                            labels.collectAsStateWithLifecycle(snoozeWakeLabel(row.timestamp, System.currentTimeMillis())).value
                         } else {
                             formatRelativeTime(thread.sidebar.activityAt ?: thread.updatedAt)
                         },
@@ -831,7 +833,7 @@ private fun ThreadRowCard(
                 },
             )
         }
-        SnoozeTimesMenu(snoozeExpanded, snoozePresets, { snoozeExpanded = false }, onSnooze)
+        SnoozeTimesMenu(snoozeExpanded, row, snoozePresets, { snoozeExpanded = false }, onSnooze)
     }
 }
 

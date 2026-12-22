@@ -3,6 +3,11 @@ package codes.t3.android.protocol
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.Locale
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -119,5 +124,19 @@ class SnoozePresetsTest {
                 .map { snoozeWakeLabel(it * minute + minute, minute) },
         )
         assertEquals("∞", snoozeWakeLabel(SNOOZE_INDEFINITELY, minute))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anIdleCountdownChangesOnTheMinuteAndEndsAtTheWakeOrAtOnceWhenIndefinite() = runTest {
+        // Snoozed 20 seconds into a minute, waking 20 seconds into the third minute after it.
+        val start = 20_000L
+        val seen = snoozeWakeLabels(start + 3 * 60_000) { start + currentTime }.map { currentTime to it }.toList()
+        assertEquals(
+            listOf(0L to "3m", 40_000L to "2m", 100_000L to "1m", 160_000L to "1m", 220_000L to "now"),
+            seen,
+        )
+        val from = currentTime
+        assertEquals(listOf("∞"), snoozeWakeLabels(SNOOZE_INDEFINITELY) { start }.toList())
+        assertEquals("never ticks", from, currentTime)
     }
 }

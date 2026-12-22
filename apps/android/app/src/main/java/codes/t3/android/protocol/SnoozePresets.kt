@@ -7,6 +7,8 @@ import java.time.format.TextStyle
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -126,5 +128,15 @@ internal fun snoozeWakeLabel(until: Long, now: Long): String {
         minutes < 60 -> "${minutes}m"
         minutes < 24 * 60 -> "${(minutes + 59) / 60}h"
         else -> "${(minutes + 24 * 60 - 1) / (24 * 60)}d"
+    }
+}
+
+/** The label as clock minutes pass. Ends at the wake, or at once for an indefinite snooze. */
+internal fun snoozeWakeLabels(until: Long, clock: () -> Long = System::currentTimeMillis) = flow {
+    while (true) {
+        val now = clock()
+        emit(snoozeWakeLabel(until, now))
+        if (until <= now || until >= SNOOZE_INDEFINITELY) break
+        delay(60_000 - now % 60_000)
     }
 }

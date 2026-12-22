@@ -546,7 +546,9 @@ internal fun ThreadScreen(
                                 },
                             )
                         }
-                        SnoozeTimesMenu(snoozeExpanded, snoozePresets[envId], { snoozeExpanded = false }, ::setSnooze)
+                        listRow?.let { row ->
+                            SnoozeTimesMenu(snoozeExpanded, row, snoozePresets[envId], { snoozeExpanded = false }, ::setSnooze)
+                        }
                     }
                 },
             )
