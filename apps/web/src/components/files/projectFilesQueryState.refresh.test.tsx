@@ -162,6 +162,41 @@ describe("project query refresh", () => {
     }
   });
 
+  it("only exposes a conflicting draft in an enabled, readable editor", () => {
+    const registry = AtomRegistry.make();
+    atomHooks.registry = registry;
+    projectMocks.readFile.mockReturnValue(Atom.make(AsyncResult.success(file("theirs"))));
+    projectMocks.optimisticFile.mockReturnValue(
+      Atom.make({
+        data: file("ours"),
+        saved: false,
+        replaces: [],
+        changedOnDisk: true,
+      }),
+    );
+    try {
+      const current = (enabled = true) =>
+        useProjectFileQuery(environmentId, "/repo", "src/preview.ts", enabled);
+      expect(current()).toMatchObject({
+        changedOnDisk: true,
+        isOverwriting: false,
+        data: file("ours"),
+      });
+      expect(current(false)).toMatchObject({
+        changedOnDisk: false,
+        isOverwriting: false,
+        data: null,
+      });
+      authorizationMocks.sessionAtom = Atom.make(
+        AsyncResult.success({ authenticated: true, scopes: [] }),
+      );
+      expect(current()).toMatchObject({ changedOnDisk: false, isOverwriting: false, data: null });
+    } finally {
+      registry.dispose();
+      atomHooks.registry = null;
+    }
+  });
+
   it("refetches a listing when the workspace mutation changes, not when it is first read", async () => {
     let fetches = 0;
     const listing = Atom.make(() => {

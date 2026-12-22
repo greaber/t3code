@@ -17,13 +17,21 @@ test(
     await browser.addInitScript(() => {
       const log: Array<string> = [];
       const tags = new Map<string, string>();
+      let holdConfirmation = false;
       const watched = new WeakSet<WebSocket>();
       Object.assign(window, { fileRpcLog: log });
       const send = WebSocket.prototype.send;
       WebSocket.prototype.send = function (data) {
         if (typeof data === "string") {
           for (const message of [JSON.parse(data)].flat()) {
-            if (message?._tag === "Request") tags.set(String(message.id), message.tag);
+            if (message?._tag !== "Request") continue;
+            tags.set(String(message.id), message.tag);
+            if (holdConfirmation && message.tag === "projects.readFile") {
+              holdConfirmation = false;
+              Object.assign(window, { sendConfirmation: () => send.call(this, data) });
+              log.push("read held");
+              return;
+            }
           }
         }
         if (!watched.has(this)) {
@@ -32,6 +40,8 @@ test(
             if (typeof event.data !== "string") return;
             for (const message of [JSON.parse(event.data)].flat()) {
               const tag = message?._tag === "Exit" ? tags.get(String(message.requestId)) : null;
+              if (tag === "projects.writeFile" && message.exit._tag === "Success")
+                holdConfirmation = true;
               if (tag?.startsWith("projects.")) log.push(`${tag}:${message.exit._tag}`);
             }
           });
@@ -79,10 +89,15 @@ test(
     await expect.poll(() => openTreeRow("notes.txt")).toBe(true);
     await expect.poll(editorText).toContain("before save");
 
-    // Requires a non-root server and in-place writes: autosave succeeds, confirmation read fails.
-    await chmod(notes, 0o200);
+    // The save must read the old text before overwriting it. Deny only the confirmation read.
     await browser.keyboard.press("ControlOrMeta+a");
     await browser.keyboard.type("saved draft");
+    await expect.poll(() => loggedAfter("projects.writeFile:Success", "read held")).toBe(true);
+    await chmod(notes, 0o200);
+    await browser.evaluate(() => {
+      (window as unknown as { sendConfirmation: () => void }).sendConfirmation();
+      return true;
+    });
     await expect
       .poll(() => loggedAfter("projects.writeFile:Success", "projects.readFile:Failure"))
       .toBe(true);

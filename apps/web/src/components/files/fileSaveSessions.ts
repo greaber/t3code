@@ -1,5 +1,22 @@
-import { AuthFilesystemWriteScope, type EnvironmentId } from "@t3tools/contracts";
-import { type AtomCommandResult, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  AuthFilesystemWriteScope,
+  type EnvironmentId,
+  ProjectWriteFileError,
+} from "@t3tools/contracts";
+import {
+  type AtomCommandResult,
+  isAtomCommandInterrupted,
+  runAtomCommand,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
+import * as Schema from "effect/Schema";
+import { AsyncResult } from "effect/reactivity";
+import { msg } from "gt-react";
+import * as Cause from "effect/Cause";
+import { RpcClientError } from "effect/rpc";
+import { m } from "~/i18n/messages";
+import { toastManager } from "~/components/ui/toast";
 import { useEffect } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -8,8 +25,12 @@ import { environmentSession, readEnvironmentScope, sessionHasScope } from "~/sta
 
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
+  clearProjectFileQueryData,
   confirmProjectFileQueryData,
-  getUnsavedProjectFileQueryData,
+  getProjectFileQueryAtom,
+  getUnsavedProjectFile,
+  isAnyFileChangedOnDisk,
+  updateUnsavedProjectFile,
 } from "./projectFilesQueryState";
 
 export interface FileSaveTarget {
@@ -70,6 +91,20 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       },
       persist: (contents) => deps.persist(target, contents),
       onConfirmed: (contents) => deps.confirm(target, contents),
+      onFailed: (result) => {
+        if (session.leases === 0 && isChangedOnDisk(result)) {
+          toastManager.add({
+            type: "error",
+            title: m(msg("Could not save file")),
+            description: m(
+              msg(
+                "{path} changed on disk while you were editing. Open it again to choose which version to keep.",
+                { path: target.relativePath },
+              ),
+            ),
+          });
+        }
+      },
       onSettled: () => {
         if (!session.flushingOnRelease) return;
         session.flushingOnRelease = false;
@@ -129,7 +164,31 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       const session = sessions.get(fileSaveKey(target));
       if (session && session.leases > 0) session.coordinator.change(contents);
     },
+    /** Saves the file's unsaved draft at once, also when no surface holds the file open. */
+    save(target: FileSaveTarget, onPendingChange: FilePendingListener): void {
+      const release = acquire(target, onPendingChange);
+      const session = sessions.get(fileSaveKey(target));
+      if (session) {
+        recover(target, session.coordinator);
+        session.coordinator.flush();
+      }
+      release();
+    },
+    /** Forgets the file's unsaved draft. */
+    discard(target: FileSaveTarget): void {
+      const key = fileSaveKey(target);
+      sessions.get(key)?.coordinator.discard();
+    },
   };
+}
+
+const isProjectWriteFileError = Schema.is(ProjectWriteFileError);
+const isRpcClientError = Schema.is(RpcClientError.RpcClientError);
+
+function isChangedOnDisk(result: AtomCommandResult<unknown, unknown>): boolean {
+  if (result._tag === "Success") return false;
+  const error = squashAtomCommandFailure(result);
+  return isProjectWriteFileError(error) && error.failure === "changed_on_disk";
 }
 
 function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): string {
@@ -138,27 +197,61 @@ function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): stri
 
 const fileSaveSessions = createFileSaveSessions({
   debounceMs: 500,
-  canPersist: ({ environmentId }) => readEnvironmentScope(environmentId, AuthFilesystemWriteScope),
-  subscribeWritable: ({ environmentId }, onWritable) => {
-    let writable = readEnvironmentScope(environmentId, AuthFilesystemWriteScope);
-    return appAtomRegistry.subscribe(
-      environmentSession.sessionStateAtom(environmentId),
-      (state) => {
-        const next = sessionHasScope(state, AuthFilesystemWriteScope);
-        if (next && !writable) onWritable();
-        writable = next;
-      },
-    );
+  canPersist: ({ environmentId, cwd, relativePath }) => {
+    if (!readEnvironmentScope(environmentId, AuthFilesystemWriteScope)) return false;
+    const unsaved = getUnsavedProjectFile(environmentId, cwd, relativePath);
+    return !unsaved?.changedOnDisk || unsaved.replaces === null;
   },
-  persist: ({ environmentId, cwd, relativePath }, contents) =>
-    runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
+  subscribeWritable: ({ environmentId }, onWritable) => {
+    const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
+    // A dropped connection keeps the stale grant while waiting, and reconnecting
+    // resolves the same grant, so only a settled grant counts as regained access.
+    const settledWritable = (state: Parameters<typeof sessionHasScope>[0]) =>
+      !state.waiting && sessionHasScope(state, AuthFilesystemWriteScope);
+    let writable = settledWritable(appAtomRegistry.get(sessionStateAtom));
+    return appAtomRegistry.subscribe(sessionStateAtom, (state) => {
+      const next = settledWritable(state);
+      if (next && !writable) onWritable();
+      writable = next;
+    });
+  },
+  persist: async ({ environmentId, cwd, relativePath }, contents) => {
+    const unsaved = getUnsavedProjectFile(environmentId, cwd, relativePath);
+    // Without a draft there is nothing to save, and nothing that says what a save may replace.
+    if (unsaved === null) return AsyncResult.success(undefined);
+    const { replaces } = unsaved;
+    const result = await runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
       environmentId,
-      input: { cwd, relativePath, contents },
-    }),
+      input: {
+        cwd,
+        relativePath,
+        contents,
+        ...(replaces === null ? {} : { ifRevisions: replaces }),
+      },
+    });
+    if (result._tag === "Success") return result;
+    if (replaces === null) {
+      // The person's decision covers one save, so the question is open again.
+      updateUnsavedProjectFile(environmentId, cwd, relativePath, { replaces: [] });
+    } else if (isChangedOnDisk(result)) {
+      updateUnsavedProjectFile(environmentId, cwd, relativePath, { changedOnDisk: true });
+      appAtomRegistry.refresh(getProjectFileQueryAtom(environmentId, cwd, relativePath));
+    } else if (
+      isAtomCommandInterrupted(result) ||
+      Cause.hasDies(result.cause) ||
+      isRpcClientError(squashAtomCommandFailure(result))
+    ) {
+      // The save may have arrived without an answer, and must not look like somebody else's change.
+      updateUnsavedProjectFile(environmentId, cwd, relativePath, {
+        replaces: [...replaces, fileContentRevision(contents)],
+      });
+    }
+    return result;
+  },
   confirm: ({ environmentId, cwd, relativePath }, contents) =>
     confirmProjectFileQueryData(environmentId, cwd, relativePath, contents),
   readUnsaved: ({ environmentId, cwd, relativePath }) =>
-    getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? null,
+    getUnsavedProjectFile(environmentId, cwd, relativePath)?.data.contents ?? null,
 });
 
 /** Holds the file's save session while the surface is mounted; the last surface to leave flushes. */
@@ -175,4 +268,29 @@ export function useFileSaveSession(
 
 export function changeFileSaveSession(target: FileSaveTarget, contents: string): void {
   fileSaveSessions.change(target, contents);
+}
+
+/** The person decided that their text wins, whatever the file holds by now. The question stays until the answer. */
+export function saveOverChangedFile(
+  target: FileSaveTarget,
+  onPendingChange: FilePendingListener,
+): void {
+  updateUnsavedProjectFile(target.environmentId, target.cwd, target.relativePath, {
+    replaces: null,
+  });
+  fileSaveSessions.save(target, onPendingChange);
+}
+
+/** The person takes the text on disk, and their own is dropped. */
+export function dropFileDraft(target: FileSaveTarget): void {
+  fileSaveSessions.discard(target);
+  clearProjectFileQueryData(target.environmentId, target.cwd, target.relativePath);
+}
+
+// A reload drops a draft that waits for the person's choice. Not on desktop, where a prevented
+// unload keeps the window open without a word.
+if (typeof window !== "undefined" && window.desktopBridge === undefined) {
+  window.addEventListener?.("beforeunload", (event) => {
+    if (isAnyFileChangedOnDisk()) event.preventDefault();
+  });
 }
