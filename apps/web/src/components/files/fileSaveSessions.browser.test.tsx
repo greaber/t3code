@@ -13,7 +13,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 const { runAtomCommand, sessionState, disk } = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
-  sessionState: { atom: null as unknown },
+  sessionState: { atom: null as unknown, writable: true },
   disk: { text: "read" },
 }));
 vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
@@ -30,7 +30,7 @@ vi.mock(import("~/state/session"), async (original) => {
   return {
     ...actual,
     environmentSession: { ...actual.environmentSession, sessionStateAtom: () => sessionAtom },
-    readEnvironmentScope: () => true,
+    readEnvironmentScope: () => sessionState.writable,
   };
 });
 // The same goes for a real file read, so this one answers at once.
@@ -179,6 +179,16 @@ describe("file save sessions in React", () => {
     expect(disk.text).toBe("from an agent");
     expect(draft()?.data.contents).toBe("read, mine, more, still");
 
+    // A grant can disappear between rendering the action and clicking it.
+    sessionState.writable = false;
+    try {
+      saveOverChangedFile(target, onPendingChange);
+      expect(draft()?.replaces).not.toBeNull();
+      expect(draft()?.changedOnDisk).toBe(true);
+    } finally {
+      sessionState.writable = true;
+    }
+
     // The decision covers one save. If that one fails, the next must not remove a later change.
     runAtomCommand.mockResolvedValueOnce(AsyncResult.failure(Cause.fail("host is not connected")));
     saveOverChangedFile(target, onPendingChange);
@@ -210,6 +220,13 @@ describe("file save sessions in React", () => {
     });
     edit("arrived", "from an agent again");
     await vi.runAllTimersAsync();
+    const beforeRetry = draft()?.replaces;
+    const calls = runAtomCommand.mock.calls.length;
+    runAtomCommand.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    edit("arrived", "arrived");
+    await vi.runAllTimersAsync();
+    expect(runAtomCommand).toHaveBeenCalledTimes(calls + 1);
+    expect(draft()?.replaces).toEqual(beforeRetry);
     edit("arrived, more", "arrived");
     await vi.runAllTimersAsync();
     expect(disk.text).toBe("arrived, more");

@@ -1,3 +1,4 @@
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { DEFAULT_THEMES, preloadHighlighter } from "@pierre/diffs";
 import {
   EnvironmentId,
@@ -23,6 +24,7 @@ const state = vi.hoisted(() => ({
   file: null as ProjectReadFileResult | null,
   fileRefresh: vi.fn(),
   optimistic: null as ProjectReadFileResult | null,
+  replaces: [] as string[],
   writeFile: vi.fn(),
   assetUrl: { _tag: "Loading" } as import("~/assets/assetUrls").AssetUrlState,
   assetUrlForRevision: null as
@@ -183,7 +185,7 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
     state.optimistic && {
       saved: false,
       data: state.optimistic,
-      replaces: [],
+      replaces: state.replaces,
       changedOnDisk: false,
     },
   setProjectFileQueryData: (
@@ -191,7 +193,9 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
     _cwd: string,
     relativePath: string,
     contents: string,
+    shown: string,
   ) => {
+    if (!state.optimistic) state.replaces = [fileContentRevision(shown)];
     state.optimistic = { relativePath, contents, truncated: false, byteLength: contents.length };
   },
   confirmProjectFileQueryData: () => true,
@@ -897,7 +901,7 @@ describe("rendered Markdown task saves", () => {
         cwd: "/workspace",
         relativePath: "tasks.md",
         contents: "- [x] Keep the rest of this file\n",
-        ifRevisions: [],
+        ifRevisions: [fileContentRevision("- [ ] Keep the rest of this file\n")],
       },
     });
   });

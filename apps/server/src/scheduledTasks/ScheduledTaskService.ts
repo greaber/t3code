@@ -911,7 +911,7 @@ export const layer = Layer.effect(
     // A timed run or Run now keys its launch by its start instead of a delivery.
     const recoveredThread = (directRunIds: ReadonlyArray<string>) => sql`
       CASE WHEN last_run_status = 'running' AND thread_id IS NULL AND thread_mode != 'new_thread'
-        AND enabled = 1 AND updated_at = last_run_at
+        AND updated_at = last_run_at
       THEN (
         SELECT t.thread_id FROM orchestration_command_receipts r
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.aggregate_id
@@ -920,7 +920,19 @@ export const layer = Layer.effect(
           OR (scheduled_tasks.last_run_webhook_delivery_id IS NULL
             AND r.command_id IN ${sql.in(directRunIds)}))
           AND r.status = 'accepted' AND r.command_type = 'thread.create'
+          -- Run now works while paused. A webhook delivery id can also end in :manual.
+          AND (scheduled_tasks.enabled = 1 OR (
+            scheduled_tasks.last_run_webhook_delivery_id IS NULL AND r.command_id GLOB '*:manual'
+          ))
           AND t.project_id = scheduled_tasks.project_id AND t.deleted_at IS NULL
+          -- An edit can share dispatch's millisecond. Never adopt a thread with another target.
+          AND t.runtime_mode = scheduled_tasks.runtime_mode
+          AND json_extract(t.payload_json, '$.modelSelection.model') =
+            json_extract(scheduled_tasks.model_selection_json, '$.model')
+          AND json_extract(t.payload_json, '$.modelSelection.instanceId') = coalesce(
+            json_extract(scheduled_tasks.model_selection_json, '$.instanceId'),
+            json_extract(scheduled_tasks.model_selection_json, '$.provider')
+          )
       ) ELSE thread_id END
     `;
     const recoveredWebhookThread = recoveredThread([]);

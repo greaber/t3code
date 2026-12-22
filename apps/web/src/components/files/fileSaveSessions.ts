@@ -242,9 +242,12 @@ const fileSaveSessions = createFileSaveSessions({
       isRpcClientError(squashAtomCommandFailure(result))
     ) {
       // The save may have arrived without an answer, and must not look like somebody else's change.
-      updateUnsavedProjectFile(environmentId, cwd, relativePath, {
-        replaces: [...replaces, fileContentRevision(contents)],
-      });
+      const revision = fileContentRevision(contents);
+      if (!replaces.includes(revision)) {
+        updateUnsavedProjectFile(environmentId, cwd, relativePath, {
+          replaces: [...replaces, revision],
+        });
+      }
     }
     return result;
   },
@@ -275,6 +278,7 @@ export function saveOverChangedFile(
   target: FileSaveTarget,
   onPendingChange: FilePendingListener,
 ): void {
+  if (!readEnvironmentScope(target.environmentId, AuthFilesystemWriteScope)) return;
   updateUnsavedProjectFile(target.environmentId, target.cwd, target.relativePath, {
     replaces: null,
   });

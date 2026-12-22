@@ -296,6 +296,13 @@ describe("project query refresh", () => {
       ["read success", success, true, false, contents],
       ["pending refresh", AsyncResult.waiting(success), true, false, contents],
       ["transient refresh failure", failure("operation_failed", true), true, false, contents],
+      [
+        "deleted during editing",
+        AsyncResult.success({ ...contents, contents: "", exists: false }),
+        false,
+        false,
+        null,
+      ],
       ["became a folder", failure("path_not_file", true), false, true, contents],
     ] as const;
     const readAtom = Atom.make<
@@ -312,6 +319,13 @@ describe("project query refresh", () => {
         registry.set(readAtom, result);
         reactHooks.beginRender();
         const query = useProjectFileQuery(environmentId, "/repo", "src/preview.ts");
+        if (label === "deleted during editing") {
+          expect(projectMocks.readFile).toHaveBeenLastCalledWith({
+            environmentId,
+            input: { cwd: "/repo", relativePath: "src/preview.ts", allowMissing: true },
+          });
+          expect(query.error).toContain("does not exist");
+        }
         expect(query.isFile, label).toBe(isFile);
         expect(query.isNotFile, label).toBe(isNotFile);
         expect(query.data, label).toBe(data);

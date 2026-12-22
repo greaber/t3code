@@ -406,6 +406,7 @@ export const layer: Layer.Layer<
       });
       const existingSession = context.providerSession;
       const session = yield* sessions.open({
+        useScope: yield* Effect.scope,
         threadId: input.threadId,
         providerSessionId: providerThread.providerSessionId,
         modelSelection,

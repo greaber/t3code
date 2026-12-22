@@ -461,31 +461,54 @@ it.effect("a target changed after the dispatch read cannot be reserved for a sta
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect.each(["scheduled", "manual"] as const)(
-  "a restart recovers the first thread accepted for a %s continue task",
-  (trigger) =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const at = "2026-09-09T12:00:00.000Z";
-      yield* insertRow(sql, { id: "interrupted", next: at, enabled: 1, status: "running" }, at);
-      yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue', last_run_at = ${at}`;
-      yield* sql`
+it.effect.each([
+  "scheduled",
+  "manual",
+  "paused manual",
+  "changed model",
+  "changed permissions",
+  "paused scheduled",
+] as const)("recovers only an unchanged continue target after an accepted launch (%s)", (mode) =>
+  Effect.gen(function* () {
+    const trigger = mode.endsWith("manual") ? "manual" : "scheduled";
+    const sql = yield* SqlClient.SqlClient;
+    const at = "2026-09-09T12:00:00.000Z";
+    yield* insertRow(
+      sql,
+      {
+        id: "interrupted",
+        next: at,
+        enabled: mode.startsWith("paused") ? 0 : 1,
+        status: "running",
+      },
+      at,
+    );
+    yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue', last_run_at = ${at}`;
+    yield* sql`
         INSERT INTO orchestration_v2_projection_threads (
           thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
           created_at, updated_at, payload_json
-        ) VALUES ('thread:first', 'project:test', 'First', 'codex', 'full-access', 'default', ${at}, ${at}, '{}')
+        ) VALUES ('thread:first', 'project:test', 'First', 'codex', 'full-access', 'default', ${at}, ${at}, '{"modelSelection":{"instanceId":"codex","model":"gpt-5"}}')
       `;
-      yield* sql`
+    yield* sql`
         INSERT INTO orchestration_command_receipts
           (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
         VALUES (${`scheduled-task:interrupted:${Date.parse(at)}:${trigger}`}, 'thread',
           'thread:first', 'thread.create', ${at}, 1, 'accepted', NULL)
       `;
-      yield* TestClock.setTime(Date.parse(at) + 1_000);
-      assert.isEmpty(yield* captureRestartDispatches());
-      const [row] = yield* sql<{ thread_id: string | null }>`SELECT thread_id FROM scheduled_tasks`;
-      assert.equal(row?.thread_id, "thread:first");
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+    // A settings change can have the same timestamp as dispatch.
+    if (mode === "changed permissions")
+      yield* sql`UPDATE scheduled_tasks SET runtime_mode = 'approval-required'`;
+    if (mode === "changed model")
+      yield* sql`UPDATE scheduled_tasks SET model_selection_json = '{"instanceId":"codex","model":"new-model"}'`;
+    yield* TestClock.setTime(Date.parse(at) + 1_000);
+    assert.isEmpty(yield* captureRestartDispatches());
+    const [row] = yield* sql<{ thread_id: string | null }>`SELECT thread_id FROM scheduled_tasks`;
+    assert.equal(
+      row?.thread_id,
+      mode.startsWith("changed") || mode === "paused scheduled" ? null : "thread:first",
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 const restartAfterInterruptedFixedTimeRun = (options: {
