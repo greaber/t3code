@@ -2,6 +2,7 @@ package codes.t3.android.ui.home
 
 import codes.t3.android.data.SidebarInfo
 import codes.t3.android.data.ThreadListRow
+import codes.t3.android.protocol.SNOOZE_INDEFINITELY
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
 import kotlinx.serialization.json.Json
@@ -107,5 +108,40 @@ class SidebarTest {
         """).jsonObject)!!.sidebar
         assertEquals(parsed("").requestedAt, parsed("").sentAt)
         assertEquals(null, parsed(""","latestUserAuthoredMessageAt":null""").sentAt)
+    }
+
+    @Test fun anIndefiniteSnoozeStaysOnTheShelfAfterDatedOnesAndNeverSchedulesAWakeInThePast() {
+        val forever = row.copy(threadId = "forever", sidebar = SidebarInfo(snoozedAt = 900, snoozedUntil = SNOOZE_INDEFINITELY))
+        val dated = row.copy(threadId = "dated", sidebar = SidebarInfo(snoozedAt = 900, snoozedUntil = 2_000))
+        val before = arrange(forever, dated)
+        assertEquals(listOf("dated", "forever"), before.listed.map { it.thread.threadId })
+        assertEquals(2_000L, before.nextChange)
+        val after = arrange(forever, dated, now = 2_000)
+        assertEquals(listOf(Shelf.Active, Shelf.Snoozed), after.listed.map { it.shelf })
+        assertEquals(SNOOZE_INDEFINITELY, after.nextChange)
+    }
+
+    @Test fun snoozingIsBlockedOnlyByWhatWouldWakeTheThreadOrIsWaitingToStart() {
+        val now = 10_000_000L
+        fun can(thread: ThreadListRow, vararg others: ThreadListRow) =
+            arrange(thread, *others, now = now).rows.first { it.thread == thread }.canSnooze(now)
+        assertTrue(can(row))
+        assertTrue(can(row.copy(status = "running")))
+        for (status in listOf("preparing", "queued", "starting")) assertTrue(status, !can(row.copy(status = status)))
+        fun asks(kind: String) = row.copy(hasPendingRequest = true, pendingRequestKind = kind)
+        assertTrue(can(asks("user_input")) && can(asks("user_only")))
+        assertTrue(!can(asks("command_approval")) && !can(asks("auth_refresh")))
+        assertTrue(!can(row.copy(sidebar = SidebarInfo(hasGuestRequest = true))))
+        val child = row.copy(threadId = "child", isSubagent = true, status = "waiting", hasPendingRequest = true,
+            pendingRequestKind = "command_approval", sidebar = SidebarInfo(parentThreadId = "root", childRunLive = true))
+        assertTrue(!can(row, child))
+
+        val steered = row.copy(status = "running", sidebar = SidebarInfo(
+            requestedAt = now - 90_000, sentAt = now - 1_000, activityAt = now - 1_000))
+        assertTrue(!can(steered))
+        assertTrue(can(steered.copy(sidebar = steered.sidebar.copy(requestedAt = now - 1_000))))
+        assertTrue("run started", can(steered.copy(sidebar = steered.sidebar.copy(activityAt = now - 500))))
+        assertTrue("grace passed", can(steered.copy(sidebar = SidebarInfo(
+            requestedAt = now - 900_000, sentAt = now - 121_000, activityAt = now - 121_000))))
     }
 }

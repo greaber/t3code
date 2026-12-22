@@ -16,6 +16,7 @@ import codes.t3.android.protocol.ParsedThreadShell
 import codes.t3.android.protocol.ParsedTurnItem
 import codes.t3.android.protocol.ProviderOption
 import codes.t3.android.protocol.RpcFailureException
+import codes.t3.android.protocol.SnoozePresetSetting
 import codes.t3.android.protocol.T3AuthClient
 import codes.t3.android.protocol.T3AuthException
 import codes.t3.android.protocol.T3LinkNative
@@ -24,6 +25,7 @@ import codes.t3.android.protocol.T3RpcMethods
 import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.ThreadSteering
 import codes.t3.android.protocol.audioModels
+import codes.t3.android.protocol.parseSnoozePresets
 import codes.t3.android.protocol.uploadRecording
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -110,7 +112,7 @@ internal inline fun ParsedRun.reconcilePrompt(
  *  - Live tail stream for the currently focused thread
  *  - Automatic outbox delivery
  */
-class EnvironmentSyncSession(
+internal class EnvironmentSyncSession(
     private val envId: String,
     private val db: T3Database,
     private val httpClientForEnv: (EnvironmentEntity) -> OkHttpClient,
@@ -120,6 +122,7 @@ class EnvironmentSyncSession(
     private val focusedThreadProvider: () -> Pair<String?, String?>,
     private val onConnectionCountChanged: () -> Unit,
     private val onServerEnvironmentId: suspend (String) -> Unit,
+    private val onSnoozePresets: (List<SnoozePresetSetting>) -> Unit,
     private val resolveBaseUrl: (String) -> String? = { it },
 ) {
     private val json: Json = T3AuthClient.DefaultJson
@@ -431,6 +434,12 @@ class EnvironmentSyncSession(
             socket.subscribe(T3RpcMethods.SUBSCRIBE_SERVER_CONFIG, payload)
         }.collect { obj ->
             val type = obj["type"]?.jsonPrimitive?.contentOrNull
+            val settings = when (type) {
+                "snapshot" -> obj["config"] as? JsonObject
+                "settingsUpdated" -> obj["payload"] as? JsonObject
+                else -> null
+            }?.get("settings") as? JsonObject
+            settings?.let(::parseSnoozePresets)?.let(onSnoozePresets)
             val providerContainer = when (type) {
                 "snapshot" -> (obj["config"] as? JsonObject)?.also { config ->
                     serverEnvironmentId(config)?.let { onServerEnvironmentId(it) }
