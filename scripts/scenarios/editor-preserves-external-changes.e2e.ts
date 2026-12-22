@@ -4,6 +4,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
+import { openNotesThread } from "./notesThread.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
 test(
@@ -34,31 +35,7 @@ test(
         return send.call(this, data);
       };
     });
-    // The file tree and editor render in shadow roots that locators do not reach.
-    const openTreeRow = (path: string) =>
-      browser.evaluate((path) => {
-        for (const host of document.querySelectorAll("*")) {
-          const row = host.shadowRoot?.querySelector<HTMLElement>(`[data-item-path="${path}"]`);
-          if (row) {
-            row.click();
-            return true;
-          }
-        }
-        return false;
-      }, path);
-    const editorText = () =>
-      browser.evaluate(() => {
-        for (const host of document.querySelectorAll("*")) {
-          const content = host.shadowRoot?.querySelector("[data-content]");
-          if (content) return content.textContent ?? "";
-        }
-        return null;
-      });
-
-    const project = await t3.project("demo", { "notes.txt": "before save" });
-    const notes = `${project}/notes.txt`;
-    const thread = await t3.thread({ project, title: "Notes", messages: ["first"] });
-    await t3.open(thread);
+    const { notes, openTreeRow, editorText } = await openNotesThread(t3, browser);
     await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByText("Files").tap();
