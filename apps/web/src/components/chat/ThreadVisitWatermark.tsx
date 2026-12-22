@@ -8,6 +8,7 @@ import { use, useEffect } from "react";
 import { environmentCatalog } from "../../connection/catalog";
 import { useThreadHtmlPreviewTheme } from "../../hooks/useHtmlRenderTheme";
 import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
+import { isPageRestored } from "../../lib/threadPicks";
 import { useUiStateStore } from "../../uiStateStore";
 import { readEnvironmentMarksWorkingUnread } from "../../state/entities";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
@@ -31,8 +32,7 @@ const threadVisits = createThreadVisitTracker({
     useUiStateStore.getState().markThreadVisited(scopedThreadKey(ref), visitedAt),
   viewingAtom: documentViewedAtom,
   recordsVisitTime: readEnvironmentMarksWorkingUnread,
-  // A reload brings back the thread and its open side chat before the user touches the page.
-  isRestored: () => navigator.userActivation?.hasBeenActive === false,
+  isRestored: isPageRestored,
 });
 
 // The visit watermark is the one part of the chat view that follows the

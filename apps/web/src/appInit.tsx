@@ -3,7 +3,6 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { pickThread } from "@t3tools/client-runtime/state/thread-visits";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
@@ -64,6 +63,7 @@ import { environmentProjects } from "./state/projects";
 import { primaryRelayTracingAllowedAtom, primaryServerConfigAtom } from "./state/server";
 import { environmentShell } from "./state/shell";
 import { installChatRouteCommands } from "./shortcuts/chatRouteCommands";
+import { startThreadPicks } from "./lib/threadPicks";
 import { startWorkspaceFocus } from "./lib/workspaceFocus";
 import { m } from "./i18n/messages";
 import { startI18n, subscribeI18n } from "./i18n/runtime";
@@ -241,17 +241,6 @@ function startBrowserChromeThemeSync(router: AppRouter): void {
   router.subscribe("onResolved", resync);
 }
 
-/**
- * Reports a navigation to the page already shown, such as clicking the open thread's row, a link to
- * it, or its notification. The thread view does not remount for those.
- */
-function startOpenThreadPicks(router: AppRouter): void {
-  router.subscribe("onBeforeLoad", ({ hrefChanged }) => {
-    const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
-    if (!hrefChanged && target?.kind === "server") pickThread(target.threadRef);
-  });
-}
-
 /** Chat overlays belong to the thread they were opened in, so leaving its route drops them. */
 function startThreadOverlayRetention(router: AppRouter): void {
   router.subscribe("onResolved", () => {
@@ -312,7 +301,7 @@ export function startAppServices(): AppRouter {
   installCommandPaletteCommands(router);
   registerOpenFavoriteEditorCommand();
   startThreadOverlayRetention(router);
-  startOpenThreadPicks(router);
+  startThreadPicks(router);
   // Drafts promote as their server threads arrive, wherever the user is.
   subscribeDraftThreadPromotion({
     registry: appAtomRegistry,
