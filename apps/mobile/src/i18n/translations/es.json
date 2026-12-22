@@ -5895,5 +5895,12 @@
   "ad208e3e32c85029": "Ocultar todo",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Llamadas a herramientas en el chat",
-  "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran."
+  "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran.",
+  "60da09c0326d72d8": "Visto ahora mismo",
+  "c8d8aba04d810ff6": "Visto hace {count} min",
+  "1035dd5b40acf170": "Visto hace {count} h",
+  "6f5f23fd74b64b51": "Visto hace {count} d",
+  "ff1896b45f8c9af0": "No leído",
+  "27f923fa01e93004": "{status}, no leído",
+  "a5cbd077c6bedbd7": "Sin abrir"
 }

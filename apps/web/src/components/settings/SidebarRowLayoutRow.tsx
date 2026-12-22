@@ -783,6 +783,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
                 thread={sample.thread}
                 variant="card"
                 layout={layout}
+                inWorkingSection={false}
                 variantAction="settle"
                 settlementSupported
                 snoozeSupported

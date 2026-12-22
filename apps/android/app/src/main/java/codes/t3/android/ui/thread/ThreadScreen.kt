@@ -133,6 +133,7 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.BindComposerAudio
+import codes.t3.android.ui.home.MarkUnreadMenuItem
 import codes.t3.android.ui.home.SnoozeMenuItem
 import codes.t3.android.ui.home.SnoozeTimesMenu
 import codes.t3.android.ui.review.PullRequestSheet
@@ -518,6 +519,12 @@ internal fun ThreadScreen(
                             )
                             // Read here, not in the screen: a row changes with every child thread's update.
                             home.sidebar.collectAsStateWithLifecycle().value.row(key)?.let { row ->
+                                MarkUnreadMenuItem(row, syncManager.marksWorkingUnread) {
+                                    headerMenuExpanded = false
+                                    actions.perform("Could not mark the thread unread.") {
+                                        syncManager.markUnread(envId, threadId)
+                                    }
+                                }
                                 SnoozeMenuItem(
                                     row = row,
                                     onSnooze = {

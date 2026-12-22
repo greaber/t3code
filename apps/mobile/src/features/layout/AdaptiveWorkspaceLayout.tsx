@@ -15,6 +15,7 @@ import {
 } from "./adaptive-workspace-context";
 import { threadSelectionDeferral } from "./deferred-navigation";
 import { uuidv4 } from "../../lib/uuid";
+import { pickThread } from "@t3tools/client-runtime/state/thread-visits";
 import { EnvironmentId, ThreadId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -584,6 +585,12 @@ function AdaptiveWorkspaceLayoutContent(
 
   /** The one way to show a page in the detail column; see `selectWorkspaceDetail`. */
   function handleSelectDetail(detail: WorkspaceDetail, sheet?: WorkspaceDetailSheet) {
+    // The chat already beside the list does not remount when its row is tapped.
+    if (detail.name === "Thread" && detail.params?.environmentId && detail.params.threadId)
+      pickThread({
+        environmentId: EnvironmentId.make(String(detail.params.environmentId)),
+        threadId: ThreadId.make(String(detail.params.threadId)),
+      });
     threadSelectionDeferral.run(() => {
       if (Platform.OS === "android") Keyboard.dismiss();
       setFileInspectorPreferredVisible(false);

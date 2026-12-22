@@ -1102,6 +1102,44 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await expect.element(mainEditor).toHaveTextContent("main draft");
 });
 
+it("selecting the tab of a side chat already open counts as opening it", async () => {
+  // regression: a parent marked unread kept its mark when the user clicked its side chat's tab
+  const parent = threadWithHistory("pick-parent", 1);
+  const side = {
+    ...threadWithHistory("pick-side", 1),
+    sideChatOf: parent.id,
+    olderSettled: true as const,
+  };
+  await page.viewport(1400, 900);
+  using _focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  using _environment = installFakeEnvironment([parent, side], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  useRightPanelStore.getState().openThread(scopeThreadRef(ENVIRONMENT_ID, parent.id), side.id);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const opens = () =>
+    dispatchedCommands().filter(
+      (command) =>
+        command.type === "thread.visit" && command.threadId === side.id && command.opened === true,
+    ).length;
+  await vi.waitFor(() => expect(opens()).toBe(1));
+
+  // Past the window that joins a pick with the navigation it starts.
+  using _clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2090-01-01T00:00:00.000Z"));
+  await userEvent.click(screen.getByRole("button", { name: side.title, exact: true }));
+
+  await vi.waitFor(() => expect(opens()).toBe(2));
+});
+
 it("a subagent tab shows its read-only bar under no header of its own", async () => {
   const parent = threadWithHistory("subagent-parent", 1);
   const subagent = {

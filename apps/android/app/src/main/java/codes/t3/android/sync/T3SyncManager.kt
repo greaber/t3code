@@ -121,6 +121,23 @@ class T3SyncManager(private val appContext: Context) {
     private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
     internal val snoozePresets = _snoozePresets.asStateFlow()
 
+    /** Whether each server marks working threads unread and records visits itself, once it has said. */
+    private val _marksWorkingUnread = MutableStateFlow(emptyMap<String, Boolean>())
+    internal val marksWorkingUnread = _marksWorkingUnread.asStateFlow()
+
+    private val visits = ThreadVisits(
+        scope,
+        server = { envId ->
+            combine(currentLists, marksWorkingUnread) { lists, servers -> servers[envId].takeIf { envId in lists } }
+        },
+        isMarkedUnread = { db.threads().getById(it.environmentId, it.threadId)?.lastVisitedAt == MARKED_UNREAD_AT },
+    ) { visit ->
+        val (envId, threadId) = visit.thread
+        // This server adds its own time to the latest change this phone knows. Others record what they are sent.
+        val known = if (visit.serverRecordsTime) db.threads().getById(envId, threadId)?.updatedAt else null
+        dispatchCommand(envId, T3Commands.visitThread(threadId, known ?: System.currentTimeMillis(), visit.opened))
+    }
+
     private val _currentThread = MutableStateFlow<SyncedThread?>(null)
     internal val currentThread = _currentThread.asStateFlow()
 
@@ -362,6 +379,7 @@ class T3SyncManager(private val appContext: Context) {
                     onConnectionCountChanged = { updateConnectionSummary() },
                     onServerEnvironmentId = { preferences.setServerEnvironmentId(id, it) },
                     onSnoozePresets = { presets -> _snoozePresets.update { it + (id to presets) } },
+                    onMarksWorkingUnread = { can -> _marksWorkingUnread.update { it + (id to can) } },
                     resolveBaseUrl = { raw -> T3LinkNative.resolveBaseUrl(raw, _t3LinkBaseUrl.value) },
                 ).also { session ->
                     val (environment, thread) = focusedThread
@@ -422,12 +440,11 @@ class T3SyncManager(private val appContext: Context) {
             session.setFocusedThread(if (id == envId) threadId else null)
         }
         updateConnectionSummary()
-        if (envId != null && threadId != null) {
-            scope.launch {
-                runCatching { dispatchCommand(envId, T3Commands.visitThread(threadId)) }
-            }
-        }
+        visits.show(if (envId != null && threadId != null) VisitedThread(envId, threadId) else null)
     }
+
+    /** The user chose this thread from a list, a search, a link or a notification. */
+    fun openThread(envId: String, threadId: String) = visits.open(VisitedThread(envId, threadId))
 
     suspend fun addServer(
         rawUrl: String,
@@ -605,6 +622,10 @@ class T3SyncManager(private val appContext: Context) {
 
     suspend fun toggleSettle(envId: String, threadId: String, settle: Boolean) {
         dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
+    }
+
+    suspend fun markUnread(envId: String, threadId: String) {
+        dispatchCommand(envId, T3Commands.markThreadUnread(threadId))
     }
 
     /** Wakes the thread when [until] is null. */

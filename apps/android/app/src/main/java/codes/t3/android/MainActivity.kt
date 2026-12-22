@@ -177,6 +177,7 @@ private fun T3NavApp(
     var showNewThread by remember { mutableStateOf(false) }
 
     fun openThread(envId: String, threadId: String) {
+        syncManager.openThread(envId, threadId)
         navController.navigate("thread/${NavArgCodec.encode(envId)}/${NavArgCodec.encode(threadId)}") {
             launchSingleTop = true
         }

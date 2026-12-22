@@ -960,9 +960,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const SEARCH_RECENCY_HALF_LIFE_MS = 14 * DAY_MS;
 /**
  * Opens closer together than this count once, so flipping between threads is
- * not frequency. Clients skip sending them.
+ * not frequency.
  */
-export const THREAD_OPEN_DEDUPE_MS = 10 * 60 * 1000;
+const THREAD_OPEN_DEDUPE_MS = 10 * 60 * 1000;
 const THREAD_SEARCH_PICK_LIMIT = 3;
 /** Picked queries are stored this long; clients send no more. */
 const THREAD_SEARCH_PICK_MAX_LENGTH = 32;

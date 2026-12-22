@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -621,6 +622,8 @@ object T3ProtocolParser {
             hasGuestRequest = ((obj["pendingGuestMessageCount"] as? JsonPrimitive)?.intOrNull ?: 0) > 0,
             blockedOnThreadWait = obj["blockedOnThreadWait"] == JsonPrimitive(true),
             hasError = obj.string("lastError") != null,
+            // A new thread starts with a zero score. No record at all means the server can't tell.
+            neverOpened = ((obj["opens"] as? JsonObject)?.get("score") as? JsonPrimitive)?.doubleOrNull?.let { it == 0.0 },
             quietStop = obj["latestRunStopRequested"] == JsonPrimitive(true) ||
                 obj["latestRunUsageLimitContinuation"] == JsonPrimitive(true) && obj.string("lastErrorClass") == "usage_limit" ||
                 obj["latestRunBackgroundWake"] == JsonPrimitive(true) && tasks.any { task ->

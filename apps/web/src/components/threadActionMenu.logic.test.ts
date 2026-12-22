@@ -13,7 +13,7 @@ const baseState: ThreadActionMenuState = {
   canSnoozeNow: true,
   isRegeneratingTitle: false,
   isRunning: false,
-  hasCompletedRun: true,
+  canMarkUnread: true,
   supports: {
     settlement: true,
     autoSettleOptOut: true,
@@ -78,12 +78,13 @@ describe("buildThreadActionMenuItems", () => {
     expect(items.find((item) => item.id === "continue-elsewhere")?.disabled).toBe(true);
   });
 
-  it.each([
-    ["while the thread is running", { isRunning: true }],
-    ["before any run has completed", { hasCompletedRun: false }],
-  ])("omits mark unread %s", (_, overrides) => {
-    const items = buildThreadActionMenuItems({ ...baseState, ...overrides });
-    expect(items.map((item) => item.id)).not.toContain("mark-unread");
+  it.each([true, false])("offers mark unread while running only when allowed: %s", (allowed) => {
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      isRunning: true,
+      canMarkUnread: allowed,
+    });
+    expect(items.some((item) => item.id === "mark-unread")).toBe(allowed);
   });
 
   it("disables only rename where no inline title editor exists", () => {

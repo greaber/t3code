@@ -5903,5 +5903,12 @@
   "ad208e3e32c85029": "Hide all",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Tool calls in chat",
-  "8d545d54c0a9e950": "Hide the commands, edits, and searches agents run. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show."
+  "8d545d54c0a9e950": "Hide the commands, edits, and searches agents run. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show.",
+  "60da09c0326d72d8": "Seen just now",
+  "c8d8aba04d810ff6": "Seen {count}m ago",
+  "1035dd5b40acf170": "Seen {count}h ago",
+  "6f5f23fd74b64b51": "Seen {count}d ago",
+  "ff1896b45f8c9af0": "Unread",
+  "27f923fa01e93004": "{status}, unread",
+  "a5cbd077c6bedbd7": "Not opened"
 }

@@ -37,7 +37,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import ChatView from "../ChatView";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
-import { BackgroundThreadContext } from "./backgroundThread";
+import { BackgroundThreadContext, SidePaneShownContext } from "./backgroundThread";
 import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -50,6 +50,7 @@ export default function SideThreadPane(props: {
   /** The thread whose panel shows the tab. */
   readonly parentRef: ScopedThreadRef;
   readonly surface: ThreadSurface;
+  readonly visible: boolean;
   readonly parentPanel: SideChatParentPanel;
   readonly onClose: () => void;
 }) {
@@ -207,14 +208,16 @@ export default function SideThreadPane(props: {
         </p>
       ) : renderState === "loading" && thread === null ? null : (
         <BackgroundThreadContext value>
-          <ComposerHandleContext value={null}>
-            <ChatView
-              environmentId={parentRef.environmentId}
-              threadId={threadId}
-              routeKind="server"
-              embedded={props.parentPanel}
-            />
-          </ComposerHandleContext>
+          <SidePaneShownContext value={props.visible}>
+            <ComposerHandleContext value={null}>
+              <ChatView
+                environmentId={parentRef.environmentId}
+                threadId={threadId}
+                routeKind="server"
+                embedded={props.parentPanel}
+              />
+            </ComposerHandleContext>
+          </SidePaneShownContext>
         </BackgroundThreadContext>
       )}
     </div>

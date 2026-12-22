@@ -734,7 +734,7 @@ export const visitThread = Effect.fn("EnvironmentCommands.visitThread")(function
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
     visitedAt: input.visitedAt,
-    ...(input.opened ? { opened: true } : {}),
+    ...(input.opened === undefined ? {} : { opened: input.opened }),
     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
   });
 });

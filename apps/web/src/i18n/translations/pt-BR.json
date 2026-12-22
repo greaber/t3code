@@ -13383,5 +13383,12 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
+  "60da09c0326d72d8": "Vista agora mesmo",
+  "c8d8aba04d810ff6": "Vista há {count}min",
+  "1035dd5b40acf170": "Vista há {count}h",
+  "6f5f23fd74b64b51": "Vista há {count}d",
+  "4561e083a2ade418": "Não lida",
+  "27f923fa01e93004": "{status}, não lida",
+  "6c19c19c09e2c526": "Não aberta"
 }

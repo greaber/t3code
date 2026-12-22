@@ -5895,5 +5895,12 @@
   "ad208e3e32c85029": "Tout masquer",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Appels d’outils dans la discussion",
-  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours."
+  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours.",
+  "60da09c0326d72d8": "Vu à l’instant",
+  "c8d8aba04d810ff6": "Vu il y a {count} min",
+  "1035dd5b40acf170": "Vu il y a {count} h",
+  "6f5f23fd74b64b51": "Vu il y a {count} j",
+  "ff1896b45f8c9af0": "Non lu",
+  "27f923fa01e93004": "{status}, non lu",
+  "a5cbd077c6bedbd7": "Jamais ouvert"
 }

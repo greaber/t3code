@@ -14,7 +14,6 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import {
   foldSearchQuery,
   messageSearchTokens,
-  THREAD_OPEN_DEDUPE_MS,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -25,28 +24,14 @@ import { getThreadSortTimestamp } from "./threadSort.ts";
 // Pages a search reads on its own, past ones without matches, before showing "more".
 const EMPTY_PAGES_PER_REQUEST = 3;
 
-// When this client last sent an open per thread, by its own clock: a server
-// timestamp would be off by any clock skew. The server merges opens closer
-// together than THREAD_OPEN_DEDUPE_MS anyway, so skipping them saves a command
-// and a broadcast while flipping between threads.
-const sentThreadOpens = new Map<string, number>();
-// When this client last opened each thread, sent or not, so recent threads
-// follow quick switches the server merges.
+// When this client last opened each thread, by its own clock, so recent threads
+// follow quick switches, which the server merges in its record.
 const localThreadOpens = new Map<string, number>();
 let localThreadOpensVersion = 0;
-/**
- * Records that this client opened a thread, and says whether to send the open
- * to the server now.
- */
-export function claimThreadOpen(environmentId: EnvironmentId, threadId: string, now: number) {
-  const key = `${environmentId}:${threadId}`;
-  localThreadOpens.set(key, now);
+/** Records that this client opened a thread. */
+export function noteThreadOpened(environmentId: EnvironmentId, threadId: string, now: number) {
+  localThreadOpens.set(`${environmentId}:${threadId}`, now);
   localThreadOpensVersion += 1;
-  if (now - (sentThreadOpens.get(key) ?? Number.NEGATIVE_INFINITY) < THREAD_OPEN_DEDUPE_MS) {
-    return false;
-  }
-  sentThreadOpens.set(key, now);
-  return true;
 }
 
 export interface EnvironmentThreadSearchMatch extends OrchestrationThreadSearchMatch {

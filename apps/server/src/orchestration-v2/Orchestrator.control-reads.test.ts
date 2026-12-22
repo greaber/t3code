@@ -20,6 +20,8 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  NEVER_OPENED,
+  THREAD_MARKED_UNREAD_AT,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -575,6 +577,168 @@ it.effect("marks a never-visited thread's first completion unread", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+/** A thread with a deferred first run, its side chat, and the commands the visit tests send. */
+const makeVisitedThread = Effect.fn("test.makeVisitedThread")(function* (name: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const threadId = ThreadId.make(`thread:${name}`);
+  const sideChatId = ThreadId.make(`thread:${name}:side-chat`);
+  let commands = 0;
+  const nextId = () => `${name}-${++commands}`;
+  const send = (createdBy: "user" | "agent", messageId = nextId()) =>
+    orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(nextId()),
+      threadId,
+      messageId: MessageId.make(messageId),
+      text: "Keep going",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy,
+      creationSource: createdBy === "user" ? "web" : "mcp",
+    });
+  const visit = Effect.fn("test.visit")(function* (
+    visited: ThreadId,
+    input: { readonly opened?: boolean } = {},
+    visitedAt?: DateTime.Utc,
+  ) {
+    yield* TestClock.adjust("1 second");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.visit",
+      commandId: CommandId.make(nextId()),
+      threadId: visited,
+      // What the client last heard of, long before it looks.
+      visitedAt: DateTime.formatIso(visitedAt ?? DateTime.makeUnsafe(1)),
+      ...input,
+    });
+    return now;
+  });
+  const markUnread = Effect.gen(function* () {
+    yield* TestClock.adjust("1 second");
+    yield* orchestrator.dispatch({
+      type: "thread.mark-unread",
+      commandId: CommandId.make(nextId()),
+      threadId,
+    });
+    assert.deepEqual(yield* lastVisitedAt, THREAD_MARKED_UNREAD_AT);
+  });
+  const lastVisitedAt = Effect.map(
+    projections.getThreadShell(threadId),
+    (shell) => shell?.lastVisitedAt,
+  );
+  const finishRun = Effect.gen(function* () {
+    yield* TestClock.adjust("1 second");
+    const run = (yield* projections.getThreadProjection(threadId)).runs.at(-1);
+    assert.ok(run);
+    yield* orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make(nextId()),
+      threadId,
+      runId: run.id,
+    });
+    const completedAt = (yield* projections.getThreadShell(threadId))?.latestRunCompletedAt;
+    assert.ok(completedAt);
+    return completedAt;
+  });
+
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(nextId()),
+    threadId,
+    projectId: ProjectId.make(`project:${name}`),
+    title: "Long run",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* TestClock.adjust("1 second");
+  // A thread that never ran has nothing to read.
+  assert.isTrue(Exit.isFailure(yield* Effect.exit(markUnread)));
+  yield* send("user");
+  yield* orchestrator.dispatch({
+    type: "thread.fork",
+    commandId: CommandId.make(nextId()),
+    sourceThreadId: threadId,
+    targetThreadId: sideChatId,
+    sourcePoint: { type: "latest_stable" },
+    sideChat: true,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  return { threadId, sideChatId, send, visit, markUnread, lastVisitedAt, finishRun };
+});
+
+it.effect("only opening a marked thread or its side chat, or a new message, ends the mark", () =>
+  Effect.gen(function* () {
+    const t = yield* makeVisitedThread("mark-unread-running");
+    yield* t.visit(t.sideChatId, { opened: true });
+    yield* t.markUnread;
+
+    // The thread staying on screen, its open side chat, and other agents all leave the mark.
+    yield* t.visit(t.threadId, { opened: false });
+    yield* t.visit(t.sideChatId, { opened: false });
+    yield* t.send("agent");
+    assert.deepEqual(yield* t.lastVisitedAt, THREAD_MARKED_UNREAD_AT);
+
+    assert.deepEqual(yield* t.visit(t.threadId, { opened: true }), yield* t.lastVisitedAt);
+    yield* t.markUnread;
+    assert.deepEqual(yield* t.visit(t.sideChatId, { opened: true }), yield* t.lastVisitedAt);
+    yield* t.markUnread;
+    // Clients from before the distinction say neither, and record the time they send.
+    const sentAt = DateTime.makeUnsafe(5_000);
+    yield* t.visit(t.threadId, {}, sentAt);
+    assert.deepEqual(yield* t.lastVisitedAt, sentAt);
+
+    yield* t.markUnread;
+    yield* TestClock.adjust("1 second");
+    yield* t.send("user", "reply");
+    const repliedAt = DateTime.subtract(yield* DateTime.now, { milliseconds: 1 });
+    assert.deepEqual(yield* t.lastVisitedAt, repliedAt);
+    // Recovery sends the same message again after a later mark.
+    yield* t.markUnread;
+    yield* t.send("user", "reply");
+    assert.deepEqual(yield* t.lastVisitedAt, THREAD_MARKED_UNREAD_AT);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a thread seen on screen counts as opened when the server missed its open", () =>
+  Effect.gen(function* () {
+    const t = yield* makeVisitedThread("visit-missed-open");
+    const score = Effect.map(
+      (yield* ProjectionStore.ProjectionStoreV2).getThreadShell(t.threadId),
+      (shell) => shell?.opens?.score,
+    );
+    assert.equal(yield* score, NEVER_OPENED.score);
+    yield* t.visit(t.threadId, { opened: false });
+    yield* t.visit(t.threadId, { opened: false });
+    assert.equal(yield* score, 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("an open never hides a result the client did not have", () =>
+  Effect.gen(function* () {
+    const t = yield* makeVisitedThread("visit-unseen-result");
+    const completedAt = yield* t.finishRun;
+    const unseen = DateTime.subtract(completedAt, { milliseconds: 1 });
+    yield* t.visit(t.threadId, { opened: true });
+    assert.deepEqual(yield* t.lastVisitedAt, unseen);
+
+    // The result reached the client, so this look is as late as the server's clock says.
+    const seenAt = yield* t.visit(t.threadId, { opened: false }, completedAt);
+    assert.deepEqual(yield* t.lastVisitedAt, seenAt);
+
+    // A side chat does not show its parent's result.
+    yield* t.markUnread;
+    yield* t.visit(t.sideChatId, { opened: true });
+    assert.deepEqual(yield* t.lastVisitedAt, unseen);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 const completeAndSnoozeThread = Effect.fn("test.completeAndSnoozeThread")(function* (
   name: string,
   snoozeMinutes: number,
@@ -613,8 +777,7 @@ const completeAndSnoozeThread = Effect.fn("test.completeAndSnoozeThread")(functi
     threadId,
     runId: (yield* projections.getThreadProjection(threadId)).runs[0]!.id,
   });
-  const completedAt = (yield* projections.getThreadProjection(threadId)).runs.at(-1)?.completedAt;
-  assert.ok(completedAt);
+  assert.ok((yield* projections.getThreadProjection(threadId)).runs.at(-1)?.completedAt);
   yield* TestClock.adjust("1 second");
   const snoozedUntil = DateTime.add(yield* DateTime.now, { minutes: snoozeMinutes });
   yield* orchestrator.dispatch({
@@ -623,14 +786,14 @@ const completeAndSnoozeThread = Effect.fn("test.completeAndSnoozeThread")(functi
     threadId,
     snoozedUntil: DateTime.formatIso(snoozedUntil),
   });
-  return { threadId, completedAt, snoozedUntil };
+  return { threadId, snoozedUntil };
 });
 
 it.effect("mark unread retires an expired snooze so a dismissed wake stays dismissed", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const { threadId, completedAt, snoozedUntil } = yield* completeAndSnoozeThread(
+    const { threadId, snoozedUntil } = yield* completeAndSnoozeThread(
       "mark-unread-expired-snooze",
       1,
     );
@@ -651,7 +814,7 @@ it.effect("mark unread retires an expired snooze so a dismissed wake stays dismi
     });
     assert.deepEqual(yield* projections.getThread(threadId), {
       ...dismissed,
-      lastVisitedAt: DateTime.subtract(completedAt, { milliseconds: 1 }),
+      lastVisitedAt: THREAD_MARKED_UNREAD_AT,
       snoozedUntil: null,
       snoozedAt: null,
       lastSnoozeWakeAt: snoozedUntil,
@@ -663,10 +826,7 @@ it.effect("mark unread leaves a future snooze untouched", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const { threadId, completedAt } = yield* completeAndSnoozeThread(
-      "mark-unread-future-snooze",
-      60,
-    );
+    const { threadId } = yield* completeAndSnoozeThread("mark-unread-future-snooze", 60);
     yield* TestClock.adjust("1 minute");
     yield* orchestrator.dispatch({
       type: "thread.visit",
@@ -684,7 +844,7 @@ it.effect("mark unread leaves a future snooze untouched", () =>
     });
     assert.deepEqual(yield* projections.getThread(threadId), {
       ...visited,
-      lastVisitedAt: DateTime.subtract(completedAt, { milliseconds: 1 }),
+      lastVisitedAt: THREAD_MARKED_UNREAD_AT,
     });
   }).pipe(Effect.provide(layerTest)),
 );

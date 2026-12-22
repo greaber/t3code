@@ -3,6 +3,7 @@ import {
   resolveSideThreadOpenTarget,
   type SideThreadOpenIntent,
 } from "@t3tools/client-runtime/side-thread";
+import { pickThread } from "@t3tools/client-runtime/state/thread-visits";
 import type {
   OrchestrationV2ThreadShell,
   ScopedThreadRef,
@@ -45,6 +46,7 @@ export function resolveThreadOpenRoute(
   const parentThreadId = thread?.lineage.sideChat === true ? thread.lineage.parentThreadId : null;
   if (parentThreadId === null) return threadRef;
   const parentRef = scopeThreadRef(threadRef.environmentId, parentThreadId);
+  pickThread(threadRef);
   useRightPanelStore.getState().openThread(parentRef, threadRef.threadId);
   return parentRef;
 }
@@ -79,6 +81,7 @@ export function openSideThread(input: {
     panelAvailable: canOpenThreadInPanel(threadRef, panelRef),
   });
   if (target === "panel" && panelRef !== null) {
+    pickThread(threadRef);
     useRightPanelStore.getState().openThread(panelRef, threadRef.threadId);
   } else {
     input.navigate(threadRef);

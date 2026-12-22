@@ -26,8 +26,11 @@ class RefreshSidebar : AutoMigrationSpec {
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 10,
-    autoMigrations = [AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class)],
+    version = 11,
+    autoMigrations = [
+        AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class),
+        AutoMigration(from = 10, to = 11, spec = RefreshSidebar::class),
+    ],
     exportSchema = true,
 )
 abstract class T3Database : RoomDatabase() {

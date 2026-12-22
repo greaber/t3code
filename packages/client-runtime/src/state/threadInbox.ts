@@ -1,5 +1,12 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
-import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+
+import {
+  threadRuntimeCanArchive,
+  threadRuntimeIsActive,
+  type EnvironmentThreadShell,
+} from "./models.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
 
@@ -75,9 +82,29 @@ export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
   return sortNewestFirst(threads, timestamps);
 }
 
+/**
+ * Whether Mark unread can change the thread. A stopped run never reads as unread, so an idle
+ * thread needs a run that finished on its own. `whileWorking` is the server's
+ * `threadWorkingMarkUnread` capability.
+ */
+export function canMarkThreadUnread(
+  thread: WorkingThreadInput,
+  options: { readonly whileWorking: boolean },
+): boolean {
+  const run = thread.latestRun;
+  if (run === null) return false;
+  if (options.whileWorking && isThreadWorking(thread)) return true;
+  return (
+    run.completedAt !== null &&
+    run.status !== "interrupted" &&
+    run.status !== "cancelled" &&
+    threadRuntimeCanArchive(thread.runtime)
+  );
+}
+
 type WorkingSortInput = Pick<
   EnvironmentThreadShell,
-  "id" | "environmentId" | "createdAt" | "latestRun" | "latestUserAuthoredMessageAt"
+  "id" | "environmentId" | "createdAt" | "latestRun" | "latestUserAuthoredMessageAt" | "lastSeenAt"
 >;
 
 export function sortWorkingThreadsBySend<T extends WorkingSortInput>(threads: readonly T[]): T[] {
@@ -95,6 +122,34 @@ export function sortWorkingThreadsBySend<T extends WorkingSortInput>(threads: re
     ]),
   );
   return sortNewestFirst(threads, timestamps);
+}
+
+/**
+ * The thread unseen for longest first, so a thread marked unread leads. Threads without a visit
+ * time, such as those of servers that do not track visits, follow by last send.
+ */
+export function sortWorkingThreadsByLastSeen<T extends WorkingSortInput>(
+  threads: readonly T[],
+): T[] {
+  const seenAt = new Map(
+    threads.map((thread) => [
+      thread,
+      toSortableTimestamp(thread.lastSeenAt ?? undefined) ?? Number.MAX_SAFE_INTEGER,
+    ]),
+  );
+  return sortWorkingThreadsBySend(threads).sort(
+    (left, right) => seenAt.get(left)! - seenAt.get(right)!,
+  );
+}
+
+/** The whole phrase for a working thread the user last saw `elapsedMs` ago. */
+export function formatLastSeenLabel(elapsedMs: number, resolve: MFunctionType = mFallback): string {
+  const minutes = Math.floor(elapsedMs / 60_000);
+  if (minutes < 1) return resolve(msg("Seen just now"));
+  if (minutes < 60) return resolve(msg("Seen {count}m ago", { count: minutes }));
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return resolve(msg("Seen {count}h ago", { count: hours }));
+  return resolve(msg("Seen {count}d ago", { count: Math.floor(hours / 24) }));
 }
 
 function sortNewestFirst<T extends Pick<EnvironmentThreadShell, "id" | "environmentId">>(

@@ -35,6 +35,10 @@ Enabled by default (**Settings → General → Working section**, per device). U
 
 The most recently returned threads appear first in **Inbox**. Turn off the Working section to reorder them manually.
 
+**Working** lists the thread you haven't looked at for longest first, and each row says when you last saw it, or **Not opened** if you never have. Opening a thread or one of its side chats moves it down. On web and desktop, rows wait a few seconds before moving while you use the list or step through threads with the keyboard. Hover over a row to see how long the agent has been running.
+
+If a working thread needs you but you want to do something else first, choose **Mark unread** from its menu. It stays at the top, marked **Unread**, until you choose the thread or one of its side chats again, or send it a message. Leaving it open on screen, coming back to the app, or opening it while disconnected doesn't clear it. Marking a thread that is still working requires an up-to-date server.
+
 ### Group threads by project (beta)
 
 Enable **Settings → Labs → Boring sidebar (group by project)** on web/desktop (per device) to group active threads into collapsible project folders. Pinned threads stay above; Snoozed and Settled stay below. In this mode, the Working section and sidebar drag-reordering are disabled (dragging a thread onto the composer still works).

@@ -532,6 +532,12 @@ export const OrchestrationV2ThreadOpens = Schema.Struct({
 });
 export type OrchestrationV2ThreadOpens = typeof OrchestrationV2ThreadOpens.Type;
 
+/**
+ * What a new thread starts with, so clients can tell a thread nobody opened from one older than
+ * open tracking, which has none. Every open scores at least 1.
+ */
+export const NEVER_OPENED: OrchestrationV2ThreadOpens = { openedAt: 0, score: 0, picks: [] };
+
 // Open stats only rank search results, so a value this build cannot read (an
 // older or newer shape) becomes null instead of failing the whole thread.
 const LenientThreadOpens = Schema.NullOr(OrchestrationV2ThreadOpens).pipe(
@@ -637,6 +643,12 @@ export const OrchestrationV2AppThread = Schema.Struct({
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
+
+/**
+ * The `lastVisitedAt` a thread has after Mark unread. It predates every real visit, so clients that
+ * only compare timestamps read the thread as unseen too.
+ */
+export const THREAD_MARKED_UNREAD_AT = DateTime.makeUnsafe(0);
 
 /** A visit changes read state only, so its event leaves the rest of the thread out. */
 export const OrchestrationV2ThreadVisit = Schema.Struct({
@@ -3648,8 +3660,10 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     visitedAt: IsoDateTime,
-    // The user opened the thread, as opposed to new activity on an open one.
-    // Older servers ignore both fields and only move the read watermark.
+    // True as the user opens the thread, false while it is on screen, which leaves a thread the
+    // user marked unread alone. The server then records its own time, and `visitedAt` is the latest
+    // change the client had. Older clients omit it, and older servers ignore every field below and
+    // record `visitedAt`.
     opened: Schema.optional(Schema.Boolean),
     searchQuery: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
   }),

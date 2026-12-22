@@ -2,9 +2,11 @@
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
+import { toServerClock } from "../clock.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
+import { isThreadMarkedUnread } from "./models.ts";
 import { type AtomCommand, runAtomCommand } from "./runtime.ts";
-import { claimThreadOpen } from "./threadSearch.ts";
+import { noteThreadOpened } from "./threadSearch.ts";
 import type { VisitThreadInput } from "../operations/commands.ts";
 
 // During an active turn the thread's updatedAt advances several times per
@@ -12,9 +14,34 @@ import type { VisitThreadInput } from "../operations/commands.ts";
 // broadcast to all shell subscribers.
 export const VISIT_DISPATCH_THROTTLE_MS = 10_000;
 
+/** How often a thread that stays on screen counts as seen again without new activity. */
+export const VISIT_REPEAT_MS = 5 * 60_000;
+
+const mountedTrackers = new Map<string, () => void>();
+/** The palette query that found the thread about to open. */
+let pickedQuery: { readonly key: string; readonly query: string } | null = null;
+
+/**
+ * Call when the user picks a thread. Showing a thread is an open by itself, so this matters for one
+ * already on screen, and for the search query that found it.
+ */
+export function pickThread(ref: ScopedThreadRef, searchQuery?: string): void {
+  const key = threadKey(ref);
+  if (searchQuery) pickedQuery = { key, query: searchQuery };
+  mountedTrackers.get(key)?.();
+}
+
+function takePickedQuery(key: string): string | undefined {
+  if (pickedQuery?.key !== key) return undefined;
+  const { query } = pickedQuery;
+  pickedQuery = null;
+  return query;
+}
+
 const IDLE_TRACKER: Atom.Atom<void> = Atom.make(undefined).pipe(
   Atom.withLabel("thread-visit-tracker:idle"),
 );
+const IDLE_SHOWN = Atom.make(false).pipe(Atom.withLabel("thread-visit-shown:idle"));
 
 interface VisitedShell {
   readonly environmentId: EnvironmentId;
@@ -45,27 +72,36 @@ export interface ThreadVisitTrackerOptions {
    */
   readonly markLocalVisit?: (ref: ScopedThreadRef, visitedAt: string) => void;
   /**
-   * Whether the user can see the thread right now. While false, nothing is
+   * Whether the user can see the app right now. While false, nothing is
    * recorded; the open and the watermark catch up when it turns true.
    */
   readonly viewingAtom?: Atom.Atom<boolean>;
+  /** The server's `threadWorkingMarkUnread`: it records its own time and keeps marks. */
+  readonly recordsVisitTime?: (environmentId: EnvironmentId) => boolean;
+  /** Whether a thread mounting now came back with a reload or restart, not by the user's choice. */
+  readonly isRestored?: (ref: ScopedThreadRef) => boolean;
 }
 
 /**
- * While mounted and `viewingAtom` holds, a tracker counts as the user viewing the thread: mounting it
- * records one open (which also feeds search ranking), and every shell update
- * after that advances the visit watermark, throttled while a run streams.
+ * While mounted, shown and `viewingAtom` holds, a tracker counts as the user viewing the thread:
+ * mounting it records one open (which also feeds search ranking), and every shell update after
+ * that advances the visit watermark, throttled while a run streams. Covering and uncovering the
+ * thread changes `shownAtom`, not the mount, so coming back is no open.
  */
 export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
+  const shownFamily = Atom.family((key: string) =>
+    Atom.make(false).pipe(Atom.withLabel(`thread-visit-shown:${key}`)),
+  );
   const family = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
     return Atom.make((get) => {
       const registry = get.registry;
+      const shownAtom = shownFamily(key);
       // Showing the thread is the open, whether or not its shell has arrived;
       // the shell only decides when the server hears about it.
-      // Recorded even when the server cannot take opens, so recents follow
-      // it. A palette pick already sent the open with its query.
-      let openPending = claimThreadOpen(ref.environmentId, ref.threadId, Date.now());
+      let openPending = !options.isRestored?.(ref);
+      // Recorded even when the server cannot take opens, so recents follow it.
+      noteThreadOpened(ref.environmentId, ref.threadId, Date.now());
       // Dedupe per watermark: the shell updates again before the command's echo
       // lands. It also keeps a mark-unread on the open thread sticky, since the
       // rewind leaves updatedAt untouched.
@@ -82,9 +118,16 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
         clearTimeout(timer);
         timer = undefined;
       };
+      const pickAgain = () => {
+        openPending = true;
+        noteThreadOpened(ref.environmentId, ref.threadId, Date.now());
+        onShell(registry.get(options.threadShellAtom(ref)));
+      };
+      mountedTrackers.set(key, pickAgain);
       get.addFinalizer(() => {
         active = false;
         clearTimer();
+        if (mountedTrackers.get(key) === pickAgain) mountedTrackers.delete(key);
       });
 
       const accept = (visitedAt: string) => {
@@ -100,6 +143,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
         lastDispatchedUpdatedAt = visitedAt;
         lastDispatchAt = Date.now();
         lastDispatchGeneration = registry.get(sessionGenerationAtom);
+        const searchQuery = opened ? takePickedQuery(key) : undefined;
         void runAtomCommand(
           registry,
           options.visit,
@@ -108,7 +152,8 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
             input: {
               threadId: shell.id,
               visitedAt,
-              ...(opened ? { opened: true } : {}),
+              opened,
+              ...(searchQuery ? { searchQuery } : {}),
             },
           },
           { reportFailure: false },
@@ -125,7 +170,6 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           )
             return;
           if (lastDispatchedUpdatedAt !== visitedAt) return;
-          if (opened) openPending = true;
           retryPending = true;
           onShell(registry.get(options.threadShellAtom(ref)));
         });
@@ -133,7 +177,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
 
       const onShell = (shell: VisitedShell | null) => {
         clearTimer();
-        if (shell === null) return;
+        if (shell === null || !registry.get(shownAtom)) return;
         if (options.viewingAtom && !registry.get(options.viewingAtom)) return;
 
         const shellUpdatedAtMs = Date.parse(shell.updatedAt);
@@ -147,37 +191,39 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           return;
         }
         if (shell.lastVisitedAt) accept(shell.lastVisitedAt);
+        const recordsVisitTime = options.recordsVisitTime?.(ref.environmentId) === true;
+        // Sent once. A failed open is not an open later, when the user may have marked the thread.
+        if (openPending) {
+          openPending = false;
+          // An older server records what it is sent, and a working thread can be quiet for hours.
+          const nowMs = toServerClock(ref.environmentId, Date.now());
+          const isRunning = shell.latestRun !== null && shell.latestRun.completedAt === null;
+          const sendNow = !recordsVisitTime && isRunning && nowMs > updatedAtMs;
+          dispatch(shell, sendNow ? new Date(nowMs).toISOString() : visitedAt, true);
+          return;
+        }
         if (
           retryPending &&
           lastAcceptedUpdatedAt !== null &&
           lastDispatchedUpdatedAt !== null &&
           Date.parse(lastAcceptedUpdatedAt) >= Date.parse(lastDispatchedUpdatedAt)
-        ) {
+        )
           retryPending = false;
-          openPending = false;
-        }
         // A rejected visit waits for a new session, even if streaming changes the shell.
         if (retryPending && registry.get(sessionGenerationAtom) === lastDispatchGeneration) return;
+        if (isThreadMarkedUnread(shell)) return;
         const elapsed = Date.now() - lastDispatchAt;
-        if (retryPending && elapsed < VISIT_DISPATCH_THROTTLE_MS) {
-          timer = setTimeout(
-            () => onShell(registry.get(options.threadShellAtom(ref))),
-            VISIT_DISPATCH_THROTTLE_MS - elapsed,
-          );
-          return;
-        }
-        // The open rides on the first visit the server hears, however late
-        // the shell arrives, so it still counts toward search ranking.
-        if (openPending) {
-          openPending = false;
-          dispatch(shell, visitedAt, true);
-          return;
-        }
         const lastVisitedAtMs = shell.lastVisitedAt ? Date.parse(shell.lastVisitedAt) : NaN;
         if (!Number.isNaN(lastVisitedAtMs) && lastVisitedAtMs >= updatedAtMs) {
           // Already seen, so a later mark-unread stays sticky even when no open was sent.
           if (lastDispatchedUpdatedAt === null || Date.parse(lastDispatchedUpdatedAt) < updatedAtMs)
             lastDispatchedUpdatedAt = visitedAt;
+          // Older servers take this for a look at a thread the user marked unread.
+          if (recordsVisitTime)
+            timer = setTimeout(
+              () => dispatch(shell, visitedAt, false),
+              Math.max(0, VISIT_REPEAT_MS - elapsed),
+            );
           return;
         }
         if (
@@ -206,14 +252,20 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
       // `subscribe`, not `get`: a rebuild would reset the open and throttle
       // state on every streaming tick.
       get.subscribe(options.threadShellAtom(ref), onShell, { immediate: true });
-      get.subscribe(sessionGenerationAtom, () =>
-        onShell(registry.get(options.threadShellAtom(ref))),
-      );
-      if (options.viewingAtom)
-        get.subscribe(options.viewingAtom, () =>
-          onShell(registry.get(options.threadShellAtom(ref))),
-        );
+      get.subscribe(sessionGenerationAtom, () => {
+        // The server missed whatever failed, so a thread still on screen says so again at once.
+        lastDispatchAt = 0;
+        onShell(registry.get(options.threadShellAtom(ref)));
+      });
+      for (const seenAtom of options.viewingAtom ? [shownAtom, options.viewingAtom] : [shownAtom])
+        get.subscribe(seenAtom, () => onShell(registry.get(options.threadShellAtom(ref))));
     }).pipe(Atom.withLabel(`thread-visit-tracker:${key}`));
   });
-  return (ref: ScopedThreadRef | null) => (ref === null ? IDLE_TRACKER : family(threadKey(ref)));
+  return {
+    trackerAtom: (ref: ScopedThreadRef | null) =>
+      ref === null ? IDLE_TRACKER : family(threadKey(ref)),
+    /** Whether the thread is on screen, set by what shows it. */
+    shownAtom: (ref: ScopedThreadRef | null) =>
+      ref === null ? IDLE_SHOWN : shownFamily(threadKey(ref)),
+  };
 }

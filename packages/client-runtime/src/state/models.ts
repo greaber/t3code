@@ -17,6 +17,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { NEVER_OPENED, THREAD_MARKED_UNREAD_AT } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -248,6 +249,11 @@ export interface EnvironmentThreadShell {
    * local visited state they keep.
    */
   readonly lastVisitedAt?: string | null;
+  /**
+   * `lastVisitedAt`, or the later visit to one of the thread's side chats, since the user follows
+   * the thread through them. Only `lastVisitedAt` decides what is unread.
+   */
+  readonly lastSeenAt?: string | null;
   /** Server-tracked open history for search ranking. */
   readonly opens?: import("@t3tools/contracts").OrchestrationV2ThreadOpens | null;
   readonly titleRegeneration?: { readonly requestId: string; readonly startedAt: string } | null;
@@ -320,10 +326,50 @@ export function scopeProject(
 
 export type PendingSubagentRequest = "approval" | "user_input";
 
+const MARKED_UNREAD_AT = iso(THREAD_MARKED_UNREAD_AT);
+
+/** The user marked the thread unread and has not opened it since. */
+export function isThreadMarkedUnread(thread: {
+  readonly lastVisitedAt?: string | null | undefined;
+}): boolean {
+  return thread.lastVisitedAt === MARKED_UNREAD_AT;
+}
+
+/**
+ * What a working row says about when the user last saw the thread, or null when the server does not
+ * say. A thread nobody opened still has a visit time, from when its first message was sent.
+ */
+export type ThreadLastSeen =
+  | { readonly kind: "unread" }
+  | { readonly kind: "never" }
+  | { readonly kind: "seen"; readonly at: string };
+
+export function threadLastSeen(
+  thread: Pick<EnvironmentThreadShell, "lastVisitedAt" | "lastSeenAt" | "opens">,
+): ThreadLastSeen | null {
+  if (isThreadMarkedUnread(thread)) return { kind: "unread" };
+  if (thread.lastSeenAt == null) return null;
+  // A side chat's later visit is a look at the thread.
+  return thread.opens?.score === NEVER_OPENED.score && thread.lastSeenAt === thread.lastVisitedAt
+    ? { kind: "never" }
+    : { kind: "seen", at: thread.lastSeenAt };
+}
+
+// Both times come from `iso`, so they compare as strings.
+function threadLastSeenAt(lastVisitedAt: string | null, sideChatVisitedAt: string | null) {
+  if (lastVisitedAt === null || sideChatVisitedAt === null) {
+    return lastVisitedAt ?? sideChatVisitedAt;
+  }
+  return lastVisitedAt !== MARKED_UNREAD_AT && sideChatVisitedAt > lastVisitedAt
+    ? sideChatVisitedAt
+    : lastVisitedAt;
+}
+
 export function presentThreadShell(
   environmentId: EnvironmentId,
   thread: OrchestrationV2ThreadShell,
   pendingSubagentRequest: PendingSubagentRequest | null = null,
+  sideChatVisitedAt: string | null = null,
 ): EnvironmentThreadShell {
   const updatedAt = iso(thread.updatedAt);
   const latestRun =
@@ -413,7 +459,10 @@ export function presentThreadShell(
     activeOrderKey: thread.activeOrderKey ?? null,
     ...(thread.lastVisitedAt === undefined
       ? {}
-      : { lastVisitedAt: nullableIso(thread.lastVisitedAt) }),
+      : {
+          lastVisitedAt: nullableIso(thread.lastVisitedAt),
+          lastSeenAt: threadLastSeenAt(nullableIso(thread.lastVisitedAt), sideChatVisitedAt),
+        }),
     opens: thread.opens ?? null,
     titleRegeneration:
       thread.titleRegeneration == null

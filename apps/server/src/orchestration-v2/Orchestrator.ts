@@ -14,7 +14,7 @@ import {
   runRanAfter,
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadIssueKeysEqual } from "@t3tools/contracts";
+import { NEVER_OPENED, THREAD_MARKED_UNREAD_AT, threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -240,6 +240,10 @@ import {
 import { deletionCascadeIds, planDeletionCascade, planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+
+const isMarkedUnread = (thread: Pick<OrchestrationV2AppThread, "lastVisitedAt">) =>
+  thread.lastVisitedAt !== null &&
+  DateTime.toEpochMillis(thread.lastVisitedAt) === DateTime.toEpochMillis(THREAD_MARKED_UNREAD_AT);
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
@@ -4357,6 +4361,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       snoozedUntil: null,
       snoozedAt: null,
       lastVisitedAt: null,
+      opens: NEVER_OPENED,
       deletedAt: null,
     };
 
@@ -4437,18 +4442,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} visit time ${command.visitedAt} is not a valid timestamp.`,
       });
     }
-    const movesForward =
-      thread.lastVisitedAt === null ||
-      DateTime.toEpochMillis(visitedAt.value) > DateTime.toEpochMillis(thread.lastVisitedAt);
     const occurredAt = yield* DateTime.now;
-    // Opens are timed by the server clock so devices with skewed clocks agree.
-    const opens = command.opened
-      ? recordThreadOpen(
-          thread.opens ?? null,
-          DateTime.toEpochMillis(occurredAt),
-          command.searchQuery,
-        )
-      : null;
+    // Being on screen does not end Mark unread. Older clients never say which visit is an open.
+    if (command.opened === false && isMarkedUnread(thread)) return;
+    // The user has seen the thread up to now, except a result this client did not have yet.
+    const seenAt = Effect.fnUntraced(function* (threadId: ThreadId, knownAt: DateTime.Utc) {
+      const shell = yield* projectionStore
+        .getThreadShell(threadId)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      const completedAt = shell?.latestRunCompletedAt ?? null;
+      return completedAt !== null && DateTime.isGreaterThan(completedAt, knownAt)
+        ? DateTime.subtract(completedAt, { milliseconds: 1 })
+        : DateTime.max(knownAt, occurredAt);
+    });
+    const recordedAt =
+      command.opened === undefined
+        ? visitedAt.value
+        : yield* seenAt(command.threadId, visitedAt.value);
+    const movesForward =
+      thread.lastVisitedAt === null || DateTime.isGreaterThan(recordedAt, thread.lastVisitedAt);
+    const neverOpened = thread.opens?.score === NEVER_OPENED.score;
+    // Opens are timed by the server clock so devices with skewed clocks agree. A thread on screen
+    // was opened, even if the server missed that.
+    const opens =
+      command.opened || neverOpened
+        ? recordThreadOpen(
+            neverOpened ? null : (thread.opens ?? null),
+            DateTime.toEpochMillis(occurredAt),
+            command.searchQuery,
+          )
+        : null;
     if (!movesForward && opens === null) return;
     // Viewing a thread changes read state only. Loading its transcript, bumping
     // updatedAt, or copying the thread into the event makes a read receipt scale with it.
@@ -4461,9 +4484,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: thread.providerInstanceId,
       occurredAt,
       payload: {
-        lastVisitedAt: movesForward ? visitedAt.value : thread.lastVisitedAt,
+        lastVisitedAt: movesForward ? recordedAt : thread.lastVisitedAt,
         ...(opens ? { opens } : {}),
       },
+    });
+    // The user follows a thread through its side chats, so opening one ends the thread's Mark
+    // unread. The side chat does not show the thread's result, so that stays unseen.
+    const { parentThreadId, sideChat } = thread.lineage;
+    if (command.opened !== true || !sideChat || parentThreadId === null) return;
+    const parent = yield* findThread(parentThreadId);
+    if (parent === null || parent.deletedAt !== null || !isMarkedUnread(parent)) return;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.visit-recorded",
+      threadId: parent.id,
+      providerInstanceId: parent.providerInstanceId,
+      occurredAt,
+      payload: { lastVisitedAt: yield* seenAt(parent.id, THREAD_MARKED_UNREAD_AT) },
     });
   });
 
@@ -5239,7 +5278,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       snoozedUntil = parsedSnoozedUntil.value;
     }
-    let markUnreadVisitedAt: DateTime.Utc | null = null;
     if (command.type === "thread.mark-unread") {
       const shell = yield* projectionStore
         .getThreadShell(command.threadId)
@@ -5248,15 +5286,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
           ),
         );
-      const latestRunCompletedAt = shell?.latestRunCompletedAt ?? null;
-      if (latestRunCompletedAt === null) {
+      if (shell === null || shell.latestRunId === null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Thread ${command.threadId} has no completed run to mark unread.`,
+          cause: `Thread ${command.threadId} has no run to mark unread.`,
         });
       }
-      markUnreadVisitedAt = DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 });
     }
     const updatedThread: OrchestrationV2AppThread = (() => {
       switch (command.type) {
@@ -5396,7 +5432,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             DateTime.toEpochMillis(thread.snoozedUntil) <= DateTime.toEpochMillis(now);
           return {
             ...thread,
-            lastVisitedAt: markUnreadVisitedAt,
+            lastVisitedAt: THREAD_MARKED_UNREAD_AT,
             ...(snoozeExpired
               ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: thread.snoozedUntil }
               : {}),
@@ -7743,10 +7779,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
-    if (projection.thread.lastVisitedAt === null && !isNativeMaintenanceCommand(command)) {
+    if (
+      !isNativeMaintenanceCommand(command) &&
+      (projection.thread.lastVisitedAt === null ||
+        (command.createdBy === "user" &&
+          command.scheduledTaskId === undefined &&
+          isMarkedUnread(projection.thread) &&
+          // Recovery and declined steers send a message the thread already has again.
+          !projection.messages.some((message) => message.id === command.messageId)))
+    ) {
       const now = yield* DateTime.now;
       // Null keeps imported history read. The first fresh dispatch establishes
       // a read watermark so its completion can be unread on every client.
+      // Replying from the open thread also ends Mark unread.
       // Offset it so a completion in the same millisecond is still unread.
       const event = yield* emit(
         events,
@@ -17604,6 +17649,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* skipsSourceLock
         ? dispatch
         : threadDispatch.withLock(command.sourceThreadId, dispatch);
+    }
+    // Opening a side chat can end its parent's Mark unread, so it takes the parent's lock first too.
+    if (command.type === "thread.visit" && command.opened === true) {
+      const lineage = (yield* findThread(command.threadId))?.lineage;
+      return yield* lineage?.sideChat === true && lineage.parentThreadId !== null
+        ? threadDispatch.withLock(lineage.parentThreadId, dispatch)
+        : dispatch;
     }
     if (
       command.type === "thread.delete" ||

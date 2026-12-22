@@ -12,7 +12,9 @@ import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   OrchestrationV2ThreadShell,
+  THREAD_MARKED_UNREAD_AT,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
@@ -38,6 +40,7 @@ const EMPTY_SIDE_CHATS_BY_PARENT: ReadonlyMap<
   ThreadId,
   ReadonlyArray<OrchestrationV2ThreadShell>
 > = new Map();
+const NO_SIDE_CHAT_VISITS: ReadonlyMap<ThreadId, string> = new Map();
 const EMPTY_THREAD_SHELLS: ReadonlyArray<EnvironmentThreadShell> = Object.freeze([]);
 const EMPTY_THREAD_REFS_BY_PROJECT: ReadonlyMap<
   ProjectId,
@@ -226,12 +229,8 @@ function pendingSubagentRequestsByThread(
   return requests.size === 0 ? EMPTY_SUBAGENT_REQUESTS : requests;
 }
 
-const sameRequests = (
-  left: ReadonlyMap<ThreadId, RolledUpRequest>,
-  right: ReadonlyMap<ThreadId, RolledUpRequest>,
-) =>
-  left.size === right.size &&
-  [...right].every(([threadId, request]) => left.get(threadId) === request);
+const sameByThread = (left: ReadonlyMap<ThreadId, string>, right: ReadonlyMap<ThreadId, string>) =>
+  left.size === right.size && [...right].every(([threadId, value]) => left.get(threadId) === value);
 
 export function childThreadInputsTitle(
   children: ReadonlyArray<Pick<EnvironmentThreadShell, "hasPendingApprovals" | "lineage">>,
@@ -273,6 +272,7 @@ function sameApartFromStreaming(
     previous.connectionPhase !== next.connectionPhase ||
     previous.pendingSubagentRequest !== next.pendingSubagentRequest ||
     previous.remoteWorking !== next.remoteWorking ||
+    previous.lastSeenAt !== next.lastSeenAt ||
     !threadRuntimeIsActive(next.runtime)
   ) {
     return false;
@@ -312,12 +312,16 @@ export function createEnvironmentThreadShellAtoms(input: {
   // for every listed thread. Replaced source objects can be collected.
   const scopedThreads = new WeakMap<
     OrchestrationV2ThreadShell,
-    Map<string, EnvironmentThreadShell>
+    Map<
+      string,
+      { readonly sideChatVisitedAt: string | null; readonly shell: EnvironmentThreadShell }
+    >
   >();
   const scopedThread = (
     environmentId: EnvironmentId,
     thread: OrchestrationV2ThreadShell,
     subagentRequests: ReadonlyMap<ThreadId, PendingSubagentRequest>,
+    sideChatVisits: ReadonlyMap<ThreadId, string>,
     connectionPhase: EnvironmentConnectionPhase | undefined,
     remoteWork?: ReadonlySet<string>,
   ) => {
@@ -329,18 +333,24 @@ export function createEnvironmentThreadShellAtoms(input: {
     const request = subagentRequests.get(thread.id) ?? null;
     const remote = remoteWork?.has(threadKey({ environmentId, threadId: thread.id })) === true;
     const key = `${environmentId}:${request ?? ""}:${connectionPhase ?? ""}:${remote}`;
-    let value = byEnvironment.get(key);
-    if (value === undefined) {
-      const shell = presentThreadShell(environmentId, thread, request);
+    const sideChatVisitedAt = sideChatVisits.get(thread.id) ?? null;
+    let entry = byEnvironment.get(key);
+    // Left out of the key: a side chat's visits keep moving while an idle parent's source stays,
+    // and each would leave another shell behind.
+    if (entry === undefined || entry.sideChatVisitedAt !== sideChatVisitedAt) {
+      const shell = presentThreadShell(environmentId, thread, request, sideChatVisitedAt);
       // Its own run, background wait or failure outranks work it delegated elsewhere.
       const ownState =
         threadRuntimeIsActive(shell.runtime) ||
         shell.runtime?.status === "idle" ||
         shell.runtime?.status === "failed";
-      value = { ...shell, connectionPhase, remoteWorking: remote && !ownState };
-      byEnvironment.set(key, value);
+      entry = {
+        sideChatVisitedAt,
+        shell: { ...shell, connectionPhase, remoteWorking: remote && !ownState },
+      };
+      byEnvironment.set(key, entry);
     }
-    return value;
+    return entry.shell;
   };
 
   const environmentThreadsAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -404,6 +414,30 @@ export function createEnvironmentThreadShellAtoms(input: {
     }).pipe(Atom.withLabel(`environment-side-chats-by-parent:${environmentId}`)),
   );
 
+  // When the user last saw each thread through one of its side chats.
+  const sideChatVisitsAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous = NO_SIDE_CHAT_VISITS;
+    return Atom.make((get) => {
+      const next = new Map<ThreadId, string>();
+      for (const [parentId, sideChats] of get(environmentSideChatsByParentAtom(environmentId))) {
+        const visits = sideChats.flatMap((thread) =>
+          thread.lastVisitedAt == null ||
+          DateTime.Equivalence(thread.lastVisitedAt, THREAD_MARKED_UNREAD_AT)
+            ? []
+            : [DateTime.formatIso(thread.lastVisitedAt)],
+        );
+        if (visits.length > 0)
+          next.set(
+            parentId,
+            visits.reduce((a, b) => (a > b ? a : b)),
+          );
+      }
+      if (sameByThread(previous, next)) return previous;
+      previous = next;
+      return next;
+    }).pipe(Atom.withLabel(`environment-side-chat-visits:${environmentId}`));
+  });
+
   // What an environment's own subagents ask. Kept apart from the tasks other
   // environments run for it, so two environments delegating to each other
   // never read each other's totals.
@@ -411,7 +445,7 @@ export function createEnvironmentThreadShellAtoms(input: {
     let previous: ReadonlyMap<ThreadId, RolledUpRequest> = EMPTY_SUBAGENT_REQUESTS;
     return Atom.make((get) => {
       const next = pendingSubagentRequestsByThread(get(environmentThreadsAtom(environmentId)));
-      if (sameRequests(previous, next)) return previous;
+      if (sameByThread(previous, next)) return previous;
       previous = next;
       return next;
     }).pipe(Atom.withLabel(`environment-local-subagent-requests:${environmentId}`));
@@ -457,7 +491,7 @@ export function createEnvironmentThreadShellAtoms(input: {
           get(environmentThreadsAtom(environmentId)),
           delegated,
         );
-        if (sameRequests(requestsOf(environmentId), requests)) continue;
+        if (sameByThread(requestsOf(environmentId), requests)) continue;
         next.set(environmentId, requests);
         changed = true;
       }
@@ -476,7 +510,7 @@ export function createEnvironmentThreadShellAtoms(input: {
       for (const [threadId, request] of rolledUp) {
         next.set(threadId, request === "user_only_input" ? "user_input" : request);
       }
-      if (sameRequests(previous, next)) return previous;
+      if (sameByThread(previous, next)) return previous;
       previous = next;
       return next;
     }).pipe(Atom.withLabel(`environment-pending-subagent-requests:${environmentId}`));
@@ -559,6 +593,7 @@ export function createEnvironmentThreadShellAtoms(input: {
             ref.environmentId,
             source,
             get(pendingSubagentRequestsAtom(ref.environmentId)),
+            get(sideChatVisitsAtom(ref.environmentId)),
             get(input.connectionPhaseAtom(ref.environmentId)),
             get(remoteWorkAtom),
           );
@@ -638,6 +673,7 @@ export function createEnvironmentThreadShellAtoms(input: {
                 environmentId,
                 thread,
                 get(pendingSubagentRequestsAtom(environmentId)),
+                get(sideChatVisitsAtom(environmentId)),
                 get(input.connectionPhaseAtom(environmentId)),
               ),
             );
@@ -682,6 +718,7 @@ export function createEnvironmentThreadShellAtoms(input: {
           ref.environmentId,
           thread,
           subagentRequests,
+          get(sideChatVisitsAtom(ref.environmentId)),
           get(input.connectionPhaseAtom(ref.environmentId)),
         ),
       );
@@ -718,6 +755,7 @@ export function createEnvironmentThreadShellAtoms(input: {
         if (refs.length === 0) continue;
         const threads = get(environmentThreadIndexAtom(projectRef.environmentId));
         const subagentRequests = get(pendingSubagentRequestsAtom(projectRef.environmentId));
+        const sideChatVisits = get(sideChatVisitsAtom(projectRef.environmentId));
         const connectionPhase = get(input.connectionPhaseAtom(projectRef.environmentId));
         for (const ref of refs) {
           const key = threadKey(ref);
@@ -728,7 +766,14 @@ export function createEnvironmentThreadShellAtoms(input: {
           const thread = threads.get(ref.threadId);
           if (thread !== undefined) {
             next.push(
-              scopedThread(ref.environmentId, thread, subagentRequests, connectionPhase, remote),
+              scopedThread(
+                ref.environmentId,
+                thread,
+                subagentRequests,
+                sideChatVisits,
+                connectionPhase,
+                remote,
+              ),
             );
           }
         }
@@ -760,9 +805,19 @@ export function createEnvironmentThreadShellAtoms(input: {
     const remote = get(remoteWorkAtom);
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       const subagentRequests = get(pendingSubagentRequestsAtom(environmentId));
+      const sideChatVisits = get(sideChatVisitsAtom(environmentId));
       const connectionPhase = get(input.connectionPhaseAtom(environmentId));
       for (const thread of get(environmentThreadsAtom(environmentId))) {
-        next.push(scopedThread(environmentId, thread, subagentRequests, connectionPhase, remote));
+        next.push(
+          scopedThread(
+            environmentId,
+            thread,
+            subagentRequests,
+            sideChatVisits,
+            connectionPhase,
+            remote,
+          ),
+        );
       }
     }
     if (arrayElementsEqual(previousThreadShells, next)) {
@@ -877,6 +932,7 @@ export function createEnvironmentThreadShellAtoms(input: {
     const remote = get(remoteWorkAtom);
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       const subagentRequests = get(pendingSubagentRequestsAtom(environmentId));
+      const sideChatVisits = get(sideChatVisitsAtom(environmentId));
       const connectionPhase = get(input.connectionPhaseAtom(environmentId));
       for (const thread of get(environmentThreadsAtom(environmentId))) {
         if (
@@ -886,7 +942,16 @@ export function createEnvironmentThreadShellAtoms(input: {
         ) {
           continue;
         }
-        next.push(scopedThread(environmentId, thread, subagentRequests, connectionPhase, remote));
+        next.push(
+          scopedThread(
+            environmentId,
+            thread,
+            subagentRequests,
+            sideChatVisits,
+            connectionPhase,
+            remote,
+          ),
+        );
       }
     }
     const movedCopies = movedThreadCopyKeys(next);
