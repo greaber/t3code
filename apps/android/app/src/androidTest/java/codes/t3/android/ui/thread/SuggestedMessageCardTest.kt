@@ -28,6 +28,7 @@ class SuggestedMessageCardTest {
     private var activity by mutableStateOf(SuggestionActivity(state = known))
     private var entry by mutableStateOf<OutboxEntity?>(null)
     private var connected by mutableStateOf(true)
+    private var editing = false
     private val sends = mutableListOf<List<String>>()
 
     private fun show(shown: SuggestedMessage = message) = compose.setContent {
@@ -35,7 +36,7 @@ class SuggestedMessageCardTest {
             SuggestedMessageContent(
                 message = shown, block = SuggestionBlock.Complete, serverLabel = "Studio", showServer = false,
                 connected = connected, threadTitle = null, activity = activity, entry = entry, checkError = null,
-                steers = true, onOpen = {}, onDraft = { activity = activity.copy(draft = it) },
+                steers = true, onOpen = {}, onDraft = { activity = activity.copy(draft = it) }, onEditing = { editing = it },
                 onSend = { text, commandId, mode ->
                     sends.add(listOf(text, commandId, mode))
                     activity = activity.copy(submitted = true)
@@ -55,10 +56,12 @@ class SuggestedMessageCardTest {
         show()
         compose.onNodeWithText("Edit").performClick()
         compose.onNode(hasSetTextAction()).assertIsFocused().performTextReplacement("Use the new helper.")
+        compose.runOnIdle { assertEquals(true, editing) }
         compose.onNodeWithText("Send").performClick()
         compose.onNodeWithText("Sending…").assertExists()
         compose.onNodeWithText("Send").assertDoesNotExist()
         compose.runOnIdle {
+            assertEquals(false, editing)
             assertEquals(listOf(listOf("Use the new helper.", "id:0", "steer")), sends)
             activity = activity.copy(
                 submitted = false,

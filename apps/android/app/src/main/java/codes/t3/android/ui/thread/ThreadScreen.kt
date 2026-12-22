@@ -266,6 +266,7 @@ internal fun ThreadScreen(
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showPrSheet by remember { mutableStateOf(false) }
+    var editingSuggestion by remember { mutableStateOf(false) }
     val preferSteer = actions.prefersSteer(key)
 
     val historyCursor = thread?.historyCursor?.takeIf { it.isNotBlank() }
@@ -563,7 +564,8 @@ internal fun ThreadScreen(
         },
         floatingActionButtonPosition = FabPosition.Center,
         floatingActionButton = {
-            if (!scroll.following && listState.canScrollForward) {
+            // It would cover the text being edited in a card.
+            if (!scroll.following && listState.canScrollForward && !editingSuggestion) {
                 FloatingActionButton(
                     onClick = scroll::jumpToBottom,
                     modifier = Modifier.size(48.dp).border(1.dp, T3Colors.Border, CircleShape),
@@ -702,6 +704,7 @@ internal fun ThreadScreen(
                                 syncManager = syncManager,
                                 actions = actions,
                                 onOpenThread = onOpenLinkedThread,
+                                onEditing = { editingSuggestion = it },
                             )
                         }
                         val runId = row.detailJson

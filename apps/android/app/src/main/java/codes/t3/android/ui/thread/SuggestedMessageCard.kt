@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -71,6 +73,7 @@ internal fun SuggestedMessageCard(
     syncManager: T3SyncManager,
     actions: ThreadActions,
     onOpenThread: (envId: String, threadId: String) -> Unit,
+    onEditing: (Boolean) -> Unit,
 ) {
     val server = routes.destination(message.environmentId, servers)
     val db = syncManager.db
@@ -114,6 +117,7 @@ internal fun SuggestedMessageCard(
         steers = server != null && actions.prefersSteer(ThreadKey(server.id, message.threadId)),
         onOpen = { server?.let { onOpenThread(it.id, message.threadId) } },
         onDraft = { actions.updateSuggestion(messageId) { copy(draft = it) } },
+        onEditing = onEditing,
         onSend = { text, commandId, dispatchMode ->
             if (server != null && !actions.suggestion(messageId).submitted) {
                 actions.updateSuggestion(messageId) { copy(submitted = true, sentText = text) }
@@ -146,6 +150,7 @@ internal fun SuggestedMessageContent(
     steers: Boolean,
     onOpen: () -> Unit,
     onDraft: (String?) -> Unit,
+    onEditing: (Boolean) -> Unit,
     onSend: (text: String, commandId: String, dispatchMode: String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -244,11 +249,13 @@ internal fun SuggestedMessageContent(
                 if (justOpened) focus.requestFocus()
                 justOpened = false
             }
+            // A focused field that leaves the screen, such as after Send, reports no change.
+            DisposableEffect(Unit) { onDispose { onEditing(false) } }
             OutlinedTextField(
                 value = activity.draft,
                 onValueChange = onDraft,
                 textStyle = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.fillMaxWidth().focusRequester(focus)
+                modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { onEditing(it.isFocused) }
                     .semantics { contentDescription = title },
             )
         } else {
