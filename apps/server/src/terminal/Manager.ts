@@ -84,7 +84,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
-import { RestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
+import { RestartAdmission, trackWhenOpen } from "../orchestration-v2/RestartAdmission.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
@@ -4165,6 +4165,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }),
     );
 
+  // Input could start a command after the last look and be lost. So it waits while a restart is
+  // reserved, and none can be reserved while input is on its way.
+  const admitted = trackWhenOpen(restartAdmission);
+
   const performWrite = Effect.fn("terminal.write")(function* (
     input: TerminalWriteInput,
     viewerId?: string,
@@ -4305,14 +4309,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           while (activePastes.get(process) === paste && session.process === process) {
             const remaining = paste.lastWrite + pasteIdleMillis - clock.currentTimeMillisUnsafe();
             if (remaining <= 0) {
-              // Its next part may be waiting for the end of a reservation.
-              const expired = clock.currentTimeMillisUnsafe();
-              yield* restartAdmission?.whenOpen ?? Effect.void;
-              const resumed = clock.currentTimeMillisUnsafe();
-              if (resumed > expired) {
-                paste.lastWrite = Math.max(paste.lastWrite, resumed);
-                continue;
-              }
               if (bracketed) {
                 yield* writeData(TERMINAL_BRACKETED_PASTE_END).pipe(
                   Effect.ignoreCause({ log: true }),
@@ -4326,15 +4322,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             if (Option.isSome(finished)) return;
           }
           if (activePastes.get(process) === paste) releasePaste(process);
-        }).pipe(Effect.interruptible, Effect.forkIn(workerScope));
+        }).pipe(
+          Effect.interruptible,
+          // Counts as input on its way until it ends. It starts inside the write that does.
+          admitted,
+          Effect.forkIn(workerScope, { startImmediately: true }),
+        );
       }),
     );
   });
 
-  // Input could start a command after the last look and be lost. So it waits while a restart is
-  // reserved, and none can be reserved while input is on its way.
-  const admitted =
-    restartAdmission?.trackWhenOpen ?? (<A, E, R>(work: Effect.Effect<A, E, R>) => work);
   const write: TerminalManager["Service"]["write"] = (input, viewerId) =>
     admitted(performWrite(input, viewerId)).pipe(Effect.asVoid);
   const writeAuthorized: TerminalManager["Service"]["writeAuthorized"] = (input, canWrite) =>

@@ -261,7 +261,10 @@ export const layer = Layer.effectDiscard(
             Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)),
             Effect.asSome,
             // Not a failure, or the adapter would forget the wake and what it reports.
-            Effect.catchTags({ OrchestratorRestartPendingError: () => Effect.succeedNone }),
+            Effect.catchTags({
+              OrchestratorRestartPendingError: (error) =>
+                admission === undefined ? Effect.fail(error) : Effect.succeedNone,
+            }),
           );
         // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
         const logInstanceDisabled = (
@@ -277,21 +280,27 @@ export const layer = Layer.effectDiscard(
               request.clearIfCurrent !== undefined ? request.clearIfCurrent() : Effect.void,
             ),
           );
-        const attempt = (request.dispatchIfCurrent?.(dispatch) ?? Effect.asSome(dispatch)).pipe(
+        const attempt = request.dispatchIfCurrent?.(dispatch) ?? Effect.asSome(dispatch);
+        const dispatched = yield* attempt.pipe(
           Effect.catchTags({
             ThreadManagementProviderInstanceDisabledError: (error) =>
               Effect.as(logInstanceDisabled(error), Option.none()),
           }),
         );
-        // Refused while a restart is reserved. If that is given up, the wake goes on where it was.
-        while (Option.exists(yield* attempt, Option.isNone))
-          yield* admission?.whenOpen ?? Effect.void;
+        return Option.exists(dispatched, Option.isNone) ? ("refused" as const) : undefined;
       },
     );
 
     yield* requests.take.pipe(
       Effect.flatMap((request) =>
         dispatchContinuation(request).pipe(
+          // A restart is reserved. If it is given up, everything is decided anew.
+          Effect.repeat({
+            while: (outcome) =>
+              outcome === "refused" && admission !== undefined
+                ? Effect.as(admission.whenOpen, true)
+                : false,
+          }),
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               yield* Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {

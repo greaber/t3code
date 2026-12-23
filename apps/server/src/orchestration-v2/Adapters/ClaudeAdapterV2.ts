@@ -11778,6 +11778,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             detail: buffered?.detail ?? null,
             ...(notification === null ? {} : { notification }),
             clearIfCurrent: retire,
+            dispatchIfCurrent: (dispatch) =>
+              Effect.flatMap(Ref.get(requestedContinuations), (current) => {
+                const latch = current.get(nativeThreadId);
+                return latch?.token === token && latch.retired === null
+                  ? Effect.asSome(dispatch)
+                  : Effect.succeedNone;
+              }),
             onRunEndedWithoutStarting: retire,
           });
         });
@@ -16412,7 +16419,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const checkRestart = Effect.fn("ClaudeAdapterV2.checkRestart")(
           (turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>) =>
             prepareHandover(turns).pipe(
-              Effect.map((ready) => (typeof ready === "string" ? ready : undefined)),
+              Effect.map((ready) =>
+                typeof ready === "string"
+                  ? ready
+                  : ready.hosted.canPause()
+                    ? undefined
+                    : "its host is from an older release",
+              ),
               Effect.repeat({
                 until: (reason) => reason !== MOMENTARY.model && reason !== MOMENTARY.request,
                 times: 5,
@@ -16433,9 +16446,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // The caller tries this again while the agent's last updates arrive.
           reserve: Effect.fn("ClaudeAdapterV2.reserveRestart")(function* (turns) {
             const hosted = (yield* Ref.get(queryContext))?.query.hosted;
-            // From here on nothing Claude does can change what the commit was allowed for.
-            if (hosted?.canPause() && !hosted.paused())
-              if (!hosted.settled() || !(yield* hosted.detach)) return false;
+            if (!hosted?.canPause()) return false;
+            // From here on nothing Claude does can change what the commit was allowed for. Once begun,
+            // a detach ends within moments, and giving up on it would leave nobody to undo it.
+            const pause = Effect.uninterruptible(hosted.detach);
+            if (!hosted.paused() && !(hosted.settled() && (yield* pause))) return false;
             return typeof (yield* prepareHandover(turns)) !== "string";
           }),
           confirm: Effect.fn("ClaudeAdapterV2.confirmRestart")(function* (turns) {

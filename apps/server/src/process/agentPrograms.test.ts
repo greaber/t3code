@@ -11,13 +11,17 @@ import { findPrograms } from "./agentPrograms.ts";
 const none = "/dev/null";
 const T3 = "/home/me/.t3/runtime/versions/1.2.3/t3";
 /** pid, parent, executable, stdin, stdout and what else is on its command line. */
-type Row = readonly [number, number, string | undefined, string, string, string?];
+type Row =
+  | readonly [number, number, string | undefined, string, string, string?]
+  | readonly [number];
 const host: Row = [2, 1, T3, "socket:[0]", none, "__codex-host"];
 
 function programsOf(rows: readonly Row[]) {
   const proc = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-proc-"));
   try {
-    for (const [pid, parent, executable, stdin, stdout, argument = ""] of rows) {
+    for (const [pid, parent, executable, stdin = "", stdout = "", argument = ""] of rows) {
+      // It ended after the scope was listed.
+      if (parent === undefined) continue;
       const directory = NodePath.join(proc, String(pid));
       NodeFS.mkdirSync(NodePath.join(directory, "fd"), { recursive: true });
       NodeFS.writeFileSync(NodePath.join(directory, "stat"), `${pid} (a (b) c) S ${parent} 1 1`);
@@ -26,8 +30,9 @@ function programsOf(rows: readonly Row[]) {
       // Reading a link that isn't one fails, as it does for another user's process.
       if (executable === undefined) NodeFS.writeFileSync(exe, "");
       else NodeFS.symlinkSync(executable, exe);
-      NodeFS.symlinkSync(stdin, NodePath.join(directory, "fd/0"));
-      NodeFS.symlinkSync(stdout, NodePath.join(directory, "fd/1"));
+      // A closed descriptor has no link at all.
+      if (stdin) NodeFS.symlinkSync(stdin, NodePath.join(directory, "fd/0"));
+      if (stdout) NodeFS.symlinkSync(stdout, NodePath.join(directory, "fd/1"));
     }
     // The server itself is not in the scope.
     const scope = new Set(rows.flatMap(([pid]) => (pid === 1 ? [] : [String(pid)])));
@@ -46,6 +51,7 @@ it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
       [11, 10, "/usr/bin/node", "pipe:[3]", "pipe:[4]"],
       [12, 11, "/usr/bin/dash", "pipe:[3]", "pipe:[4]"],
       [13, 12, "/bin/server", none, none],
+      [14],
     ],
     programs: [],
   },
@@ -53,7 +59,7 @@ it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
     name: "a benchmark under an agent whose launcher stays",
     rows: [
       [1, 0, T3, none, none],
-      [10, 1, "/usr/bin/node", "pipe:[1]", "pipe:[2]", "codex.js"],
+      [10, 1, "/usr/bin/node", "pipe:[1]", "pipe:[2]", "/lib/codex.js"],
       [11, 10, "/lib/codex", "pipe:[1]", "pipe:[2]"],
       [12, 11, "/usr/bin/bash", none, "pipe:[5]", "SECRET=1 bench"],
       [13, 12, "/work/bench (deleted)", none, "pipe:[5]"],
@@ -66,13 +72,62 @@ it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
       name: `an idle hosted Codex behind ${NodePath.basename(launcher)}`,
       rows: [
         host,
-        [10, 2, launcher, none, none],
+        [10, 2, launcher, none, none, "/bin/codex"],
         [11, 10, "/lib/codex", none, none],
         [12, 11, "/lib/codex-code-mode-host", "pipe:[3]", "pipe:[4]"],
       ] satisfies Row[],
       programs: [],
     }),
   ),
+  {
+    name: "an idle Codex behind two launchers",
+    rows: [
+      host,
+      [10, 2, "/opt/volta/bin/volta-shim", none, none, "/bin/codex"],
+      [11, 10, "/usr/bin/node", none, none, "/lib/codex.js"],
+      [12, 11, "/lib/codex", none, none],
+    ],
+    programs: [],
+  },
+  {
+    name: "a quiet benchmark that looks just like the agent running it",
+    rows: [
+      host,
+      [10, 2, "/usr/bin/node", none, none, "/lib/agent.js"],
+      [11, 10, "/usr/bin/node", none, none, "/work/bench.js"],
+      [12, 11, "/work/load", none, none],
+    ],
+    programs: ["node", "load"],
+  },
+  {
+    name: "what a launcher started under another name, and a benchmark below it",
+    rows: [
+      [1, 0, T3, none, none],
+      [10, 1, "/usr/bin/dash", "pipe:[1]", "pipe:[2]", "/home/me/bin/claude"],
+      [11, 10, "/lib/claude/2.1.354", "pipe:[1]", "pipe:[2]"],
+      [12, 11, "/work/bench", none, "pipe:[5]"],
+    ],
+    // Blocks although it may be the agent. The log then says what to look at.
+    programs: ["2.1.354", "bench"],
+  },
+  {
+    name: "commands whose stdin and stdout are closed, like the agent's",
+    rows: [host, [10, 2, "/usr/bin/node", "", "", "/lib/codex.js"], [11, 10, "/lib/codex", "", ""]],
+    programs: ["codex"],
+  },
+  {
+    name: "many commands, by a few names",
+    rows: [
+      host,
+      [10, 2, "/lib/codex", none, none],
+      ...[11, 12, 13, 14, 15, 16, 17, 18].map(
+        (pid) => [pid, 10, `/work/job${pid >> 1}`, none, "pipe:[5]"] satisfies Row,
+      ),
+      [19, 10, "/work/sixth", none, none],
+      [20, 10, "/work/seventh", none, none],
+    ],
+    programs: ["job5", "job6", "job7", "job8", "job9"],
+  },
   {
     name: "a command that talks to nobody, and one that detached itself",
     rows: [

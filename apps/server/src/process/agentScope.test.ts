@@ -461,6 +461,10 @@ describe("AgentScope service", () => {
           group(NodePath.join(nested, "claude"), [command]);
           group(yield* start("left"), [command]);
           yield* scope.clear("left");
+          // This one's host is not in the server's own slice, and its session can still be open.
+          const hosted = yield* start("changed", true);
+          group(hosted, [command]);
+          yield* scope.clear("changed");
           group(yield* start("moving"), [command]);
           yield* start("ended");
           // An open preview page is no agent's program, and another server's agents are its own.
@@ -472,7 +476,13 @@ describe("AgentScope service", () => {
             { agent: "acp", threadId: "busy", programs },
             { agent: "acp", threadId: "nested", programs },
             { agent: "acp", threadId: undefined, programs },
+            { agent: "acp", threadId: undefined, programs },
           ]);
+          NodeFS.rmSync(hosted, { recursive: true });
+          expect(yield* scope.programs!(new Set(["moving"]))).toHaveLength(4);
+          // Forgotten once it was gone, whatever comes up there later.
+          group(hosted, [command]);
+          expect(yield* scope.programs!(new Set(["moving"]))).toHaveLength(4);
 
           // The shared Codex is found by its socket, also after an earlier server started it.
           expect(yield* scope.codexPrograms!(socket)).toBeUndefined();
@@ -484,6 +494,21 @@ describe("AgentScope service", () => {
           expect(yield* scope.codexPrograms!(socket)).toEqual(programs);
         }).pipe(Effect.scoped),
       ),
+  );
+
+  it.effect("doesn't take an unanswered question to systemd for an empty slice", () =>
+    withFakeSystemd(({ scope, units, failingVerbs }) =>
+      Effect.gen(function* () {
+        expect(yield* scope.programs!(new Set())).toEqual([]);
+        failingVerbs.add("show");
+        const unknown = [{ agent: "unknown", threadId: undefined, programs: ["unknown"] }];
+        expect(yield* scope.programs!(new Set())).toEqual(unknown);
+        failingVerbs.delete("show");
+        const slice = { activeState: "active", result: "success", controlGroup: "/agents" };
+        units.set("app-t3code-agents.slice", slice);
+        expect(yield* scope.programs!(new Set())).toEqual([]);
+      }),
+    ),
   );
 
   it.effect("keeps a running scope while hundreds of other threads launch", () =>

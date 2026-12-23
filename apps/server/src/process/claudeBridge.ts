@@ -158,6 +158,11 @@ export function startClaudeBridge(
   let keptStderr = "";
   const attached = Promise.withResolvers<void>();
 
+  /** Only what was said while nobody read is kept. */
+  const sendKept = () => {
+    for (const { frame, only } of kept.splice(0)) if (!only || only === reader) send(frame);
+    keptSize = 0;
+  };
   const setFlow = (flow: "pause" | "resume") => {
     child.stdout[flow]();
     child.stderr[flow]();
@@ -202,8 +207,7 @@ export function startClaudeBridge(
         attached.resolve();
         if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
         keptStderr = "";
-        for (const { frame, only } of kept.splice(0)) if (!only || only === socket) send(frame);
-        keptSize = 0;
+        sendKept();
         // Otherwise its own "drain" resumes Claude, once this server has read what was kept.
         if (!socket.writableNeedDrain) setFlow("resume");
         return;
@@ -229,6 +233,8 @@ export function startClaudeBridge(
     await Promise.race([Promise.allSettled(ended), pause(500)]);
     // Claude can fail before its first server attaches, and its error says why.
     await Promise.race([attached.promise, pause(2_000)]);
+    // Claude can end while a server has paused it, and its last words say how the turn went.
+    sendKept();
     send(BRIDGE.exit + JSON.stringify({ code, signal, jobsLeft: !emptied }));
   }
   return {

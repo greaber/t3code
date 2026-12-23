@@ -188,11 +188,15 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
       const { claude } = first;
       first.say({ type: "user", print: [{ type: "ready" }] });
       await first.line("ready");
-      const abandoned = claude.detach(1);
-      await vi.waitFor(() => expect(claude.paused).toBe(true), { interval: 1 });
-      claude.reattach();
-      const again = claude.detach(1);
-      expect([await abandoned, await again]).toEqual([false, true]);
+      // Its last message is still on the way here, so nobody may take it for paused yet.
+      claude.stdout.pause();
+      const reservation = claude.detach(1);
+      await vi.waitFor(() => expect(claude.stdout.readableLength).toBeGreaterThan(0));
+      expect(claude.paused).toBe(false);
+      const shutdown = claude.detach(1);
+      claude.stdout.resume();
+      expect([await reservation, await shutdown]).toEqual([true, true]);
+      expect(claude.paused).toBe(true);
       const requests = ["can_use_tool", "hook_callback", "request_user_dialog"].map((subtype) => ({
         type: "control_request",
         request_id: subtype,
@@ -210,6 +214,7 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
       if (reader === "the same server") {
         // Claude would not ask a server it already knows again, and waits for the answers.
         claude.reattach();
+        expect(await claude.park({ setup: {} })).toBe(false);
         await first.line("later");
         expect(first.lines).toEqual([{ type: "ready" }, ...requests, { type: "later" }]);
 
@@ -227,6 +232,19 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
       }
     },
   );
+
+  it("still tells a server that paused it what Claude said before it ended", async () => {
+    await using test = await fixture();
+    const first = test.connect();
+    first.say({ type: "user", print: [{ type: "ready" }] });
+    await first.line("ready");
+    expect(await first.claude.detach(1)).toBe(true);
+    const exited = NodeEvents.EventEmitter.once(first.claude, "exit");
+    const last = { type: "user", print: [{ type: "result" }], exit: 3 };
+    test.bridge.child.stdin?.write(JSON.stringify(last) + "\n");
+    expect(await exited).toEqual([3, null]);
+    expect(first.lines).toEqual([{ type: "ready" }, { type: "result" }]);
+  });
 
   it("holds what a server writes while it hands Claude over", async () => {
     await using test = await fixture();
@@ -487,9 +505,13 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     const host = await (await prepareCodexHost(test.input)).start(test.stdio);
     const claude = new HostedClaude(Promise.resolve(host), { onStderr: () => {} });
     const job = Promise.withResolvers<number>();
-    readLines(claude.stdout, (line) => job.resolve((JSON.parse(line) as { pid: number }).pid));
+    readLines(claude.stdout, (line) => {
+      const message = JSON.parse(line) as { type: string; pid: number };
+      if (!claude.readsDetachMarker(message)) job.resolve(message.pid);
+    });
     claude.stdin.write(JSON.stringify({ type: "user", job: true }) + "\n");
     const pid = await job.promise;
+    expect(await claude.detach(1)).toBe(true);
     expect(await claude.park({})).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow("ESRCH"), 10_000);
     await vi.waitFor(

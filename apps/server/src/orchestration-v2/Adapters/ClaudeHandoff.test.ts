@@ -17,6 +17,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -24,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -198,7 +200,13 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     hostStateDir: "/state",
     // A rejoin that waited for the model check would hang here, as it did in the research.
     routeModelCatalog: (catalog) => (rejoining ? Effect.never : Effect.succeed(catalog)),
-    continuationRequests: { offer: () => Deferred.succeed(woken, undefined).pipe(Effect.asVoid) },
+    continuationRequests: {
+      offer: (request) =>
+        Effect.andThen(
+          Effect.sync(() => offered.push(request)),
+          Deferred.succeed(woken, undefined),
+        ).pipe(Effect.asVoid),
+    },
     queryRunner: {
       allocateSessionId: Effect.succeed(NATIVE),
       open: (input) =>
@@ -218,7 +226,8 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
               settled: () => settled,
               canPause: () => canPause,
               paused: () => detached > 0,
-              detach: Effect.sync(() => (detaches++, ++detached > 0)),
+              // Like any promise, it goes on when nobody waits for it any more.
+              detach: Effect.promise(() => detaching.then(() => (detaches++, ++detached > 0))),
               reattach: Effect.sync(() => void --detached),
               park: (metadata) => Effect.sync(() => ((parked = metadata), true)),
             },
@@ -265,6 +274,8 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
   let held = false;
   let settled = true;
   let canPause = true;
+  let detaching = Promise.resolve();
+  const offered: ProviderContinuationRequest[] = [];
   let extraSetup = {};
   const holds: Array<number | undefined> = [];
   let rejoining = false;
@@ -328,6 +339,10 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     },
     settleWith: (next: boolean) => {
       settled = next;
+    },
+    offered,
+    detachAfter: (gate: Promise<void>) => {
+      detaching = gate;
     },
     hostFromBefore: () => {
       canPause = false;
@@ -528,6 +543,12 @@ describe("a Claude session that changes servers", () => {
       yield* second.emit(toolUse("report", "Read", { file_path: "/log" }));
       yield* second.emit(result("The build finished"));
       yield* Deferred.await(lab.woken);
+      const [wake] = lab.offered;
+      const dispatch = wake!.dispatchIfCurrent!(Effect.succeed("dispatched"));
+      assert.deepEqual(yield* dispatch, Option.some("dispatched"));
+      // Its report was dropped, for example because the thread was archived meanwhile.
+      yield* wake!.clearIfCurrent!();
+      assert.deepEqual(yield* dispatch, Option.none());
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -917,11 +938,41 @@ describe("a Claude session that changes servers", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("keeps reading a Claude whose host would lose its requests", () =>
+  it.effect.each(["interrupted", "too slow"])(
+    "gives Claude back if its reservation is %s while it stops reading",
+    (reason) =>
+      Effect.gen(function* () {
+        const { lab, first, target } = yield* begin();
+        const { cancel, reserve } = first.runtime.restartReservation!;
+        const gate = Promise.withResolvers<void>();
+        lab.detachAfter(gate.promise);
+        const reserving = yield* Effect.forkChild(
+          reserve([target]).pipe(
+            Effect.timeoutOrElse({ duration: "4 seconds", orElse: () => Effect.succeed(false) }),
+            Effect.ensuring(cancel),
+          ),
+          { startImmediately: true },
+        );
+        const ending = yield* Effect.forkChild(
+          reason === "interrupted" ? Fiber.interrupt(reserving) : TestClock.adjust("5 seconds"),
+          { startImmediately: true },
+        );
+        yield* Effect.yieldNow;
+        gate.resolve();
+        yield* Effect.promise(() => gate.promise);
+        yield* Fiber.join(ending);
+        yield* Fiber.await(reserving);
+        assert.deepEqual([lab.detaches, lab.detached], [1, 0]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("reserves no Claude whose host would lose its requests, but still parks it", () =>
     Effect.gen(function* () {
       const { lab, first, target } = yield* begin();
       lab.hostFromBefore();
-      assert.isTrue(yield* first.runtime.restartReservation!.reserve([target]));
+      const { check, reserve } = first.runtime.restartReservation!;
+      assert.equal(yield* check([target]), "its host is from an older release");
+      assert.isFalse(yield* reserve([target]));
       assert.strictEqual(lab.detaches, 0);
       assert.isTrue(yield* first.park([target]));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),

@@ -22,25 +22,14 @@ export function makeRestartAdmission() {
     Effect.sync(() => {
       if (entered) active--;
     });
-  const track = <A, E, R, E2>(work: Effect.Effect<A, E, R>, refused: Effect.Effect<A, E2>) =>
-    Effect.acquireUseRelease(
-      enter,
-      (ok): Effect.Effect<A, E | E2, R> => (ok ? work : refused),
-      leave,
-    );
   return {
-    track,
-    /**
-     * Work that waits for the end of a reservation instead of failing. Untraced: every keystroke in
-     * a terminal comes through here.
-     */
-    trackWhenOpen: Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect<A, E, R>) {
-      while (true) {
-        const done = yield* track(Effect.asSome(work), Effect.succeedNone);
-        if (Option.isSome(done)) return done.value;
-        yield* accepting.await;
-      }
-    }),
+    track<A, E, R, E2>(work: Effect.Effect<A, E, R>, refused: Effect.Effect<A, E2>) {
+      return Effect.acquireUseRelease(
+        enter,
+        (ok): Effect.Effect<A, E | E2, R> => (ok ? work : refused),
+        leave,
+      );
+    },
     pause: Effect.sync(() => !cancelling && active === 0 && accepting.closeUnsafe()),
     whenOpen: accepting.await,
     // A held MCP mutation can arrive as soon as the first helper resumes.
@@ -54,6 +43,20 @@ export function makeRestartAdmission() {
     }),
   };
 }
+
+/**
+ * Makes work wait for the end of a reservation, and a reservation fail while the work is under way.
+ * Untraced: every keystroke in a terminal comes through here.
+ */
+export const trackWhenOpen = (admission: ReturnType<typeof makeRestartAdmission> | undefined) =>
+  Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect<A, E, R>) {
+    if (admission === undefined) return yield* work;
+    while (true) {
+      const done = yield* admission.track(Effect.asSome(work), Effect.succeedNone);
+      if (Option.isSome(done)) return done.value;
+      yield* admission.whenOpen;
+    }
+  });
 
 export interface RestartHold {
   readonly confirm: Effect.Effect<boolean>;
