@@ -36,6 +36,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2UserInputQuestion,
   ProjectId,
   type PullRequestCheck,
   type PullRequestDetail,
@@ -2364,6 +2365,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
     singleQuestion = false,
     suffix = "",
+    options: OrchestrationV2UserInputQuestion["options"] = [],
   ) {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
@@ -2443,13 +2445,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
                 id: "color",
                 header: "Color",
                 question: suffix ? "Which other color?" : "Which color?",
-                options: [],
+                options,
               },
               {
                 id: "sizes",
                 header: "Sizes",
                 question: "Which sizes?",
-                options: [],
+                options,
                 multiSelect: true,
               },
               {
@@ -2781,6 +2783,38 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         assert.equal(historicalMessage(card)?.text, "Which color?");
         assert.equal(result.messages[0]?.text, "[Attachment]");
       }),
+  );
+
+  it.effect("tells the agent which options were chosen, not the values only its call knew", () =>
+    Effect.gen(function* () {
+      const { orchestrator, threadId } = yield* createAnswerThread("option-labels");
+      const { requestId } = yield* seedPendingQuestion(
+        threadId,
+        null,
+        { type: "message" },
+        false,
+        "",
+        [
+          { label: "Dark", description: "First", value: "1" },
+          { label: "Light", description: "Second", value: "2" },
+        ],
+      );
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make(`${threadId}:answer`),
+        threadId,
+        requestId,
+        answers: { color: "2", sizes: ["1", "3 of each"], note: "2" },
+      });
+      const result = yield* orchestrator.getThreadProjection(threadId);
+      const card = result.turnItems.find((row) => row.type === "user_input_request")!;
+      assert.equal(result.messages[0]?.text, "1. Light\n\n2. Dark, 3 of each\n\n3. 2");
+      assert.deepEqual(card.questionAnswer?.answers, {
+        color: "Light",
+        sizes: ["Dark", "3 of each"],
+        note: "2",
+      });
+    }),
   );
 
   const sendSingleAnswer = Effect.fnUntraced(function* (key: string, answer: string) {

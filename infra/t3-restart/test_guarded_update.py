@@ -648,7 +648,7 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
             # It doesn't go on by itself, or it would ask again.
             time.sleep(3)
             self.assertEqual((lab.pending(thread), [status for _, status in lab.runs(thread)], len(prompts())), (asked, ["cancelled"], 1))
-            lab.dispatch(type="runtime-request.respond", threadId=thread, requestId=asked[0], answers=dict(q1="Beta"))
+            lab.dispatch(type="runtime-request.respond", threadId=thread, requestId=asked[0], answers=dict(q1="2"))
             deadline = time.monotonic() + 30
             while [status for _, status in lab.runs(thread)] != ["cancelled", "completed"]:
                 self.assertLess(time.monotonic(), deadline, lab.runs(thread))
@@ -656,8 +656,8 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
             (first, session, _), (second, resumed, text) = prompts()
             self.assertNotEqual(first, second)
             self.assertEqual(session, resumed)
-            self.assertIn("Which branch?", text)
-            self.assertIn("Beta", text)
+            # The agent's own session holds its question, so the answer comes alone, in words rather than as option 2.
+            self.assertIn("<user_request>\nBeta\n</user_request>", text)
             self.assertEqual(lab.pending(thread), [])
 
     def test_an_antigravity_turn_is_cut_only_between_commands_and_goes_on_by_itself(self):
