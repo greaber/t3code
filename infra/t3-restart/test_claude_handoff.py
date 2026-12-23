@@ -30,7 +30,8 @@ import urllib.request
 import uuid
 
 wait_for_write = runpy.run_path(str(Path(__file__).with_name("test_codex_handoff.py")))["wait_for_write"]
-MODEL = "claude-opus-5-6"
+# T3 lists this one from the start. Others only follow once Claude has named its models.
+MODEL = "claude-opus-5-5"
 
 
 def alive(pid):
