@@ -17,6 +17,7 @@ import {
   type HostRequest,
 } from "./codexHostClient.ts";
 import { createCodexMcpRelay } from "./codexMcpRelay.ts";
+import { startClaudeBridge } from "./claudeBridge.ts";
 
 async function prepareHost(paths: ReturnType<typeof hostPaths>) {
   const lock = await lockHost(paths);
@@ -62,6 +63,7 @@ export async function runCodexHost(
   const paths = hostPaths(config.key);
   const { lock, relay } = await prepareHost(paths);
   let child: NodeChildProcess.ChildProcess | undefined;
+  let bridge: ReturnType<typeof startClaudeBridge> | undefined;
   let controller: NodeNet.Socket | undefined;
   let parked: { metadata: unknown } | undefined;
   let nativeInode: number | undefined;
@@ -108,6 +110,7 @@ export async function runCodexHost(
     };
     if (!child) return finish();
     child.once("close", finish);
+    bridge?.trackJobs();
     signalChild("SIGTERM");
     NodeTimers.setTimeout(() => signalChild("SIGKILL"), 2_000).unref();
   }
@@ -127,7 +130,7 @@ export async function runCodexHost(
         !service?.endsWith(".service") ||
         !host ||
         host.startsWith(service + "/") ||
-        !/\/app-t3code-agents\.slice\/t3code-codex-[0-9a-f]{8}\.scope$/.test(host)
+        !/\/app-t3code-agents\.slice\/t3code-(?:codex|claude)-[0-9a-f]{8}\.scope$/.test(host)
       )
         return false;
       return ownsNativeSocket() && relay.reserveRestart();
@@ -169,7 +172,9 @@ export async function runCodexHost(
     }
     if (command.type === "start" && !controller && !child && command.nonce === config.nonce) {
       controller = socket.setTimeout(0);
-      child = spawnCodex(config, paths.native);
+      // Codex serves its own socket. Claude only has stdio, so the host serves one for it.
+      if (config.stdio) bridge = startClaudeBridge(config.stdio, paths.native, config.scope);
+      child = bridge?.child ?? spawnCodex(config, paths.native);
       child.on("error", stop);
       child.once("close", () => {
         child = undefined;
@@ -212,6 +217,11 @@ export async function runCodexHost(
       case "unregister":
         relay.unregister(command.threadId);
         return socket.write("true\n");
+      case "drainTools":
+        void relay
+          .drain(command.timeoutMs)
+          .then((drained) => socket.write(JSON.stringify(drained) + "\n"));
+        return;
       case "park":
         // The server still needs the controller while it prepares ordinary shutdown recovery.
         if (!("metadata" in command) || !ownsNativeSocket() || !relay.park())

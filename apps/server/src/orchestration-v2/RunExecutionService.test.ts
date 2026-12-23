@@ -2230,6 +2230,27 @@ it.effect("keeps ingesting a child thread's late background item completion", ()
   }),
 );
 
+it.effect("follows an ended run's work after a restart without settling the run again", () =>
+  Effect.gen(function* () {
+    const observed = yield* runBackgroundItemScenario(
+      "bg-rejoin-settled",
+      (ids) => [
+        subagentEvent(ids, "running"),
+        childBackgroundTurnItemEvent(ids, "running", 1),
+        childBackgroundTurnItemEvent(ids, "completed", 2),
+        subagentEvent(ids, "completed"),
+      ],
+      { rejoinSettled: true },
+    );
+    assert.deepEqual(observed, [
+      "subagent:running",
+      "turn_item:running",
+      "turn_item:completed",
+      "subagent:completed",
+    ]);
+  }),
+);
+
 it.effect.each([null, "run:nested-sdk"] as const)(
   "releases a settled run when its live child transfers to another run (%s)",
   (nestedRunId) =>
@@ -4736,6 +4757,8 @@ function runBackgroundItemScenario(
     readonly onEventsConsumed?: Effect.Effect<void>;
     // Owner-gated root snapshots store nothing, as after a newer run claims the thread.
     readonly providerThreadOwnerLost?: boolean;
+    // A restarted server picks up a run that had already ended.
+    readonly rejoinSettled?: true;
     readonly afterEvents?: (
       activity: PreviewAgentActivity.PreviewAgentActivity["Service"],
     ) => Effect.Effect<void>;
@@ -4864,7 +4887,23 @@ function runBackgroundItemScenario(
             };
           }),
           startTurn: () => Effect.void,
+          rejoinTurn: () => Effect.void,
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        ...(options?.rejoinSettled === undefined
+          ? {}
+          : {
+              relatedThreadIds: [ids.childThreadId],
+              rejoin: {
+                settled: true,
+                activated: Effect.succeed(true),
+                requests: [],
+                completedItems: new Set<string>(),
+                threadId: ids.threadId,
+                runId: ids.runId,
+                providerThread: { id: ids.providerThreadId } as OrchestrationV2ProviderThread,
+                providerTurn: { id: ids.rootProviderTurnId } as OrchestrationV2ProviderTurn,
+              },
+            }),
         run: {
           id: ids.runId,
           threadId: ids.threadId,

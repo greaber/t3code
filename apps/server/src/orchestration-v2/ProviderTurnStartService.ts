@@ -3099,11 +3099,10 @@ export const layer: Layer.Layer<
       const providerSessionId = providerThread.providerSessionId;
       if (
         run.id !== runId ||
-        run.status !== "running" ||
+        (target.settled !== true && (run.status !== "running" || attempt.status !== "running")) ||
         run.providerThreadId !== providerThread.id ||
         attempt.id !== run.activeAttemptId ||
         attempt.id !== providerTurn.runAttemptId ||
-        attempt.status !== "running" ||
         rootNode.id !== run.rootNodeId ||
         message.id !== run.userMessageId ||
         checkpointScope.id !== rootNode.checkpointScopeId ||
@@ -3178,6 +3177,12 @@ export const layer: Layer.Layer<
         });
         yield* runExecution.startRootRun({
           ...controls,
+          ...(target.settled === true
+            ? { shouldStartProviderTurn: () => Effect.succeed(true) }
+            : {}),
+          relatedThreadIds: target.children?.map((child) => child.threadId) ?? [],
+          relatedProviderThreadIds:
+            target.children?.flatMap(({ providerThreadId }) => providerThreadId ?? []) ?? [],
           commandId: CommandId.make(`command:rejoin:${run.id}`),
           appThread: thread,
           providerSessionId,

@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodeStreamPromises from "node:stream/promises";
+import * as NodeTimersPromises from "node:timers/promises";
 
 const VERSION = "2025-06-18";
 const SESSION = "mcp-session-id";
@@ -431,6 +432,18 @@ export async function createCodexMcpRelay() {
       return true;
     },
     cancelRestart,
+    async drain(timeoutMs: number): Promise<boolean> {
+      reserved = true;
+      const timeout = AbortSignal.timeout(timeoutMs);
+      while (!canPark()) {
+        if (timeout.aborted) {
+          cancelRestart();
+          return false;
+        }
+        await NodeTimersPromises.setTimeout(20);
+      }
+      return true;
+    },
     park(): boolean {
       if (!canPark()) return false;
       for (const thread of threads.values()) detach(thread);

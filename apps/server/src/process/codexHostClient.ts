@@ -9,6 +9,8 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
+import type { StdioCommand } from "./claudeBridge.ts";
+
 interface Launch {
   binaryPath: string;
   args: readonly string[];
@@ -16,6 +18,8 @@ interface Launch {
 }
 
 interface HostInput extends Launch {
+  /** Runs this command on a stdio bridge. The other launch fields then only identify it. */
+  stdio?: StdioCommand | undefined;
   stateDir: string;
   sessionId: string;
   instanceId: string;
@@ -23,7 +27,7 @@ interface HostInput extends Launch {
   wrap: (
     command: string,
     args: readonly string[],
-  ) => Promise<{ command: string; args: readonly string[] }>;
+  ) => Promise<{ command: string; args: readonly string[]; unit?: string | undefined }>;
 }
 
 interface Credential {
@@ -42,7 +46,17 @@ export interface CodexHostConnection {
   close(): Promise<void>;
 }
 
+export interface HostConnection extends CodexHostConnection {
+  /** Holds new T3 tool calls and waits for running ones. Parking or a timeout ends the hold. */
+  drainTools(timeoutMs: number): Promise<boolean>;
+  /** The host has released this session, or is gone. */
+  readonly closed: Promise<void>;
+}
+
 export interface HostBootstrap extends Launch {
+  stdio?: StdioCommand | undefined;
+  /** The systemd scope created for this host alone, which it may empty. */
+  scope?: string | undefined;
   key: string;
   identity: string;
   nonce: string;
@@ -57,6 +71,7 @@ export type HostRequest =
   | { type: "unregister"; threadId: string }
   | { type: "reserveRestart"; controllerPid: number }
   | { type: "cancelRestart" }
+  | { type: "drainTools"; timeoutMs: number }
   | { type: "park"; metadata: unknown }
   | { type: "close" };
 
@@ -294,7 +309,7 @@ async function launch(input: HostInput, config: HostBootstrap) {
       child.unref();
       resolve();
     });
-    child.stdin.end(JSON.stringify(config));
+    child.stdin.end(JSON.stringify({ ...config, scope: wrapped.unit }));
   });
 }
 
@@ -361,6 +376,7 @@ function connect(paths: HostPaths) {
     });
   return {
     request,
+    closed: new Promise<void>((resolve) => socket.once("close", () => resolve())),
     disconnect() {
       socket.destroy();
     },
@@ -419,7 +435,7 @@ export async function retireParkedCodexHost(stateDir: string, sessionId: string)
   }
 }
 
-export async function openCodexHost(input: HostInput): Promise<CodexHostConnection> {
+export async function openCodexHost(input: HostInput): Promise<HostConnection> {
   const key = await hostKey(input.stateDir, input.sessionId);
   const paths = hostPaths(key);
   // These describe this invocation of systemd or the T3 launcher and change on restart.
@@ -459,8 +475,9 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
       .map((name) => [name, matchingEnvironment[name]]),
   ]);
   const nonce = NodeCrypto.randomUUID();
-  if (!input.adopt) await launch(input, { key, identity, nonce, binaryPath, args, env });
-  const { request, disconnect } = connect(paths);
+  const { stdio } = input;
+  if (!input.adopt) await launch(input, { key, identity, nonce, binaryPath, args, env, stdio });
+  const { request, disconnect, closed } = connect(paths);
   try {
     const response = await request(
       input.adopt ? { type: "adopt", identity } : { type: "start", nonce },
@@ -524,6 +541,10 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
           cancelling = restartProbe(reply);
         }
         if (!(await cancelling)) throw new Error("Codex restart cancellation failed.");
+      },
+      closed,
+      async drainTools(timeoutMs) {
+        return (await request({ type: "drainTools", timeoutMs })) === true;
       },
       async park(metadata) {
         try {

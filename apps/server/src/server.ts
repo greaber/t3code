@@ -36,6 +36,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
+import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ServerConfig from "./config.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
@@ -203,7 +204,7 @@ import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
-import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
+import { pendingServiceUpdateExists, plannedRestart } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
@@ -684,6 +685,21 @@ const layerOrchestrationApplication = Layer.merge(
   NativeChildWorkQuery.layer,
 ).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));
 
+// The launcher kills a server that takes over 5 s to stop, and parking follows this.
+const TOOL_CALL_DRAIN_MS = 1_500;
+const layerDrainToolCalls = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const { T3CODE_DURABLE_CLAUDE } = yield* HostProcess.Environment;
+    const { drainToolCalls } = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    if (T3CODE_DURABLE_CLAUDE !== "1" || drainToolCalls === undefined) return;
+    const context = yield* Effect.context<Effect.Services<typeof plannedRestart>>();
+    yield* Effect.addFinalizer(() =>
+      Effect.flatMap(plannedRestart, (planned) =>
+        planned ? drainToolCalls(TOOL_CALL_DRAIN_MS) : Effect.void,
+      ).pipe(Effect.provideContext(context)),
+    );
+  }),
+);
 const layerThreadSettlementWorker = Layer.effectDiscard(
   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
 ).pipe(Layer.provide(layerPullRequestService), Layer.provide(ProjectionStoreV2.layer));
@@ -1448,6 +1464,8 @@ const layerMakeServer = Layer.unwrap(
       withUntracedRequests,
       withRootRequestSpans,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
+      // Built after the routes, so it runs before they close and cut off tool calls.
+      (routes) => layerDrainToolCalls.pipe(Layer.provideMerge(routes)),
     );
     const layerServerApplication = Layer.mergeAll(
       layerRoutes,

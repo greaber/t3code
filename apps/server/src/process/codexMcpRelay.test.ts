@@ -470,3 +470,35 @@ it("bounds parked requests, revokes waiting and old clients and closes its liste
   relay.close();
   await expect(call(replacement, list)).rejects.toMatchObject({ code: "ECONNREFUSED" });
 });
+
+it("drains by holding new calls while it waits for a running one, and gives up in time", async () => {
+  const calls: Array<{ body: string; response: NodeHttp.ServerResponse }> = [];
+  using upstream = await fixture((request, response) => {
+    void NodeStreamConsumers.text(request).then((body) => {
+      if (body === initialize) return negotiate(response, "upstream");
+      calls.push({ body, response });
+    });
+  });
+  using relay = await setup();
+  const client = relay.register({
+    threadId: "thread",
+    endpoint: upstream.endpoint,
+    authorizationHeader: "Bearer server",
+  });
+  const headers = await open(client);
+  const running = call(client, mutation, headers);
+  await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+  expect(await relay.drain(50)).toBe(false);
+  const draining = relay.drain(60_000);
+  const held = send(client, list, { ...headers, expect: "100-continue" });
+  await held.admitted;
+  calls[0]?.response.end("done");
+  expect(await draining).toBe(true);
+  expect((await running).body).toBe("done");
+  expect(calls.map(({ body }) => body)).toEqual([mutation]);
+  relay.cancelRestart();
+  await vi.waitFor(() => expect(calls).toHaveLength(2));
+  calls[1]?.response.end();
+  await held.result;
+});

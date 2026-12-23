@@ -26,7 +26,7 @@ import * as Schema from "effect/Schema";
 import { ServerConfig } from "../config.ts";
 import { retireParkedCodexHost } from "../process/codexHostClient.ts";
 import { reserveAll, type RestartHold, type RestartParticipant } from "./RestartAdmission.ts";
-import { handoffTurn, type HandoffTurn } from "./ProviderHandoff.ts";
+import { handoffTurn, type HandoffTurn, idleHandoff, idleHandoffRun } from "./ProviderHandoff.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -183,10 +183,15 @@ const cancelledItem = (
         updatedAt: now,
       };
 
+const handedThreadIds = (turns: readonly HandoffTurn[]) =>
+  turns.flatMap((turn) => [turn.threadId, ...(turn.children ?? []).map((child) => child.threadId)]);
+
 export const make = Effect.gen(function* () {
   const linux = (yield* HostProcess.Platform) === "linux";
   const config = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
-  const durable = linux && (yield* HostProcess.Environment).T3CODE_DURABLE_CODEX === "1";
+  const environment = yield* HostProcess.Environment;
+  const durable = linux && environment.T3CODE_DURABLE_CODEX === "1";
+  const durableClaude = linux && environment.T3CODE_DURABLE_CLAUDE === "1";
   const manager = Option.getOrUndefined(
     yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
   );
@@ -213,20 +218,67 @@ export const make = Effect.gen(function* () {
       ),
     );
   };
-  const candidates = Effect.gen(function* () {
+  const preservingSessions = Effect.fnUntraced(function* (
+    projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+  ) {
+    const found = new Set<HandoffTurn["sessionId"]>();
+    for (const { id, providerInstanceId, status } of projection.providerSessions) {
+      if (status === "stopped" || status === "error") continue;
+      if (yield* manager?.preservesSession?.(providerInstanceId, id) ?? Effect.succeed(false))
+        found.add(id);
+    }
+    return found;
+  });
+  /** Native subagents have their own thread rows. Recovery must leave those alone too. */
+  const runningChildren = Effect.fnUntraced(function* (
+    projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+  ) {
+    const children = new Map<ThreadId, NonNullable<HandoffTurn["children"]>[number]>();
+    const parents = [projection];
+    for (let parent = parents.pop(); parent !== undefined; parent = parents.pop()) {
+      for (const { status, origin, childThreadId, providerThreadId } of parent.subagents) {
+        if (
+          childThreadId === null ||
+          origin !== "provider_native" ||
+          !isOrchestrationV2WorkActive(status) ||
+          children.has(childThreadId)
+        )
+          continue;
+        children.set(childThreadId, { threadId: childThreadId, providerThreadId });
+        const child = yield* Effect.option(projections.getRuntimeRecoveryProjection(childThreadId));
+        if (Option.isSome(child)) parents.push(child.value);
+      }
+    }
+    return [...children.values()];
+  });
+  /** `preserving` also finds sessions that keep their own subagents and work between turns. */
+  const findCandidates = Effect.fnUntraced(function* (preserving: boolean) {
     if (!outbox.hasPendingProviderControl) return;
     const enabled = yield* settings.getSettings;
     const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
     const blocked = new Set<HandoffTurn["sessionId"]>();
     for (const id of yield* projections.getRecoveryThreadIds("restart-continuations")) {
       const projection = yield* projections.getRuntimeRecoveryProjection(id);
-      const turn = handoffTurn(projection);
+      const keeps = preserving ? yield* preservingSessions(projection) : new Set<never>();
+      let turn = handoffTurn(projection, keeps);
+      const idle = keeps.size === 0 ? undefined : idleHandoffRun(projection);
+      if (idle && keeps.has(idle.session.id))
+        turn = idleHandoff(
+          idle,
+          yield* projections.getThreadRecords(id, ["attempts", "providerTurns"], {
+            attemptIds: idle.run.activeAttemptId ? [idle.run.activeAttemptId] : [],
+            providerTurnAttemptIds: idle.run.activeAttemptId ? [idle.run.activeAttemptId] : [],
+          }),
+        );
+      if (turn && keeps.has(turn.sessionId))
+        turn = { ...turn, children: yield* runningChildren(projection) };
       if (
         !turn ||
         !resolveProjectSettings(enabled, projection.thread.projectId).settings
           .continueThreadsAfterServerUpdate ||
         (yield* outbox.hasPendingProviderControl(id)) ||
-        (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run))
+        (turn.settled !== true &&
+          (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run)))
       ) {
         if (
           projection.runs.some(
@@ -248,6 +300,7 @@ export const make = Effect.gen(function* () {
     for (const id of blocked) groups.delete(id);
     return groups;
   });
+  const candidates = findCandidates(false);
   const reserveRestart = Effect.fn("ProviderRuntimeRecoveryService.reserveRestart")(function* (
     runIds: readonly string[],
   ) {
@@ -321,8 +374,8 @@ export const make = Effect.gen(function* () {
   });
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {
-      if (!durable || !manager?.hasParkedSession || !starter?.rejoin) return;
-      const groups = yield* candidates;
+      if (!(durable || durableClaude) || !manager?.hasParkedSession || !starter?.rejoin) return;
+      const groups = yield* findCandidates(durableClaude);
       if (!groups) return;
       for (const [id, turns] of groups) {
         const first = turns[0];
@@ -337,7 +390,7 @@ export const make = Effect.gen(function* () {
         }
         if (!ok) continue;
         preserved.set(id, turns);
-        for (const turn of turns) kept.add(turn.threadId);
+        for (const threadId of handedThreadIds(turns)) kept.add(threadId);
         yield* Effect.logInfo("Reserved running provider turns for restart", {
           phase,
           count: turns.length,
@@ -1282,7 +1335,7 @@ export const make = Effect.gen(function* () {
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = failedHandoff
-      ? failedHandoff.map((turn) => turn.threadId)
+      ? handedThreadIds(failedHandoff)
       : yield* projections
           .getRecoveryThreadIds("runtime")
           .pipe(
@@ -1455,7 +1508,7 @@ export const make = Effect.gen(function* () {
     // opening the worker gate, even if this server will only run ordinary continuations.
     if (linux && config) {
       const sessionIds = yield* projections
-        .getCodexSessionIds()
+        .getHostedSessionIds()
         .pipe(
           Effect.mapError(
             (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
@@ -1487,7 +1540,7 @@ export const make = Effect.gen(function* () {
       }).pipe(
         Effect.onExit((exit) => Deferred.succeed(activation, Exit.isSuccess(exit) && exit.value)),
       );
-      for (const turn of turns) kept.delete(turn.threadId);
+      for (const threadId of handedThreadIds(turns)) kept.delete(threadId);
       preserved.delete(id);
       if (!ok) {
         // Preserve live questions for reconciliation as answerable messages.
@@ -1510,10 +1563,8 @@ export const make = Effect.gen(function* () {
     prepareForShutdown,
     recover,
     activateHandoffs,
-    ...(durable ? { parkForUpdate: collectHandoffs("shutdown") } : {}),
-    ...(durable && (yield* HostProcess.Environment).T3CODE_RESTART_READINESS === "1"
-      ? { reserveRestart }
-      : {}),
+    ...(durable || durableClaude ? { parkForUpdate: collectHandoffs("shutdown") } : {}),
+    ...(durable && environment.T3CODE_RESTART_READINESS === "1" ? { reserveRestart } : {}),
   });
 });
 

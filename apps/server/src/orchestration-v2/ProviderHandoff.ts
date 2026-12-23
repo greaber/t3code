@@ -4,7 +4,7 @@ import {
   type ProviderSessionId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
+import type { ProjectionRecords, ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
 
 export interface HandoffTurn extends ProviderAdapter.RunningProviderTurn {
   readonly sessionId: ProviderSessionId;
@@ -12,8 +12,77 @@ export interface HandoffTurn extends ProviderAdapter.RunningProviderTurn {
   readonly run: ProjectionRuntimeRecoveryState["runs"][number];
 }
 
-/** A session may serve several threads. Every running root must have a unique, accepted native turn. */
-export function handoffTurn(projection: ProjectionRuntimeRecoveryState): HandoffTurn | undefined {
+const isActiveRun = ({ status }: { readonly status: string }) =>
+  status === "running" || status === "waiting" || status === "starting" || status === "preparing";
+const isLiveSession = (session: { readonly status: string }) =>
+  session.status !== "stopped" && session.status !== "error";
+
+/**
+ * The ended run whose work an idle session still carries, or undefined if the thread is busy or
+ * more than one session has work.
+ */
+export function idleHandoffRun(projection: ProjectionRuntimeRecoveryState) {
+  const { thread, runs, providerThreads, providerSessions } = projection;
+  if (
+    thread.deletedAt !== null ||
+    thread.archivedAt !== null ||
+    isProviderNativeSubagentThread(thread) ||
+    runs.some(isActiveRun)
+  )
+    return;
+  const [providerThread, ...others] = providerThreads.filter(
+    (candidate) =>
+      candidate.appThreadId === thread.id &&
+      candidate.ownerNodeId === null &&
+      (candidate.pendingBackgroundTasks?.length ?? 0) > 0,
+  );
+  const session = providerSessions.find(
+    (candidate) => candidate.id === providerThread?.providerSessionId,
+  );
+  if (!providerThread || !session || others.length > 0 || !isLiveSession(session)) return;
+  const run = runs
+    .filter(
+      (candidate) =>
+        candidate.status !== "queued" &&
+        candidate.startedAt !== null &&
+        candidate.providerThreadId === providerThread.id,
+    )
+    .reduce<(typeof runs)[number] | undefined>(
+      (latest, candidate) => (latest && latest.ordinal > candidate.ordinal ? latest : candidate),
+      undefined,
+    );
+  return run && { run, providerThread, session };
+}
+
+export function idleHandoff(
+  { run, providerThread, session }: NonNullable<ReturnType<typeof idleHandoffRun>>,
+  { attempts, providerTurns }: ProjectionRecords<"attempts" | "providerTurns">,
+): HandoffTurn | undefined {
+  const attempt = attempts.find((candidate) => candidate.id === run.activeAttemptId);
+  const providerTurn = providerTurns.find((turn) => turn.runAttemptId === attempt?.id);
+  return (
+    providerTurn && {
+      settled: true,
+      requests: [],
+      run,
+      threadId: run.threadId,
+      runId: run.id,
+      providerThread,
+      providerTurn,
+      session,
+      sessionId: session.id,
+    }
+  );
+}
+
+/**
+ * A session may serve several threads. Every running root must have a unique, accepted native turn.
+ * `preserving` sessions account for their own subagents and background commands.
+ */
+export function handoffTurn(
+  projection: ProjectionRuntimeRecoveryState,
+  preserving: ReadonlySet<ProviderSessionId> = new Set(),
+): HandoffTurn | undefined {
   const { thread } = projection;
   if (
     thread.deletedAt !== null ||
@@ -28,19 +97,10 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
         request.kind !== "command" &&
         request.kind !== "file-change" &&
         request.kind !== "permission",
-    ) ||
-    projection.subagents.some(
-      (task) => isOrchestrationV2WorkActive(task.status) && task.origin !== "app_owned",
     )
   )
     return;
-  const active = projection.runs.filter(
-    (run) =>
-      run.status === "running" ||
-      run.status === "waiting" ||
-      run.status === "starting" ||
-      run.status === "preparing",
-  );
+  const active = projection.runs.filter(isActiveRun);
   const [run] = active;
   if (
     !run ||
@@ -74,8 +134,21 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
     !session ||
     session.providerInstanceId !== run.providerInstanceId ||
     session.driver !== providerThread.driver ||
-    session.status === "stopped" ||
-    session.status === "error"
+    !isLiveSession(session)
+  )
+    return;
+  const preserved = preserving.has(session.id);
+  if (
+    preserved
+      ? // Recovery leaves the whole thread alone, so another session's lost work would stay open.
+        projection.providerThreads.some(
+          (candidate) =>
+            candidate.providerSessionId !== session.id &&
+            (candidate.pendingBackgroundTasks?.length ?? 0) > 0,
+        )
+      : projection.subagents.some(
+          (task) => isOrchestrationV2WorkActive(task.status) && task.origin !== "app_owned",
+        )
   )
     return;
   const turns = projection.providerTurns.filter((turn) => turn.status === "running");
@@ -91,7 +164,7 @@ export function handoffTurn(projection: ProjectionRuntimeRecoveryState): Handoff
   )
     return;
   const commands = new Set<string>();
-  for (const item of projection.turnItems) {
+  for (const item of preserved ? [] : projection.turnItems) {
     if (item.type !== "command_execution" || !isOrchestrationV2WorkActive(item.status)) continue;
     const native = item.nativeItemRef;
     if (

@@ -311,6 +311,12 @@ export interface ProviderSessionManagerV2Shape {
     instanceId: ProviderInstanceId,
     sessionId: ProviderSessionId,
   ) => Effect.Effect<boolean>;
+  /** Whether the provider's parked session keeps its own subagents and background work. */
+  readonly preservesSession?: (
+    instanceId: ProviderInstanceId,
+    sessionId: ProviderSessionId,
+  ) => Effect.Effect<boolean>;
+  readonly drainToolCalls?: (timeoutMs: number) => Effect.Effect<void>;
   readonly open: (input: {
     /** Keep an installation-dependent runtime live through preparation, until its turn takes over. */
     readonly useScope?: Scope.Scope;
@@ -3075,8 +3081,8 @@ export const layerWithOptions = (
                 rejoinTurn: (
                   input: ProviderAdapter.ProviderAdapterV2TurnInput,
                   turn: ProviderAdapter.RejoiningProviderTurn,
-                ) =>
-                  busyTurn(input, () =>
+                ) => {
+                  const rejoin = () =>
                     readLinkedEnvironments.pipe(
                       Effect.flatMap((linkedEnvironments) =>
                         rejoinTurn(input, turn).pipe(
@@ -3095,8 +3101,10 @@ export const layerWithOptions = (
                           ),
                         ),
                       ),
-                    ),
-                  ),
+                    );
+                  // No terminal follows an ended turn, so nothing would clear a busy mark.
+                  return turn.settled === true ? rejoin() : busyTurn(input, rejoin);
+                },
               }),
           startTurn: (input) =>
             busyTurn(input, () =>
@@ -3702,6 +3710,19 @@ export const layerWithOptions = (
               (adapter) => adapter.hasParkedSession?.(providerSessionId) ?? Effect.succeed(false),
             ),
             Effect.orElseSucceed(() => false),
+          ),
+        preservesSession: (instanceId, providerSessionId) =>
+          lookupAdapter({ instanceId, providerSessionId }).pipe(
+            Effect.map((adapter) => adapter.preservesSession === true),
+            Effect.orElseSucceed(() => false),
+          ),
+        drainToolCalls: (timeoutMs) =>
+          Effect.flatMap(Ref.get(sessions), (current) =>
+            Effect.forEach(
+              current.values(),
+              ({ runtime }) => runtime.drainToolCalls?.(timeoutMs) ?? Effect.void,
+              { concurrency: "unbounded", discard: true },
+            ),
           ),
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           if (pendingRetirements.has(input.providerSessionId))

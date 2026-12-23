@@ -290,7 +290,7 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   return threadId;
 });
 
-it.effect("host cleanup can still find a stopped Codex session with no active thread", () =>
+it.effect("host cleanup can still find stopped sessions with no active thread", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const sql = yield* SqlClient.SqlClient;
@@ -299,10 +299,14 @@ it.effect("host cleanup can still find a stopped Codex session with no active th
         (provider_session_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
       VALUES
         ('old-codex','codex','codex','codex','stopped','2026-01-01','{}'),
+        ('old-claude','claudeAgent','claudeAgent','claudeAgent','stopped','2026-01-01','{}'),
         ('unrelated','claude','claude','claude','stopped','2026-01-01','{}')
     `;
     assert.deepEqual(yield* store.getRecoveryThreadIds("runtime"), []);
-    assert.deepEqual(yield* store.getCodexSessionIds(), [ProviderSessionId.make("old-codex")]);
+    assert.deepEqual(yield* store.getHostedSessionIds(), [
+      ProviderSessionId.make("old-codex"),
+      ProviderSessionId.make("old-claude"),
+    ]);
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -784,6 +784,13 @@ export type ProviderAdapterV2SubagentOutcome = {
 };
 
 export interface RunningProviderTurn {
+  /** The turn has ended. Its session is kept for work it left in the background. */
+  readonly settled?: true;
+  /** Threads of the native subagents still running in its session, nested ones included. */
+  readonly children?: ReadonlyArray<{
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId | null;
+  }>;
   readonly runningCommandIds?: readonly string[];
   readonly requests: readonly OrchestrationV2RuntimeRequest[];
   readonly threadId: ThreadId;
@@ -813,6 +820,8 @@ export interface ProviderAdapterV2SessionRuntime {
     ) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
   };
+  /** Call before a planned restart closes T3's tool endpoint: holds new calls and waits for running ones. */
+  readonly drainToolCalls?: (timeoutMs: number) => Effect.Effect<boolean>;
   readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
   readonly rejoinTurn?: (
     input: ProviderAdapterV2TurnInput,
@@ -992,6 +1001,8 @@ export class ProviderAdapterV2 extends Context.Service<
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
     readonly hasParkedSession?: (id: ProviderSessionId) => Effect.Effect<boolean>;
+    /** A parked session keeps native subagents and background work, also between turns. */
+    readonly preservesSession?: true;
     readonly openSession: (
       input: ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
