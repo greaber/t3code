@@ -735,6 +735,7 @@ describe("a Claude session that changes servers", () => {
       );
       assert.strictEqual(new Set(asked).size, 1);
       assert.include(asked[0], '"messageId":"message:');
+      assert.deepEqual(lab.offered.at(-1)?.workIds, ["build", "build-call"]);
       const arrived = lab.saved.arrivals.find(({ message }) => message.type === "result")?.at;
       assert.strictEqual(arrived && DateTime.toEpochMillis(arrived), 0);
       assert.deepEqual([...lab.saved.contextWindows], [["claude-opus-5-6", 500_000]]);
@@ -795,8 +796,10 @@ describe("a Claude session that changes servers", () => {
       yield* Deferred.await(lab.woken);
 
       const moved = { ...target, settled: true as const };
-      while (!JSON.stringify(lab.parked ?? null).includes('"look"'))
-        assert.isTrue(yield* first.park([moved]));
+      // Messages are handled in order, so everything before this job is buffered once it shows.
+      yield* first.emit(jobStarted("last"));
+      yield* first.until((event) => JSON.stringify(event).includes('"last"'));
+      assert.isTrue(yield* first.park([moved]));
       const second = yield* lab.open(true);
       yield* second.runtime.rejoinTurn!(input, moved);
       assert.lengthOf(lab.offered, 2);

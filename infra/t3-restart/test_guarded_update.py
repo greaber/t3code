@@ -427,9 +427,9 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
                     says("Automatic restart: off, only reporting what it would do", "Waiting: the server itself runs clone")
                     clone.kill()
                     clone.wait()
-                    says(f"Would restart into {target} now: moving 2 Claude turns, 1 Codex turn.")
+                    says(f"Would restart into {target} now: 2 Claude agents are not interrupted, 1 Codex agent is not interrupted.")
                     status = subprocess.run([sys.executable, "-I", WATCHER], capture_output=True, text=True, env=self.watcher_env(lab), timeout=60).stdout
-                    self.assertIn("Right now nothing would be lost: moving 2 Claude turns, 1 Codex turn.", status)
+                    self.assertIn("Right now nothing would be lost: 2 Claude agents are not interrupted, 1 Codex agent is not interrupted.", status)
                     time.sleep(2)
             finally:
                 clone.kill()
@@ -437,7 +437,7 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
             self.assertTrue(alive(pid))
             self.assertFalse((lab.home / ".local/state/t3-restart-when-idle/last").exists())
             with self.watcher(lab, act=True) as says:
-                says(f"Requested the restart into {target}: moving 2 Claude turns, 1 Codex turn.", f"Running {target}. Finished.", "Every moved turn went on (3).")
+                says(f"Requested the restart into {target}: 2 Claude agents are not interrupted, 1 Codex agent is not interrupted.", f"Running {target}. Finished.", "Every moved turn went on (3).")
             lab.serving(target)
             job, = lab.model.runs("idle-bg")
             self.assertTrue(alive(job))

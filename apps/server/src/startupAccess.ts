@@ -14,6 +14,7 @@ import { QrCode } from "@t3tools/shared/qrCode";
 import { buildPairingAppLink } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
@@ -277,7 +278,9 @@ const resolveServeConnectionString = Effect.gen(function* () {
     {
       privateNetworkOnly: serverConfig.privateNetworkOnly,
       platform,
-      interfaces: isWildcardHost(serverConfig.host) ? yield* readNetworkInterfaces : {},
+      interfaces: isWildcardHost(serverConfig.host)
+        ? Option.getOrElse(yield* readNetworkInterfaces, () => ({}))
+        : {},
     },
   );
 });

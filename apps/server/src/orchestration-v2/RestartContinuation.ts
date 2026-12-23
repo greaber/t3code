@@ -197,29 +197,35 @@ const LOST_REPORT = "message:lost-report:";
 export const isLostReport = ({ id }: { readonly id: MessageId }) => id.startsWith(LOST_REPORT);
 
 /** A finished job's report outlives the session that held its output. The resumed agent gets its text. */
-export const sendLostReport = Effect.fn("RestartContinuation.sendLostReport")(function* (input: {
-  readonly threadId: ThreadId;
-  readonly messageId: MessageId;
-}) {
-  const threads = yield* ThreadManagementService.ThreadManagementService;
-  const { thread, messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
-    messageIds: [input.messageId],
-  });
-  const report = messages.find((message) => message.id === input.messageId);
-  if (report === undefined || thread.archivedAt !== null || thread.deletedAt !== null) return;
-  yield* threads.dispatch({
-    type: "message.dispatch",
-    commandId: CommandId.make(`command:lost-report:${report.id}`),
-    threadId: input.threadId,
-    messageId: MessageId.make(`${LOST_REPORT}${report.id}`),
-    text: report.text,
-    ...(report.notification === undefined ? {} : { notification: report.notification }),
-    attachments: [],
-    dispatchMode: { type: "queue_after_active" },
-    createdBy: "agent",
-    creationSource: "server",
-  });
-});
+export const sendLostReport = Effect.fn("RestartContinuation.sendLostReport")(
+  function* (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const { thread, messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
+      messageIds: [input.messageId],
+    });
+    const report = messages.find((message) => message.id === input.messageId);
+    if (report === undefined || thread.archivedAt !== null || thread.deletedAt !== null) return;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`command:lost-report:${report.id}`),
+      threadId: input.threadId,
+      messageId: MessageId.make(`${LOST_REPORT}${report.id}`),
+      text: report.text,
+      ...(report.notification === undefined ? {} : { notification: report.notification }),
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "server",
+    });
+  },
+  // As with a continuation, trying again would change nothing.
+  Effect.catchTags({
+    ThreadManagementProviderInstanceDisabledError: ({ projectId, instanceId }) =>
+      Effect.logInfo("orchestration-v2.lost-report.instance-disabled", { projectId, instanceId }),
+    OrchestratorRuntimeModeAboveCeilingError: () =>
+      Effect.logInfo("orchestration-v2.lost-report.above-ceiling"),
+  }),
+);
 
 export const continueRestartedRun = Effect.fn("RestartContinuation.continueRestartedRun")(
   function* (input: {

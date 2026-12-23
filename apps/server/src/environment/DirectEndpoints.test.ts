@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId } from "@t3tools/contracts";
@@ -312,7 +313,7 @@ const TAILSCALE_STATUS_JSON = JSON.stringify({
 
 const layerTailscaleUp = Layer.succeed(
   ChildProcessSpawner.ChildProcessSpawner,
-  ChildProcessSpawner.make(() =>
+  ChildProcessSpawner.make((command) =>
     Effect.succeed(
       ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
@@ -321,7 +322,14 @@ const layerTailscaleUp = Layer.succeed(
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
         stdin: Sink.drain,
-        stdout: Stream.make(new TextEncoder().encode(TAILSCALE_STATUS_JSON)),
+        // The other command lists the interfaces, which don't matter here.
+        stdout: Stream.make(
+          new TextEncoder().encode(
+            command._tag === "StandardCommand" && command.args.includes("-e")
+              ? "{}"
+              : TAILSCALE_STATUS_JSON,
+          ),
+        ),
         stderr: Stream.empty,
         all: Stream.empty,
         getInputFd: () => Sink.drain,
@@ -451,6 +459,30 @@ describe("DirectEndpoints Tailscale Serve", () => {
         expect(yield* Fiber.join(revalidating)).toEqual([bound]);
         expect(yield* service.resolveAvailable()).toEqual([bound]);
       }),
+  );
+
+  effectIt.effect.each([
+    ["0.0.0.0", undefined],
+    // It needs no list to know that nobody else reaches it.
+    [undefined, []],
+  ] as const)("can't tell the addresses of a server on %s without a list", ([host, expected]) =>
+    Effect.gen(function* () {
+      const service = yield* DirectEndpoints.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerServeConfig(host),
+            NodeFileSystem.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => Effect.die("no process can start")),
+            ),
+            layerServeProbe(200),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+      expect(yield* service.resolveAvailable()).toEqual(expected);
+    }),
   );
 
   effectIt.effect("leaves the tailnet name out when Serve is not forwarding", () =>

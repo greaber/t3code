@@ -4,25 +4,26 @@ import type { DeviceHostConfig, SshDeviceHostConfig } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import { runSshCommand } from "@t3tools/ssh/command";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { HostnameLookupError } from "@t3tools/shared/HostProcess";
 
-import { readNetworkInterfaces } from "../environment/networkInterfaces.ts";
+import { type NetworkInterfaces, readNetworkInterfaces } from "../environment/networkInterfaces.ts";
 
-export const LocalDeviceHostAddresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
-  "LocalDeviceHostAddresses",
-  {
-    defaultValue: () =>
-      Effect.map(
-        readNetworkInterfaces,
-        (interfaces) =>
-          new Set(
-            Object.values(interfaces).flatMap(
-              (entries) => entries?.map((entry) => entry.address) ?? [],
-            ),
+export const LocalDeviceHostAddresses = Context.Reference<
+  Effect.Effect<ReadonlySet<string>, never, ChildProcessSpawner.ChildProcessSpawner>
+>("LocalDeviceHostAddresses", {
+  defaultValue: () =>
+    Effect.map(
+      readNetworkInterfaces,
+      (interfaces) =>
+        new Set(
+          Object.values(Option.getOrElse(interfaces, () => ({}) as NetworkInterfaces)).flatMap(
+            (entries) => entries?.map((entry) => entry.address) ?? [],
           ),
-      ),
-  },
-);
+        ),
+    ),
+});
 
 /** Unwraps IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:7f00:1`) to plain IPv4. */
 const unmapIPv4 = (address: string) => {

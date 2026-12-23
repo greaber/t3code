@@ -312,6 +312,32 @@ it.effect("runs editor, remote open target and direct endpoint discovery side by
   }),
 );
 
+it.effect("tells clients nothing about addresses it could not list, not that there are none", () =>
+  Effect.gen(function* () {
+    const discovering = yield* resolveOpenDiscoveryForConfig({
+      editors: Effect.succeed([]),
+      fileManagerRevealKind: Effect.undefined,
+      remoteOpenTargets: Effect.succeed([]),
+      directEndpoints: Effect.never,
+    }).pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* TestClock.adjust("6 seconds");
+    assert.notProperty(yield* Fiber.join(discovering), "directEndpoints");
+
+    const known = [{ kind: "lan" as const, httpBaseUrl: "http://192.168.1.10:3773/" }];
+    const events = yield* withLateConfigDiscovery(
+      snapshotConfig({ directEndpoints: known }),
+      Stream.empty,
+      {
+        resolveAvailableEditors: () => Effect.succeed([]),
+        resolveFileManagerRevealKind: () => Effect.undefined,
+      },
+      { resolveTargets: () => Effect.succeed([]) },
+      { resolve: () => Effect.undefined },
+    ).pipe(Stream.runCollect);
+    assert.lengthOf(events, 0);
+  }),
+);
+
 const ReplayTestLayer = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );

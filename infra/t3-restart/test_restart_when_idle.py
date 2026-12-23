@@ -34,7 +34,7 @@ INSERT INTO orchestration_events (stream_id, event_type) VALUES
     ('t1','provider-session.attached'),('t1','run.background-work-cancelled'),('t2','provider-session.attached');
 """
 FREE = dict(allowed=True, moves=dict(codex=1, claudeAgent=2), waits={}, cuts=dict(antigravity=dict(running=0, continued=3)))
-EFFECTS = "moving 2 Claude turns, 1 Codex turn; cutting and continuing 3 Antigravity turns"
+EFFECTS = "2 Claude agents are not interrupted, 1 Codex agent is not interrupted, 3 Gemini agents are interrupted, then continued"
 OLD, NEW = "0.1.13-grant.37", "0.1.13-grant.38"
 
 
@@ -211,10 +211,10 @@ class WatcherTest(unittest.TestCase):
         answer["waits"].update({"codex: a web search is running": 2, "claudeAgent: a T3 tool call is running": 1})
         answer["cuts"] = dict(antigravity=dict(running=2, continued=1))
         self.assertEqual(watcher.reasons_of(answer), [
-            "a turn is starting", "Codex: a web search is running (2 turns)", "Claude: a T3 tool call is running (1 turn)",
-            "an idle Claude left bash, bench running in thread thread:1", "an idle Codex left sleep running",
-            "Antigravity: 2 turns can't move, and a restart would lose something of it"])
-        self.assertEqual(watcher.reasons_of(refusal("an idle agent left a program running")), ["an idle agent left a program running"])
+            "an agent is about to start", "2 Codex agents are searching the web", "1 Claude agent is using a T3 tool",
+            "a finished Claude agent left bash, bench running in thread thread:1", "a finished Codex agent left sleep running",
+            "2 Gemini agents are in the middle of something that a restart would interrupt"])
+        self.assertEqual(watcher.reasons_of(refusal("an idle agent left a program running")), ["a finished agent left a program running"])
         self.assertEqual(watcher.reasons_of(refusal()), ["the server gives no reason"])
         self.assertEqual(watcher.reasons_of(FREE), [])
 
@@ -225,7 +225,7 @@ class WatcherTest(unittest.TestCase):
         server.answers = [cuts(1), cuts(2), cuts(1)]
         said = self.follow(3600)
         self.assertEqual(said.count("Waiting: "), 2)
-        self.assertIn("Waiting: Antigravity: 1 turn can't move, and a restart would lose something of it\n"
+        self.assertIn("Waiting: 1 Gemini agent is in the middle of something that a restart would interrupt\n"
                       "Waiting: the server is handling a request\n", said)
         with patch.dict(os.environ, {watcher.ACT: "0"}):
             moves = lambda **moves: dict(allowed=True, moves=moves, waits={}, cuts={})
@@ -238,12 +238,12 @@ class WatcherTest(unittest.TestCase):
         self.assertNotIn("Still staged", self.follow(2 * 3600 - 60))
         said = self.follow(3600)
         self.assertEqual(said.count("Still staged"), 1)
-        self.assertIn("Still staged after 2 h 0 min. Mostly it waited for: Codex: a web search is running (2 turns) (100%). "
-                      "Now: Waiting: Codex: a web search is running (2 turns)\n", said)
+        self.assertIn("Still staged after 2 h 0 min. Mostly it waited for: 2 Codex agents are searching the web (100%). "
+                      "Now: Waiting: 2 Codex agents are searching the web\n", said)
         with patch.dict(os.environ, {watcher.ACT: "0"}):
             server.answers = [refusal("a turn is starting"), FREE, FREE, FREE] * 100
             self.now = 0
-            self.assertRegex(self.follow(2 * 3600), r"It could have restarted at 7\d% of 24\d checks\. Mostly it waited for: a turn is starting \(2\d%\)")
+            self.assertRegex(self.follow(2 * 3600), r"It could have restarted at 7\d% of 24\d checks\. Mostly it waited for: an agent is about to start \(2\d%\)")
             # Without the server's word it takes five minutes of nothing open. Those don't count.
             (self.data / f"restart-{os.getpid()}.sock").unlink()
             self.db.execute("DELETE FROM orchestration_v2_projection_runs")
@@ -283,10 +283,10 @@ class WatcherTest(unittest.TestCase):
         server.answer = refusal("a turn is starting", left=[dict(agent="claude", threadId=thread, programs=["bench"]) for thread in ("thread:a%3Ab", "gone")])
         self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('thread:a%3Ab','{\"title\":\"Tune the parser\"}',NULL,NULL)")
         waits = ("Automatic restart: on\nRunning 0.1.13-grant.37. 0.1.13-grant.38 was staged 3 h 2 min ago.\n"
-                 "It waits for:\n- a turn is starting\n- an idle Claude left bench running in “Tune the parser”\n- an idle Claude left bench running in thread gone\n")
+                 "It waits for:\n- an agent is about to start\n- a finished Claude agent left bench running in “Tune the parser”\n- a finished Claude agent left bench running in thread gone\n")
         watcher.RESTARTING.touch(mode=0o600)
         os.utime(watcher.RESTARTING, (0, 0))
-        self.assertEqual(self.cli(), waits.replace("- a turn", "- the marker of a restart that never happened is in the way\n- a turn"))
+        self.assertEqual(self.cli(), waits.replace("- an agent", "- a file left by a restart that never happened is in the way\n- an agent"))
         self.assertTrue(watcher.RESTARTING.exists())
         self.assertFalse((self.base / "state").exists())
         watcher.RESTARTING.unlink()
@@ -435,6 +435,17 @@ class WatcherTest(unittest.TestCase):
                 while not server.given_up and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertEqual((server.given_up, server.commits, self.restarts), (1, 0, []))
+
+    def test_a_skip_and_resume_at_the_last_moment_also_stops_the_request(self):
+        def again():
+            watcher.record(self.key, "skipped")
+            watcher.record(self.key, "arm")
+
+        server = self.listen()
+        server.before_ready = again
+        self.assertIn("Waiting: this update was skipped and resumed meanwhile\n", self.follow())
+        self.assertEqual((server.commits, watcher.disposition(self.key)), (0, None))
+        self.assertIsNone(watcher.ended(self.key))
 
     def test_a_declined_request_is_tried_again_at_the_next_check(self):
         server = self.listen()
@@ -621,7 +632,7 @@ class WatcherTest(unittest.TestCase):
         self.assertIn("Waiting: another restart is under way", self.follow())
         os.utime(marker, (0, 0))
         with patch.dict(os.environ, {watcher.ACT: "0"}):
-            self.assertIn("the marker of a restart that never happened is in the way", self.follow())
+            self.assertIn("a file left by a restart that never happened is in the way", self.follow())
         marker.write_text("something else")
         os.utime(marker, (0, 0))
         self.assertIn("Waiting: another restart is under way", self.follow())
@@ -650,7 +661,7 @@ class WatcherTest(unittest.TestCase):
                             ("running" if self.now == 300 else "completed",))
 
         said = self.follow(3600, step)
-        self.assertIn("Waiting: queued server work\nEverything is closed. It has to stay closed for 5 min.\nWaiting: a running turn\n", said)
+        self.assertIn("Waiting: unfinished work of T3 itself\nEverything is closed. It has to stay closed for 5 min.\nWaiting: an agent at work\n", said)
         self.assertEqual(self.restarts, [330 + 300])
         restart.assert_called_once()
 
@@ -742,9 +753,9 @@ class WatcherTest(unittest.TestCase):
         for current in ("0.1.13-grant.36", "0.1.13-grant.39", "0.1.14", "0.1.14-nightly.20261223"):
             with self.subTest(current=current):
                 self.identity = (*self.identity[:2], current, NEW)
-                self.assertIn("Waiting: a running turn", self.follow(3600))
+                self.assertIn("Waiting: an agent at work", self.follow(3600))
         self.assertEqual((server.asked, self.restarts), ([], []))
-        self.assertIn("This server can't tell what a restart would interrupt, so everything has to be closed first:\n- a running turn\n", self.cli())
+        self.assertIn("This server can't tell what a restart would interrupt, so everything has to be closed first:\n- an agent at work\n", self.cli())
         self.db.execute("DELETE FROM orchestration_v2_projection_runs")
         self.assertIn("Everything is closed. It has to stay closed for 5 min.\n", self.cli())
 
@@ -758,7 +769,7 @@ class WatcherTest(unittest.TestCase):
             (agents / scope).mkdir(parents=True)
             (agents / scope / "cgroup.procs").write_text(pids)
         self.assertEqual(watcher.open_work(self.group), ["2 open Claude sessions", "1 open Codex session"])
-        for table, found in (("orchestration_v2_effect_outbox VALUES ('pending')", "queued server work"),
+        for table, found in (("orchestration_v2_effect_outbox VALUES ('pending')", "unfinished work of T3 itself"),
                              ("workflow_runs VALUES ('running')", "a workflow"), ("scheduled_task_webhook_pending VALUES (1)", "a webhook")):
             self.db.execute(f"INSERT INTO {table}")
             self.assertEqual(watcher.open_work(self.group)[-1], found)
@@ -848,7 +859,7 @@ class WatcherTest(unittest.TestCase):
         self.assertIn(watcher.DONE["skipped"], self.cli())
         self.unit["environment"] = "A=1"
         self.assertEqual(self.cli("--arm"), f"This update is no longer held back.\nAutomatic restart: {watcher.REPORTS}, but the watcher is not running\n")
-        watcher.record(self.key, "attempted")
+        watcher.record(self.key, "attempted", armed=watcher.read("armed"))
         with self.assertRaises(watcher.Cancel):
             self.cli("--arm")
 

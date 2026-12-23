@@ -14,7 +14,6 @@ import * as Ref from "effect/Ref";
 import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeNet from "node:net";
-import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -39,8 +38,9 @@ const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
 export class DirectEndpoints extends Context.Service<
   DirectEndpoints,
   {
-    readonly resolveAvailable: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
-    readonly resolve: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
+    /** Undefined if they can't be told now, so that clients keep what they know. */
+    readonly resolveAvailable: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint> | undefined>;
+    readonly resolve: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint> | undefined>;
   }
 >()("t3/environment/DirectEndpoints") {}
 
@@ -52,7 +52,7 @@ const isAdvertisableAddress = (address: string): boolean =>
 // macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
 const isTailscaleInterface = (
   name: string,
-  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+  entries: NonNullable<NetworkInterfaces[string]>,
 ): boolean =>
   /^tailscale/i.test(name) ||
   entries.some((entry) => entry.family === "IPv6" && isTailnetHost(entry.address));
@@ -185,7 +185,13 @@ export const make = Effect.gen(function* () {
 
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
-    const interfaces = yield* readNetworkInterfaces;
+    const listed = isLoopbackHost(config.host)
+      ? Option.some({})
+      : yield* readNetworkInterfaces.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+    if (Option.isNone(listed)) return;
+    const interfaces = listed.value;
     const isolatedBridges =
       platform === "linux" && isWildcardHost(config.host)
         ? yield* readIsolatedLinuxBridges(Object.keys(interfaces)).pipe(

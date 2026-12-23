@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The service launcher starts before the CLI runtime.
 import * as NodeModule from "node:module";
+import * as NodeOS from "node:os";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
@@ -60,6 +61,8 @@ if (
   } else if (process.argv[2] === "__codex-host") {
     const { runCodexHost } = await import("./process/codexHost.ts");
     await runCodexHost();
+  } else if (process.argv[2] === "__network-interfaces") {
+    process.stdout.write(JSON.stringify(NodeOS.networkInterfaces()));
   } else if (process.argv[2] === "__process-launcher") {
     // Single executables host the launcher here; other builds run it with `node -e`.
     const { run } = await import("@effect/platform-node-shared/NodeChildProcessProxy");
