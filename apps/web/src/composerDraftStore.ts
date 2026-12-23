@@ -105,7 +105,6 @@ import {
   isStorageQuotaError,
   type DeferredStorageWriteObserver,
 } from "./lib/storage";
-import { toastManager } from "./components/ui/toast";
 import { getDefaultServerModel } from "./providerModels";
 import {
   replaceComposerContextReferences,
@@ -146,18 +145,23 @@ function draftWriteObserver(): DeferredStorageWriteObserver {
       console.error("[COMPOSER-DRAFTS] Could not save drafts.", error);
       if (warned) return;
       warned = true;
-      toastManager.add({
-        type: "error",
-        title: m(msg("Drafts are not being saved")),
-        description: isStorageQuotaError(error)
-          ? m(
-              msg(
-                "Browser storage is full, so unsent drafts will be lost on reload. Delete stashed prompts you no longer need to make room.",
+      // Toasts read this store, and a cycle between the two hangs tests that mock toasts.
+      void import("./components/ui/toast").then(({ toastManager }) => {
+        toastManager.add({
+          type: "error",
+          title: m(msg("Drafts are not being saved")),
+          description: isStorageQuotaError(error)
+            ? m(
+                msg(
+                  "Browser storage is full, so unsent drafts will be lost on reload. Delete stashed prompts you no longer need to make room.",
+                ),
+              )
+            : m(
+                msg("Browser storage rejected the write, so unsent drafts will be lost on reload."),
               ),
-            )
-          : m(msg("Browser storage rejected the write, so unsent drafts will be lost on reload.")),
-        timeout: 0,
-        data: { hideCopyButton: true },
+          timeout: 0,
+          data: { hideCopyButton: true },
+        });
       });
     },
     onWriteSuccess: () => {
