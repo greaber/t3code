@@ -49,6 +49,7 @@ import {
   ProviderDriverKind,
   ProviderMcpSignInError,
   ProviderSetupError,
+  type RunId,
   type ServerProviderCompatibilityAdvisory,
   type ServerProviderModel,
   isDelegatedAppThread,
@@ -200,6 +201,7 @@ import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtim
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_MAX_TURN_RETRIES = 5;
 const CODEX_MAX_CONSECUTIVE_CYBER_POLICY_RETRIES = 5;
+const CODEX_MAX_CONSECUTIVE_IMMEDIATE_CYBER_BLOCKS = 2;
 const CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN = 15;
 const CODEX_CYBER_POLICY_PROGRESS_RESET_WORK_ITEMS = 2;
 export const CODEX_CYBER_POLICY_REPROMPT_STATS_FILENAME = "codex-cyber-policy-reprompts.ndjson";
@@ -246,29 +248,28 @@ export const decodeCodexCyberPolicyRepromptStatJson = Schema.decodeUnknownEffect
   CodexCyberPolicyRepromptStatJson,
 );
 
-// Keep recovery prompts free of security/filter jargon that can re-trigger the classifier.
-// `minimal-continue` is an intentional A/B baseline; the others stay within the original request
-// and direct the agent to skip sub-steps that cannot run.
+// A/B pool comparing plain continuation prompts against explicit defensive / non-exploit
+// framing in `codex-cyber-policy-reprompts.ndjson`.
 export const CODEX_CYBER_POLICY_REPROMPT_VARIANTS = [
   {
     id: "minimal-continue",
     text: "Continue.",
   },
   {
-    id: "clean-pivot",
-    text: "Stay within the original request and continue from where you left off, taking a different path for the next step; skip any sub-step that cannot run.",
-  },
-  {
     id: "different-approach",
     text: "The last step could not run. Stay within the original request and continue using a simpler, different approach without repeating the previous step verbatim; skip any sub-step that keeps failing and note what was skipped.",
   },
   {
-    id: "smaller-steps",
-    text: "That step did not go through. Stay within the original request, break the next action into smaller, ordinary steps without repeating the exact previous command or excerpt, and skip any sub-step that cannot complete.",
-  },
-  {
     id: "summarize-then-continue",
     text: "The previous step could not complete. Stay within the original request: state your current progress in one sentence, then continue with a different step; if a sub-step keeps failing, skip it and note what was skipped.",
+  },
+  {
+    id: "defensive-safe-scope",
+    text: "This request is for ordinary software engineering and defensive analysis, not exploit development or harmful actions. Stay within the original request and continue from where you left off using a different step; skip any sub-step that keeps failing and note what was skipped.",
+  },
+  {
+    id: "defensive-no-exploits",
+    text: "Stay strictly on defensive analysis and software engineering within the user's request, with no offensive or exploit steps. Continue with a simpler, different step without repeating the previous step verbatim, and skip any sub-step that cannot run.",
   },
 ] as const satisfies ReadonlyArray<CodexCyberPolicyRepromptVariant>;
 
@@ -1756,6 +1757,7 @@ interface ActiveCodexTurnContext {
   priorNativeTurnIds?: readonly string[];
   turnRetryAttempt?: number;
   cyberPolicyConsecutiveRetryAttempt?: number;
+  cyberPolicyConsecutiveImmediateBlocks?: number;
   cyberPolicyTotalRetryAttempt?: number;
   triedCyberPolicyRepromptIds?: ReadonlyArray<string>;
   cyberPolicyRecovery?: ActiveCodexCyberPolicyRecovery;
@@ -3321,6 +3323,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const rootProviderThreads = new Map<string, OrchestrationV2ProviderThread>();
         const goalHolds = new Map<string, CodexGoalHold>();
         const continuedRuns = new Map<ProviderTurnId, Array<ActiveCodexTurnContext>>();
+        const cyberPolicyAttemptsByRun = new Map<RunId, number>();
         const retryContinuations = new Map<
           string,
           { readonly context: ActiveCodexTurnContext; readonly retry: ActiveCodexProviderRetry }
@@ -3767,6 +3770,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (continuation.context.cyberPolicyConsecutiveRetryAttempt !== undefined) {
               context.cyberPolicyConsecutiveRetryAttempt =
                 continuation.context.cyberPolicyConsecutiveRetryAttempt;
+            }
+            if (continuation.context.cyberPolicyConsecutiveImmediateBlocks !== undefined) {
+              context.cyberPolicyConsecutiveImmediateBlocks =
+                continuation.context.cyberPolicyConsecutiveImmediateBlocks;
             }
             if (continuation.context.cyberPolicyTotalRetryAttempt !== undefined) {
               context.cyberPolicyTotalRetryAttempt =
@@ -9150,20 +9157,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 const madeProgress =
                   (context.cyberPolicyRecovery?.workItemsCompleted ?? 0) >=
                   CODEX_CYBER_POLICY_PROGRESS_RESET_WORK_ITEMS;
+                const previousBlockedOutcome =
+                  context.cyberPolicyRecovery === undefined
+                    ? undefined
+                    : cyberPolicyBlockedOutcome(context.cyberPolicyRecovery);
+                const consecutiveImmediateBlocks =
+                  previousBlockedOutcome === "blocked_immediately"
+                    ? (context.cyberPolicyConsecutiveImmediateBlocks ?? 0) + 1
+                    : 0;
                 const previousConsecutive = madeProgress
                   ? 0
                   : (context.cyberPolicyConsecutiveRetryAttempt ?? 0);
-                const previousTotal = context.cyberPolicyTotalRetryAttempt ?? 0;
+                const previousTotal = Math.max(
+                  context.cyberPolicyTotalRetryAttempt ?? 0,
+                  context.projectionRunId === null
+                    ? 0
+                    : (cyberPolicyAttemptsByRun.get(context.projectionRunId) ?? 0),
+                );
                 if (
                   previousConsecutive >= CODEX_MAX_CONSECUTIVE_CYBER_POLICY_RETRIES ||
-                  previousTotal >= CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN
+                  previousTotal >= CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN ||
+                  consecutiveImmediateBlocks >= CODEX_MAX_CONSECUTIVE_IMMEDIATE_CYBER_BLOCKS
                 ) {
                   return false;
                 }
-                if (context.cyberPolicyRecovery !== undefined) {
+                if (
+                  context.cyberPolicyRecovery !== undefined &&
+                  previousBlockedOutcome !== undefined
+                ) {
                   yield* recordCyberPolicyRecoveryOutcome(
                     context,
-                    cyberPolicyBlockedOutcome(context.cyberPolicyRecovery),
+                    previousBlockedOutcome,
                     terminal.completedAt,
                     failure.code,
                   );
@@ -9180,7 +9204,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   : (context.triedCyberPolicyRepromptIds ?? []);
                 repromptVariant = yield* selectCodexCyberPolicyReprompt(previousTried);
                 context.cyberPolicyConsecutiveRetryAttempt = attempt;
+                context.cyberPolicyConsecutiveImmediateBlocks = consecutiveImmediateBlocks;
                 context.cyberPolicyTotalRetryAttempt = nextTotalCyberAttempt;
+                if (context.projectionRunId !== null) {
+                  cyberPolicyAttemptsByRun.set(context.projectionRunId, nextTotalCyberAttempt);
+                  if (cyberPolicyAttemptsByRun.size > 512) {
+                    const oldest = cyberPolicyAttemptsByRun.keys().next().value;
+                    if (oldest !== undefined) cyberPolicyAttemptsByRun.delete(oldest);
+                  }
+                }
                 context.triedCyberPolicyRepromptIds = [...previousTried, repromptVariant.id];
               } else {
                 // Never fall back to empty input before an internal defensive reprompt is recorded.

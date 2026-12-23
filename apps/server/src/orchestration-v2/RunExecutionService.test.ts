@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   CheckpointScopeId,
   ChatAttachmentId,
@@ -5440,4 +5441,280 @@ it.effect("drops a child's held text once the child is handed to another run", (
 
     assert.deepEqual(yield* Ref.get(staleWrites), []);
   }),
+);
+
+it.effect.each([
+  "recovers",
+  "second-block-stops",
+  "stop-during-recovery",
+  "stop-aborts-dispatch",
+] as const)(
+  "handles bounded 1-shot in-run fresh-session recovery after a terminal cyber block (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const writes = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+      const recoveryCalls = yield* Ref.make<ReadonlyArray<number>>([]);
+      const interruptedTurns = yield* Ref.make<ReadonlyArray<ProviderTurnId>>([]);
+      const stopRequested = yield* Ref.make(false);
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>();
+      const threadId = ThreadId.make(`thread:cyber-recovery:${mode}`);
+      const runId = RunId.make(`run:cyber-recovery:${mode}`);
+      const attemptId = RunAttemptId.make(`attempt:cyber-recovery:${mode}`);
+      const providerThreadId = ProviderThreadId.make(`provider-thread:cyber-recovery:${mode}`);
+      const providerInstanceId = ProviderInstanceId.make("claudeAgent");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+      const firstTurnId = ProviderTurnId.make(`provider-turn:cyber-recovery:${mode}:1`);
+      const secondTurnId = ProviderTurnId.make(`provider-turn:cyber-recovery:${mode}:2`);
+      const initialProviderThread = {
+        id: providerThreadId,
+        driver: claudeDriver,
+        nativeThreadRef: { driver: claudeDriver, nativeId: "native-old", strength: "strong" },
+      } as OrchestrationV2ProviderThread;
+      const recoveredProviderThread = {
+        ...initialProviderThread,
+        nativeThreadRef: { driver: claudeDriver, nativeId: "native-fresh", strength: "strong" },
+      } as OrchestrationV2ProviderThread;
+      const finalized = yield* Deferred.make<void>();
+
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({
+              write: (input) =>
+                Ref.update(writes, (current) => [...current, ...input.events]).pipe(
+                  Effect.tap(() =>
+                    input.events.some((event) => event.type === "run.updated")
+                      ? Deferred.succeed(finalized, undefined)
+                      : Effect.void,
+                  ),
+                  Effect.as([]),
+                ),
+              writeWithEffects: (input) =>
+                Ref.update(writes, (current) => [...current, ...input.events]).pipe(
+                  Effect.tap(() =>
+                    input.events.some((event) => event.type === "run.updated")
+                      ? Deferred.succeed(finalized, undefined)
+                      : Effect.void,
+                  ),
+                  Effect.as([]),
+                ),
+              writeIfRunCurrent: (input) =>
+                Ref.update(writes, (current) => [...current, ...input.events]).pipe(
+                  Effect.tap(() =>
+                    input.events.some((event) => event.type === "run.updated")
+                      ? Deferred.succeed(finalized, undefined)
+                      : Effect.void,
+                  ),
+                  Effect.as({ committed: true, storedEvents: [] }),
+                ),
+            }),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make(`command:cyber-recovery:${mode}`),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make(`session:cyber-recovery:${mode}`),
+          session: {
+            events: Stream.fromQueue(events),
+            interruptTurn: (interruptInput: { readonly providerTurnId: ProviderTurnId }) =>
+              Ref.update(interruptedTurns, (ids) => [...ids, interruptInput.providerTurnId]).pipe(
+                Effect.andThen(
+                  Queue.offer(events, {
+                    type: "turn.terminal",
+                    driver: claudeDriver,
+                    providerThreadId,
+                    providerTurnId: interruptInput.providerTurnId,
+                    runOrdinal: 1,
+                    status: "interrupted",
+                    failure: null,
+                    threadDisposition: "reusable",
+                  }),
+                ),
+                Effect.asVoid,
+              ),
+            startTurn: () =>
+              Queue.offerAll(events, [
+                {
+                  type: "provider_turn.updated",
+                  driver: claudeDriver,
+                  providerTurn: {
+                    id: firstTurnId,
+                    providerThreadId,
+                    runAttemptId: attemptId,
+                    nodeId: NodeId.make(`node:cyber-recovery:${mode}`),
+                    ordinal: 1,
+                    status: "running",
+                    startedAt: now,
+                    completedAt: null,
+                    nativeTurnRef: null,
+                  },
+                },
+                {
+                  type: "turn.terminal",
+                  driver: claudeDriver,
+                  providerThreadId,
+                  providerTurnId: firstTurnId,
+                  runOrdinal: 1,
+                  status: "failed",
+                  failureItemOrdinal: 101,
+                  failure: makeProviderFailure({
+                    code: "cyber_refusal",
+                    message: "Safeguards flagged response. Details: `[cyber]`",
+                  }),
+                  threadDisposition: "reusable",
+                },
+              ]).pipe(Effect.asVoid),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+          } as OrchestrationV2Run,
+          rootNode: {
+            id: NodeId.make(`node:cyber-recovery:${mode}`),
+            threadId,
+            runId,
+            status: "running",
+          } as OrchestrationV2ExecutionNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make(`checkpoint-scope:cyber-recovery:${mode}`),
+          } as OrchestrationV2CheckpointScope,
+          providerThread: initialProviderThread,
+          attempt: {
+            id: attemptId,
+            runId,
+            providerThreadId,
+            providerTurnId: null,
+            reason: "initial",
+            status: "running",
+          } as OrchestrationV2RunAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          shouldStartProviderTurn: () => Effect.succeed(true),
+          hasUnpairedRunInterruptRequest: () => Ref.get(stopRequested),
+          recoverCyberBlockedSession: (recovery) =>
+            Ref.update(recoveryCalls, (calls) => [...calls, recovery.providerTurnOrdinal]).pipe(
+              Effect.tap(() =>
+                mode === "stop-during-recovery" || mode === "stop-aborts-dispatch"
+                  ? Ref.set(stopRequested, true)
+                  : Effect.void,
+              ),
+              Effect.andThen(
+                mode === "stop-aborts-dispatch"
+                  ? Effect.void
+                  : Queue.offerAll(events, [
+                      {
+                        type: "provider_turn.updated",
+                        driver: claudeDriver,
+                        providerTurn: {
+                          id: secondTurnId,
+                          providerThreadId,
+                          runAttemptId: attemptId,
+                          nodeId: NodeId.make(`node:cyber-recovery:${mode}`),
+                          ordinal: recovery.providerTurnOrdinal,
+                          status: "running",
+                          startedAt: now,
+                          completedAt: null,
+                          nativeTurnRef: null,
+                        },
+                      },
+                      ...(mode === "recovers"
+                        ? [
+                            {
+                              type: "turn.terminal" as const,
+                              driver: claudeDriver,
+                              providerThreadId,
+                              providerTurnId: secondTurnId,
+                              runOrdinal: 1,
+                              status: "completed" as const,
+                              failure: null,
+                              threadDisposition: "reusable" as const,
+                            },
+                          ]
+                        : mode === "stop-during-recovery"
+                          ? []
+                          : [
+                              {
+                                type: "turn.terminal" as const,
+                                driver: claudeDriver,
+                                providerThreadId,
+                                providerTurnId: secondTurnId,
+                                runOrdinal: 1,
+                                status: "failed" as const,
+                                failureItemOrdinal: 102,
+                                failure: makeProviderFailure({
+                                  code: "cyber_refusal",
+                                  message: "Safeguards flagged response again. Details: `[cyber]`",
+                                }),
+                                threadDisposition: "reusable" as const,
+                              },
+                            ]),
+                    ]),
+              ),
+              Effect.as({
+                providerThread: recoveredProviderThread,
+                started: mode !== "stop-aborts-dispatch",
+              }),
+            ),
+          message: {
+            messageId: MessageId.make(`message:cyber-recovery:${mode}`),
+            text: "Review the authentication code.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: providerInstanceId, model: "claude-opus-5-6" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+        yield* Deferred.await(finalized);
+        yield* Queue.end(events);
+      }).pipe(Effect.provide(layerTest));
+
+      assert.deepEqual(yield* Ref.get(recoveryCalls), [2]);
+      const recordedWrites = yield* Ref.get(writes);
+      const runUpdates = recordedWrites.filter((event) => event.type === "run.updated");
+      assert.lengthOf(runUpdates, 1);
+      assert.equal(
+        runUpdates[0]?.payload.status,
+        mode === "recovers"
+          ? "completed"
+          : mode === "stop-during-recovery" || mode === "stop-aborts-dispatch"
+            ? "interrupted"
+            : "failed",
+      );
+      const attemptUpdates = recordedWrites.filter((event) => event.type === "run-attempt.updated");
+      assert.equal(attemptUpdates.at(-1)?.payload.nativeThreadId, "native-fresh");
+      assert.deepEqual(
+        yield* Ref.get(interruptedTurns),
+        mode === "stop-during-recovery" ? [secondTurnId] : [],
+      );
+    }),
 );

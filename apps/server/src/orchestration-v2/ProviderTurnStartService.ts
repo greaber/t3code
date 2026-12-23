@@ -16,6 +16,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
@@ -87,6 +88,8 @@ import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2M
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   ContextHandoffBackgroundWorkError,
+  isCyberBlockFailure,
+  isCyberRefusalTurnItem,
   knownProviderFailureMessage,
   makeProviderFailure,
 } from "@t3tools/provider-core/server/failure";
@@ -1813,21 +1816,23 @@ export const layer: Layer.Layer<
             runs: projection.runs,
             items: [
               ...(boundary === 0
-                ? yield* ContextHandoffService.readInheritedHandoffItems(
+                ? (yield* ContextHandoffService.readInheritedHandoffItems(
                     projectionStore,
                     projection.thread,
-                  )
+                  )).filter((item) => !isCyberRefusalTurnItem(item))
                 : []),
-              ...history.filter((item) =>
-                item.runId === null
-                  ? boundary === 0
-                  : projection.runs.some(
-                      (source) =>
-                        source.id === item.runId &&
-                        source.ordinal >= boundary &&
-                        source.ordinal < run.ordinal &&
-                        source.status !== "rolled_back",
-                    ),
+              ...history.filter(
+                (item) =>
+                  !isCyberRefusalTurnItem(item) &&
+                  (item.runId === null
+                    ? boundary === 0
+                    : projection.runs.some(
+                        (source) =>
+                          source.id === item.runId &&
+                          source.ordinal >= boundary &&
+                          source.ordinal < run.ordinal &&
+                          source.status !== "rolled_back",
+                      )),
               ),
             ],
             createdAt,
@@ -2162,8 +2167,10 @@ export const layer: Layer.Layer<
             handoff.delivery?.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
             handoff.delivery?.status === "pending",
         );
-        const rejectedHistory = yield* Effect.gen(function* () {
-          if (session.driver !== "codex") return false;
+        const rejectedHistoryKind = yield* Effect.gen(function* () {
+          if (session.driver !== "codex" && session.driver !== "claudeAgent") {
+            return "none" as const;
+          }
           const acceptedAttemptIds = new Set(
             projection.providerTurns
               .filter(isDeliveredProviderTurn)
@@ -2182,14 +2189,14 @@ export const layer: Layer.Layer<
               previous.status !== "interrupted" &&
               previous.status !== "cancelled")
           )
-            return false;
+            return "none" as const;
           const previousAttempt = projection.attempts.find(
             (source) => source.id === previous.activeAttemptId,
           );
-          if (previousAttempt === undefined) return false;
+          if (previousAttempt === undefined) return "none" as const;
           if (previousAttempt.nativeThreadId !== undefined) {
             if (previousAttempt.nativeThreadId !== providerThread.nativeThreadRef?.nativeId)
-              return false;
+              return "none" as const;
           } else if (
             projection.contextHandoffs.some(
               (handoff) =>
@@ -2199,17 +2206,39 @@ export const layer: Layer.Layer<
                 handoff.coveredRunOrdinals.to >= previous.ordinal,
             )
           )
-            return false;
+            return "none" as const;
+          const previousLatestTurn = latestProviderTurnForAttempt(
+            projection.providerTurns,
+            previousAttempt.id,
+          );
           // The native resume RPC can succeed while persisted input still rejects every turn.
-          return (yield* projectionStore.getTurnStartHistory(input.threadId, [previous.id])).some(
+          const previousHistory = yield* projectionStore.getTurnStartHistory(input.threadId, [
+            previous.id,
+          ]);
+          const hasCodexRejectedInput =
+            session.driver === "codex" &&
+            previousHistory.some(
+              (item) =>
+                item.type === "error" &&
+                item.nodeId === previous.rootNodeId &&
+                (item.failure.code === "invalid_encrypted_content" ||
+                  classifyCodexManagedError(item.failure.message)?.code ===
+                    "invalid_encrypted_content" ||
+                  isCodexRejectedAudioInput(item.failure)),
+            );
+          if (hasCodexRejectedInput) return "codex_input" as const;
+          // Only treat a prior run as cyber-poisoned when its latest turn ended with a cyber block,
+          // so a run that recovered in-run onto a healthy session and later stopped/failed keeps it.
+          const hasLatestTurnCyberBlock = previousHistory.some(
             (item) =>
               item.type === "error" &&
               item.nodeId === previous.rootNodeId &&
-              (item.failure.code === "invalid_encrypted_content" ||
-                classifyCodexManagedError(item.failure.message)?.code ===
-                  "invalid_encrypted_content" ||
-                isCodexRejectedAudioInput(item.failure)),
+              (previousLatestTurn === undefined ||
+                item.providerTurnId === null ||
+                item.providerTurnId === previousLatestTurn.id) &&
+              isCyberBlockFailure(item.failure),
           );
+          return hasLatestTurnCyberBlock ? ("cyber" as const) : ("none" as const);
         });
         const failForPendingWork = loadFromProvider(
           Effect.fail(
@@ -2222,9 +2251,15 @@ export const layer: Layer.Layer<
             }),
           ),
         );
-        if (rejectedHistory && (yield* hasPendingWork(providerThread))) {
+        const pendingWorkForRejectedHistory =
+          rejectedHistoryKind !== "none" && (yield* hasPendingWork(providerThread));
+        if (rejectedHistoryKind === "codex_input" && pendingWorkForRejectedHistory) {
           return yield* failForPendingWork;
         }
+        // Keep the live session when background work is still running after a cyber block instead of blocking follow-ups.
+        const rejectedHistory =
+          rejectedHistoryKind === "codex_input" ||
+          (rejectedHistoryKind === "cyber" && !pendingWorkForRejectedHistory);
         // A provider that cannot truncate rolls back into a fresh native session holding none of the kept turns.
         const nativeSessionLacksKeptTurns =
           !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
@@ -2686,8 +2721,13 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
-      const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
-        function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+      const startWithHandoffsInternal = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
+        function* (
+          turnInput: Parameters<typeof session.startTurn>[0],
+          compact = false,
+          textOverride?: string,
+          stopOnInterruptRequest = false,
+        ) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const delivery = yield* deliverContextHandoffs({
@@ -2707,7 +2747,19 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (
+            !(yield* isCurrentAttemptInStatus("running")) ||
+            (stopOnInterruptRequest && (yield* runControls.hasUnpairedRunInterruptRequest()))
+          ) {
+            yield* delivery.unsent.pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("Failed to restore unsent context handoffs", {
+                  runId: run.id,
+                }),
+              ),
+            );
+            return false;
+          }
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
@@ -2740,9 +2792,12 @@ export const layer: Layer.Layer<
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
+          const baseMessageText = textOverride ?? userText;
           const requestText =
-            turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+            turnInput.resume && prompted && baseMessageText === ""
+              ? RESUME_PROMPT
+              : baseMessageText;
+          const text = slashCommand ? baseMessageText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2761,9 +2816,9 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === userText
+                  ...(text === baseMessageText
                     ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                    : { inlineContextLength: text.length - baseMessageText.length }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -2816,6 +2871,7 @@ export const layer: Layer.Layer<
               );
             }),
           );
+          return true;
         },
         Effect.mapError((cause) =>
           cause._tag === "ProviderAdapterTurnStartError"
@@ -2829,6 +2885,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const startWithHandoffs = (
+        turnInput: Parameters<typeof session.startTurn>[0],
+        compact = false,
+      ) => startWithHandoffsInternal(turnInput, compact).pipe(Effect.asVoid);
       // The start, not the resume, found the native session gone (resume was skipped for a loaded
       // thread), and nothing was prompted. Recover as a failed resume does, within this run.
       const recoverLostNativeSession = Effect.fn(
@@ -2940,6 +3000,412 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const recoverCyberBlockedSession =
+        (session.driver === "claudeAgent" || session.driver === "codex") &&
+        !slashCommand &&
+        !(manualResume && unsentResumeMessage === undefined)
+          ? Effect.fn("ProviderTurnStartService.recoverCyberBlockedSession")(
+              function* (recovery: {
+                readonly providerThread: OrchestrationV2ProviderThread;
+                readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
+                readonly providerTurnOrdinal: number;
+                readonly failure: OrchestrationV2ProviderFailure;
+              }) {
+                if (
+                  !(yield* isCurrentAttemptInStatus("running")) ||
+                  (yield* runControls.hasUnpairedRunInterruptRequest()) ||
+                  (yield* hasPendingWork(recovery.providerThread)) ||
+                  recovery.providerThread.goal?.status === "active" ||
+                  (recovery.turnInput.message.createdBy === "agent" &&
+                    recovery.turnInput.message.creationSource === "provider")
+                ) {
+                  return undefined;
+                }
+                const currentRunState = yield* projectionStore.getThreadRecords(
+                  input.threadId,
+                  ["subagents", "turnItems"],
+                  { turnItemRunIds: [run.id] },
+                );
+                const currentRunAllItems = currentRunState.turnItems.filter(
+                  (item) => item.runId === run.id,
+                );
+                // Read-only Claude inspection built-ins map to dynamic_tool; allow replay after them,
+                // while declining side-effecting MCP/delegation/web tools, subagents, or accepted steers.
+                const safeReadOnlyTools = new Set(["read", "grep", "glob", "ls", "toolsearch"]);
+                const isReplaySafeDynamicTool = (toolName: string | null | undefined) =>
+                  session.driver === "claudeAgent" &&
+                  toolName != null &&
+                  safeReadOnlyTools.has(toolName.toLowerCase().replaceAll(/[\s_-]/g, ""));
+                const hasUnreplayableRunState =
+                  currentRunState.subagents.some((subagent) => subagent.runId === run.id) ||
+                  currentRunAllItems.some(
+                    (item) =>
+                      (item.type === "dynamic_tool" && !isReplaySafeDynamicTool(item.toolName)) ||
+                      item.type === "subagent" ||
+                      item.type === "web_search" ||
+                      (item.type === "user_message" &&
+                        item.messageId !== recovery.turnInput.message.messageId),
+                  );
+                if (hasUnreplayableRunState) {
+                  return undefined;
+                }
+                yield* Effect.logWarning("Recovering provider context in a fresh native session", {
+                  driver: session.driver,
+                  providerThreadId: providerThread.id,
+                  runId,
+                  reason: "cyber_block",
+                  failureCode: recovery.failure.code,
+                });
+                yield* providerSessions.forgetLoadedProviderThread({
+                  providerSessionId: session.providerSessionId,
+                  threadId: projection.thread.id,
+                  providerThread: recovery.providerThread,
+                  modelSelection: run.modelSelection,
+                  runtimePolicy: resolvedRuntimePolicy,
+                });
+                const replacement = yield* session.ensureThread({
+                  threadId: projection.thread.id,
+                  title: projection.thread.title,
+                  modelSelection: run.modelSelection,
+                  runtimePolicy: resolvedRuntimePolicy,
+                  providerSessionId,
+                  existingProviderThread: { ...recovery.providerThread, nativeThreadRef: null },
+                  forceNewNativeThread: true,
+                });
+                if (
+                  replacement.nativeThreadRef?.nativeId == null ||
+                  replacement.nativeThreadRef.nativeId ===
+                    recovery.providerThread.nativeThreadRef?.nativeId
+                ) {
+                  return undefined;
+                }
+                const createdAt = yield* DateTime.now;
+                const history = yield* projectionStore.getTurnStartHistory(input.threadId);
+                let from: number;
+                let priorCleanItems: ReadonlyArray<OrchestrationV2TurnItem>;
+                if (run.freshContext === true) {
+                  from = run.ordinal;
+                  priorCleanItems = [];
+                } else {
+                  const boundary = contextBoundaryOrdinal({
+                    runs: projection.runs,
+                    turnItems: history,
+                  });
+                  from = Math.max(1, boundary);
+                  priorCleanItems = [
+                    ...(boundary === 0
+                      ? (yield* ContextHandoffService.readInheritedHandoffItems(
+                          projectionStore,
+                          projection.thread,
+                        )).filter((item) => !isCyberRefusalTurnItem(item))
+                      : []),
+                    ...history.filter(
+                      (item) =>
+                        !isCyberRefusalTurnItem(item) &&
+                        (item.runId === null
+                          ? boundary === 0
+                          : projection.runs.some(
+                              (source) =>
+                                source.id === item.runId &&
+                                source.ordinal >= boundary &&
+                                source.ordinal < run.ordinal &&
+                                source.status !== "rolled_back",
+                            )),
+                    ),
+                  ];
+                }
+                const currentRunCleanItems = history.filter(
+                  (item) => item.runId === run.id && !isCyberRefusalTurnItem(item),
+                );
+                const hasCurrentRunProgress = currentRunCleanItems.some(
+                  (item) =>
+                    item.type !== "user_message" &&
+                    item.type !== "error" &&
+                    historicalMessage(item) !== null,
+                );
+                const handoffItems = hasCurrentRunProgress
+                  ? [...priorCleanItems, ...currentRunCleanItems]
+                  : priorCleanItems;
+                let cyberHandoff: OrchestrationV2ContextHandoff | undefined;
+                const recoveryEvents: Array<OrchestrationV2DomainEvent> = [];
+                if (handoffItems.length > 0) {
+                  const transferId = yield* idAllocator.allocate.contextTransfer({
+                    sourceThreadId: projection.thread.id,
+                    targetThreadId: projection.thread.id,
+                    type: "provider_resume_fallback",
+                  });
+                  cyberHandoff = yield* contextHandoffService.prepareProviderHandoff({
+                    modelContextWindow: targetModelWindow,
+                    threadId: projection.thread.id,
+                    targetRunId: run.id,
+                    transferId,
+                    fromProviderThreadIds: [providerThread.id],
+                    toProviderThreadId: providerThread.id,
+                    fromProviderInstanceId: providerThread.providerInstanceId,
+                    toProviderInstanceId: run.providerInstanceId,
+                    coveredRunOrdinals: {
+                      from,
+                      to: hasCurrentRunProgress ? run.ordinal : Math.max(from, run.ordinal - 1),
+                    },
+                    strategy: "full_thread_summary",
+                    runs: projection.runs,
+                    items: handoffItems,
+                    createdAt,
+                  });
+                  const handoffTurnItemId = idAllocator.derive.runSignalTurnItem({
+                    runId,
+                    signal: "cyber-block-recovery-handoff",
+                  });
+                  const handoffTurnItem: OrchestrationV2TurnItem = {
+                    id: handoffTurnItemId,
+                    threadId: projection.thread.id,
+                    runId,
+                    nodeId: rootNode.id,
+                    providerThreadId: providerThread.id,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: yield* turnItemPositions.allocate({
+                      threadId: projection.thread.id,
+                      turnItemId: handoffTurnItemId,
+                      runId,
+                    }),
+                    status: "completed",
+                    title: "Recovered context",
+                    startedAt: createdAt,
+                    completedAt: createdAt,
+                    updatedAt: createdAt,
+                    type: "handoff",
+                    contextHandoffId: cyberHandoff.id,
+                    fromProviderThreadIds: cyberHandoff.fromProviderThreadIds,
+                    toProviderThreadId: cyberHandoff.toProviderThreadId,
+                    fromProviderInstanceIds: [providerThread.providerInstanceId],
+                    toProviderInstanceId: run.providerInstanceId,
+                    fromModelSelections: [run.modelSelection],
+                    toModel: run.modelSelection.model,
+                    strategy: cyberHandoff.strategy,
+                    summary: cyberHandoff.summaryText,
+                  };
+                  recoveryEvents.push(
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                      type: "context-handoff.updated",
+                      threadId: projection.thread.id,
+                      runId: run.id,
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: createdAt,
+                      payload: cyberHandoff,
+                    },
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                      type: "context-transfer.updated",
+                      threadId: projection.thread.id,
+                      runId: run.id,
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: createdAt,
+                      payload: {
+                        id: transferId,
+                        type: "provider_handoff",
+                        sourceThreadId: projection.thread.id,
+                        targetThreadId: projection.thread.id,
+                        sourcePoint: { threadId: projection.thread.id },
+                        basePoint: null,
+                        sourceProviderInstanceId: providerThread.providerInstanceId,
+                        targetProviderInstanceId: run.providerInstanceId,
+                        targetRunId: run.id,
+                        status: "resolved_portable",
+                        resolution: {
+                          strategy: "portable_context",
+                          contextHandoffId: cyberHandoff.id,
+                        },
+                        createdBy: "system",
+                        error: null,
+                        createdAt,
+                        updatedAt: createdAt,
+                        consumedAt: null,
+                      },
+                    },
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                      type: "turn-item.updated",
+                      threadId: projection.thread.id,
+                      runId: run.id,
+                      nodeId: rootNode.id,
+                      driver: session.driver,
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: createdAt,
+                      payload: handoffTurnItem,
+                    },
+                  );
+                }
+                const freshContext = handoffContextForThread(replacement);
+                const { nativeMetadata: _lostMetadata, ...running } = recovery.providerThread;
+                const recoveredThread: OrchestrationV2ProviderThread = {
+                  ...running,
+                  ...(replacement.nativeMetadata === undefined
+                    ? {}
+                    : { nativeMetadata: replacement.nativeMetadata }),
+                  nativeThreadRef: replacement.nativeThreadRef,
+                  nativeConversationHeadRef: replacement.nativeConversationHeadRef,
+                  contextUsage: freshContext.handoffUsage,
+                  updatedAt: createdAt,
+                };
+                const noticeTurnItemId = idAllocator.derive.runSignalTurnItem({
+                  runId,
+                  signal: "cyber-block-fresh-session",
+                });
+                const noticeText = "Started a fresh session after a cyber safeguard block.";
+                const noticeTurnItem: OrchestrationV2TurnItem = {
+                  id: noticeTurnItemId,
+                  threadId: projection.thread.id,
+                  runId,
+                  nodeId: rootNode.id,
+                  providerThreadId: providerThread.id,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: yield* turnItemPositions.allocate({
+                    threadId: projection.thread.id,
+                    turnItemId: noticeTurnItemId,
+                    runId,
+                  }),
+                  status: "completed",
+                  title: noticeText,
+                  message: noticeText,
+                  startedAt: createdAt,
+                  completedAt: createdAt,
+                  updatedAt: createdAt,
+                  type: "system_notice",
+                };
+                const recoveryWrite = yield* eventSink.writeIfRunCurrent({
+                  threadId: projection.thread.id,
+                  runId: run.id,
+                  activeAttemptId: attempt.id,
+                  expectedStatus: "running",
+                  unlessInterruptRequested: {
+                    requestId: idAllocator.derive.runSignalTurnItem({
+                      runId: run.id,
+                      signal: "interrupt-request",
+                    }),
+                    resultId: idAllocator.derive.runSignalTurnItem({
+                      runId: run.id,
+                      signal: "interrupt-result",
+                    }),
+                  },
+                  events: [
+                    ...recoveryEvents,
+                    ...(yield* Effect.forEach(
+                      [
+                        { type: "turn-item.updated" as const, payload: noticeTurnItem },
+                        { type: "provider-thread.updated" as const, payload: recoveredThread },
+                        {
+                          type: "run-attempt.updated" as const,
+                          payload: {
+                            ...runningAttempt,
+                            nativeThreadId: replacement.nativeThreadRef.nativeId,
+                          },
+                        },
+                      ],
+                      (event) =>
+                        Effect.map(
+                          idAllocator.allocate.event({ threadId: projection.thread.id }),
+                          (id): OrchestrationV2DomainEvent => ({
+                            id,
+                            threadId: projection.thread.id,
+                            runId: run.id,
+                            nodeId: rootNode.id,
+                            driver: session.driver,
+                            providerInstanceId: run.providerInstanceId,
+                            occurredAt: createdAt,
+                            ...event,
+                          }),
+                        ),
+                    )),
+                  ],
+                });
+                if (!recoveryWrite.committed) return undefined;
+                if (cyberHandoff !== undefined) {
+                  resumeFellBack = true;
+                  const ownProviderThreadIds = new Set(
+                    projection.providerThreads.map((candidate) => candidate.id),
+                  );
+                  const keptCrossThreadHandoffs = effectiveHandoffs.filter(
+                    (candidate) =>
+                      candidate.strategy === "fork_delta_summary" ||
+                      candidate.strategy === "manual_context" ||
+                      candidate.fromProviderThreadIds.some(
+                        (sourceId) => !ownProviderThreadIds.has(sourceId),
+                      ),
+                  );
+                  effectiveHandoffs = [
+                    ...keptCrossThreadHandoffs.filter(
+                      (candidate) => candidate.targetRunId !== run.id,
+                    ),
+                    cyberHandoff,
+                    ...keptCrossThreadHandoffs.filter(
+                      (candidate) => candidate.targetRunId === run.id,
+                    ),
+                  ];
+                }
+                deliveryTarget = {
+                  providerThread: recoveredThread,
+                  budget: freshContext.budget,
+                  deliveredItemIds: freshContext.deliveredItemIds,
+                  retryHandoff:
+                    run.freshContext === true
+                      ? { handoffs: [], attachments: [] }
+                      : yield* prepareRetryHandoff(freshContext),
+                };
+                yield* inlineDeliveryLock.withPermits(1)(
+                  Effect.sync(() => {
+                    promptDroppedOnTerminal = false;
+                  }),
+                );
+                const recoveryTextOverride = hasCurrentRunProgress
+                  ? [
+                      "The previous session hit a safeguard block before finishing. Continue the original request below using the handed-off progress above, taking a different step without repeating the blocked step verbatim; skip any sub-step that cannot run and note what was skipped.",
+                      userText,
+                    ]
+                      .filter((part) => part !== "")
+                      .join("\n\n")
+                  : undefined;
+                const { restartContinuationOfRunId: _ignoredRestart, ...baseTurnInput } =
+                  recovery.turnInput;
+                const started = yield* startWithHandoffsInternal(
+                  {
+                    ...baseTurnInput,
+                    providerThread: recoveredThread,
+                    providerTurnOrdinal: recovery.providerTurnOrdinal,
+                    nativeThreadHasTurns: false,
+                  },
+                  false,
+                  recoveryTextOverride,
+                  true,
+                ).pipe(
+                  Effect.catchCauseIf(
+                    (cause) => !Cause.hasInterruptsOnly(cause),
+                    (cause) =>
+                      Effect.logWarning(
+                        "orchestration V2 failed to start fresh session turn after cyber block",
+                        { runId: run.id, cause },
+                      ).pipe(Effect.as(false)),
+                  ),
+                );
+                return { providerThread: recoveredThread, started };
+              },
+              Effect.mapError((cause) =>
+                cause._tag === "ProviderAdapterTurnStartError"
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: session.driver,
+                      threadId: projection.thread.id,
+                      providerThreadId: providerThread.id,
+                      runId: run.id,
+                      cause,
+                    }),
+              ),
+            )
+          : undefined;
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
@@ -2956,6 +3422,7 @@ export const layer: Layer.Layer<
         attemptId: attempt.id,
         baseline,
         recoverLostNativeSession,
+        ...(recoverCyberBlockedSession === undefined ? {} : { recoverCyberBlockedSession }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],

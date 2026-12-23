@@ -113,6 +113,7 @@ import {
   isCompactionCommandMessage,
   parseGoalCommand,
   type MessageId,
+  type RunAttemptId,
   mcpServerVariableRecord,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
@@ -253,6 +254,7 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
+  isCyberBlockFailure,
   makeProviderFailure,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
@@ -1074,6 +1076,14 @@ function classifyClaudeSetModelError(
     });
   }
   return error;
+}
+
+function isClaudeCyberStopDetails(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).category === "cyber"
+  );
 }
 
 interface ClaudeModelRestrictionNotice {
@@ -7299,7 +7309,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             },
           });
         });
-        // Kept off ClaudeLiveQueryContext so live restart handoff keeps format 1.
+        // Kept off ClaudeLiveQueryContext / ActiveClaudeTurnContext so live restart handoff keeps format 1.
+        const cyberRefusedTurns = new WeakMap<ActiveClaudeTurnContext, true>();
+        const finalizedAttemptTurns = new Map<RunAttemptId, number>();
+        const recordFinalizedAttemptTurn = (attemptId: RunAttemptId) => {
+          const next = (finalizedAttemptTurns.get(attemptId) ?? 0) + 1;
+          finalizedAttemptTurns.set(attemptId, next);
+          if (finalizedAttemptTurns.size > 1024) {
+            const oldest = finalizedAttemptTurns.keys().next().value;
+            if (oldest !== undefined) finalizedAttemptTurns.delete(oldest);
+          }
+        };
         const pendingStartupModelRestrictions = new WeakMap<
           ClaudeLiveQueryContext,
           ClaudeModelRestrictionNotice
@@ -11488,12 +11508,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   pendingBackgroundWork: owedWakeTasks.length > 0,
                 });
               }),
+              Effect.gen(function* () {
+                // Clear activeTurn before emitting turn.terminal so immediate in-run recovery never hits previous_turn_active.
+                yield* Ref.update(activeTurn, (current) =>
+                  current?.providerTurnId === input.context.providerTurnId ? null : current,
+                );
+                yield* Ref.update(interruptedTurns, (current) => {
+                  const next = new Set(current);
+                  next.delete(input.context.providerTurnId);
+                  return next;
+                });
+                if (input.status === "completed") {
+                  settledTurnByNativeThread.set(input.context.nativeThreadId, input.context);
+                } else {
+                  settledTurnByNativeThread.delete(input.context.nativeThreadId);
+                }
+                recordFinalizedAttemptTurn(input.context.input.attemptId);
+              }),
               emitProviderEvent(terminalEvent),
             ],
             { concurrency: 1 },
-          );
-          yield* Ref.update(activeTurn, (current) =>
-            current?.providerTurnId === input.context.providerTurnId ? null : current,
           );
           const live = yield* Ref.get(queryContext);
           const pendingSelection = live?.pendingSelection;
@@ -11510,16 +11544,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           yield* reportCliGone;
           yield* clearUnansweredRequestWatch(input.context);
-          if (input.status === "completed") {
-            settledTurnByNativeThread.set(input.context.nativeThreadId, input.context);
-          } else {
-            settledTurnByNativeThread.delete(input.context.nativeThreadId);
-          }
-          yield* Ref.update(interruptedTurns, (current) => {
-            const next = new Set(current);
-            next.delete(input.context.providerTurnId);
-            return next;
-          });
         });
 
         const emitAssistantTextArtifacts = Effect.fnUntraced(function* (input: {
@@ -12747,6 +12771,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               context.streamUsage = { messageId: event.message.id, usage };
               yield* emitContextUsage(context, usage, true);
             } else if (event.type === "message_delta") {
+              const stopDetails =
+                "stop_details" in event.delta ? event.delta.stop_details : undefined;
+              if (event.delta.stop_reason === "refusal" && isClaudeCyberStopDetails(stopDetails)) {
+                cyberRefusedTurns.set(context, true);
+              } else if (event.delta.stop_reason != null) {
+                cyberRefusedTurns.delete(context);
+              }
               const usage: typeof event.usage | null | undefined = event.usage;
               const stream = context.streamUsage;
               if (stream?.usage && usage != null) {
@@ -12847,6 +12878,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             !message.parent_tool_use_id &&
             !context.reasoning.snapshots.has(message.uuid)
           ) {
+            const assistantMsg = message.message as unknown as Record<string, unknown>;
+            if (isClaudeCyberStopDetails(assistantMsg.stop_details)) {
+              cyberRefusedTurns.set(context, true);
+            } else if (
+              assistantMsg.stop_reason != null &&
+              assistantMsg.stop_reason !== "refusal" &&
+              assistantMsg.model !== "<synthetic>"
+            ) {
+              cyberRefusedTurns.delete(context);
+            }
             context.reasoning.snapshots.add(message.uuid);
             // The SDK snapshots each completed block; count thinking blocks separately to preserve streamed ids.
             for (const block of message.message.content) {
@@ -13106,6 +13147,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             context.compaction = null;
             return;
+          }
+
+          if (
+            message.type === "system" &&
+            !("parent_tool_use_id" in message && message.parent_tool_use_id != null) &&
+            !("task_id" in message && message.task_id != null) &&
+            (message as unknown as Record<string, unknown>).subtype ===
+              "model_refusal_no_fallback" &&
+            (message as unknown as Record<string, unknown>).api_refusal_category === "cyber"
+          ) {
+            cyberRefusedTurns.set(context, true);
           }
 
           if (
@@ -13996,6 +14048,37 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     usageLimited,
                   );
             let terminalFailure = resultFailure;
+            if (
+              !interrupted &&
+              terminalFailure === null &&
+              cyberRefusedTurns.has(context) &&
+              message.subtype === "success" &&
+              message.stop_reason === "refusal"
+            ) {
+              terminalFailure = makeProviderFailure({
+                class: "provider_error",
+                code: "cyber_refusal",
+                message:
+                  message.result.trim() !== ""
+                    ? message.result
+                    : "Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
+              });
+            }
+            if (
+              terminalFailure !== null &&
+              terminalFailure.class !== "usage_limit" &&
+              context.authenticationFailureMessage === undefined &&
+              (cyberRefusedTurns.has(context) ||
+                isCyberBlockFailure(terminalFailure) ||
+                (message.subtype === "success" &&
+                  message.is_error &&
+                  isCyberBlockFailure({ ...terminalFailure, message: message.result })))
+            ) {
+              terminalFailure = {
+                ...terminalFailure,
+                code: "cyber_refusal",
+              };
+            }
             if (resultFailure?.class === "usage_limit") {
               const resetTimes = Array.from(context.rateLimitResetTimes.values());
               const assistantLimit = context.latestAssistantRateLimit;
@@ -14039,7 +14122,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             const status = interrupted
               ? "interrupted"
-              : limitedCompaction !== null
+              : limitedCompaction !== null || terminalFailure?.code === "cyber_refusal"
                 ? "failed"
                 : terminalStatusFromResult(message, failureHint);
             // Claude answers a steer it has not read yet as the next native turn, which echoes
@@ -15618,7 +15701,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             modelCatalog = yield* loadModelCatalog;
             const startedAt = yield* DateTime.now;
             const nativeThreadId = yield* getNativeThreadId(turnInput.providerThread);
-            const nativeTurnId = `turn:${turnInput.attemptId}`;
+            const currentTurn = yield* Ref.get(activeTurn);
+            if (currentTurn !== null) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: CLAUDE_PROVIDER,
+                detail: `Claude provider turn ${currentTurn.providerTurnId} is still active.`,
+                reason: "previous_turn_active",
+              });
+            }
+            const attemptTurnIndex = (finalizedAttemptTurns.get(turnInput.attemptId) ?? 0) + 1;
+            const nativeTurnId =
+              attemptTurnIndex === 1
+                ? `turn:${turnInput.attemptId}`
+                : `turn:${turnInput.attemptId}:${attemptTurnIndex}:${turnInput.providerTurnOrdinal}`;
             // Use fresh uuids: native sessions can outlive this database, and Claude skips previously recorded prompts.
             const promptUuid = isClaudeProviderContinuationTurn(turnInput)
               ? null
@@ -15638,14 +15733,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               nativeTurnId,
             });
             const providerTurnOrdinal = turnInput.providerTurnOrdinal;
-            const currentTurn = yield* Ref.get(activeTurn);
-            if (currentTurn !== null) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver: CLAUDE_PROVIDER,
-                detail: `Claude provider turn ${currentTurn.providerTurnId} is still active.`,
-                reason: "previous_turn_active",
-              });
-            }
             yield* Ref.update(lastTurnRouteByNativeThread, (current) => {
               const updated = new Map(current);
               updated.set(nativeThreadId, {
@@ -15775,7 +15862,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               assistant: {
                 fallbackText: "",
                 earlierFallbackText: "",
-                fallbackNativeItemId: `assistant:${turnInput.runId}`,
+                fallbackNativeItemId:
+                  attemptTurnIndex === 1
+                    ? `assistant:${turnInput.runId}`
+                    : `assistant:${turnInput.runId}:${attemptTurnIndex}`,
                 emittedNativeItemIds: new Set(),
                 streamBlocks: new Map(),
                 nextBlockIndex: new Map(),

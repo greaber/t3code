@@ -2,6 +2,7 @@ import {
   serializeAssistantCitation,
   expandAssistantCitationsForProvider,
 } from "@t3tools/shared/assistantCitations";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
@@ -479,7 +480,7 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
-  readonly projectionStore?: ProjectionStore.ProjectionStoreV2Shape;
+  readonly projectionStore?: Partial<ProjectionStore.ProjectionStoreV2Shape>;
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -1381,7 +1382,9 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread: input.runSetup ?? (() => Effect.succeed({ status: "no-script" })),
         }),
@@ -3897,4 +3900,1229 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect.each([
+  {
+    driver: ProviderDriverKind.make("codex"),
+    instanceId: ProviderInstanceId.make("codex"),
+    model: "gpt-6.3-astra",
+    failureCode: "cyberPolicy",
+    failureMessage: "Flagged for cybersecurity risk.",
+  },
+  {
+    driver: ProviderDriverKind.make("claudeAgent"),
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-opus-5-6",
+    failureCode: "cyber_refusal",
+    failureMessage:
+      "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
+  },
+])(
+  "opens a fresh native session with a clean handoff after a prior $driver cyber-blocked run",
+  ({ driver, instanceId, model, failureCode, failureMessage }) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Try again cleanly.",
+        projectionStore: {
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = harness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+      const current = harness.projection();
+      const prevRunId = RunId.make("run:cyber-prev");
+      const prevAttemptId = RunAttemptId.make("attempt:cyber-prev");
+      const prevNodeId = NodeId.make("node:cyber-prev");
+      const prevTurnId = ProviderTurnId.make("provider-turn:cyber-prev");
+      const prevProviderThread = {
+        ...current.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-poisoned", strength: "strong" as const },
+      };
+      const freshProviderThread = {
+        ...prevProviderThread,
+        nativeThreadRef: { driver, nativeId: "native-fresh-manual", strength: "strong" as const },
+      };
+      const nextRun = {
+        ...current.runs[0]!,
+        ordinal: 2,
+        providerInstanceId: instanceId,
+        modelSelection: { instanceId, model },
+      };
+      const priorItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+        {
+          id: TurnItemId.make("item:prev-user"),
+          threadId: current.thread.id,
+          runId: prevRunId,
+          nodeId: prevNodeId,
+          providerThreadId: prevProviderThread.id,
+          providerTurnId: prevTurnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "server",
+          messageId: MessageId.make("msg:prev-user"),
+          text: "Inspect the authentication middleware.",
+          inputIntent: "turn_start",
+          attachments: [],
+        },
+        {
+          id: TurnItemId.make("item:prev-good-assistant"),
+          threadId: current.thread.id,
+          runId: prevRunId,
+          nodeId: prevNodeId,
+          providerThreadId: prevProviderThread.id,
+          providerTurnId: prevTurnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "assistant_message",
+          messageId: MessageId.make("msg:prev-good"),
+          text: "I checked auth.ts and found the token parser.",
+          streaming: false,
+        },
+        {
+          id: TurnItemId.make("item:prev-synthetic-refusal"),
+          threadId: current.thread.id,
+          runId: prevRunId,
+          nodeId: prevNodeId,
+          providerThreadId: prevProviderThread.id,
+          providerTurnId: prevTurnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 3,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "assistant_message",
+          messageId: MessageId.make("msg:prev-refusal"),
+          text: "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
+          streaming: false,
+        },
+        {
+          id: TurnItemId.make("item:prev-cyber-error"),
+          threadId: current.thread.id,
+          runId: prevRunId,
+          nodeId: prevNodeId,
+          providerThreadId: prevProviderThread.id,
+          providerTurnId: prevTurnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 4,
+          status: "failed",
+          title: "Provider error",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "error",
+          failure: makeProviderFailure({ code: failureCode, message: failureMessage }),
+        },
+      ];
+      harness.setProjection({
+        ...current,
+        thread: { ...current.thread, modelSelection: { instanceId, model } },
+        providerThreads: [prevProviderThread],
+        runs: [
+          {
+            ...current.runs[0]!,
+            id: prevRunId,
+            ordinal: 1,
+            rootNodeId: prevNodeId,
+            activeAttemptId: prevAttemptId,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model },
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          },
+          nextRun,
+        ],
+        attempts: [
+          {
+            ...current.attempts[0]!,
+            id: prevAttemptId,
+            runId: prevRunId,
+            rootNodeId: prevNodeId,
+            nativeThreadId: "native-poisoned",
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          },
+          current.attempts[0]!,
+        ],
+        providerTurns: [
+          {
+            id: prevTurnId,
+            providerThreadId: prevProviderThread.id,
+            runAttemptId: prevAttemptId,
+            nodeId: prevNodeId,
+            ordinal: 1,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+            nativeTurnRef: null,
+          },
+        ],
+        turnItems: [...priorItems, ...current.turnItems],
+      });
+      const resumeThread = vi.fn(() => Effect.succeed(prevProviderThread));
+      const ensureThread = vi.fn(() => Effect.succeed(freshProviderThread));
+      harness.prepareProviderHandoff.mockImplementation((handoff) =>
+        Effect.succeed({
+          ...handoff,
+          id: ContextHandoffId.make("cyber-rejected-handoff"),
+          createdByProviderInstanceId: null,
+          status: "ready",
+          summaryMessageId: null,
+          summaryText: handoff.items
+            .map((item) =>
+              item.type === "assistant_message"
+                ? item.text
+                : item.type === "error"
+                  ? item.failure.message
+                  : "",
+            )
+            .filter(Boolean)
+            .join("\n"),
+          updatedAt: handoff.createdAt,
+        }),
+      );
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:cyber-rejected"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          ensureThread,
+          resumeThread,
+          startTurn: vi.fn(() => Effect.void),
+        } as never),
+      );
+      harness.startRootRun.mockReturnValue(Effect.void);
+
+      yield* harness.start;
+
+      expect(resumeThread).not.toHaveBeenCalled();
+      expect(ensureThread).toHaveBeenCalledWith(
+        expect.objectContaining({ forceNewNativeThread: true }),
+      );
+      const passedItems = harness.prepareProviderHandoff.mock.calls[0]?.[0].items ?? [];
+      expect(passedItems.map((item) => item.id)).toContain(
+        TurnItemId.make("item:prev-good-assistant"),
+      );
+      expect(passedItems.map((item) => item.id)).not.toContain(
+        TurnItemId.make("item:prev-synthetic-refusal"),
+      );
+      expect(passedItems.map((item) => item.id)).not.toContain(
+        TurnItemId.make("item:prev-cyber-error"),
+      );
+    }),
+);
+
+effectIt.effect(
+  "recovers an in-run cyber block in a fresh native session carrying clean current-run progress",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Review PR #42.",
+        projectionStore: {
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = harness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+      const current = harness.projection();
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const runId = current.runs[0]!.id;
+      const rootNodeId = current.runs[0]!.rootNodeId;
+      const providerThread = {
+        ...current.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-blocked", strength: "strong" as const },
+      };
+      const freshProviderThread = {
+        ...providerThread,
+        nativeThreadRef: { driver, nativeId: "native-recovered", strength: "strong" as const },
+      };
+      harness.setProjection({
+        ...current,
+        thread: { ...current.thread, modelSelection: { instanceId, model: "claude-opus-5-6" } },
+        providerThreads: [providerThread],
+        runs: [
+          {
+            ...current.runs[0]!,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+          },
+        ],
+      });
+      const startedTurns: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+      const ensureThread = vi.fn(() => Effect.succeed(freshProviderThread));
+      harness.prepareProviderHandoff.mockImplementation((handoff) =>
+        Effect.succeed({
+          ...handoff,
+          id: ContextHandoffId.make("cyber-in-run-handoff"),
+          createdByProviderInstanceId: null,
+          status: "ready",
+          summaryMessageId: null,
+          summaryText: handoff.items
+            .map((item) =>
+              item.type === "command_execution"
+                ? `${item.input}\n${item.output ?? ""}`
+                : item.type === "error"
+                  ? item.failure.message
+                  : "",
+            )
+            .filter(Boolean)
+            .join("\n"),
+          updatedAt: handoff.createdAt,
+        }),
+      );
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:cyber-in-run"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          ensureThread,
+          resumeThread: () => Effect.succeed(providerThread),
+          startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+            startedTurns.push(turnInput);
+            return Effect.void;
+          },
+        } as never),
+      );
+      let capturedInput: RunExecutionService.RunExecutionServiceV2StartRootRunInput | undefined;
+      harness.startRootRun.mockImplementation((startInput) => {
+        capturedInput = startInput;
+        return Effect.void;
+      });
+
+      yield* harness.start;
+      expect(capturedInput?.recoverCyberBlockedSession).toBeDefined();
+
+      // Simulate realistic adapter nodes + completed mid-run Read/command work + multiline synthetic cyber refusal.
+      const runningProjection = harness.projection();
+      const cmdNodeId = NodeId.make("node:mid-run-cmd");
+      const refusalNodeId = NodeId.make("node:mid-run-refusal");
+      harness.setProjection({
+        ...runningProjection,
+        nodes: [
+          ...runningProjection.nodes,
+          {
+            ...runningProjection.nodes[0]!,
+            id: cmdNodeId,
+            parentNodeId: rootNodeId,
+            kind: "tool_call",
+            status: "completed",
+          },
+          {
+            ...runningProjection.nodes[0]!,
+            id: refusalNodeId,
+            parentNodeId: rootNodeId,
+            kind: "assistant_message",
+            status: "completed",
+          },
+        ],
+        turnItems: [
+          ...runningProjection.turnItems,
+          {
+            id: TurnItemId.make("item:mid-run-read"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: cmdNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 100,
+            status: "completed",
+            title: "Read src/auth.ts",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "Read",
+            input: { file_path: "src/auth.ts" },
+          },
+          {
+            id: TurnItemId.make("item:mid-run-cmd"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: cmdNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 101,
+            status: "completed",
+            title: "git diff",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: "git diff --stat",
+            exitCode: 0,
+            output: "src/auth.ts | 10 +++++-----",
+          },
+          {
+            id: TurnItemId.make("item:mid-run-cyber-msg"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: refusalNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 102,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message",
+            messageId: MessageId.make("msg:mid-run-refusal"),
+            text: "API Error: Opus 5.5's safeguards flagged this session.\n\nDetails: `[cyber]`\n\nRequest ID: req_123\n\nMessage ID: msg_456",
+            streaming: false,
+          },
+          {
+            id: TurnItemId.make("item:mid-run-cyber-err"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 103,
+            status: "failed",
+            title: "Provider error",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: makeProviderFailure({
+              code: "cyber_refusal",
+              message: "API Error: Claude Code's safeguards flagged a response. Details: `[cyber]`",
+            }),
+          },
+        ],
+      });
+
+      const result = yield* capturedInput!.recoverCyberBlockedSession!({
+        providerThread: capturedInput!.providerThread,
+        turnInput: {
+          appThread: capturedInput!.appThread,
+          threadId: capturedInput!.run.threadId,
+          runId: capturedInput!.run.id,
+          runOrdinal: capturedInput!.run.ordinal,
+          providerTurnOrdinal: 1,
+          attemptId: capturedInput!.attemptId,
+          rootNodeId: capturedInput!.rootNode.id,
+          providerThread: capturedInput!.providerThread,
+          message: capturedInput!.message,
+          modelSelection: capturedInput!.modelSelection,
+          runtimePolicy: capturedInput!.runtimePolicy,
+        },
+        providerTurnOrdinal: 2,
+        failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
+      });
+
+      expect(result?.started).toBe(true);
+      expect(result?.providerThread.nativeThreadRef?.nativeId).toBe("native-recovered");
+      expect(startedTurns).toHaveLength(1);
+      expect(startedTurns[0]?.message.text).toContain("git diff --stat");
+      expect(startedTurns[0]?.message.text).not.toContain("[cyber]");
+      expect(startedTurns[0]?.message.text).toContain("Continue the original request below");
+      expect(startedTurns[0]?.message.text).toContain("Review PR #42.");
+      expect(
+        harness
+          .projection()
+          .turnItems.some(
+            (item) =>
+              item.type === "system_notice" &&
+              item.message === "Started a fresh session after a cyber safeguard block.",
+          ),
+      ).toBe(true);
+    }),
+);
+
+effectIt.effect(
+  "guards in-run cyber recovery against steers, dynamic tools, freshContext leaks, and concurrent Stop",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const makeRecoveryHarness = (options?: { readonly freshContext?: boolean }) => {
+        const harness = makeLocalCommandHarness({
+          text: "Review PR #42.",
+          projectionStore: {
+            getTurnStartHistory: (_threadId, runIds) =>
+              Effect.sync(() => {
+                const items = harness.projection().turnItems;
+                return runIds === undefined
+                  ? items
+                  : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+              }),
+          },
+        });
+        const current = harness.projection();
+        const providerThread = {
+          ...current.providerThreads[0]!,
+          driver,
+          providerInstanceId: instanceId,
+          nativeThreadRef: { driver, nativeId: "native-old", strength: "strong" as const },
+        };
+        const freshProviderThread = {
+          ...providerThread,
+          nativeThreadRef: { driver, nativeId: "native-new", strength: "strong" as const },
+        };
+        harness.setProjection({
+          ...current,
+          thread: { ...current.thread, modelSelection: { instanceId, model: "claude-opus-5-6" } },
+          providerThreads: [providerThread],
+          runs: [
+            {
+              ...current.runs[0]!,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "claude-opus-5-6" },
+              ...(options?.freshContext ? { freshContext: true } : {}),
+            },
+          ],
+        });
+        const startedTurns: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+        harness.prepareProviderHandoff.mockImplementation((handoff) =>
+          Effect.succeed({
+            ...handoff,
+            id: ContextHandoffId.make("cyber-guard-handoff"),
+            createdByProviderInstanceId: null,
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: handoff.items
+              .map((item) => (item.type === "assistant_message" ? item.text : ""))
+              .filter(Boolean)
+              .join("\n"),
+            updatedAt: handoff.createdAt,
+          }),
+        );
+        harness.open.mockReturnValue(
+          Effect.succeed({
+            driver,
+            providerSession: {
+              id: ProviderSessionId.make("session:cyber-guards"),
+              driver,
+              providerInstanceId: instanceId,
+              status: "ready",
+              cwd: "/tmp/native-account-command",
+              model: null,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            ensureThread: vi.fn(() => Effect.succeed(freshProviderThread)),
+            resumeThread: () => Effect.succeed(providerThread),
+            startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+              startedTurns.push(turnInput);
+              return Effect.void;
+            },
+          } as never),
+        );
+        let capturedInput: RunExecutionService.RunExecutionServiceV2StartRootRunInput | undefined;
+        harness.startRootRun.mockImplementation((startInput) => {
+          capturedInput = startInput;
+          return Effect.void;
+        });
+        return { harness, startedTurns, getCaptured: () => capturedInput! };
+      };
+
+      const callRecovery = (captured: RunExecutionService.RunExecutionServiceV2StartRootRunInput) =>
+        captured.recoverCyberBlockedSession!({
+          providerThread: captured.providerThread,
+          turnInput: {
+            appThread: captured.appThread,
+            threadId: captured.run.threadId,
+            runId: captured.run.id,
+            runOrdinal: captured.run.ordinal,
+            providerTurnOrdinal: 1,
+            attemptId: captured.attemptId,
+            rootNodeId: captured.rootNode.id,
+            providerThread: captured.providerThread,
+            message: captured.message,
+            modelSelection: captured.modelSelection,
+            runtimePolicy: captured.runtimePolicy,
+          },
+          providerTurnOrdinal: 2,
+          failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
+        });
+
+      // 1) Accepted steer in the current run declines automatic replay.
+      const steerCase = makeRecoveryHarness();
+      yield* steerCase.harness.start;
+      const steerProj = steerCase.harness.projection();
+      steerCase.harness.setProjection({
+        ...steerProj,
+        turnItems: [
+          ...steerProj.turnItems,
+          {
+            id: TurnItemId.make("item:accepted-steer"),
+            threadId: steerProj.thread.id,
+            runId: steerProj.runs[0]!.id,
+            nodeId: steerProj.runs[0]!.rootNodeId,
+            providerThreadId: steerProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 50,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg:steer-override"),
+            text: "Do not touch the billing module.",
+            inputIntent: "steer",
+            attachments: [],
+          },
+        ],
+      });
+      expect(yield* callRecovery(steerCase.getCaptured())).toBeUndefined();
+      expect(steerCase.startedTurns).toHaveLength(0);
+
+      // 2) Dynamic tool call in the current run declines automatic replay.
+      const toolCase = makeRecoveryHarness();
+      yield* toolCase.harness.start;
+      const toolProj = toolCase.harness.projection();
+      toolCase.harness.setProjection({
+        ...toolProj,
+        turnItems: [
+          ...toolProj.turnItems,
+          {
+            id: TurnItemId.make("item:dynamic-tool"),
+            threadId: toolProj.thread.id,
+            runId: toolProj.runs[0]!.id,
+            nodeId: toolProj.runs[0]!.rootNodeId,
+            providerThreadId: toolProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 51,
+            status: "completed",
+            title: "delegate_task",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "delegate_task",
+            input: {},
+          },
+        ],
+      });
+      expect(yield* callRecovery(toolCase.getCaptured())).toBeUndefined();
+      expect(toolCase.startedTurns).toHaveLength(0);
+
+      // 3) freshContext scheduled run does not leak prior thread history into recovery handoff.
+      const freshCase = makeRecoveryHarness({ freshContext: true });
+      const prevRunId = RunId.make("run:older-main-chat");
+      const freshProj0 = freshCase.harness.projection();
+      freshCase.harness.setProjection({
+        ...freshProj0,
+        runs: [
+          {
+            ...freshProj0.runs[0]!,
+            id: prevRunId,
+            ordinal: 1,
+            status: "completed",
+            freshContext: undefined,
+          },
+          freshProj0.runs[0]!,
+        ],
+        turnItems: [
+          {
+            id: TurnItemId.make("item:secret-prior-chat"),
+            threadId: freshProj0.thread.id,
+            runId: prevRunId,
+            nodeId: NodeId.make("node:older"),
+            providerThreadId: freshProj0.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message",
+            messageId: MessageId.make("msg:older"),
+            text: "UNRELATED_PRIOR_CONVERSATION_SECRET",
+            streaming: false,
+          },
+          ...freshProj0.turnItems,
+        ],
+      });
+      yield* freshCase.harness.start;
+      const freshResult = yield* callRecovery(freshCase.getCaptured());
+      expect(freshResult?.started).toBe(true);
+      expect(freshCase.startedTurns).toHaveLength(1);
+      expect(freshCase.startedTurns[0]?.message.text).not.toContain(
+        "UNRELATED_PRIOR_CONVERSATION_SECRET",
+      );
+      expect(freshCase.startedTurns[0]?.message.text).toBe("Review PR #42.");
+
+      // 4) Concurrent Stop (unpaired interrupt request) blocks recovery before starting a fresh turn.
+      let stopPending = false;
+      const stopHarness = makeLocalCommandHarness({
+        text: "Review PR #42.",
+        projectionStore: {
+          hasUnpairedRunInterruptRequest: () => Effect.sync(() => stopPending),
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = stopHarness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const stopCurrent = stopHarness.projection();
+      const stopProviderThread = {
+        ...stopCurrent.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-stop-old", strength: "strong" as const },
+      };
+      stopHarness.setProjection({
+        ...stopCurrent,
+        thread: { ...stopCurrent.thread, modelSelection: { instanceId, model: "claude-opus-5-6" } },
+        providerThreads: [stopProviderThread],
+        runs: [
+          {
+            ...stopCurrent.runs[0]!,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+          },
+        ],
+      });
+      const stopStartedTurns: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+      stopHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:cyber-stop-guard"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          ensureThread: vi.fn(() =>
+            Effect.sync(() => {
+              // Simulate Stop arriving after recovery entry and recoveryWrite, right before dispatch.
+              stopPending = true;
+              return {
+                ...stopProviderThread,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: "native-stop-new",
+                  strength: "strong" as const,
+                },
+              };
+            }),
+          ),
+          resumeThread: () => Effect.succeed(stopProviderThread),
+          startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+            stopStartedTurns.push(turnInput);
+            return Effect.void;
+          },
+        } as never),
+      );
+      let stopCaptured: RunExecutionService.RunExecutionServiceV2StartRootRunInput | undefined;
+      stopHarness.startRootRun.mockImplementation((startInput) => {
+        stopCaptured = startInput;
+        return Effect.void;
+      });
+      yield* stopHarness.start;
+      // First: Stop arrives mid-recovery (after entry, before dispatch) -> returns started: false with zero started turns.
+      const midStopResult = yield* callRecovery(stopCaptured!);
+      expect(midStopResult?.started).toBe(false);
+      expect(stopStartedTurns).toHaveLength(0);
+      // Second: Stop already pending at entry -> declines before ensureThread.
+      expect(yield* callRecovery(stopCaptured!)).toBeUndefined();
+      expect(stopStartedTurns).toHaveLength(0);
+    }),
+);
+
+effectIt.effect(
+  "preserves a healthy recovered session after a later non-cyber failure and resumes natively when background work is pending",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+
+      // Case A: Prior run had Turn 1 cyber-blocked, then recovered to Turn 2 which failed with HTTP 500.
+      const healthyHarness = makeLocalCommandHarness({
+        text: "Follow up on the healthy session.",
+        projectionStore: {
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = healthyHarness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const currentA = healthyHarness.projection();
+      const prevRunA = RunId.make("run:recovered-then-500");
+      const prevAttemptA = RunAttemptId.make("attempt:recovered-then-500");
+      const prevNodeA = NodeId.make("node:recovered-then-500");
+      const turn1Id = ProviderTurnId.make("provider-turn:blocked-turn-1");
+      const turn2Id = ProviderTurnId.make("provider-turn:healthy-turn-2");
+      const providerThreadA = {
+        ...currentA.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-healthy", strength: "strong" as const },
+      };
+      healthyHarness.setProjection({
+        ...currentA,
+        thread: { ...currentA.thread, modelSelection: { instanceId, model: "claude-opus-5-6" } },
+        providerThreads: [providerThreadA],
+        runs: [
+          {
+            ...currentA.runs[0]!,
+            id: prevRunA,
+            ordinal: 1,
+            rootNodeId: prevNodeA,
+            activeAttemptId: prevAttemptA,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          },
+          {
+            ...currentA.runs[0]!,
+            ordinal: 2,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+          },
+        ],
+        attempts: [
+          {
+            ...currentA.attempts[0]!,
+            id: prevAttemptA,
+            runId: prevRunA,
+            rootNodeId: prevNodeA,
+            nativeThreadId: "native-healthy",
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          },
+          currentA.attempts[0]!,
+        ],
+        providerTurns: [
+          {
+            id: turn1Id,
+            providerThreadId: providerThreadA.id,
+            runAttemptId: prevAttemptA,
+            nodeId: prevNodeA,
+            ordinal: 1,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+            nativeTurnRef: null,
+          },
+          {
+            id: turn2Id,
+            providerThreadId: providerThreadA.id,
+            runAttemptId: prevAttemptA,
+            nodeId: prevNodeA,
+            ordinal: 2,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+            nativeTurnRef: null,
+          },
+        ],
+        turnItems: [
+          {
+            id: TurnItemId.make("item:turn1-cyber"),
+            threadId: currentA.thread.id,
+            runId: prevRunA,
+            nodeId: prevNodeA,
+            providerThreadId: providerThreadA.id,
+            providerTurnId: turn1Id,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: "Provider error",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
+          },
+          {
+            id: TurnItemId.make("item:turn2-http500"),
+            threadId: currentA.thread.id,
+            runId: prevRunA,
+            nodeId: prevNodeA,
+            providerThreadId: providerThreadA.id,
+            providerTurnId: turn2Id,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "failed",
+            title: "Provider error",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: makeProviderFailure({ code: "api_error_500", message: "HTTP 500" }),
+          },
+          ...currentA.turnItems,
+        ],
+      });
+      const resumeA = vi.fn(() => Effect.succeed(providerThreadA));
+      const ensureA = vi.fn(() => Effect.die("must not discard healthy session"));
+      healthyHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:healthy-keep"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          resumeThread: resumeA,
+          ensureThread: ensureA,
+          startTurn: () => Effect.void,
+        } as never),
+      );
+      healthyHarness.startRootRun.mockReturnValue(Effect.void);
+      yield* healthyHarness.start;
+      expect(resumeA).toHaveBeenCalledTimes(1);
+      expect(ensureA).not.toHaveBeenCalled();
+
+      // Case B: Prior run ended on a cyber block while background work is still running -> resumes natively.
+      const bgHarness = makeLocalCommandHarness({
+        text: "Follow up while dev server is running.",
+        projectionStore: {
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = bgHarness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const currentB = bgHarness.projection();
+      const prevRunB = RunId.make("run:bg-cyber");
+      const prevAttemptB = RunAttemptId.make("attempt:bg-cyber");
+      const prevNodeB = NodeId.make("node:bg-cyber");
+      const turnBId = ProviderTurnId.make("provider-turn:bg-cyber");
+      const providerThreadB = {
+        ...currentB.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-bg", strength: "strong" as const },
+      };
+      bgHarness.setProjection({
+        ...currentB,
+        thread: { ...currentB.thread, modelSelection: { instanceId, model: "claude-opus-5-6" } },
+        providerThreads: [providerThreadB],
+        runs: [
+          {
+            ...currentB.runs[0]!,
+            id: prevRunB,
+            ordinal: 1,
+            rootNodeId: prevNodeB,
+            activeAttemptId: prevAttemptB,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          },
+          {
+            ...currentB.runs[0]!,
+            ordinal: 2,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+          },
+        ],
+        attempts: [
+          {
+            ...currentB.attempts[0]!,
+            id: prevAttemptB,
+            runId: prevRunB,
+            rootNodeId: prevNodeB,
+            nativeThreadId: "native-bg",
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          },
+          currentB.attempts[0]!,
+        ],
+        providerTurns: [
+          {
+            id: turnBId,
+            providerThreadId: providerThreadB.id,
+            runAttemptId: prevAttemptB,
+            nodeId: prevNodeB,
+            ordinal: 1,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+            nativeTurnRef: null,
+          },
+        ],
+        turnItems: [
+          {
+            id: TurnItemId.make("item:bg-cyber"),
+            threadId: currentB.thread.id,
+            runId: prevRunB,
+            nodeId: prevNodeB,
+            providerThreadId: providerThreadB.id,
+            providerTurnId: turnBId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: "Provider error",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
+          },
+          ...currentB.turnItems,
+        ],
+      });
+      const resumeB = vi.fn(() => Effect.succeed(providerThreadB));
+      bgHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:bg-keep"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          hasPendingBackgroundWorkForThread: () => Effect.succeed(true),
+          resumeThread: resumeB,
+          ensureThread: () => Effect.die("must resume natively while background work runs"),
+          startTurn: () => Effect.void,
+        } as never),
+      );
+      bgHarness.startRootRun.mockReturnValue(Effect.void);
+      yield* bgHarness.start;
+      expect(resumeB).toHaveBeenCalledTimes(1);
+    }),
+);
+
+effectIt.effect(
+  "resends the original prompt verbatim in a fresh native session when blocked before any progress",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Review PR #42.",
+        projectionStore: {
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = harness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+      const current = harness.projection();
+      const driver = ProviderDriverKind.make("codex");
+      const instanceId = ProviderInstanceId.make("codex");
+      const runId = current.runs[0]!.id;
+      const rootNodeId = current.runs[0]!.rootNodeId;
+      const providerThread = {
+        ...current.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-codex-blocked", strength: "strong" as const },
+      };
+      const freshProviderThread = {
+        ...providerThread,
+        nativeThreadRef: {
+          driver,
+          nativeId: "native-codex-recovered",
+          strength: "strong" as const,
+        },
+      };
+      harness.setProjection({
+        ...current,
+        thread: { ...current.thread, modelSelection: { instanceId, model: "gpt-6.3-astra" } },
+        providerThreads: [providerThread],
+        runs: [
+          {
+            ...current.runs[0]!,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gpt-6.3-astra" },
+          },
+        ],
+      });
+      const startedTurns: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:cyber-zero-progress"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          ensureThread: vi.fn(() => Effect.succeed(freshProviderThread)),
+          resumeThread: () => Effect.succeed(providerThread),
+          startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+            startedTurns.push(turnInput);
+            return Effect.void;
+          },
+        } as never),
+      );
+      let capturedInput: RunExecutionService.RunExecutionServiceV2StartRootRunInput | undefined;
+      harness.startRootRun.mockImplementation((startInput) => {
+        capturedInput = startInput;
+        return Effect.void;
+      });
+
+      yield* harness.start;
+      const runningProjection = harness.projection();
+      harness.setProjection({
+        ...runningProjection,
+        turnItems: [
+          ...runningProjection.turnItems,
+          {
+            id: TurnItemId.make("item:zero-progress-cyber-err"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:zero-progress"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 101,
+            status: "failed",
+            title: "Provider error",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: makeProviderFailure({
+              code: "cyberPolicy",
+              message: "Blocked by safety policy.",
+            }),
+          },
+        ],
+      });
+
+      const result = yield* capturedInput!.recoverCyberBlockedSession!({
+        providerThread: capturedInput!.providerThread,
+        turnInput: {
+          appThread: capturedInput!.appThread,
+          threadId: capturedInput!.run.threadId,
+          runId: capturedInput!.run.id,
+          runOrdinal: capturedInput!.run.ordinal,
+          providerTurnOrdinal: 1,
+          attemptId: capturedInput!.attemptId,
+          rootNodeId: capturedInput!.rootNode.id,
+          providerThread: capturedInput!.providerThread,
+          message: capturedInput!.message,
+          modelSelection: capturedInput!.modelSelection,
+          runtimePolicy: capturedInput!.runtimePolicy,
+        },
+        providerTurnOrdinal: 2,
+        failure: makeProviderFailure({ code: "cyberPolicy", message: "Blocked by safety policy." }),
+      });
+
+      expect(result?.started).toBe(true);
+      expect(result?.providerThread.nativeThreadRef?.nativeId).toBe("native-codex-recovered");
+      expect(startedTurns).toHaveLength(1);
+      expect(startedTurns[0]?.message.text).toBe("Review PR #42.");
+      expect(harness.prepareProviderHandoff).not.toHaveBeenCalled();
+    }),
 );

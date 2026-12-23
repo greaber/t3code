@@ -53,6 +53,7 @@ import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import {
+  isCyberBlockFailure,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -692,6 +693,20 @@ export interface RunExecutionServiceV2StartRootRunInput {
     OrchestrationV2ProviderThread | undefined,
     ProviderAdapter.ProviderAdapterV2Error
   >;
+  /**
+   * Bounded 1-shot in-run recovery into a fresh native session after a terminal cyber block,
+   * returning the replacement thread and whether the replacement turn started.
+   */
+  readonly recoverCyberBlockedSession?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
+    readonly providerTurnOrdinal: number;
+    readonly failure: OrchestrationV2ProviderFailure;
+  }) => Effect.Effect<
+    | { readonly providerThread: OrchestrationV2ProviderThread; readonly started: boolean }
+    | undefined,
+    ProviderAdapter.ProviderAdapterV2Error
+  >;
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
@@ -776,6 +791,9 @@ export const layer: Layer.Layer<
         const completedAt = input.completedAt ?? (yield* DateTime.now);
         const finalizedAttempt: OrchestrationV2RunAttempt = {
           ...input.attempt,
+          ...(input.providerThread.nativeThreadRef?.nativeId == null
+            ? {}
+            : { nativeThreadId: input.providerThread.nativeThreadRef.nativeId }),
           status: input.terminal.status,
           completedAt,
         };
@@ -1243,6 +1261,8 @@ export const layer: Layer.Layer<
         );
         // Later root turns in one attempt are provider continuations, such as Codex goal turns.
         let firstRootProviderTurnId: ProviderTurnId | undefined = input.rejoin?.providerTurn.id;
+        let cyberSessionRecovered = false;
+        let activeTurnInput: ProviderAdapter.ProviderAdapterV2TurnInput | undefined;
         const analyticsContext = {
           runId: input.run.id,
           modelSelection: input.modelSelection,
@@ -1970,15 +1990,20 @@ export const layer: Layer.Layer<
           if (deliveredEvent && startedRootTurn !== undefined && shouldStartProviderTurn) {
             rootTurnOwnershipChecked = true;
             // Stop plans under this lock from stored turns. Storing the first turn and rechecking
-            // the attempt under it means Stop either saw the turn or already settled the run.
-            const [stored, owned] = yield* threadCommands.withLock(
+            // the attempt and any pending interrupt request under it ensures a Stop targeting an
+            // earlier recovered turn cannot be missed by its replacement.
+            const [stored, stillRunning, interruptRequested] = yield* threadCommands.withLock(
               input.run.threadId,
               Effect.all([
                 ingestDelivered(event, deliveredEvent),
                 shouldStartProviderTurn().pipe(Effect.orElseSucceed(() => true)),
+                input.hasUnpairedRunInterruptRequest === undefined
+                  ? Effect.succeed(false)
+                  : input.hasUnpairedRunInterruptRequest().pipe(Effect.orElseSucceed(() => false)),
               ]),
             );
             storedEventCount = stored;
+            const owned = stillRunning && !interruptRequested;
             if (!owned) {
               yield* Ref.get(latestProviderThread).pipe(
                 Effect.flatMap((providerThread) =>
@@ -2036,9 +2061,91 @@ export const layer: Layer.Layer<
             );
           }
           if (event.type === "turn.terminal") {
-            yield* Ref.set(terminalEvent, event);
+            const recoverCyberBlockedSession = input.recoverCyberBlockedSession;
+            const currentTurnInput = activeTurnInput;
+            const canRecoverCyberBlock =
+              !cyberSessionRecovered &&
+              recoverCyberBlockedSession !== undefined &&
+              currentTurnInput !== undefined &&
+              event.status === "failed" &&
+              event.failure != null &&
+              isCyberBlockFailure(event.failure) &&
+              !(yield* Ref.get(rootRunFinalized)) &&
+              !rootSnapshotPendingWork &&
+              childSnapshotPendingWork.size === 0 &&
+              pendingBackgroundProviderTurns.size === 0 &&
+              (yield* Ref.get(activeBackgroundTurnItems)).size === 0 &&
+              (yield* Ref.get(activeChildSubagents)).size === 0 &&
+              (yield* Ref.get(activeChildProviderTurns)).size === 0 &&
+              !(yield* threadHasPendingBackgroundWork);
+            let settledEvent: ProviderTerminalEvent = event;
+            if (
+              canRecoverCyberBlock &&
+              recoverCyberBlockedSession !== undefined &&
+              currentTurnInput !== undefined &&
+              event.failure != null
+            ) {
+              cyberSessionRecovered = true;
+              const currentProviderThread = yield* Ref.get(latestProviderThread);
+              const latestTurn = yield* Ref.get(latestRootProviderTurn);
+              const persistedOrdinal =
+                input.readLatestProviderTurnOrdinal === undefined
+                  ? 0
+                  : ((yield* input
+                      .readLatestProviderTurnOrdinal({
+                        threadId: input.run.threadId,
+                        providerThreadId: input.providerThread.id,
+                      })
+                      .pipe(Effect.orElseSucceed(() => 0))) ?? 0);
+              const nextProviderTurnOrdinal =
+                Math.max(input.providerTurnOrdinal, latestTurn?.ordinal ?? 0, persistedOrdinal) + 1;
+              yield* Ref.update(eventRouting, (state) => ({ ...state, rootTurnEnded: false }));
+              const recoveryResult = yield* recoverCyberBlockedSession({
+                providerThread: currentProviderThread,
+                turnInput: currentTurnInput,
+                providerTurnOrdinal: nextProviderTurnOrdinal,
+                failure: event.failure,
+              }).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "orchestration V2 failed to recover a cyber-blocked turn in a fresh native session",
+                      { runId: input.run.id, cause },
+                    ).pipe(Effect.as(undefined)),
+                ),
+              );
+              if (recoveryResult !== undefined) {
+                yield* Ref.set(latestProviderThread, recoveryResult.providerThread);
+              }
+              if (recoveryResult?.started === true) {
+                rootTurnOwnershipChecked = false;
+                yield* trackChildLifecycle(event, deliveredEvent !== null);
+                yield* scheduleIdleFlush;
+                return;
+              }
+              yield* Ref.update(eventRouting, (state) => ({ ...state, rootTurnEnded: true }));
+              const stoppedDuringRecovery =
+                input.hasUnpairedRunInterruptRequest !== undefined &&
+                (yield* input
+                  .hasUnpairedRunInterruptRequest()
+                  .pipe(Effect.orElseSucceed(() => false)));
+              if (stoppedDuringRecovery) {
+                settledEvent = {
+                  type: "turn.terminal",
+                  driver: event.driver,
+                  providerThreadId: event.providerThreadId,
+                  providerTurnId: event.providerTurnId,
+                  runOrdinal: event.runOrdinal,
+                  status: "interrupted",
+                  failure: null,
+                  threadDisposition: event.threadDisposition,
+                };
+              }
+            }
+            yield* Ref.set(terminalEvent, settledEvent);
             yield* Ref.set(rootTerminalSeen, true);
-            yield* finalizeRootRun(event);
+            yield* finalizeRootRun(settledEvent);
           }
           if (event.type === "background_work.updated") {
             if (event.pending) {
@@ -2332,6 +2439,7 @@ export const layer: Layer.Layer<
             ? {}
             : { readLatestProviderTurnOrdinal: input.readLatestProviderTurnOrdinal }),
         };
+        activeTurnInput = turnInput;
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.
         const shouldStart =

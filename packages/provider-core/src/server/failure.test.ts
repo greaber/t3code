@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  MessageId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -15,6 +16,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import {
+  isCyberBlockFailure,
+  isCyberRefusalTurnItem,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -426,3 +429,114 @@ it.effect("keys terminal failure items by provider turn across retries and fallb
     assert.equal(firstAttempt.ordinal, 101);
   }).pipe(Effect.provide(IdAllocator.layer)),
 );
+
+it("classifies cyber block failures and synthetic refusal turn items precisely", () => {
+  const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+  const base = {
+    id: IdAllocator.derive.turnItemFromProviderItem({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      nativeItemId: "cyber-item",
+    }),
+    threadId: ThreadId.make("thread:cyber"),
+    runId: RunId.make("run:cyber"),
+    nodeId: NodeId.make("node:cyber"),
+    providerThreadId: ProviderThreadId.make("provider-thread:cyber"),
+    providerTurnId: ProviderTurnId.make("provider-turn:cyber"),
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: "completed" as const,
+    title: null,
+    startedAt: now,
+    completedAt: now,
+    updatedAt: now,
+  };
+
+  assert.isTrue(
+    isCyberBlockFailure(makeProviderFailure({ code: "cyberPolicy", message: "Flagged" })),
+  );
+  assert.isTrue(
+    isCyberBlockFailure(makeProviderFailure({ code: "cyber_policy", message: "Flagged" })),
+  );
+  assert.isTrue(
+    isCyberBlockFailure(makeProviderFailure({ code: "cyber_refusal", message: "Refused" })),
+  );
+  assert.isTrue(
+    isCyberBlockFailure(
+      makeProviderFailure({
+        code: "api_error",
+        message: "API Error: Claude Code's safeguards flagged a response. Details: `[cyber]`",
+      }),
+    ),
+  );
+  assert.isFalse(
+    isCyberBlockFailure(makeProviderFailure({ code: "api_error", message: "HTTP 500" })),
+  );
+  assert.isFalse(isCyberBlockFailure(null));
+
+  assert.isTrue(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "error",
+      status: "failed",
+      failure: makeProviderFailure({ code: "cyberPolicy", message: "Flagged" }),
+    }),
+  );
+  assert.isTrue(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:cyber-refusal"),
+      text: "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
+      streaming: false,
+    }),
+  );
+  assert.isTrue(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:cyber-refusal-multiline"),
+      text: [
+        "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup).",
+        "",
+        "Try rephrasing the request in a new session or change your model.",
+        "",
+        "Learn more: https://support.claude.com/en/articles/8106465",
+        "",
+        "Details: `[cyber]`",
+        "",
+        "Request ID: req_011Cgm7PGbSMpgF1Zz4erdNm",
+        "",
+        "Message ID: msg_011Cgm7PGsZHH5Pm2PPTWqUV",
+      ].join("\n"),
+      streaming: false,
+    }),
+  );
+  assert.isFalse(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:normal"),
+      text: "The log mentions Details: `[cyber]` from an earlier session.",
+      streaming: false,
+    }),
+  );
+  assert.isFalse(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:quoted-inline"),
+      text: "The logs showed API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`. Here is the fix.",
+      streaming: false,
+    }),
+  );
+  assert.isFalse(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:quoted-multiline"),
+      text: "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`\n\nI updated the filter to ignore this.",
+      streaming: false,
+    }),
+  );
+});
