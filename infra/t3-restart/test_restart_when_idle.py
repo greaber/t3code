@@ -669,13 +669,23 @@ class WatcherTest(unittest.TestCase):
         def unreadable():
             self.snapshot.side_effect = [OSError(), *[(self.identity, self.group)] * 100]
 
+        def skipped():
+            watcher.record(self.key, "skipped")
+
         self.ordinary()
-        for change, restarts in ((another_server, 240 + 300), (restaged, 240 + 300), (slow, 240 + 120 + 300), (unreadable, 270 + 300)):
+        for change, restarts in ((skipped, 300 + 300), (another_server, 240 + 300), (restaged, 240 + 300), (slow, 240 + 120 + 300), (unreadable, 270 + 300)):
             with self.subTest(change=change.__name__):
                 self.marker.write_text(NEW)
                 self.key = watcher.generation()
                 self.now, self.restarts = 0, []
-                self.follow(3600, lambda: self.now == 240 and change())
+                def step():
+                    if self.now == 240:
+                        change()
+                    # Nobody looked meanwhile, and nothing says that all stayed closed.
+                    if self.now == 300 and change is skipped:
+                        watcher.record(self.key, "arm")
+
+                self.follow(3600, step)
                 self.assertEqual(self.restarts, [restarts])
                 self.snapshot.side_effect = lambda: (self.identity, self.group)
 

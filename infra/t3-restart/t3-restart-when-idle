@@ -606,6 +606,7 @@ def follow(*, clock=time.monotonic, pause=time.sleep):
                 journal = Journal(key)
                 say(f"Staged: {MARKER.read_text().strip()}.")
             if (reason := ended(key)):
+                closed = None
                 if reason != journal.said:
                     tell(reason, alert=reason == STOPPED)
                     journal.said = reason
