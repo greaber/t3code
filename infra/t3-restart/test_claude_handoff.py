@@ -1,9 +1,11 @@
 """Opt-in Linux integration test with a T3 CLI, the native Claude Code executable and a local Messages stub.
 
-T3_HANDOFF_CLI and T3_HANDOFF_CLAUDE are required. T3_HANDOFF_NEXT_CLI is the build that takes over,
-or the same one. Run it in a scope of its own with task and memory limits, for example
-  systemd-run --user --scope --unit=t3-handoff-test -p TasksMax=600 -p MemoryMax=8G \\
+T3_HANDOFF_CLI and T3_HANDOFF_CLAUDE are required, and so is a systemd user manager: Claude is only
+hosted in a scope of its own. T3_HANDOFF_NEXT_CLI is the build that takes over, or the same one.
+Run it in a scope with task and memory limits, for example
+  systemd-run --user --scope --unit=t3-handoff-test -p TasksMax=900 -p MemoryMax=12G \\
     python3 -B infra/t3-restart/test_claude_handoff.py
+The agents it starts get their own limits and a slice of this test's own, which it stops at the end.
 Only processes this test started are signalled, through descriptors that cannot name another process.
 """
 from contextlib import closing, contextmanager, suppress
@@ -114,16 +116,20 @@ class Model:
         return [pid for started, pid in self.started if started == name]
 
     def steps(self, script, results, texts):
+        agent = lambda child: ("Agent", dict(description=child, prompt=f"script: {child}", run_in_background=True,
+                                             subagent_type="general-purpose"))
         bash = lambda name, **extra: ("Bash", dict(command=self.hold(name), description=name, timeout=100000, **extra))
         t3 = lambda tool, **args: (f"mcp__t3-code__{tool}", args)
         done = len(results)
         woken = any("task-notification" in text or "<task-id>" in text for text in texts)
         return {
             "main": [bash("main-bg", run_in_background=True),
-                     ("Agent", dict(description="child", prompt="script: child", subagent_type="general-purpose",
-                                    run_in_background=True)),
-                     bash("main-fg"), t3("t3_environment_read")],
+                     agent("child"), bash("main-fg"), t3("t3_environment_read")],
             "child": [bash("child-fg")],
+            # A subagent whose launching run is over: with a later run running, one that ended, or none.
+            **{f"launch{n}": [agent(f"kid{n}")] for n in "123"},
+            **{f"kid{n}": [bash(f"kid{n}-fg")] for n in "123"},
+            "follow1": [bash("follow1-fg")],
             "idle": [bash("idle-bg", run_in_background=True)],
             "nap": [bash("nap-bg", run_in_background=True)],
             "question": [("AskUserQuestion", dict(questions=[dict(
@@ -141,18 +147,18 @@ class Model:
     tool = None
 
     def answer(self, body, write):
-        texts, results = [], []
+        texts, results, script = [], [], "none"
         for message in body["messages"]:
             content = message["content"]
             for block in [dict(type="text", text=content)] if isinstance(content, str) else content:
                 if message["role"] == "user" and block["type"] == "text":
                     texts.append(block["text"])
+                    if named := re.search(r"^script: (\w+)", block["text"], re.M):
+                        script, results = named[1], []
                 elif block["type"] == "tool_result":
                     value = block.get("content", "")
                     results.append(value if isinstance(value, str) else
                                    " ".join(part.get("text", "") for part in value))
-        names = re.findall(r"^script: (\w+)", "\n".join(texts), re.M)
-        script = names[0] if names else "none"
         step = self.steps(script, results, texts) if body.get("tools") else "title"
         if script == "stream" and body.get("tools"):
             step = "One |two |three…| four| five."
@@ -199,15 +205,21 @@ class Lab:
         self.home, self.model = home, model
         base = home / "t3"
         self.data, self.runtime, self.repo = base / "userdata", base / "runtime", home / "project"
-        for path in (self.repo, home / "tmp", home / "run", self.data, self.runtime):
+        for path in (self.repo, home / "tmp", home / "bin", self.data, self.runtime):
             path.mkdir(mode=0o700, parents=True)
+        # Real scopes, but limited and outside every slice another T3 server uses or configures.
+        self.slice = f"t3handofftest{os.getpid()}.slice"
+        self.shim("systemd-run", f'''args=(); for a in "$@"; do args+=("${{a/#--slice=app-t3code-agents/--slice={self.slice[:-6]}}}"); done
+exec /usr/bin/systemd-run "${{args[0]}}" -p TasksMax=200 -p MemoryMax=4G -p RuntimeMaxSec=300 "${{args[@]:1}}"''')
+        self.shim("systemctl", '''case " $* " in *" set-property "*) exit 0;; esac
+exec /usr/bin/systemctl "$@"''')
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
         self.log = home / "server.log"
         self.env = dict(
-            HOME=str(home), PATH="/usr/bin:/bin", SHELL="/bin/bash", LANG="C.UTF-8", TMPDIR=str(home / "tmp"),
-            XDG_RUNTIME_DIR=str(home / "run"), T3CODE_HOME=str(base), T3CODE_HOST="127.0.0.1",
+            HOME=str(home), PATH=f"{home / 'bin'}:/usr/bin:/bin", SHELL="/bin/bash", LANG="C.UTF-8", TMPDIR=str(home / "tmp"),
+            XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"], T3CODE_HOME=str(base), T3CODE_HOST="127.0.0.1",
             T3CODE_PORT=str(self.port), T3CODE_NO_BROWSER="true", T3CODE_TELEMETRY_ENABLED="0",
             T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD="true", HTTP_PROXY="http://127.0.0.1:1",
             HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="localhost,127.0.0.1",
@@ -228,6 +240,26 @@ class Lab:
         git("init", "-q")
         git("-c", "user.email=test@example.invalid", "-c", "user.name=Fixture", "commit", "-qm", "root", "--allow-empty")
         self.seen = set()
+
+    def shim(self, name, script):
+        path = self.home / "bin" / name
+        path.write_text("#!/bin/bash\n" + script + "\n")
+        path.chmod(0o755)
+
+    def scopes_left(self, seconds=3):
+        """A scope outlives its last process by a moment."""
+        deadline = time.monotonic() + seconds
+        while (left := self.scopes()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return left
+
+    def scopes(self):
+        listed = subprocess.run(["/usr/bin/systemctl", "--user", "show", "-p", "ControlGroup", "--value", self.slice],
+                                capture_output=True, text=True).stdout.strip()
+        return sorted(path.name for path in Path("/sys/fs/cgroup" + listed).rglob("*.scope")) if listed else []
+
+    def close(self):
+        subprocess.run(["/usr/bin/systemctl", "--user", "stop", self.slice], timeout=30)
 
     def save_settings(self):
         (self.data / "settings.json").write_text(json.dumps(self.settings))
@@ -360,8 +392,13 @@ class Lab:
         return [path for key in keys if (path := Path(f"/tmp/t3-codex-{os.getuid()}-{key[:40]}")).exists()]
 
 
-@unittest.skipUnless(os.getenv("T3_HANDOFF_CLI") and os.getenv("T3_HANDOFF_CLAUDE"),
-                     "requires a T3 CLI and the native Claude Code executable")
+def has_user_scopes():
+    return "XDG_RUNTIME_DIR" in os.environ and shutil.which("systemd-run") and not subprocess.run(
+        ["systemd-run", "--user", "--scope", "--quiet", "--", "true"], capture_output=True).returncode
+
+
+@unittest.skipUnless(os.getenv("T3_HANDOFF_CLI") and os.getenv("T3_HANDOFF_CLAUDE") and has_user_scopes(),
+                     "requires a T3 CLI, the native Claude Code executable and a systemd user manager")
 class LiveHandoff(unittest.TestCase):
     maxDiff = None
 
@@ -387,6 +424,7 @@ class LiveHandoff(unittest.TestCase):
             finally:
                 model.release(*{name for name, _ in model.started})
                 model.server.shutdown()
+                lab.close()
 
     def begin(self, lab, script, *commands):
         thread = lab.start(script)
@@ -409,6 +447,7 @@ class LiveHandoff(unittest.TestCase):
                     "gap": self.begin(lab, "gap", "gap-fg"),
                     "steer": self.begin(lab, "steer", "steer-fg"),
                     "stream": self.begin(lab, "stream", "stream-pause"),
+                    **{f"launch{n}": self.begin(lab, f"launch{n}", f"kid{n}-fg") for n in "123"},
                     "question": lab.start("question"),
                     "approval": json.loads(lab.tool(
                         "t3_thread_launch", projectId=self.project, title="approval", message="script: approval",
@@ -416,12 +455,18 @@ class LiveHandoff(unittest.TestCase):
                         modelSelection=dict(instanceId="claudeAgent", model=MODEL, options=dict(effort="low"))))["threadId"],
                 }
                 lab.tool("t3_thread_send", threadId=threads["steer"], message="steered words", mode="steer")
+                ended = lambda: all(lab.runs(threads[f"launch{n}"])[-1][1] == "completed" for n in "123")
+                lab.until(first, ended, "launching runs")
+                for n in "12":
+                    lab.t3("thread", "send", threads[f"launch{n}"], f"script: follow{n}")
+                model.wait(lambda: model.runs("follow1-fg"), "later run")
                 requests = lambda: [lab.pending(threads[name]) for name in ("question", "approval")]
                 asked = lab.until(first, lambda: all(requests()) and requests(), "open requests")
                 state = lambda: {name: lab.runs(thread) for name, thread in threads.items()}
-                settled = lambda: all(state()[name][-1][1] == "completed" for name in ("idle", "nap")) and state()
+                settled = lambda: all(state()[name][-1][1] == "completed" for name in ("idle", "nap", "launch2")) \
+                    and len(state()["launch2"]) == 2 and state()
                 before = lab.until(first, settled, "idle threads")
-                working = {name: before[name][-1][1] for name in ("main", "gap", "steer", "stream", "question", "approval")}
+                working = {name: before[name][-1][1] for name in ("main", "gap", "steer", "stream", "launch1", "question", "approval")}
                 self.assertEqual(set(working.values()), {"running"})
             jobs = dict(model.started)
             self.assertEqual(len(jobs), len(model.started))
@@ -447,10 +492,16 @@ class LiveHandoff(unittest.TestCase):
                 model.wait(lambda: model.runs("steer-next"), "command after the steer")
                 model.release("steer-next")
 
+                cards = lambda: lab.rows("""
+                    SELECT s.status, s.run_id, json_extract(s.payload_json, '$.result'),
+                        (SELECT group_concat(i.status) FROM orchestration_v2_projection_turn_items i
+                         WHERE i.thread_id=s.child_thread_id AND i.type='command_execution')
+                    FROM orchestration_v2_projection_subagents s ORDER BY s.rowid""")
+
                 def finished():
                     now = state()
                     return all(run[1] == "completed" for runs in now.values() for run in runs) \
-                        and len(now["idle"]) == 2 and now
+                        and len(now["idle"]) == 2 and all(card[0] == "completed" for card in cards()) and now
 
                 after = lab.until(third, finished, "finished")
                 for name, runs in before.items():
@@ -468,12 +519,14 @@ class LiveHandoff(unittest.TestCase):
                 self.assertEqual(max(steers), 1)
                 # A changed prompt would drop instructions and the prompt cache of a long conversation.
                 self.assertEqual({name: len(model.prompts[name]) for name in before}, dict.fromkeys(before, 1))
-                children = lab.rows("SELECT status FROM orchestration_v2_projection_subagents WHERE thread_id=?", threads["main"])
-                self.assertEqual(children, [("completed",)])
+                # Each card still belongs to the run that launched it and holds what its subagent said.
+                self.assertEqual([(status, run, commands) for status, run, _, commands in cards()],
+                                 [("completed", before[name][0][0], "completed") for name in ("main", "launch1", "launch2", "launch3")])
+                self.assertTrue(all(name in result for name, (_, _, result, _) in zip(("child", "kid1", "kid2", "kid3"), cards())))
                 self.assertEqual(lab.rows("""
                     SELECT type, status FROM orchestration_v2_projection_turn_items
                     WHERE status NOT IN ('completed') AND type<>'user_message'"""), [])
-            self.assertEqual(lab.hosts(), [])
+            self.assertEqual((lab.hosts(), lab.scopes_left()), ([], []))
 
 
     def continued(self, lab, proc, *threads):
@@ -511,10 +564,7 @@ class LiveHandoff(unittest.TestCase):
                 model.wait(lambda: model.runs("fall-next"), "continued command")
                 model.watched.update(model.runs("fall-next"))
             # No server is left to stop it. The host does.
-            deadline = time.monotonic() + 15
-            while (lab.hosts() or any(map(alive, model.watched))) and time.monotonic() < deadline:
-                time.sleep(0.1)
-            self.assertEqual((lab.hosts(), list(filter(alive, model.watched))), ([], []))
+            self.assertEqual((lab.scopes_left(15), lab.hosts(), list(filter(alive, model.watched))), ([], [], []))
             with lab.server() as third:
                 self.continued(lab, third, fall)
                 last = self.begin(lab, "gap", "gap-fg")
