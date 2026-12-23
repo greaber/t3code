@@ -1,5 +1,10 @@
 import { render, fakeTimers } from "../../../test/render";
-import { type AuthSessionState, EnvironmentId, ProjectWriteFileError } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  type AuthSessionState,
+  EnvironmentId,
+  ProjectWriteFileError,
+} from "@t3tools/contracts";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { Cause } from "effect";
 import { AsyncResult } from "effect/reactivity";
@@ -17,10 +22,12 @@ vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
 }));
 // The real session atom boots the connection runtime, whose endless discovery poll
 // would keep vi.runAllTimersAsync from ever draining once its timers are faked.
+const sessionAtom = await vi.hoisted(async () => {
+  const { Atom, AsyncResult } = await import("effect/reactivity");
+  return Atom.make(AsyncResult.initial<AuthSessionState>());
+});
 vi.mock(import("~/state/session"), async (original) => {
   const actual = await original();
-  const reactivity = await import("effect/reactivity");
-  const sessionAtom = reactivity.Atom.make(reactivity.AsyncResult.initial<AuthSessionState>());
   return {
     ...actual,
     environmentSession: { ...actual.environmentSession, sessionStateAtom: () => sessionAtom },
@@ -42,6 +49,7 @@ vi.mock(import("~/state/projects"), async (original) => {
   };
 });
 
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   changeFileSaveSession,
   dropFileDraft,
@@ -112,6 +120,44 @@ describe("file save sessions in React", () => {
         },
       },
     ]);
+    expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
+  });
+
+  it("retries a disconnected edit with its original revision when the same grant returns", async () => {
+    const session: AuthSessionState = {
+      authenticated: true,
+      auth: {
+        policy: "remote-reachable",
+        bootstrapMethods: [],
+        sessionMethods: [],
+        sessionCookieName: "test",
+      },
+      permissions: [AuthFilesystemWriteScope],
+    };
+    const writable = AsyncResult.success(session);
+    appAtomRegistry.set(sessionAtom, writable);
+    runAtomCommand
+      .mockReset()
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail("host is not connected")))
+      .mockResolvedValue(AsyncResult.success(undefined));
+    // The surface only mounts the file save hook.
+    await using _screen = await render(<EditorSurface />, { router: false });
+    using _timers = fakeTimers();
+
+    appAtomRegistry.set(sessionAtom, AsyncResult.waiting(writable));
+    edit("my draft", "read");
+    await vi.runAllTimersAsync();
+    expect(runAtomCommand).toHaveBeenCalledOnce();
+    expect(draft()?.data.contents).toBe("my draft");
+
+    appAtomRegistry.set(sessionAtom, AsyncResult.success(session));
+    await vi.runAllTimersAsync();
+    expect(runAtomCommand).toHaveBeenCalledTimes(2);
+    expect(runAtomCommand.mock.calls[1]?.[2].input).toMatchObject({
+      contents: "my draft",
+      ifRevisions: [fileContentRevision("read")],
+    });
+    expect(draft()).toBeNull();
     expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
   });
 
