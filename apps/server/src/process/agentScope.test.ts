@@ -417,7 +417,7 @@ describe("AgentScope service", () => {
   );
 
   it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(
-    "counts the commands an agent started, but not its helpers",
+    "looks for programs in every scope of this server, also one its thread has left",
     () =>
       withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
         Effect.gen(function* () {
@@ -438,61 +438,50 @@ describe("AgentScope service", () => {
             const unit = unitOf(yield* scope.wrap(launch));
             return NodePath.join(survivesRestart ? root : owned, unit);
           });
-          // This process stands in for T3 and the shell for its agent. Everything ends with stdin.
+          // This process stands in for T3 and the shell for its agent. Both end with stdin.
           const socket = "/tmp/t3-codex/codex.sock";
           const agent = NodeChildProcess.spawn(
             "/bin/sh",
-            [
-              "-c",
-              [
-                "exec 3<&0",
-                // An MCP server behind a launcher, and something that server runs.
-                "sh -c 'cat <&3 >/dev/null & echo helped $!; wait' <&3 & echo helper $!",
-                "cat <&3 >/dev/null & echo command $!",
-                "(cat <&3 >/dev/null & echo detached $!)",
-                // An agent can run T3's own command line.
-                '"$1" -e "process.stdin.resume()" <&3 >/dev/null & echo cli $!',
-                "echo; wait",
-              ].join("\n"),
-              "agent",
-              process.execPath,
-              `unix://${socket}`,
-            ],
+            ["-c", "exec 3<&0; cat <&3 >/dev/null & echo $!; wait", "agent", `unix://${socket}`],
             { stdio: ["pipe", "pipe", "ignore"] },
           );
           yield* Effect.addFinalizer(() => Effect.sync(() => agent.stdin.end()));
-          const pids = yield* Effect.promise(async () => {
-            let text = "";
-            for await (const chunk of agent.stdout) if ((text += chunk).includes("\n\n")) break;
-            return Object.fromEntries(
-              [...text.matchAll(/(\w+) (\d+)/g)].map(([, name, pid]) => [name, Number(pid)]),
-            ) as Record<"helped" | "helper" | "command" | "detached" | "cli", number>;
-          });
-          group(yield* start("alone"), [agent.pid!, pids.helper, pids.helped]);
-          group(yield* start("busy"), [agent.pid!, pids.command, pids.cli]);
+          const command = yield* Effect.promise(
+            () =>
+              new Promise<number>((resolve) =>
+                agent.stdout.once("data", (line) => resolve(Number(line))),
+              ),
+          );
+          const programs = ["cat"];
+          group(yield* start("alone"), [agent.pid!]);
+          group(yield* start("busy"), [agent.pid!, command]);
           // Whatever nests its own groups is still found.
           const nested = yield* start("nested", true);
           group(nested, [agent.pid!]);
-          group(NodePath.join(nested, "claude"), [pids.detached]);
-          // Another user's, which can't be looked at. Its number is not a dead one's.
-          group(yield* start("sudo"), [agent.pid!, 1, 2 ** 22 + 1]);
-          group(yield* start("moving"), [pids.command]);
+          group(NodePath.join(nested, "claude"), [command]);
+          group(yield* start("left"), [command]);
+          yield* scope.clear("left");
+          group(yield* start("moving"), [command]);
           yield* start("ended");
-          expect(Object.fromEntries(yield* scope.programs!(new Set(["moving"])))).toEqual({
-            alone: 0,
-            busy: 2,
-            nested: 1,
-            sudo: 1,
-          });
+          // An open preview page is no agent's program, and another server's agents are its own.
+          group(NodePath.join(owned, "t3code-preview-browser-01234567.scope"), [command]);
+          group(NodePath.join(root, "t3code-claude-01234567.scope"), [command]);
+          const found = yield* scope.programs!(new Set(["moving"]));
+          expect(found.toSorted((a, b) => `${a.threadId}`.localeCompare(`${b.threadId}`))).toEqual([
+            { agent: "acp", threadId: "alone", programs: [] },
+            { agent: "acp", threadId: "busy", programs },
+            { agent: "acp", threadId: "nested", programs },
+            { agent: "acp", threadId: undefined, programs },
+          ]);
 
           // The shared Codex is found by its socket, also after an earlier server started it.
           expect(yield* scope.codexPrograms!(socket)).toBeUndefined();
           const codex = NodePath.join(root, "t3code-codex-0123abcd.scope");
-          group(NodePath.join(root, "t3code-codex-00000000.scope"), [pids.command]);
-          group(codex, [agent.pid!, pids.helper]);
-          expect(yield* scope.codexPrograms!(socket)).toBe(0);
-          group(codex, [agent.pid!, pids.helper, pids.detached]);
-          expect(yield* scope.codexPrograms!(socket)).toBe(1);
+          group(NodePath.join(root, "t3code-codex-00000000.scope"), [command]);
+          group(codex, [agent.pid!]);
+          expect(yield* scope.codexPrograms!(socket)).toEqual([]);
+          group(codex, [agent.pid!, command]);
+          expect(yield* scope.codexPrograms!(socket)).toEqual(programs);
         }).pipe(Effect.scoped),
       ),
   );

@@ -855,6 +855,9 @@ export interface ClaudeAgentSdkQuerySession {
     readonly releaseTools: Effect.Effect<void>;
     /** Whether every message and request either side sent has been taken up. */
     readonly settled: () => boolean;
+    /** Whether `detach` loses nothing if `reattach` follows. */
+    readonly canPause: () => boolean;
+    readonly paused: () => boolean;
     readonly routeTools: (
       servers: NonNullable<ClaudeQueryOptions["mcpServers"]>,
     ) => Effect.Effect<NonNullable<ClaudeQueryOptions["mcpServers"]>>;
@@ -2200,6 +2203,8 @@ export const layerQueryRunner: Layer.Layer<
                   (await hostConnection)?.cancelRestart(),
                 ).pipe(Effect.ignoreCause({ log: true })),
                 settled: () => hostedCli.settled(offeredPrompts),
+                canPause: () => hostedCli.canPause,
+                paused: () => hostedCli.paused,
                 detach: Effect.promise(() => hostedCli.detach(offeredPrompts)),
                 reattach: Effect.sync(() => hostedCli.reattach()),
                 park: (metadata: unknown) =>
@@ -7087,7 +7092,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         let bypassCache: { cwd: string | null; availability: ClaudeBypassAvailability } | null =
           null;
         const queryPolicyForTurn = Effect.fnUntraced(function* (
-          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+          turnInput: Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "runtimePolicy">,
+          /** What a new server would find, whatever this one found before. */
+          fresh = false,
         ) {
           if (
             permissionModeForClaudeRuntimePolicy(turnInput.runtimePolicy) !== "bypassPermissions"
@@ -7095,7 +7102,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy);
           }
           const cwd = turnInput.runtimePolicy.cwd;
-          if (bypassCache === null || bypassCache.cwd !== cwd) {
+          let known = fresh || bypassCache?.cwd !== cwd ? null : bypassCache;
+          if (known === null) {
             const resolved = yield* resolveBypassAvailability(cwd).pipe(Effect.option);
             if (Option.isNone(resolved)) {
               return claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy, {
@@ -7103,11 +7111,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 autoDisabled: false,
               });
             }
-            bypassCache = { cwd, availability: resolved.value };
+            known = { cwd, availability: resolved.value };
+            if (!fresh) bypassCache = known;
           }
           return claudeRuntimeQueryPolicyForRuntimePolicy(
             turnInput.runtimePolicy,
-            bypassCache.availability,
+            known.availability,
           );
         });
         // Claude says at init whether it runs in auto mode; settings are only one of its reasons.
@@ -16386,7 +16395,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const { hosted } = handover;
           if (Option.isNone(yield* awaitSelectionApply.pipe(Effect.timeoutOption("1 second"))))
             return yield* refuse(MOMENTARY.model);
-          if (!(yield* hosted.detach)) return yield* refuse(MOMENTARY.request);
+          // A reservation has already stopped at a line and saw what this one saves.
+          if (!hosted.paused() && !(yield* hosted.detach)) return yield* refuse(MOMENTARY.request);
           const ready = yield* prepareHandover(turns);
           const refusal =
             typeof ready === "string"
@@ -16421,19 +16431,37 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           check: checkRestart,
           holdTools: (waitMs) => whileHosted((hosted) => hosted.holdTools(waitMs), false),
           // The caller tries this again while the agent's last updates arrive.
-          reserve: (turns) =>
-            Effect.map(prepareHandover(turns), (ready) => typeof ready !== "string"),
+          reserve: Effect.fn("ClaudeAdapterV2.reserveRestart")(function* (turns) {
+            const hosted = (yield* Ref.get(queryContext))?.query.hosted;
+            // From here on nothing Claude does can change what the commit was allowed for.
+            if (hosted?.canPause() && !hosted.paused())
+              if (!hosted.settled() || !(yield* hosted.detach)) return false;
+            return typeof (yield* prepareHandover(turns)) !== "string";
+          }),
           confirm: Effect.fn("ClaudeAdapterV2.confirmRestart")(function* (turns) {
             if ((yield* checkRestart(turns)) !== undefined) return false;
-            const running =
-              (yield* Ref.get(activeTurn)) ?? (yield* Ref.get(queryContext))?.lastTurn;
+            const live = yield* Ref.get(queryContext);
+            const startedWith = ((yield* Ref.get(activeTurn)) ?? live?.lastTurn)?.input;
             const next = turns.find((turn) => turn.listensOnly !== true);
+            // The next server refuses a session whose permissions it would set differently.
             return (
-              ClaudeHandoff.sameSavedValue(running?.input.runtimePolicy, next?.runtimePolicy) &&
+              next !== undefined &&
+              ClaudeHandoff.sameSavedValue(startedWith?.runtimePolicy, next.runtimePolicy) &&
+              ClaudeHandoff.sameSavedValue(
+                live?.queryPolicy,
+                yield* queryPolicyForTurn(next, true),
+              ) &&
               (yield* whileHosted((hosted) => hosted.holdTools(), false))
             );
           }),
-          cancel: whileHosted((hosted) => hosted.releaseTools, undefined),
+          cancel: whileHosted(
+            (hosted) =>
+              Effect.andThen(
+                Effect.suspend(() => (hosted.paused() ? hosted.reattach : Effect.void)),
+                hosted.releaseTools,
+              ),
+            undefined,
+          ),
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime["restartReservation"];
 
         const closeWithdrawnRequests = Effect.fnUntraced(function* (

@@ -40,14 +40,23 @@ export interface AgentScopeShape {
    */
   readonly clear: (threadId: string) => Effect.Effect<void>;
   /**
-   * How many programs run in threads' own scopes besides the agent and its helpers. A thread
+   * The programs in this server's agent scopes besides the agents and their helpers. A thread
    * without a scope of its own is missing. `skip` leaves out threads nobody asks about.
    */
-  readonly programs?: (skip: ReadonlySet<string>) => Effect.Effect<ReadonlyMap<string, number>>;
+  readonly programs?: (skip: ReadonlySet<string>) => Effect.Effect<readonly AgentPrograms[]>;
   /** The same for a hosted Codex, found by the socket it listens on. Undefined without a scope. */
-  readonly codexPrograms?: (socketPath: string) => Effect.Effect<number | undefined>;
+  readonly codexPrograms?: (socketPath: string) => Effect.Effect<readonly string[] | undefined>;
   /** Attributes a scope an earlier server started, so `kill` and `oomKilled` still find it. */
   readonly adopt?: (threadId: string, unit: string) => Effect.Effect<void>;
+}
+
+export interface AgentPrograms {
+  /** What launched it, such as `claude` or `codex`. */
+  readonly agent: string;
+  /** Undefined if several threads share the agent, or its thread has a newer one. */
+  readonly threadId: string | undefined;
+  /** Their names. Arguments can hold secrets. */
+  readonly programs: readonly string[];
 }
 
 export interface AgentControlGroups {

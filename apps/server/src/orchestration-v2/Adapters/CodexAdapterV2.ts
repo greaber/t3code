@@ -2133,7 +2133,7 @@ export interface CodexAppServerClientFactoryShape {
     CodexClient.CodexAppServerClient["Service"] & {
       readonly host?: CodexHost.CodexHostConnection;
       readonly intake?: Latch.Latch;
-      readonly programs?: Effect.Effect<number | undefined>;
+      readonly programs?: Effect.Effect<readonly string[] | undefined>;
     },
     ProviderAdapter.ProviderAdapterOpenSessionError,
     Scope.Scope

@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 
 import {
   type AgentControlGroups,
+  type AgentPrograms,
   AgentScope,
   agentScopeCommand,
   type AgentScopeShape,
@@ -19,7 +20,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
-import { countPrograms } from "./agentPrograms.ts";
+import { findPrograms } from "./agentPrograms.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 
@@ -46,6 +47,9 @@ const isGone = (error: PlatformError.PlatformError) => {
   const code = (error.reason.cause as NodeJS.ErrnoException | undefined)?.code ?? "";
   return error.reason._tag === "NotFound" || code === "ESRCH" || code === "ENODEV";
 };
+
+/** What launched a scope, from its name. */
+const agentOf = (unit: string) => /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
 
 const GiB = 1024 ** 3;
 
@@ -488,7 +492,7 @@ export const make = Effect.gen(function* () {
     return {
       slice: sliceControlGroup,
       scopes: entries.flatMap((unit) => {
-        const agent = /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
+        const agent = agentOf(unit);
         return agent === undefined
           ? []
           : [{ path: path.join(ownedControlGroup, unit), threadId: threadByUnit.get(unit), agent }];
@@ -510,21 +514,38 @@ export const make = Effect.gen(function* () {
   /** Undefined if the scope is gone. One that can't be read counts as a running program. */
   const programsIn = (directory: string) =>
     scopeProcesses(directory).pipe(
-      Effect.map((pids) => countPrograms(pids, isT3Executable)),
-      Effect.catch((error) => Effect.succeed(isGone(error) ? undefined : 1)),
+      Effect.map((pids) => findPrograms(pids, isT3Executable)),
+      Effect.catch((error) => Effect.succeed(isGone(error) ? undefined : ["unknown"])),
     );
   const programs: NonNullable<AgentScopeShape["programs"]> = Effect.fn("AgentScope.programs")(
     function* (skip) {
-      const counts = new Map<string, number>();
+      const found: AgentPrograms[] = [];
       const slice = yield* readSliceControlGroup;
-      if (slice === undefined) return counts;
+      if (slice === undefined) return found;
+      const root = path.join("/sys/fs/cgroup", slice);
+      const owned = path.join(root, ownedSlice);
+      // A thread can leave a scope behind, for example when it changes providers.
+      const units = yield* fileSystem.readDirectory(owned).pipe(
+        Effect.catchIf(isGone, () => Effect.succeed<ReadonlyArray<string>>([])),
+        Effect.orDie,
+      );
+      const directories = new Map(units.map((unit) => [unit, path.join(owned, unit)]));
+      const threadOf = new Map<string, string>();
       for (const [threadId, { unit, shared, survivesRestart }] of scopeByThread) {
-        if (shared || skip.has(threadId)) continue;
-        const parent = survivesRestart ? slice : path.join(slice, ownedSlice);
-        const count = yield* programsIn(path.join("/sys/fs/cgroup", parent, unit));
-        if (count !== undefined) counts.set(threadId, count);
+        if (shared) continue;
+        threadOf.set(unit, threadId);
+        // Other servers have scopes beside these, so only the known ones are looked at.
+        if (survivesRestart) directories.set(unit, path.join(root, unit));
       }
-      return counts;
+      for (const [unit, directory] of directories) {
+        const agent = agentOf(unit);
+        const threadId = threadOf.get(unit);
+        if (agent === undefined || agent === "preview-browser") continue;
+        if (threadId !== undefined && skip.has(threadId)) continue;
+        const programs = yield* programsIn(directory);
+        if (programs !== undefined) found.push({ agent, threadId, programs });
+      }
+      return found;
     },
   );
   // Several threads share it and a later server adopts it, so no thread's scope leads here.

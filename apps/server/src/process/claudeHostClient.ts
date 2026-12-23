@@ -50,6 +50,8 @@ export class HostedClaude extends NodeEvents.EventEmitter {
   private exited = false;
   private released = false;
   private detached = false;
+  /** Whether a pause loses nothing if this server reads on afterwards. */
+  canPause = false;
   /** Input written since the detach. The saved session doesn't know what Claude would do with it. */
   private readonly held: string[] = [];
   /** Detach requests sent, and markers for their answers that the reader has passed. */
@@ -92,7 +94,13 @@ export class HostedClaude extends NodeEvents.EventEmitter {
     );
   }
 
+  /** No longer read, by a detach that wasn't undone. */
+  get paused() {
+    return this.detached;
+  }
+
   private connect(host: HostConnection) {
+    this.canPause = host.keepsRequests;
     const socket = NodeNet.createConnection(host.socketPath);
     socket.on("error", () => socket.destroy());
     readLines(socket, (frame) => this.receive(frame[0], frame.slice(1)));
@@ -168,7 +176,18 @@ export class HostedClaude extends NodeEvents.EventEmitter {
 
   /** False while the next server would miss an answer or a prompt. */
   settled(offeredPrompts: number) {
-    return !!this.socket && !this.exit && this.open.size === 0 && this.prompts === offeredPrompts;
+    return (
+      !!this.socket &&
+      !this.exit &&
+      this.open.size === 0 &&
+      this.prompts === offeredPrompts &&
+      !this.holdsRequest()
+    );
+  }
+
+  /** Claude asks for a held answer again, but the next server would never know of the rest. */
+  private holdsRequest() {
+    return this.held.some((line) => controlFrame(line)?.type !== "control_response");
   }
 
   /**
@@ -179,16 +198,16 @@ export class HostedClaude extends NodeEvents.EventEmitter {
     if (!this.socket || this.exited || this.detached) return false;
     if (!(await within(DETACH_MS, () => this.settled(offeredPrompts)))) return false;
     this.detached = true;
-    this.detaches.sent++;
-    this.send(BRIDGE.detach);
     // An abandoned attempt can still be answered late, so count instead of taking any marker.
-    if (
-      await within(
-        DETACH_MS,
-        () => this.detaches.read === this.detaches.sent || this.exit !== undefined,
-      )
-    )
-      if (this.settled(offeredPrompts)) return true;
+    const attempt = ++this.detaches.sent;
+    this.send(BRIDGE.detach);
+    const read = await within(
+      DETACH_MS,
+      () => this.detaches.read >= attempt || this.exit !== undefined,
+    );
+    // Undone meanwhile, and perhaps detached anew by someone else.
+    if (!this.detached || this.detaches.sent !== attempt) return false;
+    if (read && this.settled(offeredPrompts)) return true;
     this.reattach();
     return false;
   }
@@ -201,10 +220,10 @@ export class HostedClaude extends NodeEvents.EventEmitter {
 
   /**
    * Hands Claude to the next server. Nothing this server does afterwards reaches it. False if a
-   * message or request is held, which would be lost. Claude asks for a held answer again.
+   * message or request is held, which would be lost.
    */
   async park(metadata: unknown): Promise<boolean> {
-    if (this.held.some((line) => controlFrame(line)?.type !== "control_response")) return false;
+    if (this.holdsRequest()) return false;
     if (!(await (await this.host).park(metadata))) return false;
     this.released = true;
     this.socket?.end();

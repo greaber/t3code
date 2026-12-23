@@ -498,6 +498,7 @@ export const make = Effect.gen(function* () {
     const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
     const moving = new Set<string>();
     const cuts = new Map<ThreadId, Session>();
+    const serverWork: string[] = [];
     const threads = yield* Effect.forEach(
       yield* projections.getRecoveryThreadIds("restart-continuations"),
       (id) => readThreadWork(id, durableClaude),
@@ -508,16 +509,20 @@ export const make = Effect.gen(function* () {
       const { projection } = work;
       const active = nonterminalRuns(projection);
       const running = hasRunningWork(projection);
+      if (isProviderNativeSubagentThread(projection.thread) || (active.length === 0 && !running))
+        continue;
+      const launchers = new Set(
+        projection.subagents.filter(isNativeWork).map(({ runId }) => runId),
+      );
+      const run = active[0] ?? projection.runs.find(({ id }) => launchers.has(id));
       const owner =
-        projection.providerThreads.find((thread) => thread.id === active[0]?.providerThreadId) ??
+        projection.providerThreads.find((thread) => thread.id === run?.providerThreadId) ??
         projection.providerThreads.find(providerThreadHasPendingBackgroundTasks) ??
         projection.providerThreads[0];
-      if (
-        isProviderNativeSubagentThread(projection.thread) ||
-        (active.length === 0 && !running) ||
-        owner === undefined
-      )
+      if (owner === undefined) {
+        serverWork.push("work without an agent session");
         continue;
+      }
       const key = owner.providerSessionId ?? projection.thread.id;
       const session: Session = found.get(key) ?? {
         driver: owner.driver,
@@ -558,27 +563,35 @@ export const make = Effect.gen(function* () {
       }),
       { concurrency: "unbounded", discard: true },
     );
-    const programs = new Map(yield* agentScope.programs?.(moving) ?? Effect.succeed([]));
+    const scopes = yield* agentScope.programs?.(moving) ?? Effect.succeed([]);
     for (const [threadId, session] of cuts) {
+      const own = scopes.find((scope) => scope.threadId === threadId);
       // Unknown without a scope of its own.
-      session.continues &&= programs.get(threadId) === 0;
-      programs.delete(threadId);
+      session.continues &&= own?.programs.length === 0;
     }
-    let left = [...programs.values()].some((count) => count > 0);
+    const left = scopes.filter(
+      ({ threadId, programs }) =>
+        programs.length > 0 && (threadId === undefined || !cuts.has(ThreadId.make(threadId))),
+    );
     for (const id of yield* projections.getHostedSessionIds()) {
-      if (left || groups.has(id)) continue;
+      if (groups.has(id)) continue;
       const beside = (yield* findRuntime(id))?.restartReservation?.programs;
-      left = beside !== undefined && (yield* beside) !== 0;
+      const programs = beside && ((yield* beside) ?? ["unknown"]);
+      if (programs?.length) left.push({ agent: "codex", threadId: undefined, programs });
     }
+    // Its agent ends with the server and takes the program along.
+    if (left.length > 0) serverWork.push("an idle agent left a program running");
     return {
       groups,
       cuts: [...cuts.keys()].sort(),
-      answer: answerRestart([...found.values()] satisfies RestartSession[], [
-        ...(yield* outbox.restartWork ?? Effect.succeed(["server work cannot be read"])),
-        ...(yield* otherWork),
-        // Its agent ends with the server and takes the program along.
-        ...(left ? ["an idle agent left a program running"] : []),
-      ]),
+      answer: {
+        ...answerRestart([...found.values()] satisfies RestartSession[], [
+          ...(yield* outbox.restartWork ?? Effect.succeed(["server work cannot be read"])),
+          ...(yield* otherWork),
+          ...serverWork,
+        ]),
+        ...(left.length > 0 ? { left } : {}),
+      },
     };
   });
   // Looking must not keep an idle session open.
@@ -626,7 +639,11 @@ export const make = Effect.gen(function* () {
                 yield* Effect.sleep("50 millis");
               }
               return false;
-            }).pipe(Effect.catchCause(() => Effect.succeed(false))),
+            }).pipe(
+              // The whole reservation has ten seconds.
+              Effect.timeoutOrElse({ duration: "4 seconds", orElse: () => Effect.succeed(false) }),
+              Effect.catchCause(() => Effect.succeed(false)),
+            ),
             confirm: Effect.gen(function* () {
               const prepared = [];
               for (const turn of turns) {

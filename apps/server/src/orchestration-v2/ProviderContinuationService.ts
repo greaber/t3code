@@ -14,6 +14,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import type * as Orchestrator from "./Orchestrator.ts";
+import { RestartAdmission } from "./RestartAdmission.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 
@@ -57,6 +58,7 @@ export const layer = Layer.effectDiscard(
     const ids = yield* IdAllocator.IdAllocatorV2;
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
+    const admission = yield* RestartAdmission;
     const retryAttempts = yield* Ref.make(new Map<string, number>());
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -255,7 +257,12 @@ export const layer = Layer.effectDiscard(
             // Only buffered wakes use creationSource "provider"; Claude would drain an empty buffer instead of prompting message_text.
             creationSource: request.delivery === "message_text" ? "server" : "provider",
           })
-          .pipe(Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)));
+          .pipe(
+            Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)),
+            Effect.asSome,
+            // Not a failure, or the adapter would forget the wake and what it reports.
+            Effect.catchTags({ OrchestratorRestartPendingError: () => Effect.succeedNone }),
+          );
         // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
         const logInstanceDisabled = (
           error: ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
@@ -270,19 +277,15 @@ export const layer = Layer.effectDiscard(
               request.clearIfCurrent !== undefined ? request.clearIfCurrent() : Effect.void,
             ),
           );
-        if (request.dispatchIfCurrent === undefined) {
-          yield* dispatch.pipe(
-            Effect.catchTags({
-              ThreadManagementProviderInstanceDisabledError: logInstanceDisabled,
-            }),
-          );
-          return;
-        }
-        yield* request.dispatchIfCurrent(dispatch).pipe(
+        const attempt = (request.dispatchIfCurrent?.(dispatch) ?? Effect.asSome(dispatch)).pipe(
           Effect.catchTags({
-            ThreadManagementProviderInstanceDisabledError: logInstanceDisabled,
+            ThreadManagementProviderInstanceDisabledError: (error) =>
+              Effect.as(logInstanceDisabled(error), Option.none()),
           }),
         );
+        // Refused while a restart is reserved. If that is given up, the wake goes on where it was.
+        while (Option.exists(yield* attempt, Option.isNone))
+          yield* admission?.whenOpen ?? Effect.void;
       },
     );
 

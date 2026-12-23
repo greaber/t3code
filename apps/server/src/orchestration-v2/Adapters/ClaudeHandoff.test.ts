@@ -216,6 +216,8 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
               releaseTools: Effect.sync(() => void (held = false)),
               routeTools: (servers) => Effect.succeed(servers),
               settled: () => settled,
+              canPause: () => canPause,
+              paused: () => detached > 0,
               detach: Effect.sync(() => (detaches++, ++detached > 0)),
               reattach: Effect.sync(() => void --detached),
               park: (metadata) => Effect.sync(() => ((parked = metadata), true)),
@@ -262,6 +264,7 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
   let applyFlags = Effect.void;
   let held = false;
   let settled = true;
+  let canPause = true;
   let extraSetup = {};
   const holds: Array<number | undefined> = [];
   let rejoining = false;
@@ -325,6 +328,9 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     },
     settleWith: (next: boolean) => {
       settled = next;
+    },
+    hostFromBefore: () => {
+      canPause = false;
     },
     setupWith: (next: object) => {
       extraSetup = next;
@@ -859,14 +865,18 @@ describe("a Claude session that changes servers", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("reserves without touching Claude, and releases what it held", () =>
+  it.effect("stops reading Claude for a reservation, and parks from there or reads on", () =>
     Effect.gen(function* () {
       const { lab, first, input, target } = yield* begin();
       const reservation = first.runtime.restartReservation!;
       assert.isUndefined(yield* reservation.check([target]));
       assert.isFalse(lab.held);
+      assert.strictEqual(lab.detaches, 0);
       assert.isTrue(yield* reservation.holdTools(1_500));
+      // The agent's last updates can arrive late, so this is tried again.
       assert.isTrue(yield* reservation.reserve([target]));
+      assert.isTrue(yield* reservation.reserve([target]));
+      assert.strictEqual(lab.detached, 1);
       const prepared = {
         ...target,
         runtimePolicy,
@@ -884,7 +894,7 @@ describe("a Claude session that changes servers", () => {
       yield* reservation.cancel;
       assert.isFalse(lab.held);
       assert.deepEqual(lab.holds, [1_500, undefined]);
-      assert.strictEqual(lab.detaches, 0);
+      assert.deepEqual([lab.detaches, lab.detached], [1, 0]);
 
       const other = { ...target.providerTurn, id: "other" as typeof target.providerTurn.id };
       assert.equal(yield* reservation.check([{ ...target, providerTurn: other }]), "another turn");
@@ -895,6 +905,47 @@ describe("a Claude session that changes servers", () => {
       });
       assert.equal(yield* reservation.check([target]), "no matching live process");
       assert.isFalse(yield* reservation.holdTools(1_500));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("parks what the commit was allowed for, without reading Claude in between", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      assert.isTrue(yield* first.runtime.restartReservation!.reserve([target]));
+      assert.isTrue(yield* first.park([target]));
+      assert.strictEqual(lab.detaches, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps reading a Claude whose host would lose its requests", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      lab.hostFromBefore();
+      assert.isTrue(yield* first.runtime.restartReservation!.reserve([target]));
+      assert.strictEqual(lab.detaches, 0);
+      assert.isTrue(yield* first.park([target]));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("refuses the commit once Claude's own settings forbid what this turn may do", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-home-" });
+      const { first, target } = yield* begin({ CLAUDE_CONFIG_DIR: home });
+      const prepared = {
+        ...target,
+        runtimePolicy,
+        modelSelection,
+        isItemCompleted: () => Effect.succeed(true),
+      };
+      const { confirm, reserve } = first.runtime.restartReservation!;
+      assert.isTrue(yield* reserve([target]));
+      assert.isTrue(yield* confirm([prepared], 0));
+      yield* fileSystem.writeFileString(
+        `${home}/settings.json`,
+        JSON.stringify({ permissions: { disableBypassPermissionsMode: "disable" } }),
+      );
+      assert.isFalse(yield* confirm([prepared], 0));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

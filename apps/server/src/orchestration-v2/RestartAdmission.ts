@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
+import * as Option from "effect/Option";
 
 export const RestartAdmission = Context.Reference<
   ReturnType<typeof makeRestartAdmission> | undefined
@@ -21,14 +22,25 @@ export function makeRestartAdmission() {
     Effect.sync(() => {
       if (entered) active--;
     });
+  const track = <A, E, R, E2>(work: Effect.Effect<A, E, R>, refused: Effect.Effect<A, E2>) =>
+    Effect.acquireUseRelease(
+      enter,
+      (ok): Effect.Effect<A, E | E2, R> => (ok ? work : refused),
+      leave,
+    );
   return {
-    track<A, E, R, E2>(work: Effect.Effect<A, E, R>, refused: Effect.Effect<A, E2>) {
-      return Effect.acquireUseRelease(
-        enter,
-        (ok): Effect.Effect<A, E | E2, R> => (ok ? work : refused),
-        leave,
-      );
-    },
+    track,
+    /**
+     * Work that waits for the end of a reservation instead of failing. Untraced: every keystroke in
+     * a terminal comes through here.
+     */
+    trackWhenOpen: Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect<A, E, R>) {
+      while (true) {
+        const done = yield* track(Effect.asSome(work), Effect.succeedNone);
+        if (Option.isSome(done)) return done.value;
+        yield* accepting.await;
+      }
+    }),
     pause: Effect.sync(() => !cancelling && active === 0 && accepting.closeUnsafe()),
     whenOpen: accepting.await,
     // A held MCP mutation can arrive as soon as the first helper resumes.

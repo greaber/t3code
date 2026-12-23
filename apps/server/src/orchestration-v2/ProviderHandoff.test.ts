@@ -543,6 +543,8 @@ describe("a restart the server decides itself", () => {
     ...extra,
   });
 
+  const named = (count: number) => Array.from({ length: count }, () => "bench");
+
   function setup(
     projections: Record<string, ProjectionStore.ProjectionRuntimeRecoveryState>,
     options: {
@@ -566,7 +568,14 @@ describe("a restart the server decides itself", () => {
       confirm: (_turns: readonly unknown[], sessions: number) =>
         Effect.sync(() => (calls.push(`confirm ${id} ${sessions}`), true)),
       cancel: Effect.sync(() => void calls.push(`cancel ${id}`)),
-      ...(id === "codex-session" ? { programs: Effect.sync(() => options.codexPrograms?.()) } : {}),
+      ...(id === "codex-session"
+        ? {
+            programs: Effect.sync(() => {
+              const count = options.codexPrograms?.();
+              return count === undefined ? undefined : named(count);
+            }),
+          }
+        : {}),
     });
     const layer = Recovery.layer.pipe(
       Layer.provide(
@@ -600,7 +609,9 @@ describe("a restart the server decides itself", () => {
               Effect.sync(() => {
                 const all =
                   options.programs ?? new Map(Object.keys(projections).map((id) => [id, 0]));
-                return new Map([...all].filter(([id]) => !skip.has(id)));
+                return [...all]
+                  .filter(([id]) => !skip.has(id))
+                  .map(([threadId, count]) => ({ agent: "acp", threadId, programs: named(count) }));
               }),
           }),
           Layer.mock(EventSink.EventSinkV2)({}),
@@ -718,6 +729,9 @@ describe("a restart the server decides itself", () => {
       assert.isTrue((yield* answerFor(threads, {}, { programs })).allowed);
       const idle = yield* answerFor({}, {}, { programs });
       assert.deepEqual(idle.waits, { "an idle agent left a program running": 1 });
+      assert.deepEqual(idle.left, [
+        { agent: "acp", threadId: "a", programs: ["bench", "bench", "bench"] },
+      ]);
       assert.isFalse(idle.allowed);
     }),
   );
@@ -727,10 +741,20 @@ describe("a restart the server decides itself", () => {
       const beside = (count: number | undefined) => ({ codexPrograms: () => count });
       const left = { "an idle agent left a program running": 1 };
       assert.deepEqual((yield* answerFor({}, {}, beside(1))).waits, left);
+      assert.deepEqual((yield* answerFor({}, {}, beside(1))).left, [
+        { agent: "codex", threadId: undefined, programs: ["bench"] },
+      ]);
       // One that can't be looked at could be running anything.
       assert.deepEqual((yield* answerFor({}, {}, beside(undefined))).waits, left);
       assert.isTrue((yield* answerFor({}, {}, beside(0))).allowed);
       assert.isTrue((yield* answerFor({ b: thread("b", "codex") }, {}, beside(1))).allowed);
+    }),
+  );
+
+  it.effect("waits for work that no agent session accounts for", () =>
+    Effect.gen(function* () {
+      const answer = yield* answerFor({ a: thread("a", "claudeAgent", { providerThreads: [] }) });
+      assert.deepEqual(answer.waits, { "work without an agent session": 1 });
     }),
   );
 

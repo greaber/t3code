@@ -152,7 +152,8 @@ export function startClaudeBridge(
 
   let reader: NodeNet.Socket | undefined;
   let live = false;
-  const kept: string[] = [];
+  /** `only` is the server an entry is for, if another one must not get it. */
+  const kept: Array<{ readonly frame: string; readonly only: NodeNet.Socket | undefined }> = [];
   let keptSize = 0;
   let keptStderr = "";
   const attached = Promise.withResolvers<void>();
@@ -167,9 +168,10 @@ export function startClaudeBridge(
   readLines(child.stdout, (line) => {
     if (live) return send(BRIDGE.line + line);
     const frame = controlFrame(line);
-    // An answer belongs to the server that asked.
-    if (frame?.type === "control_response" || (frame && repeatsRequest(frame))) return;
-    kept.push(BRIDGE.line + line);
+    // An answer belongs to the server that asked, and Claude repeats these requests to a new one.
+    const own = frame !== undefined && (frame.type === "control_response" || repeatsRequest(frame));
+    if (own && !reader) return;
+    kept.push({ frame: BRIDGE.line + line, only: own ? reader : undefined });
     keptSize += line.length;
     if (keptSize > KEPT_LIMIT) child.stdout.pause();
   });
@@ -200,7 +202,7 @@ export function startClaudeBridge(
         attached.resolve();
         if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
         keptStderr = "";
-        for (const line of kept.splice(0)) send(line);
+        for (const { frame, only } of kept.splice(0)) if (!only || only === socket) send(frame);
         keptSize = 0;
         // Otherwise its own "drain" resumes Claude, once this server has read what was kept.
         if (!socket.writableNeedDrain) setFlow("resume");

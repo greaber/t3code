@@ -369,31 +369,36 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       assert.equal(events[0], `reserve ${targetVersion} changed`);
     });
 
-    it.each(["T3CODE_RESTART_READINESS", "T3CODE_DURABLE_CODEX"])(
-      "asks the server nothing once %s is switched off",
-      async (flag) => {
+    it.each([
+      ["T3CODE_RESTART_READINESS", "0"],
+      ["T3CODE_DURABLE_CODEX", "0"],
+      ["T3CODE_RESTART_READINESS", undefined],
+      ["T3CODE_DURABLE_CODEX", undefined],
+    ] as const)("asks the server nothing and withdraws once %s is %s", async (flag, value) => {
+      const flags = { T3CODE_DURABLE_CODEX: "1", T3CODE_RESTART_READINESS: "1", [flag]: value };
+      const configuration = Object.entries(flags)
+        .flatMap(([name, set]) => (set === undefined ? [] : `${name}=${set}\n`))
+        .join("");
+      for (const moment of ["answer", "reserve", "commit"] as const) {
         const { fixture, events, cancelled } = await decided(moves);
         await using _ = fixture;
-        const channel = fixture.connect(ask("reserve"));
-        await channel.read();
-        const flags = { T3CODE_DURABLE_CODEX: "1", T3CODE_RESTART_READINESS: "1", [flag]: "0" };
-        await NodeFSP.writeFile(
-          fixture.environment,
-          Object.entries(flags)
-            .map(([name, value]) => `${name}=${value}\n`)
-            .join(""),
-        );
-        channel.socket.write("commit\n");
-        assert.equal(await channel.read(), "declined\n");
-        await cancelled;
-        events.length = 0;
-        const answer = JSON.parse(await fixture.connect(ask("answer")).read()) as RestartAnswer;
-        assert.isFalse(answer.allowed);
-        assert.isUndefined(await fixture.connect(ask("reserve")).read());
-        assert.deepEqual(events, []);
+        const reserved = moment === "commit" ? fixture.connect(ask("reserve")) : undefined;
+        await reserved?.read();
+        await NodeFSP.writeFile(fixture.environment, configuration);
+        if (moment === "commit") {
+          reserved?.socket.write("commit\n");
+          assert.equal(await reserved?.read(), "declined\n");
+          await cancelled;
+        } else {
+          const reply = await fixture.connect(ask(moment)).read();
+          if (moment === "reserve") assert.isUndefined(reply);
+          else assert.isFalse((JSON.parse(reply) as RestartAnswer).allowed);
+        }
+        assert.deepEqual(events, reserved ? [`reserve ${targetVersion}`, "released"] : []);
         assert.deepEqual(fixture.calls, []);
-      },
-    );
+        await expect(NodeFSP.stat(fixture.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+    });
 
     it("refuses a version that is not staged and a question it doesn't know", async () => {
       const { fixture, events } = await decided(moves);

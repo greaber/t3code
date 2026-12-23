@@ -998,6 +998,45 @@ it.layer(
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect("reserves no restart while input is on its way, and gives a paste its time back", () =>
+    Effect.gen(function* () {
+      const admission = makeRestartAdmission();
+      const { manager, ptyAdapter } = yield* createManager().pipe(
+        Effect.provideService(RestartAdmission, admission),
+      );
+      yield* manager.open(openInput());
+      const target = { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID };
+      const process = ptyAdapter.processes[0]!;
+      process.onKill = () => process.emitExit({ exitCode: 0, signal: 0 });
+      const paste = (data: string, plainWrite: "start" | "continue" | "end") =>
+        manager.write({ ...target, data, plainWrite }, "paste");
+      yield* paste("first ", "start");
+      // This one waits for the paste to end.
+      const command = yield* Effect.forkChild(manager.write({ ...target, data: "make\n" }), {
+        startImmediately: true,
+      });
+      expect(yield* admission.pause).toBe(false);
+      yield* Fiber.interrupt(command);
+      expect(yield* admission.pause).toBe(true);
+      const next = yield* Effect.forkChild(paste("next ", "continue"), { startImmediately: true });
+      yield* TestClock.adjust("30 seconds");
+      expect(process.writes).toEqual(["first "]);
+      yield* admission.resume;
+      yield* Fiber.join(next);
+      yield* TestClock.adjust("10 seconds");
+      yield* paste("last", "end");
+      expect(process.writes).toEqual(["first ", "next ", "last"]);
+
+      // Its sender may only go on once it hears that the update didn't come.
+      yield* paste("first ", "start");
+      expect(yield* admission.pause).toBe(true);
+      yield* TestClock.adjust("30 seconds");
+      yield* admission.resume;
+      yield* TestClock.adjust("10 seconds");
+      yield* paste("last", "end");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("checks permission for project command input after a pending paste", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();

@@ -73,6 +73,7 @@ async function fixture(group = fakeGroup(() => (group.members = 0)), script = cl
     const claude = new HostedClaude(
       Promise.resolve({
         socketPath,
+        keepsRequests: true,
         closed: released.promise,
         park: async (metadata: unknown) => ((parked = metadata), true),
         // The old server gives up a parked Claude, or ends its own.
@@ -178,6 +179,54 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
     // A prompt still on its way to Claude would be lost.
     expect(await claude.detach(3)).toBe(false);
   });
+
+  it.each(["the same server", "the next one"])(
+    "keeps what Claude asks while nobody reads it for %s",
+    async (reader) => {
+      await using test = await fixture();
+      const first = test.connect();
+      const { claude } = first;
+      first.say({ type: "user", print: [{ type: "ready" }] });
+      await first.line("ready");
+      const abandoned = claude.detach(1);
+      await vi.waitFor(() => expect(claude.paused).toBe(true), { interval: 1 });
+      claude.reattach();
+      const again = claude.detach(1);
+      expect([await abandoned, await again]).toEqual([false, true]);
+      const requests = ["can_use_tool", "hook_callback", "request_user_dialog"].map((subtype) => ({
+        type: "control_request",
+        request_id: subtype,
+        request: { subtype },
+      }));
+      const { stdin, stdout } = test.bridge.child;
+      const printed = new Promise<void>((resolve) =>
+        stdout!.on("data", (text) => String(text).includes('"later"') && resolve()),
+      );
+      stdin?.write(
+        JSON.stringify({ type: "user", print: [...requests, { type: "later" }] }) + "\n",
+      );
+      await printed;
+      expect(first.lines).toEqual([{ type: "ready" }]);
+      if (reader === "the same server") {
+        // Claude would not ask a server it already knows again, and waits for the answers.
+        claude.reattach();
+        await first.line("later");
+        expect(first.lines).toEqual([{ type: "ready" }, ...requests, { type: "later" }]);
+
+        expect(await claude.detach(1)).toBe(true);
+        expect(claude.settled(1)).toBe(true);
+        // The next server would never know that this one asked for another model.
+        const request = { subtype: "set_model" };
+        first.say({ type: "control_request", request_id: "model", request });
+        await vi.waitFor(() => expect(claude.settled(1)).toBe(false));
+      } else {
+        expect(await claude.park({ setup: {} })).toBe(true);
+        const second = test.adopt();
+        await second.line("later");
+        expect(second.lines).toEqual([{ type: "later" }]);
+      }
+    },
+  );
 
   it("holds what a server writes while it hands Claude over", async () => {
     await using test = await fixture();

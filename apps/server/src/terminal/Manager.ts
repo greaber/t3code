@@ -4305,6 +4305,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           while (activePastes.get(process) === paste && session.process === process) {
             const remaining = paste.lastWrite + pasteIdleMillis - clock.currentTimeMillisUnsafe();
             if (remaining <= 0) {
+              // Its next part may be waiting for the end of a reservation.
+              const expired = clock.currentTimeMillisUnsafe();
+              yield* restartAdmission?.whenOpen ?? Effect.void;
+              const resumed = clock.currentTimeMillisUnsafe();
+              if (resumed > expired) {
+                paste.lastWrite = Math.max(paste.lastWrite, resumed);
+                continue;
+              }
               if (bracketed) {
                 yield* writeData(TERMINAL_BRACKETED_PASTE_END).pipe(
                   Effect.ignoreCause({ log: true }),
@@ -4323,12 +4331,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
   });
 
-  // While a restart is reserved, a new command could start after the last look and be lost.
-  const whenOpen = restartAdmission?.whenOpen ?? Effect.void;
+  // Input could start a command after the last look and be lost. So it waits while a restart is
+  // reserved, and none can be reserved while input is on its way.
+  const admitted =
+    restartAdmission?.trackWhenOpen ?? (<A, E, R>(work: Effect.Effect<A, E, R>) => work);
   const write: TerminalManager["Service"]["write"] = (input, viewerId) =>
-    Effect.andThen(whenOpen, performWrite(input, viewerId)).pipe(Effect.asVoid);
+    admitted(performWrite(input, viewerId)).pipe(Effect.asVoid);
   const writeAuthorized: TerminalManager["Service"]["writeAuthorized"] = (input, canWrite) =>
-    Effect.andThen(whenOpen, performWrite(input, undefined, canWrite)).pipe(
+    admitted(performWrite(input, undefined, canWrite)).pipe(
       Effect.map((written) => written === true),
     );
 
