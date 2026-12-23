@@ -234,12 +234,12 @@ class WatcherTest(unittest.TestCase):
 
     def test_sums_up_after_two_hours_and_counts_only_moments_when_it_could_restart(self):
         server = self.listen()
-        server.answer = refusal("the server is handling a request")
+        server.answer = dict(allowed=False, moves={}, waits={"codex: a web search is running": 2}, cuts={})
         self.assertNotIn("Still staged", self.follow(2 * 3600 - 60))
         said = self.follow(3600)
         self.assertEqual(said.count("Still staged"), 1)
-        self.assertIn("Still staged after 2 h 0 min. Mostly it waited for: the server is handling a request (100%). "
-                      "Now: Waiting: the server is handling a request\n", said)
+        self.assertIn("Still staged after 2 h 0 min. Mostly it waited for: Codex: a web search is running (2 turns) (100%). "
+                      "Now: Waiting: Codex: a web search is running (2 turns)\n", said)
         with patch.dict(os.environ, {watcher.ACT: "0"}):
             server.answers = [refusal("a turn is starting"), FREE, FREE, FREE] * 100
             self.now = 0
@@ -264,7 +264,10 @@ class WatcherTest(unittest.TestCase):
         (self.proc / "7").mkdir()
         (self.proc / "7/environ").write_text("A=1\0B=2\0")
         self.assertEqual(self.cli(), reports)
+        # A running one counts even if nothing would start it again.
         self.unit["path"] = "inactive"
+        self.assertEqual(self.cli(), reports)
+        self.unit["pid"] = 0
         self.assertEqual(self.cli(), "Automatic restart: off, the watcher is not enabled\nNo update is staged.\n")
 
     def test_status_names_what_it_waits_for_and_what_the_watcher_said_and_changes_nothing(self):
@@ -274,6 +277,9 @@ class WatcherTest(unittest.TestCase):
         time.tzset()
         self.addCleanup(time.tzset)
         self.stack.callback(os.environ.pop, "TZ", None)
+        self.unit["pid"] = 7
+        (self.proc / "7").mkdir()
+        (self.proc / "7/environ").write_text(f"{watcher.ACT}=1\0")
         server.answer = refusal("a turn is starting", left=[dict(agent="claude", threadId=thread, programs=["bench"]) for thread in ("thread:a%3Ab", "gone")])
         self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('thread:a%3Ab','{\"title\":\"Tune the parser\"}',NULL,NULL)")
         waits = ("Automatic restart: on\nRunning 0.1.13-grant.37. 0.1.13-grant.38 was staged 3 h 2 min ago.\n"
@@ -285,6 +291,9 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse((self.base / "state").exists())
         watcher.RESTARTING.unlink()
         self.assertEqual(self.cli(), waits)
+        (self.proc / "7/environ").write_text("")
+        self.assertEqual(self.cli(), waits.replace("restart: on", f"restart: {watcher.REPORTS}").replace("It waits", "It would wait"))
+        (self.proc / "7/environ").write_text(f"{watcher.ACT}=1\0")
         # A free moment is no promise: what the watcher itself ran into comes with it.
         server.answer, server.reserved = FREE, refusal("the server is handling a request")
         self.follow()
@@ -317,15 +326,17 @@ class WatcherTest(unittest.TestCase):
         # r1 was active and r2 had ended, with work in the background.
         for after, expected in (
                 (lambda: attach(), (set(), set())),
-                (lambda: None, (set(), {"t1", "t2"})),
-                (lambda: event("t1", "provider-session.attached"), (set(), {"t2"})),
-                (lambda: (attach(), event("t2", "run.background-work-cancelled")), ({"t2"}, set())),
-                (lambda: (attach(), end()), ({"t1"}, set()))):
+                (lambda: None, (set(), {"thread t1", "thread t2"})),
+                (lambda: event("t1", "provider-session.attached"), (set(), {"thread t2"})),
+                (lambda: (attach(), event("t2", "run.background-work-cancelled")), ({"thread t2"}, set())),
+                (lambda: (attach(), end()), ({"thread t1"}, set()))):
             with self.subTest(expected=expected):
                 moved = watcher.held_runs(["r1", "r2"])
                 self.assertEqual(moved[2], {"r1"})
                 after()
                 self.assertEqual(watcher.check_moved(*moved), expected)
+        # One that the records don't hold can't have been confirmed.
+        self.assertEqual(watcher.check_moved(["r2", "gone"], 0, set())[1], {"run gone"})
 
     def test_waits_for_the_new_server_to_take_every_session_over_before_it_checks(self):
         self.listen()
@@ -357,6 +368,23 @@ class WatcherTest(unittest.TestCase):
         with patch.object(watcher.time, "sleep"):
             said = self.follow(120)
         self.assertIn("Not every moved turn went on: cut in thread t1; not confirmed in thread t2. Check these threads.", said)
+        self.assertIn("No update is staged.\nThe watcher, 15 Jan 08:01: Not every moved turn went on", self.cli())
+
+    def test_turns_are_not_confirmed_without_a_database(self):
+        self.listen()
+
+        def unreadable(*_):
+            (self.data / "statev2.sqlite").unlink()
+            self.marker.unlink()
+            return os.getpid()
+
+        self.verify.side_effect = unreadable
+        watcher.record(self.key, "notify", "thread")
+        with patch("subprocess.run") as send:
+            self.assertIn("Not every moved turn went on: not confirmed in any thread, because the database can't be read. Check these threads.", self.follow())
+            self.assertIn("were cut or not confirmed", send.call_args.args[0][-1])
+        # The notice comes later, and is not what matters.
+        self.assertIn("Not every moved turn went on", self.cli())
 
     def test_a_refused_reservation_is_tried_again_after_thirty_seconds(self):
         server = self.listen()
@@ -423,14 +451,21 @@ class WatcherTest(unittest.TestCase):
             said = self.follow(540)
             self.assertEqual((server.commits, watcher.disposition(self.key)), (tried, None))
             self.assertIn("Waiting: the same server still runs, so nothing was restarted\n", said)
-            self.assertIn("Waiting: the last request led to no restart. The next one is 10 min after it\n" if tried < 3 else
-                          "Waiting: 3 requests in a row led to no restart, so this update is not tried again", said)
+            self.assertIn("Waiting: the last request led to no restart. The next one can come in 10 min\n" if tried < 3 else
+                          "\n3 requests in a row led to no restart, so this update is not tried again. Check the service", said)
+            if tried < 3:
+                self.assertIn("The last request led to no restart. The next one can come in 1 min.\nRight now nothing would be lost", self.cli())
             self.now += 60
-        self.follow(24 * 3600)
-        self.assertEqual(server.commits, 3)
+        asked = len(server.asked)
+        self.assertEqual(self.follow(24 * 3600).count("3 requests in a row"), 1)
+        # It neither asks nor sums up any more.
+        self.assertEqual((server.commits, len(server.asked)), (3, asked))
         self.assertIn("3 requests in a row led to no restart, so this update is not tried again. "
                       "Check the service, then run this with --arm.\nThe watcher, ", self.cli())
+        watcher.tell("something ordinary")
+        self.assertIn(": 3 requests in a row", self.cli())
         self.cli("--arm")
+        self.assertNotIn("3 requests in a row", self.cli())
         self.follow()
         self.assertEqual(server.commits, 4)
         # Another staging starts anew.
@@ -445,7 +480,9 @@ class WatcherTest(unittest.TestCase):
         self.verify.side_effect = RuntimeError
         said = self.follow(24 * 3600)
         self.assertEqual((server.commits, watcher.disposition(self.key)), (1, "attempted"))
-        self.assertIn("No retry for this update.\nWaiting: this update was attempted. Waiting for another one", said)
+        self.assertIn(f"Restart or verification failed (RuntimeError). {watcher.DONE['attempted']}\n{watcher.DONE['attempted']}\n", said)
+        # The plain line doesn't replace the one that says what went wrong.
+        self.assertIn(f"\n{watcher.DONE['attempted']}\nThe watcher, 15 Jan 09:00: Restart or verification failed", self.cli())
 
     def test_gives_up_before_the_claim_if_too_little_of_the_reservation_is_left(self):
         server = self.listen()
@@ -536,16 +573,23 @@ class WatcherTest(unittest.TestCase):
         nested.mkdir()
         self.process(8, "/usr/bin/node", "/work/tools/build.js")
         (nested / "cgroup.procs").write_text("8\n")
+        # Only T3's device tools are its own, not whatever else is kept beside them.
+        self.process(13, "/usr/bin/node", str(self.base / "tools/other/run.js"))
         # Naming the wrapper doesn't make a program one.
         self.process(11, "/work/bench", "--compare", "t3-claude")
         self.process(12, "/usr/bin/dash", "bench.sh", "all", "t3-claude", argv0="/bin/sh")
         jobs, _ = watcher.jobs_now(self.group, OLD)
-        self.assertEqual(watcher.counted(jobs), "bench, dash, 2 git, node")
+        self.assertEqual(watcher.counted(jobs), "bench, dash, 2 git, 2 node")
         # Another user's program can't be looked at.
         self.process(9, "/usr/bin/sudo", name="sudo")
-        real = Path.readlink
-        with patch.object(Path, "readlink", lambda path: (_ for _ in ()).throw(PermissionError()) if path == self.proc / "9/exe" else real(path)):
-            self.assertIn("sudo", watcher.jobs_now(self.group, OLD)[0])
+        for name, hidden in (("readlink", "exe"), ("read_text", "comm")):
+            def refuse(path, *args, real=getattr(Path, name), hidden=hidden, **options):
+                if path == self.proc / "9" / hidden:
+                    raise PermissionError
+                return real(path, *args, **options)
+
+            with patch.object(Path, name, refuse):
+                self.assertIn("unknown" if hidden == "comm" else "sudo", watcher.jobs_now(self.group, OLD)[0])
 
     def test_only_a_job_that_outlasts_the_patience_counts(self):
         clock = [0.0]
@@ -645,6 +689,7 @@ class WatcherTest(unittest.TestCase):
                 # The second one of a check is the last look.
                 looks.append(self.now)
                 if looks.count(self.now) == 2:
+                    self.assertIn("ExecStart", [arg for call in self.output.call_args_list for arg in call.args])
                     change()
                     return real(*args)
                 return found
@@ -667,6 +712,9 @@ class WatcherTest(unittest.TestCase):
             with self.subTest(change=change.__name__):
                 self.now += 10_000
                 self.jobs.return_value = ({}, {})
+                # Nothing slow comes after the last look, so systemd is asked before it.
+                if change is another_unit:
+                    change()
                 with patch.object(watcher, "look", last_look(change)):
                     self.assertIn(f"Waiting: {reason}\n", self.follow(330))
         restart.assert_not_called()
@@ -720,7 +768,8 @@ class WatcherTest(unittest.TestCase):
                     self.cli("--notify-thread", NEW, thread)
                 self.assertEqual(2, exc.exception.code)
                 self.assertIsNone(watcher.notification(self.key))
-        self.cli("--notify-thread", NEW, "local")
+        self.assertEqual(self.cli("--notify-thread", NEW, "local"),
+                         f"Activation notice armed for this staging of {NEW}.\nAutomatic restart: on, but the watcher is not running\n")
         self.assertEqual("local", watcher.notification(self.key))
 
     def test_notice_follows_a_verified_activation_only(self):
@@ -773,17 +822,18 @@ class WatcherTest(unittest.TestCase):
         self.listen()
         watcher.record(self.key, "notify", "thread")
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("send", 30)) as send:
-            self.assertIn("Activated, but follow-up failed", self.follow())
+            self.assertIn("The new version runs, but the notice may not have been sent (TimeoutExpired).", self.follow())
             send.assert_called_once()
         self.assertEqual("attempted", watcher.disposition(self.key))
 
     def test_cli_can_cancel_and_resume_but_cannot_rearm_an_attempt(self):
         server = self.listen()
         self.cli("--cancel")
-        self.assertIn("Waiting: this update was skipped", self.follow(120))
+        self.assertIn(watcher.DONE["skipped"], self.follow(120))
         self.assertEqual(server.asked, [])
-        self.assertIn("This update was skipped, so it is not tried again.", self.cli())
-        self.cli("--arm")
+        self.assertIn(watcher.DONE["skipped"], self.cli())
+        self.unit["environment"] = "A=1"
+        self.assertEqual(self.cli("--arm"), f"This update is no longer held back.\nAutomatic restart: {watcher.REPORTS}, but the watcher is not running\n")
         watcher.record(self.key, "attempted")
         with self.assertRaises(watcher.Cancel):
             self.cli("--arm")

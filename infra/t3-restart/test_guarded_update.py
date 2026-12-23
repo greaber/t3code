@@ -458,16 +458,17 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
                 time.sleep(0.05)
             watcher = runpy.run_path(str(WATCHER))
             watcher["database"].__globals__["DATA"] = lab.data
+            both = {f"thread {thread}" for thread in (running, ended)}
             moved = watcher["held_runs"]([lab.runs(thread)[0][0] for thread in (running, ended)])
-            self.assertEqual(watcher["check_moved"](*moved), (set(), {running, ended}))
+            self.assertEqual(watcher["check_moved"](*moved), (set(), both))
             # Nothing is parked for a server that dies.
             os.kill(pid, 9)
             deadline = time.monotonic() + 60
-            while watcher["check_moved"](*moved)[0] != {running, ended}:
+            while watcher["check_moved"](*moved)[0] != both:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.2)
             lab.serving(lab.version)
-            self.assertEqual(watcher["check_moved"](*moved), ({running, ended}, set()))
+            self.assertEqual(watcher["check_moved"](*moved), (both, set()))
 
     def test_the_watcher_before_this_one_can_take_over_again(self):
         with self.lab() as (lab, _):
