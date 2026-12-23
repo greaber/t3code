@@ -103,15 +103,15 @@ everything again. The older request, which names the turns itself, stays for the
 The watcher adds only what the server can't know about itself: what systemd runs and will start, and
 programs that the server runs outside any thread, such as a clone.
 
-Codex and Claude always have to move. Agents without a host of their own, such as Antigravity, can't.
-Such a turn may be cut only if nothing it started is running and recovery continues it, so it loses
-no more than its current step. Records alone can't prove that, so T3 also counts the programs in the
-agent's scope. An Antigravity turn's own open question doesn't hold it back: the question stays, and
-the answer starts the next turn. That is only safe if the answer comes next. So a queued message, a
-subagent whose report would start a turn, or a parent or workflow that waits for the turn blocks. An
-agent without a scope of its own blocks the restart. A command it starts after the last check, in
-the seconds before the server stops, is cut with it. Freezing the scope would prevent that, but then
-the agent can't end cleanly.
+Codex and Claude always have to move. Agents without a host of their own, such as Antigravity,
+can't. Such a turn may be cut only if nothing it started is running and recovery continues it, so it
+loses no more than its current step. Records alone can't prove that, so T3 also counts the programs
+in the agent's scope. An Antigravity turn's own open question doesn't hold it back: the question
+stays, and the answer starts the next turn. That is only safe if the answer comes next. So another
+open question, a queued message, a subagent that works or whose result is not delivered, or a parent
+or workflow that waits for the turn blocks. An agent without a scope of its own blocks the restart.
+A command it starts after the last check, in the seconds before the server stops, is cut with it.
+Freezing the scope would prevent that, but then the agent can't end cleanly.
 
 A program that an idle agent left behind blocks the restart too, because it would end with the agent.
 An MCP server is not such a program. T3 tells the two apart by stdin and stdout: agents talk to their
@@ -132,7 +132,8 @@ without a reservation still moves it. A wake that a reservation refuses is not l
 for the end, and is then decided anew. One that is queued behind a running turn moves along. Its
 message keeps its ID, so the next server's request for the same wake finds the run that exists. If
 that server can't take the session over, Claude's buffered frames are gone and the run can't show
-them. Recovery then names the report to the continued agent instead.
+them. So recovery sends the report's text again as an ordinary message. It comes after the
+continuation, because a turn that starts first would replace that.
 
 ### Live Claude turns on Linux
 

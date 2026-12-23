@@ -6760,7 +6760,7 @@ interface SavedClaudeSession {
   readonly updates: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
   /** Buffered outcomes the subagents' cards already show. */
   readonly appliedOutcomes: ReadonlyArray<SDKMessage>;
-  /** What was noted about buffered messages when they arrived. Releases before .39 save neither. */
+  /** What was noted about buffered messages when they arrived. Releases before .40 save neither. */
   readonly arrivals?: ReadonlyArray<{
     readonly message: SDKMessage;
     readonly at: DateTime.Utc | undefined;
