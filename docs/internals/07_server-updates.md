@@ -108,9 +108,10 @@ Such a turn may be cut only if nothing it started is running and recovery contin
 no more than its current step. Records alone can't prove that, so T3 also counts the programs in the
 agent's scope. An Antigravity turn's own open question doesn't hold it back: the question stays, and
 the answer starts the next turn. That is only safe if the answer comes next. So a queued message, a
-subagent whose report would start a turn, or a parent or workflow that waits for the turn blocks. An agent without a scope of its own blocks the restart. A command it starts after the
-last check, in the seconds before the server stops, is cut with it. Freezing the scope would prevent
-that, but then the agent can't end cleanly.
+subagent whose report would start a turn, or a parent or workflow that waits for the turn blocks. An
+agent without a scope of its own blocks the restart. A command it starts after the last check, in
+the seconds before the server stops, is cut with it. Freezing the scope would prevent that, but then
+the agent can't end cleanly.
 
 A program that an idle agent left behind blocks the restart too, because it would end with the agent.
 An MCP server is not such a program. T3 tells the two apart by stdin and stdout: agents talk to their

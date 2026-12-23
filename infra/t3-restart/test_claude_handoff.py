@@ -629,7 +629,8 @@ class LiveHandoff(unittest.TestCase):
             with lab.server():
                 told = lambda: [raw for _, _, raw in model.requests if "before you could act on these reports" in raw]
                 model.wait(told, "note about the report")
-                self.assertRegex(told()[0], r"before you start it again:\\n- task: [^\n]*back-bg")
+                # Claude names no job here, so T3's own words have to do.
+                self.assertIn(r"before you start it again:\n- task: Background task completed.\n", told()[0])
 
     @unittest.skipUnless(os.getenv("T3_HANDOFF_NEXT_CLI"), "requires a second build")
     def test_a_turn_survives_an_update_that_rolls_back_and_one_that_commits(self):

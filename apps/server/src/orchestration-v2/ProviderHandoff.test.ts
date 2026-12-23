@@ -759,7 +759,18 @@ describe("a restart the server decides itself", () => {
       beside("runtimeRequests", other("user_input", "message")),
       true,
     ],
-    ["another agent", asked, false, "cursor"],
+    [
+      "another agent",
+      {
+        ...asked,
+        runtimeRequests: asked.runtimeRequests.map((request) => ({
+          ...request,
+          nativeRequestRef: { driver: "cursor", nativeId: "question-g" },
+        })),
+      },
+      false,
+      "cursor",
+    ],
     [
       "a conversation nobody can resume",
       {

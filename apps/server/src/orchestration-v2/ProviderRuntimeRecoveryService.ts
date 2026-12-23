@@ -271,11 +271,10 @@ const answerableLater = (
 const withoutQuestion = (projection: RecoveryState, driver: string): RecoveryState => {
   const { thread, runtimeRequests, subagents, turnItems } = projection;
   const questionItems = questionItemsOf(projection);
-  const [asked, ...others] = answerableLater(projection, questionItems);
+  const [asked] = answerableLater(projection, questionItems);
   const question = asked && questionItems.get(asked.id);
   if (
     question === undefined ||
-    others.length > 0 ||
     driver !== "antigravity" ||
     isDelegatedAppThread(thread) ||
     thread.workflowRun !== undefined ||
