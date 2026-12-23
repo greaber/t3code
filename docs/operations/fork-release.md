@@ -244,8 +244,9 @@ From `0.1.13-grant.36` a server with both restart flags logs `orchestration-v2.r
 the answer changes, at most once a minute. `allowed` means that a restart loses nothing but steps that
 are repeated. `moves` counts the turns that go on in the next version, and `waits` gives the reasons
 to wait. `cuts` counts turns that can never move, such as Antigravity's: `running` ones block the
-restart, and `continued` ones are cut and pick up by themselves. The log holds no text from threads.
-The installed watcher doesn't use this yet.
+restart, and `continued` ones are cut and pick up by themselves. `left` names the thread and the
+programs that an idle agent left running. The log holds no text from threads and no arguments. The
+installed watcher doesn't use this yet.
 
 To exercise it in isolation, set `T3_HANDOFF_CLI` and optionally `T3_HANDOFF_NEXT_CLI` to two
 unpacked Linux `t3` executables and `T3_HANDOFF_CLAUDE` to the native Claude Code executable. Run

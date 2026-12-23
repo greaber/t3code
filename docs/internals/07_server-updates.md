@@ -113,8 +113,13 @@ A program that an idle agent left behind blocks the restart too, because it woul
 An MCP server is not such a program. T3 tells the two apart by stdin and stdout: agents talk to their
 helpers over both and give no command a pipe on both.
 
-T3 tool calls get a moment to finish before a reservation, and new ones wait for its end. All Codex
-threads share one process, so one of them can hold back the rest.
+T3 tool calls get a moment to finish before a reservation, and new ones wait for its end. So does
+terminal input. All Codex threads share one process, so one of them can hold back the rest.
+
+A reservation also stops reading Codex and Claude, so what the commit was allowed for is what moves.
+If it is given up, the server reads on. Claude repeats its open permission and hook requests only to a
+new server, so the host keeps them for the old one. A host from `0.1.13-grant.36` drops them, and is
+read until it parks. A wake that a reservation refuses is not lost either. It waits for the end.
 
 ### Live Claude turns on Linux
 
