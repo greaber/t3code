@@ -91,3 +91,30 @@ runs and preserves eligible questions as messages even if the old host might sti
 If T3 cannot confirm that the host stopped, it skips automatic continuation for that session.
 The next attempt to open it must confirm shutdown before starting a replacement. A pending question
 or approval also blocks automatic continuation. An unclaimed host expires even if the server never returns.
+
+### Live Claude turns on Linux
+
+`T3CODE_DURABLE_CLAUDE=1` runs new Claude sessions under the same kind of host, independently of
+the Codex setting. The rules above apply, with these differences:
+
+- **Stdio.** Claude serves no socket, so the [host bridges its stdio](../../apps/server/src/process/claudeBridge.ts)
+  and a server detaches at an exact line. Each server initializes Claude again. That request must
+  repeat the original setup, or the conversation loses its instructions and its prompt cache.
+  Claude then lists its open approvals and questions again, but not an MCP server's.
+- **A saved session, not a replay.** Replaying Claude's output from the start of the turn cannot
+  rebuild work an earlier turn started, and it sends every old update again. The adapter saves its
+  own state instead, so a change to that state is a new
+  [format](../../apps/server/src/orchestration-v2/Adapters/ClaudeHandoff.ts). A test pins the fields.
+- **Idle sessions move too.** One with background work rejoins as its last run, already ended, so
+  late results still reach their cards. Its native subagents have their own thread rows, which
+  recovery must leave alone as well.
+- **Startup order.** The model check and `/mcp` open only after handoffs finish. A rejoin that waits
+  for either one deadlocks until its deadline.
+- **Tool calls.** Closing the routes fails a running T3 tool call, though it may have taken effect. A
+  planned restart therefore holds new calls and waits briefly for running ones first. A session
+  whose call outlasts that wait takes ordinary recovery.
+- **Stopping.** A host confirms that everything Claude started is gone before it frees the session.
+  It empties a systemd scope only if that scope was created for its own launch. A matching name
+  proves nothing: a T3 server that an agent starts runs inside that agent's scope.
+
+The idle watcher does not move Claude sessions yet. It still waits for their turns and background work.
