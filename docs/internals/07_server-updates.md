@@ -107,6 +107,8 @@ the Codex setting. The rules above apply, with these differences:
   [format](../../apps/server/src/orchestration-v2/Adapters/ClaudeHandoff.ts). A test pins the fields.
 - **Idle sessions move too.** One with background work rejoins as its last run, already ended, so
   late results still reach their cards.
+- **Snoozed threads move too.** Recovery never continues a snoozed thread, so a turn left behind
+  would stay cut off.
 - **Several runs can listen.** A subagent's updates belong to the run that launched it, even after a
   later run starts. Each such run rejoins as a listener, and all of them subscribe before the session
   repeats its open updates. Subagents have their own thread rows, which recovery must leave alone.
@@ -120,7 +122,8 @@ the Codex setting. The rules above apply, with these differences:
 - **Stopping.** Claude and everything it starts live in a child of the host's own systemd scope, and
   the kernel ends that group at once. The host takes a scope only if it was created for its own
   launch. A matching name proves nothing: a T3 server that an agent starts runs inside that agent's
-  scope. Without such a scope Claude is not hosted, and a restart interrupts it as before.
+  scope. Without such a scope Claude is not hosted, and a restart interrupts it as before. Force
+  stop kills only that child group, so the host holds the session until Claude is gone.
 - **Older releases.** One without this handoff can't see a parked Claude and would start a second.
   A server that knows an older version comes next does not park.
 
