@@ -513,10 +513,7 @@ function unimplemented(detail: string) {
   );
 }
 
-type DirectCalls = Pick<
-  ProviderAdapter.ProviderAdapterV2SessionRuntime,
-  "mcpApps" | "mcpSignIn" | "stopTask"
->;
+type DirectCalls = Pick<ProviderAdapter.ProviderAdapterV2SessionRuntime, "mcpApps" | "mcpSignIn">;
 
 const makeProviderAdapter = Effect.fnUntraced(function* (
   state: Ref.Ref<TestProviderRuntimeState>,
@@ -2162,7 +2159,6 @@ it.effect("ProviderSessionManagerV2 holds calls that reach the agent without a c
         readResource: call("read resource"),
       },
       mcpSignIn: { start: call("start sign-in"), complete: call("complete sign-in") },
-      stopTask: call("stop task"),
     };
     yield* Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
@@ -2177,7 +2173,7 @@ it.effect("ProviderSessionManagerV2 holds calls that reach the agent without a c
         events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
       });
       const open = { threadId, providerSessionId, modelSelection, runtimePolicy };
-      const { mcpApps, mcpSignIn, stopTask } = yield* manager.open(open);
+      const { mcpApps, mcpSignIn } = yield* manager.open(open);
       assert.isTrue(yield* admission.pause);
       const input = {} as never;
       const calling = yield* Effect.forkChild(
@@ -2188,7 +2184,6 @@ it.effect("ProviderSessionManagerV2 holds calls that reach the agent without a c
             mcpApps!.readResource(input),
             mcpSignIn!.start(input),
             mcpSignIn!.complete(input),
-            stopTask!(input),
           ],
           { concurrency: "unbounded" },
         ),
@@ -2198,7 +2193,7 @@ it.effect("ProviderSessionManagerV2 holds calls that reach the agent without a c
       yield* admission.beginCancellation;
       yield* admission.resume;
       yield* Effect.yieldNow;
-      assert.lengthOf(calls, 6);
+      assert.lengthOf(calls, 5);
       // One under way has no answer yet, so nothing can be reserved.
       assert.isFalse(yield* admission.pause);
       yield* Deferred.succeed(running, undefined);

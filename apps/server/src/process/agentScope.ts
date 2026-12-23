@@ -12,6 +12,7 @@ import {
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -47,6 +48,9 @@ const isGone = (error: PlatformError.PlatformError) => {
   const code = (error.reason.cause as NodeJS.ErrnoException | undefined)?.code ?? "";
   return error.reason._tag === "NotFound" || code === "ESRCH" || code === "ENODEV";
 };
+
+// A host gives up on its launch after ten seconds.
+const LAUNCH_MS = 60_000;
 
 /** What launched a scope, from its name. */
 const agentOf = (unit: string) => /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
@@ -286,8 +290,9 @@ export const make = Effect.gen(function* () {
 
   // `shared` scopes serve other threads too: tracked only for OOM diagnosis on old systemd.
   const scopeByThread = new Map<string, { unit: string; oomKilled: boolean; shared: boolean }>();
-  // Agents hosted beside the owned slice, where other servers have theirs too. Whether each was seen.
-  const hostedUnits = new Map<string, boolean>();
+  // Agents hosted beside the owned slice, where other servers have theirs too. A scope that is
+  // missing is still being launched until this time, and gone after it.
+  const hostedUnits = new Map<string, number>();
 
   const readScope = Effect.fn("agentScope.readScope")(function* (systemctl: string, unit: string) {
     const shown = yield* run(systemctl, [
@@ -509,7 +514,13 @@ export const make = Effect.gen(function* () {
   const programsIn = (directory: string) =>
     scopeProcesses(directory).pipe(
       Effect.map((pids) => findPrograms(pids, isT3Executable)),
-      Effect.catch((error) => Effect.succeed(isGone(error) ? undefined : ["unknown"])),
+      // A group inside can end during the search, which says nothing about the scope.
+      Effect.catch(() =>
+        fileSystem.exists(directory).pipe(
+          Effect.map((exists) => (exists ? ["unknown"] : undefined)),
+          Effect.orElseSucceed(() => ["unknown"]),
+        ),
+      ),
     );
   const programs: NonNullable<AgentScopeShape["programs"]> = Effect.fn("AgentScope.programs")(
     function* (skip) {
@@ -534,12 +545,13 @@ export const make = Effect.gen(function* () {
         const threadId = threadOf.get(unit);
         if (agent === undefined || agent === "preview-browser") continue;
         if (threadId !== undefined && skip.has(threadId)) continue;
-        const seen = hostedUnits.get(unit);
-        const programs = yield* programsIn(path.join(seen === undefined ? owned : root, unit));
-        if (programs !== undefined) {
-          if (seen === false) hostedUnits.set(unit, true);
-          found.push({ agent, threadId, programs });
-        } else if (seen === true) hostedUnits.delete(unit);
+        const missingUntil = hostedUnits.get(unit);
+        const directory = path.join(missingUntil === undefined ? owned : root, unit);
+        const programs = yield* programsIn(directory);
+        if (programs !== undefined) found.push({ agent, threadId, programs });
+        if (missingUntil === undefined) continue;
+        if (programs !== undefined) hostedUnits.set(unit, 0);
+        else if (missingUntil <= (yield* Clock.currentTimeMillis)) hostedUnits.delete(unit);
       }
       return found;
     },
@@ -594,7 +606,8 @@ export const make = Effect.gen(function* () {
       const owned = threadId !== undefined && !continuing;
       if (threadId !== undefined)
         yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
-      if (owned && survivesRestart === true) hostedUnits.set(unit, false);
+      if (owned && survivesRestart === true && shared !== true)
+        hostedUnits.set(unit, (yield* Clock.currentTimeMillis) + LAUNCH_MS);
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
@@ -624,7 +637,7 @@ export const make = Effect.gen(function* () {
       const scope = yield* systemd;
       if (scope === undefined) return;
       yield* track(scope.systemctl, threadId, unit);
-      hostedUnits.set(unit, false);
+      hostedUnits.set(unit, 0);
     }),
     programs,
     codexPrograms,

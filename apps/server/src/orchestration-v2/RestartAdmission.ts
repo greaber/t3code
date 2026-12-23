@@ -12,6 +12,7 @@ export const RestartAdmission = Context.Reference<
 export function makeRestartAdmission() {
   const accepting = Latch.makeUnsafe(true);
   let cancelling = false;
+  let shuttingDown = false;
   let active = 0;
   const enter = Effect.sync(() => {
     if (!accepting.isOpen()) return false;
@@ -32,6 +33,14 @@ export function makeRestartAdmission() {
     },
     pause: Effect.sync(() => !cancelling && active === 0 && accepting.closeUnsafe()),
     whenOpen: accepting.await,
+    /**
+     * From now on nothing gives a reservation up. Sessions are parked from it, or closed. Reading
+     * them again or releasing their tool calls would come after T3's tool endpoint has closed.
+     */
+    shutDown: Effect.sync(() => {
+      shuttingDown = true;
+    }),
+    isShuttingDown: () => shuttingDown,
     // A held MCP mutation can arrive as soon as the first helper resumes.
     beginCancellation: Effect.sync(() => {
       cancelling = true;
@@ -74,7 +83,7 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
 ) {
   if (!(yield* admission.pause)) return;
   const attempted: RestartParticipant[] = [];
-  const cancel = admission.beginCancellation.pipe(
+  const giveUp = admission.beginCancellation.pipe(
     Effect.andThen(
       Effect.suspend(() =>
         Effect.forEach(attempted, (item) => item.cancel.pipe(Effect.ignoreCause({ log: true })), {
@@ -86,6 +95,7 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
     Effect.ensuring(admission.resume),
     Effect.uninterruptible,
   );
+  const cancel = Effect.suspend(() => (admission.isShuttingDown() ? Effect.void : giveUp));
   let held = false;
   return yield* Effect.gen(function* () {
     if (inspect !== "idle") {

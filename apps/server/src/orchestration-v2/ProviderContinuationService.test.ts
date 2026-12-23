@@ -604,6 +604,7 @@ describe("ProviderContinuationService", () => {
         const admission = makeRestartAdmission();
         const refusals = yield* Queue.unbounded<void>();
         const cleared = yield* Deferred.make<void>();
+        const asked = yield* Queue.unbounded<void>();
         let current = true;
         let thread = projection.thread;
         yield* Effect.gen(function* () {
@@ -611,9 +612,15 @@ describe("ProviderContinuationService", () => {
           assert.isTrue(yield* admission.pause);
           yield* requests.offer({
             // Cursor decides as soon as it is asked.
-            ...request((effect) => (current ? Effect.asSome(effect) : Effect.succeedNone)),
+            ...request((effect) =>
+              Effect.andThen(
+                Queue.offer(asked, undefined),
+                current ? Effect.asSome(effect) : Effect.succeedNone,
+              ),
+            ),
             clearIfCurrent: () => Deferred.succeed(cleared, undefined).pipe(Effect.asVoid),
           });
+          yield* Queue.take(asked);
           yield* Queue.take(refusals);
           if (change === "stopped") current = false;
           if (change === "archived") thread = { ...thread, archivedAt: yield* DateTime.now };
@@ -623,7 +630,7 @@ describe("ProviderContinuationService", () => {
           }
           yield* admission.resume;
           if (change === "archived") yield* Deferred.await(cleared);
-          for (let turn = 0; turn < 5; turn++) yield* Effect.yieldNow;
+          if (change === "stopped") yield* Queue.take(asked);
           assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
         }).pipe(
           Effect.provide(

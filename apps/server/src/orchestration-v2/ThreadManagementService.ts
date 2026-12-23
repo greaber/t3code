@@ -71,6 +71,7 @@ import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { RestartAdmission, trackWhenOpen } from "./RestartAdmission.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
 import { cancelledBeforeStart, latestRestartContinuation } from "./RestartBackgroundNote.ts";
@@ -634,6 +635,7 @@ const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 
 const make = Effect.gen(function* () {
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  const admitted = trackWhenOpen(yield* RestartAdmission);
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const layerScope = yield* Effect.scope;
@@ -1727,7 +1729,9 @@ const make = Effect.gen(function* () {
         ),
       );
     },
-    (effect, input) => effect.pipe((effect) => threadDispatch.withLock(input.threadId, effect)),
+    // It reaches the agent without a command, so it waits for a reserved restart by itself. Not under
+    // the lock, which others need meanwhile.
+    (effect, input) => admitted(threadDispatch.withLock(input.threadId, effect)),
   );
 
   const awaitBackgroundTasks: ThreadManagementServiceShape["awaitBackgroundTasks"] = Effect.fn(

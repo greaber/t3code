@@ -696,6 +696,8 @@ const layerPrepareRestart = Layer.effectDiscard(
   Effect.gen(function* () {
     const { T3CODE_DURABLE_CLAUDE } = yield* HostProcess.Environment;
     const { prepareRestart } = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const admission = yield* RestartAdmission;
+    if (admission !== undefined) yield* Effect.addFinalizer(() => admission.shutDown);
     if (T3CODE_DURABLE_CLAUDE !== "1" || prepareRestart === undefined) return;
     const context =
       yield* Effect.context<Effect.Services<ReturnType<typeof nextServerRejoinsClaude>>>();

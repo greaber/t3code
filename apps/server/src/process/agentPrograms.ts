@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 
 // These can start the agent as a child of their own instead of becoming it.
 const LAUNCHER = /^(?:sh|dash|bash|zsh|node|bun|deno|volta-shim)$/;
+const AGENT = /^(?:codex|claude|agy|antigravity|cursor-agent|muse|opencode|pi)$/;
 const MAX_NAMES = 5;
 
 interface Process {
@@ -12,14 +13,19 @@ interface Process {
   readonly args: readonly string[];
   readonly isT3: boolean;
   /** Where stdin and stdout lead, if both can be told. */
-  readonly stdio: string | undefined;
+  readonly ends: readonly [string, string] | undefined;
 }
 
+/** Claude's executable is named after its version. */
+const nameOf = (executable: string) =>
+  /\/claude\/versions\/[^/]+$/.test(executable)
+    ? "claude"
+    : NodePath.basename(executable.replace(/ \(deleted\)$/, ""));
+
 /**
- * Names of a scope's processes that the agent there started as commands, a few of them. A child it
- * talks to over stdin and stdout, such as an MCP server, is its helper instead, with everything below
- * it. Agents give no command a pipe on both. A command that detached itself has lost its parent and
- * counts.
+ * Names of a few processes that the agent started as commands. It gives only a helper, such as an MCP
+ * server, a pipe of its own to each of stdin and stdout. A helper can pass both on, as `npx` does,
+ * but what it starts itself counts. So does any doubt: the opposite mistake would lose a job.
  */
 export function findPrograms(
   scope: ReadonlySet<string>,
@@ -44,20 +50,18 @@ export function findPrograms(
     const command = text(pid, "cmdline");
     const executable = link(pid, "exe");
     if (status === undefined || command === undefined || executable === undefined) return undefined;
-    const ends = [link(pid, "fd/0"), link(pid, "fd/1")];
+    const [input, output] = [link(pid, "fd/0"), link(pid, "fd/1")];
     const hidden = status === null || command === null || executable === null;
     const args = command?.split("\0") ?? [];
     return {
       // One that can't be looked at has no parent here, so nothing excuses it.
       parent: hidden ? "" : (status.slice(status.lastIndexOf(") ") + 2).split(" ")[1] ?? ""),
-      name: executable
-        ? NodePath.basename(executable.replace(/ \(deleted\)$/, ""))
-        : (/\((.*)\)/s.exec(status ?? "")?.[1] ?? "unknown"),
+      name: executable ? nameOf(executable) : (/\((.*)\)/s.exec(status ?? "")?.[1] ?? "unknown"),
       args,
       // An agent can run T3's own executable too, so only its host is taken for T3 in here.
       isT3:
         !hidden && isT3Executable(executable) && (!scope.has(pid) || args.includes("__codex-host")),
-      stdio: ends.every((end) => typeof end === "string") ? ends.join() : undefined,
+      ends: input && output ? [input, output] : undefined,
     };
   };
   const known = new Map<string, Process | undefined>();
@@ -66,44 +70,41 @@ export function findPrograms(
     return known.get(pid);
   };
 
+  /** How a process got its stdin and stdout: its parent's, a pipe of its own to each, or otherwise. */
+  const linkOf = ({ ends, parent }: Process) => {
+    const above = find(parent)?.ends;
+    if (!ends) return undefined;
+    if (ends[0] === above?.[0] && ends[1] === above[1]) return "passed on";
+    const piped = ends.every((end, at) => /^(?:pipe|socket):/.test(end) && end !== above?.[at]);
+    return piped ? "own pipes" : undefined;
+  };
+
+  // Whatever T3 started is the agent or its launcher.
   const agents = new Set<string>();
   for (const pid of scope) if (find(find(pid)?.parent ?? "")?.isT3) agents.add(pid);
-  // A launcher that stays passes its stdin and stdout on to the agent it is named after. Anything
-  // else that shares them could be a command, and then hiding what is below it would lose a job.
   for (const pid of scope) {
-    const process = find(pid);
-    if (!process?.stdio || LAUNCHER.test(process.name)) continue;
-    const passed = [pid];
-    let named = false;
-    let at = process.parent;
-    for (;;) {
-      const launcher = find(at);
-      if (launcher?.stdio !== process.stdio || !LAUNCHER.test(launcher.name)) break;
-      named ||= launcher.args.slice(0, 2).some((arg) => NodePath.parse(arg).name === process.name);
-      if (agents.has(at)) {
-        if (named) for (const each of passed) agents.add(each);
-        break;
-      }
-      passed.push(at);
-      at = launcher.parent;
+    if (!AGENT.test(find(pid)?.name ?? "")) continue;
+    const chain: string[] = [];
+    let at = pid;
+    for (
+      let process = find(at);
+      process && linkOf(process) && !agents.has(at);
+      process = find(at)
+    ) {
+      chain.push(at);
+      at = process.parent;
+      if (!LAUNCHER.test(find(at)?.name ?? "")) break;
+      if (agents.has(at)) for (const each of chain) agents.add(each);
     }
   }
 
-  const helpers = new Map<string, boolean>();
   const isHelper = (pid: string): boolean => {
-    const known = helpers.get(pid);
-    if (known !== undefined) return known;
     const process = find(pid);
-    const over = process?.parent ?? "";
-    const talks = /^(?:pipe|socket):.*,(?:pipe|socket):/.test(process?.stdio ?? "");
-    const helper =
-      !agents.has(pid) &&
-      (agents.has(over)
-        ? // The second is the shell that ends a Claude whose server is gone.
-          (talks && process?.stdio !== find(over)?.stdio) || !!process?.args.includes("t3-claude")
-        : scope.has(over) && isHelper(over));
-    helpers.set(pid, helper);
-    return helper;
+    if (!process || agents.has(pid)) return false;
+    if (!agents.has(process.parent))
+      return linkOf(process) === "passed on" && isHelper(process.parent);
+    // The second is the shell that ends a Claude whose server is gone.
+    return linkOf(process) === "own pipes" || process.args.includes("t3-claude");
   };
   const names = [...scope].flatMap((pid) => {
     const process = find(pid);

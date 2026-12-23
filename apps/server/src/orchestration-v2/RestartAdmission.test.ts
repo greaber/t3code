@@ -67,6 +67,25 @@ it.effect.each(["inspect", "empty", "reserve", "confirm", "outbox", "accepted"] 
     }),
 );
 
+it.effect.each(["held", "not complete yet"])(
+  "gives up no reservation once the server shuts down (%s)",
+  (stage) =>
+    Effect.gen(function* () {
+      const gate = makeRestartAdmission();
+      let cancelled = false;
+      const participant: RestartParticipant = {
+        reserve: Effect.as(gate.shutDown, stage === "held"),
+        confirm: Effect.succeed(true),
+        cancel: Effect.sync(() => void (cancelled = true)),
+      };
+      const hold = yield* reserveAll(gate, Effect.succeed([participant]), Effect.succeed(true));
+      assert.strictEqual(hold !== undefined, stage === "held");
+      yield* hold?.cancel ?? Effect.void;
+      assert.isFalse(cancelled);
+      assert.isFalse(yield* gate.track(Effect.succeed(true), Effect.succeed(false)));
+    }),
+);
+
 it.effect(
   "lets held tool calls dispatch before releasing the first helper while excluding a new reservation",
   () =>

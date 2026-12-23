@@ -158,8 +158,10 @@ export function startClaudeBridge(
   let keptStderr = "";
   const attached = Promise.withResolvers<void>();
 
-  /** Only what was said while nobody read is kept. */
+  /** What Claude said while nobody read it. */
   const sendKept = () => {
+    if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
+    keptStderr = "";
     for (const { frame, only } of kept.splice(0)) if (!only || only === reader) send(frame);
     keptSize = 0;
   };
@@ -205,8 +207,6 @@ export function startClaudeBridge(
         reader = socket;
         live = true;
         attached.resolve();
-        if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
-        keptStderr = "";
         sendKept();
         // Otherwise its own "drain" resumes Claude, once this server has read what was kept.
         if (!socket.writableNeedDrain) setFlow("resume");

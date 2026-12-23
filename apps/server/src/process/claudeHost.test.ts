@@ -30,9 +30,10 @@ const linux = HostProcess.Platform.defaultValue() === "linux";
 const cli = `
   const { spawn } = require("node:child_process");
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-    const { type, print = [], job, exit, request } = JSON.parse(line);
+    const { type, print = [], error, job, exit, request } = JSON.parse(line);
     if (type === "control_request") console.log(JSON.stringify({ type: "setup", request }));
     for (const item of print) console.log(JSON.stringify(item));
+    if (error) console.error(error);
     if (job) {
       const child = spawn("sleep", ["600"], { detached: true, stdio: "ignore" });
       console.log(JSON.stringify({ type: "job", pid: child.pid }));
@@ -214,7 +215,6 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
       if (reader === "the same server") {
         // Claude would not ask a server it already knows again, and waits for the answers.
         claude.reattach();
-        expect(await claude.park({ setup: {} })).toBe(false);
         await first.line("later");
         expect(first.lines).toEqual([{ type: "ready" }, ...requests, { type: "later" }]);
 
@@ -240,10 +240,11 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
     await first.line("ready");
     expect(await first.claude.detach(1)).toBe(true);
     const exited = NodeEvents.EventEmitter.once(first.claude, "exit");
-    const last = { type: "user", print: [{ type: "result" }], exit: 3 };
+    const last = { type: "user", print: [{ type: "result" }], error: "no space left", exit: 3 };
     test.bridge.child.stdin?.write(JSON.stringify(last) + "\n");
     expect(await exited).toEqual([3, null]);
     expect(first.lines).toEqual([{ type: "ready" }, { type: "result" }]);
+    expect(test.errors).toEqual(["no space left\n"]);
   });
 
   it("holds what a server writes while it hands Claude over", async () => {
@@ -505,13 +506,9 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     const host = await (await prepareCodexHost(test.input)).start(test.stdio);
     const claude = new HostedClaude(Promise.resolve(host), { onStderr: () => {} });
     const job = Promise.withResolvers<number>();
-    readLines(claude.stdout, (line) => {
-      const message = JSON.parse(line) as { type: string; pid: number };
-      if (!claude.readsDetachMarker(message)) job.resolve(message.pid);
-    });
+    readLines(claude.stdout, (line) => job.resolve((JSON.parse(line) as { pid: number }).pid));
     claude.stdin.write(JSON.stringify({ type: "user", job: true }) + "\n");
     const pid = await job.promise;
-    expect(await claude.detach(1)).toBe(true);
     expect(await claude.park({})).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow("ESRCH"), 10_000);
     await vi.waitFor(

@@ -1,8 +1,9 @@
-import { expect, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
   MessageId,
+  NodeId,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
@@ -38,6 +39,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import {
   ThreadWorktreeRestore,
@@ -1320,6 +1322,73 @@ it.effect.each([
       ]);
       if (teardown.at(-1) === "detach") yield* Deferred.await(tornDown);
       expect(teardowns).toEqual(teardown);
+    }).pipe(Effect.provide(layerTest));
+  }),
+);
+
+it.effect("stopping a workflow waits for a reserved restart without holding up its thread", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:thread-management:stop-workflow");
+    const input = { threadId, subagentId: NodeId.make("node:workflow") };
+    const admission = makeRestartAdmission();
+    const stopped = yield* Deferred.make<void>();
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          get: () =>
+            Effect.succeedSome({
+              stopTask: () => Effect.asVoid(Deferred.succeed(stopped, undefined)),
+            } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: { id: threadId, deletedAt: null },
+              runs: [],
+              subagents: [
+                {
+                  id: input.subagentId,
+                  threadId,
+                  workflow: {},
+                  status: "running",
+                  origin: "provider_native",
+                  driver: "claudeAgent",
+                  providerInstanceId: "claudeAgent",
+                  providerThreadId: "provider-thread",
+                  nativeTaskRef: { nativeId: "task" },
+                },
+              ],
+              providerThreads: [
+                {
+                  id: "provider-thread",
+                  appThreadId: threadId,
+                  driver: "claudeAgent",
+                  providerInstanceId: "claudeAgent",
+                  providerSessionId: "provider-session",
+                },
+              ],
+            } as unknown as OrchestrationV2ThreadProjection),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+      Layer.provide(Layer.succeed(RestartAdmission, admission)),
+      Layer.provideMerge(ThreadCommandExecutor.layer),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ThreadManagementService.ThreadManagementService;
+      const threads = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      assert.isTrue(yield* admission.pause);
+      const stopping = yield* Effect.forkChild(service.stopWorkflow(input), {
+        startImmediately: true,
+      });
+      yield* threads.withLock(threadId, Effect.void);
+      expect(yield* Deferred.isDone(stopped)).toBe(false);
+      yield* admission.resume;
+      yield* Fiber.join(stopping);
+      expect(yield* Deferred.isDone(stopped)).toBe(true);
     }).pipe(Effect.provide(layerTest));
   }),
 );

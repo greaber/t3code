@@ -6951,7 +6951,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     const { setup, scope } = parked;
     if (scope !== undefined) yield* agentScope.adopt?.(threadId, scope) ?? Effect.void;
     const saved = ClaudeHandoff.loadGraph(parked.session) as SavedClaudeSession;
-    return { connection, setup, scope, saved };
+    return { connection, setup, scope, saved, launchSettings: hostLaunch.settings };
   });
 
   return ProviderAdapter.ProviderAdapterV2.of({
@@ -7084,6 +7084,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const interruptedTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
+        let hostedWith:
+          | { readonly cwd: string | null; readonly settings: string | undefined }
+          | undefined;
         const querySessions = new WeakSet<object>();
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
@@ -15094,6 +15097,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             adopting === undefined
               ? yield* describeHostLaunch(turnInput.runtimePolicy.cwd)
               : undefined;
+          hostedWith = {
+            cwd: turnInput.runtimePolicy.cwd,
+            settings: adopting?.launchSettings ?? hostLaunch?.settings,
+          };
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
             .pipe(Effect.orElseSucceed(() => turnInput.runtimePolicy.cwd));
@@ -16365,6 +16372,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           model: "a model change on its way",
           request: "a request to Claude is unanswered",
         };
+        // Files that the launch arguments name can change meanwhile. Then the next server would look
+        // for a host started another way, and stop this one.
+        const isLaunchUnchanged = Effect.suspend(() =>
+          describeHostLaunch(hostedWith?.cwd ?? null).pipe(
+            Effect.map((launch) => launch?.settings === hostedWith?.settings),
+            Effect.orElseSucceed(() => false),
+          ),
+        );
         /** What parking saves, or why this process can't move now. Changes nothing. */
         const prepareHandover = Effect.fnUntraced(function* (
           turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>,
@@ -16376,6 +16391,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (Option.isNone(yield* selectionApplyLock.withPermitsIfAvailable(1)(Effect.void)))
             return MOMENTARY.model;
           if (!hosted.settled()) return MOMENTARY.request;
+          if (!(yield* isLaunchUnchanged)) return "a file its launch arguments name has changed";
           const session = yield* sdkMessageLock.withPermits(1)(saveSession(target, live));
           if ("unsupported" in session) return session.unsupported;
           const parked = {

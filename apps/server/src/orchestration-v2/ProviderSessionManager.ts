@@ -2849,7 +2849,7 @@ export const layerWithOptions = (
       ): ProviderAdapter.ProviderAdapterV2SessionRuntime => {
         const providerSessionId = runtime.providerSessionId;
         const subscribeEvents = makeEventSubscription(eventSubscribers);
-        const { mcpApps, mcpSignIn, parkForRestart, rejoinTurn, stopTask } = runtime;
+        const { mcpApps, mcpSignIn, parkForRestart, rejoinTurn } = runtime;
         const turnMetrics = (operation: string, model?: string) =>
           withMetrics({
             counter: providerTurnsTotal,
@@ -3158,9 +3158,6 @@ export const layerWithOptions = (
               start: (input) => admitted(mcpSignIn.start(input)),
               complete: (input) => admitted(mcpSignIn.complete(input)),
             } satisfies ProviderAdapter.ProviderAdapterV2McpSignIn,
-          }),
-          ...(stopTask && {
-            stopTask: (input: Parameters<typeof stopTask>[0]) => admitted(stopTask(input)),
           }),
           steerTurn: (input) =>
             observeActivity(providerSessionId, scheduleIdleRelease(providerSessionId)).pipe(

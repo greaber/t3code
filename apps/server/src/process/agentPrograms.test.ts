@@ -42,37 +42,93 @@ function programsOf(rows: readonly Row[]) {
   }
 }
 
+const T3Server: Row = [1, 0, T3, none, none];
+
 it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
   {
-    name: "an agent alone, its MCP server behind a launcher, and what that one runs",
+    name: "an agent alone, an MCP server behind npx, and one that ended meanwhile",
     rows: [
-      [1, 0, T3, none, none],
-      [10, 1, "/bin/agy", "pipe:[1]", "pipe:[2]"],
-      [11, 10, "/usr/bin/node", "pipe:[3]", "pipe:[4]"],
+      T3Server,
+      // It moves its own stdout to a log.
+      [10, 1, "/bin/antigravity", "socket:[1]", "/logs/acp.log"],
+      [11, 10, "/usr/bin/node", "pipe:[3]", "pipe:[4]", "/bin/npx"],
       [12, 11, "/usr/bin/dash", "pipe:[3]", "pipe:[4]"],
-      [13, 12, "/bin/server", none, none],
+      [13, 12, "/usr/bin/node", "pipe:[3]", "pipe:[4]", "/lib/server.js"],
       [14],
     ],
     programs: [],
   },
   {
-    name: "a benchmark under an agent whose launcher stays",
+    name: "a Claude, whose executable is named after its version, behind a script",
     rows: [
-      [1, 0, T3, none, none],
-      [10, 1, "/usr/bin/node", "pipe:[1]", "pipe:[2]", "/lib/codex.js"],
-      [11, 10, "/lib/codex", "pipe:[1]", "pipe:[2]"],
-      [12, 11, "/usr/bin/bash", none, "pipe:[5]", "SECRET=1 bench"],
+      T3Server,
+      [10, 1, "/usr/bin/dash", "pipe:[1]", "pipe:[2]", "/home/me/bin/my-claude"],
+      [11, 10, "/home/me/.local/share/claude/versions/2.1.354", "pipe:[1]", "pipe:[2]"],
+      [12, 11, "/usr/bin/dash", none, none, "t3-claude"],
+      [13, 11, "/bin/mcp", "pipe:[3]", "pipe:[4]"],
+    ],
+    programs: [],
+  },
+  {
+    name: "a benchmark that an MCP server started, with pipes of its own or one inherited",
+    rows: [
+      T3Server,
+      [10, 1, "/lib/codex", "pipe:[1]", "pipe:[2]"],
+      [11, 10, "/usr/bin/node", "pipe:[3]", "pipe:[4]", "/lib/server.js"],
+      [12, 11, "/usr/bin/dash", "pipe:[5]", "pipe:[6]"],
+      [13, 12, "/work/bench", "pipe:[5]", "pipe:[6]"],
+      [14, 11, "/work/other", "pipe:[3]", "pipe:[7]"],
+      [15, 11, "/work/quiet", none, none],
+    ],
+    programs: ["dash", "bench", "other", "quiet"],
+  },
+  {
+    name: "a benchmark under an agent whose launcher relays its input and output",
+    rows: [
+      T3Server,
+      [10, 1, "/usr/bin/node", "pipe:[1]", "pipe:[2]", "/bin/relay.js"],
+      [11, 10, "/usr/bin/node", "pipe:[3]", "pipe:[4]", "/lib/agent.js"],
+      [12, 11, "/usr/bin/bash", none, "pipe:[5]"],
       [13, 12, "/work/bench (deleted)", none, "pipe:[5]"],
-      [14, 11, "/bin/mcp", "pipe:[3]", "pipe:[4]"],
     ],
     programs: ["bash", "bench"],
+  },
+  {
+    name: "a benchmark that runs in a script named like its executable",
+    rows: [
+      host,
+      [10, 2, "/usr/bin/node", none, none, "/lib/bench.js"],
+      [11, 10, "/work/bench", none, none],
+      [12, 11, "/work/load", none, none],
+    ],
+    programs: ["bench", "load"],
+  },
+  {
+    name: "a Codex that an agent runs as a command",
+    rows: [
+      T3Server,
+      [10, 1, "/usr/bin/node", "pipe:[1]", "pipe:[2]", "/lib/agent.js"],
+      [11, 10, "/usr/bin/bash", none, "pipe:[5]"],
+      [12, 11, "/lib/codex", none, "pipe:[5]"],
+    ],
+    programs: ["bash", "codex"],
+  },
+  {
+    name: "a Codex that a tool runs for a launched agent, which is no launcher itself",
+    rows: [
+      host,
+      [10, 2, "/usr/bin/node", none, none],
+      [11, 10, "/bin/tool", none, none],
+      [12, 11, "/lib/codex", none, none],
+    ],
+    programs: ["tool", "codex"],
   },
   ...["/usr/bin/node", "/usr/bin/bun", "/usr/bin/dash", "/opt/volta/bin/volta-shim"].map(
     (launcher) => ({
       name: `an idle hosted Codex behind ${NodePath.basename(launcher)}`,
       rows: [
         host,
-        [10, 2, launcher, none, none, "/bin/codex"],
+        [10, 2, launcher, none, none],
         [11, 10, "/lib/codex", none, none],
         [12, 11, "/lib/codex-code-mode-host", "pipe:[3]", "pipe:[4]"],
       ] satisfies Row[],
@@ -83,36 +139,15 @@ it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
     name: "an idle Codex behind two launchers",
     rows: [
       host,
-      [10, 2, "/opt/volta/bin/volta-shim", none, none, "/bin/codex"],
-      [11, 10, "/usr/bin/node", none, none, "/lib/codex.js"],
+      [10, 2, "/opt/volta/bin/volta-shim", none, none],
+      [11, 10, "/usr/bin/node", none, none],
       [12, 11, "/lib/codex", none, none],
     ],
     programs: [],
   },
   {
-    name: "a quiet benchmark that looks just like the agent running it",
-    rows: [
-      host,
-      [10, 2, "/usr/bin/node", none, none, "/lib/agent.js"],
-      [11, 10, "/usr/bin/node", none, none, "/work/bench.js"],
-      [12, 11, "/work/load", none, none],
-    ],
-    programs: ["node", "load"],
-  },
-  {
-    name: "what a launcher started under another name, and a benchmark below it",
-    rows: [
-      [1, 0, T3, none, none],
-      [10, 1, "/usr/bin/dash", "pipe:[1]", "pipe:[2]", "/home/me/bin/claude"],
-      [11, 10, "/lib/claude/2.1.354", "pipe:[1]", "pipe:[2]"],
-      [12, 11, "/work/bench", none, "pipe:[5]"],
-    ],
-    // Blocks although it may be the agent. The log then says what to look at.
-    programs: ["2.1.354", "bench"],
-  },
-  {
     name: "commands whose stdin and stdout are closed, like the agent's",
-    rows: [host, [10, 2, "/usr/bin/node", "", "", "/lib/codex.js"], [11, 10, "/lib/codex", "", ""]],
+    rows: [host, [10, 2, "/usr/bin/node", "", ""], [11, 10, "/lib/codex", "", ""]],
     programs: ["codex"],
   },
   {
@@ -134,7 +169,8 @@ it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
       host,
       [10, 2, "/lib/codex", none, none],
       [11, 10, "/work/quiet", none, none],
-      [12, 99, "/work/detached", none, none],
+      // Whoever its parent is now, it isn't the agent.
+      [12, 99, "/work/detached", "pipe:[3]", "pipe:[4]"],
     ],
     programs: ["quiet", "detached"],
   },

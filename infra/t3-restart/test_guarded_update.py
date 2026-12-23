@@ -450,6 +450,27 @@ class GuardedUpdate(unittest.TestCase):
             lab.dispatch(type="runtime-request.respond", threadId=thread, requestId=asked[0], decision="accept")
             lab.model.wait(lambda: lab.model.runs("late-fg"), "the approved command")
 
+    def test_a_restart_that_finds_a_reservation_held_moves_a_waiting_tool_call_too(self):
+        with self.lab() as (lab, pid):
+            thread = lab.start("gap")
+            lab.model.wait(lambda: lab.model.runs("gap-fg"), "Claude command")
+            before = [lab.runs(thread)]
+            lab.stage(lab.versions[-1])
+            systemctl("daemon-reload")
+            self.settles(lab, pid, dict(allowed=True, moves=dict(claudeAgent=1), waits={}, cuts={}))
+            with lab.ask(pid, "reserve", lab.versions[-1]) as (held, _):
+                self.assertIn("ready", held)
+                # Claude goes on by itself, up to a T3 tool call that the reservation holds.
+                lab.model.release("gap-fg")
+                lab.model.wait(lambda: any(script == "gap" and results for script, results, _ in lab.model.requests), "the next step")
+                time.sleep(1)
+                (lab.runtime / "desktop-update-restart").touch()
+                systemctl("restart", "t3code.service")
+            lab.serving(lab.versions[-1])
+            self.finish(lab, [thread], before)
+            answers = [results for script, results, _ in lab.model.requests if script == "gap" and len(results) == 2]
+            self.assertIn(lab.versions[-1], answers[-1][1])
+
     def test_a_program_an_idle_agent_left_holds_it_back_but_an_mcp_server_does_not(self):
         with self.lab() as (lab, pid):
             lab.stage(lab.versions[-1])

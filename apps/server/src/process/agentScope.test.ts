@@ -14,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -145,7 +146,9 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) =>
-          noBinSh && path === "/bin/sh" ? Effect.succeed(false) : fileSystem.exists(path),
+          noBinSh && path === "/bin/sh"
+            ? Effect.succeed(false)
+            : fileSystem.exists(path.replace("/sys/fs/cgroup", cgroupRoot)),
         readFileString: (path, encoding) =>
           path === "/proc/meminfo"
             ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
@@ -494,6 +497,65 @@ describe("AgentScope service", () => {
           expect(yield* scope.codexPrograms!(socket)).toEqual(programs);
         }).pipe(Effect.scoped),
       ),
+  );
+
+  it.effect("remembers a hosted scope from its launch until it is gone", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const slice = { activeState: "active", result: "success", controlGroup: "/agents" };
+        units.set("app-t3code-agents.slice", slice);
+        const start = Effect.fnUntraced(function* (threadId: string) {
+          const launch = { command: "agent", args: [], name: "acp", threadId };
+          return unitOf(yield* scope.wrap({ ...launch, survivesRestart: true }));
+        });
+        const directory = (unit: string) => NodePath.join(cgroupRoot, "agents", unit);
+        const appear = (unit: string) => {
+          NodeFS.mkdirSync(directory(unit), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(directory(unit), "cgroup.procs"), "");
+        };
+        const threads = Effect.map(scope.programs!(new Set()), (found) =>
+          found.map(({ threadId, programs }) => [threadId, ...programs]),
+        );
+        const slow = yield* start("slow");
+        const failed = yield* start("failed");
+        const adopted = "t3code-claude-0123abcd.scope";
+        yield* scope.adopt!("adopted", adopted);
+        expect(yield* threads).toEqual([]);
+        // The adopted one ran already, so it is gone now. A launch gets its time.
+        appear(adopted);
+        yield* TestClock.adjust("59 seconds");
+        expect(yield* threads).toEqual([]);
+        appear(slow);
+        yield* TestClock.adjust("1 second");
+        expect(yield* threads).toEqual([["slow"]]);
+        appear(failed);
+        expect(yield* threads).toEqual([["slow"]]);
+
+        // A group inside it can end during the search. It is no reason to forget the rest.
+        const inner = NodePath.join(directory(slow), "command", "cgroup.procs");
+        NodeFS.mkdirSync(inner, { recursive: true });
+        expect(yield* threads).toEqual([["slow", "unknown"]]);
+        NodeFS.rmSync(NodePath.dirname(inner), { recursive: true });
+        expect(yield* threads).toEqual([["slow"]]);
+      }),
+    ),
+  );
+
+  it.effect("leaves an agent that several threads share to its own search", () =>
+    withFakeSystemd(
+      ({ scope, units, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const slice = { activeState: "active", result: "success", controlGroup: "/agents" };
+          units.set("app-t3code-agents.slice", slice);
+          const launch = { command: "agent", args: [], name: "codex", threadId: "one" };
+          const unit = unitOf(
+            yield* scope.wrap({ ...launch, survivesRestart: true, shared: true }),
+          );
+          NodeFS.mkdirSync(NodePath.join(cgroupRoot, "agents", unit), { recursive: true });
+          expect(yield* scope.programs!(new Set())).toEqual([]);
+        }),
+      { oomPolicy: false },
+    ),
   );
 
   it.effect("doesn't take an unanswered question to systemd for an empty slice", () =>

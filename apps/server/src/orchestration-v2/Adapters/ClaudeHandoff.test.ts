@@ -186,11 +186,14 @@ const agent = (subtype: string, id: string, extra: object) =>
 const agentEnded = (id: string) =>
   agent("task_notification", id, { status: "completed", summary: `${id} done`, output_file: "" });
 
-const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) {
+const setup = Effect.fnUntraced(function* (
+  environment: NodeJS.ProcessEnv = {},
+  settings = defaultSettings,
+) {
   const woken = yield* Deferred.make<void>();
   const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
     instanceId,
-    settings: defaultSettings,
+    settings,
     environment,
     attachmentsDir: "/attachments",
     fileSystem: yield* FileSystem.FileSystem,
@@ -447,8 +450,8 @@ const layerTest = Layer.mergeAll(
 ).pipe(Layer.provideMerge(NodeCrypto.layer));
 
 describe("a Claude session that changes servers", () => {
-  const begin = Effect.fnUntraced(function* (environment?: NodeJS.ProcessEnv) {
-    const lab = yield* setup(environment);
+  const begin = Effect.fnUntraced(function* (...options: Parameters<typeof setup>) {
+    const lab = yield* setup(...options);
     const first = yield* lab.open(false);
     const providerThread = yield* first.runtime.ensureThread({
       threadId,
@@ -998,6 +1001,45 @@ describe("a Claude session that changes servers", () => {
       );
       assert.isFalse(yield* confirm([prepared], 0));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["edited", "removed"])(
+    "keeps Claude once a file its launch arguments name was %s",
+    (change) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-launch-" });
+        const file = `${home}/prompt.md`;
+        yield* fileSystem.writeFileString(file, "Be brief.");
+        const launchArgs = `--append-system-prompt-file ${file}`;
+        const { lab, first, input, target } = yield* begin({}, { ...defaultSettings, launchArgs });
+        const prepared = {
+          ...target,
+          runtimePolicy,
+          modelSelection,
+          isItemCompleted: () => Effect.succeed(true),
+        };
+        const { check, confirm, reserve } = first.runtime.restartReservation!;
+        assert.isTrue(yield* reserve([target]));
+        assert.isTrue(yield* confirm([prepared], 0));
+        // The next server would look for a host with the new text, and end this one.
+        yield* change === "edited"
+          ? fileSystem.writeFileString(file, "Be thorough.")
+          : fileSystem.remove(file);
+        assert.isFalse(yield* confirm([prepared], 0));
+        const reason = "a file its launch arguments name has changed";
+        assert.equal(yield* check([target]), reason);
+        assert.isFalse(yield* first.park([target]));
+        assert.isUndefined(lab.parked);
+
+        yield* fileSystem.writeFileString(file, "Be brief.");
+        assert.isTrue(yield* first.park([target]));
+        const second = yield* lab.open(true);
+        yield* second.runtime.rejoinTurn!(input, target);
+        assert.isUndefined(yield* second.runtime.restartReservation!.check([target]));
+        yield* fileSystem.writeFileString(file, "Be thorough.");
+        assert.isFalse(yield* second.park([target]));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("reserves nothing it could not park", () =>
