@@ -152,17 +152,22 @@ export function evaluatePullRequestWatch(
     // Checks can start and finish between sweeps; a new name in the gate is news.
     const gateGrew = gateNames.some((name) => !told.includes(name));
     // Other checks still pending when required ones passed are owed one wake when all settle.
-    // Only those are owed, so later advisory churn never wakes. One turned required is gate news.
+    // Only those and runs started by hand since are owed, so later advisory churn never wakes.
+    // One turned required is gate news.
     const owed =
       passedNow && passed
         ? checks
-            .filter((check) => check.required !== true && owedChecks.includes(check.name))
+            .filter(
+              (check) =>
+                check.required !== true &&
+                (owedChecks.includes(check.name) ||
+                  (check.dispatched === true && check.status === "pending")),
+            )
             .map((check) => check.name)
         : [];
-    const settled =
-      failed.length === 0 &&
-      awaitingApproval.length === 0 &&
-      checks.every((check) => check.status !== "pending");
+    const allFinished =
+      awaitingApproval.length === 0 && checks.every((check) => check.status !== "pending");
+    const settled = failed.length === 0 && allFinished;
     owedChecks = owed;
     if (passedNow && (!passed || gateGrew)) {
       // CI running at the start that has since settled green is news. The start rollup can be
@@ -179,6 +184,15 @@ export function evaluatePullRequestWatch(
     } else if (settled && owed.length > 0) {
       changes.push({ kind: "checks-passed", count: checks.length, required: false });
       owedChecks = [];
+    } else if (allFinished && owed.some((name) => !failedChecks.includes(name))) {
+      // Another optional check failed earlier, so the owed wake cannot say that all passed. The
+      // failed ones stay owed for a rerun.
+      changes.push({
+        kind: "checks-finished",
+        passed: checks.filter((check) => check.status === "success").length,
+        failing: failed,
+      });
+      owedChecks = owed.filter((name) => failedChecks.includes(name));
     } else if (gate.some(isFailedCheck)) {
       // A failed gate never sends the passed wake. A failure seen while other checks run, or a
       // rerun, owes one wake once all have finished; one first told after the others finished gets

@@ -3299,22 +3299,49 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
-  it.effect("lists only the head's workflow runs that have not finished", () =>
+  it.effect("lists the head's unfinished runs and each dispatched workflow's last result", () =>
     Effect.gen(function* () {
+      const run = (
+        id: number,
+        status: string | null,
+        extra: {
+          readonly event?: string;
+          readonly workflow_id?: number;
+          readonly conclusion?: string;
+          readonly updated_at?: string;
+        } = {},
+      ) => ({ id, name: `run ${id}`, html_url: null, status, event: "pull_request", ...extra });
+      const dispatched = (id: number, workflow_id: number, conclusion: string, minute: number) =>
+        run(id, "completed", {
+          event: "workflow_dispatch",
+          workflow_id,
+          conclusion,
+          updated_at: `2026-12-23T03:${minute}:00Z`,
+        });
       mockedExecute.mockImplementation(() =>
         Effect.succeed(
           output(
             encodeJson({
-              workflow_runs: ["queued", "in_progress", "completed", "action_required", null].map(
-                (status, index) => ({ id: index, name: `${status}`, html_url: null, status }),
-              ),
+              workflow_runs: [
+                run(1, "queued"),
+                run(21, "in_progress", { event: "workflow_dispatch", workflow_id: 20 }),
+                run(3, "completed", { conclusion: "failure" }),
+                run(4, "action_required"),
+                run(5, null),
+                // Two overlapping runs of a workflow: the older one finished last, and failed.
+                dispatched(12, 10, "success", 30),
+                dispatched(11, 10, "failure", 40),
+                // Cancelled by the run still in progress.
+                dispatched(6, 20, "cancelled", 50),
+                dispatched(7, 30, "cancelled", 50),
+              ],
             }),
           ),
         ),
       );
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
-      const runs = yield* cli.listUnfinishedWorkflowRuns({
+      const runs = yield* cli.listHeadWorkflowRuns({
         cwd: "/w",
         repository: "acme/web",
         host: "github.com",
@@ -3325,8 +3352,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
         "repos/acme/web/actions/runs?head_sha=abc123&per_page=100",
       );
       expect(runs).toEqual([
-        { pullRequestNumbers: [], id: 0, name: "queued", url: null },
-        { pullRequestNumbers: [], id: 1, name: "in_progress", url: null },
+        { id: 1, name: "run 1", url: null, status: "pending", dispatched: false },
+        { id: 21, name: "run 21", url: null, status: "pending", dispatched: true },
+        { id: 11, name: "run 11", url: null, status: "failure", dispatched: true },
+        { id: 7, name: "run 7", url: null, status: "cancelled", dispatched: true },
       ]);
     }),
   );

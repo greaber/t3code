@@ -415,7 +415,7 @@ describe("gitHubViewerPermissions", () => {
               comments: [],
               commits: [],
             }),
-          listUnfinishedWorkflowRuns: () => Effect.succeed([]),
+          listHeadWorkflowRuns: () => Effect.succeed([]),
           listWorkflowRunsRequiringApproval: () =>
             Effect.succeed([
               {
@@ -482,7 +482,7 @@ const sameRepositoryChecks = [
   },
 ];
 
-it.effect("adds unstarted same-repository workflow runs as pending, not as approvals", () =>
+it.effect("adds workflow runs the pull request does not list, not as approvals", () =>
   Effect.gen(function* () {
     const provider = yield* make;
     const detail = yield* provider.getChangeRequest({
@@ -501,6 +501,13 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
         description: "This workflow run has not finished.",
         url: "https://github.com/acme/web/actions/runs/202",
       },
+      {
+        name: "macOS suite",
+        status: "success",
+        description: null,
+        url: "https://github.com/acme/web/actions/runs/203",
+        dispatched: true,
+      },
     ]);
   }).pipe(
     Effect.provide(
@@ -509,19 +516,29 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
         getPullRequestDetail: () =>
           Effect.succeed({ ...openDetail, isCrossRepository: false, checks: sameRepositoryChecks }),
         // Run 201 is represented by its running job; run 202 is queued before any job exists.
-        listUnfinishedWorkflowRuns: () =>
+        // Run 203 was dispatched by hand, so GitHub never lists its jobs on the pull request.
+        listHeadWorkflowRuns: () =>
           Effect.succeed([
             {
-              pullRequestNumbers: [],
               id: 201,
               name: "Lint",
               url: "https://github.com/acme/web/actions/runs/201",
+              status: "pending",
+              dispatched: false,
             },
             {
-              pullRequestNumbers: [],
               id: 202,
               name: "CI",
               url: "https://github.com/acme/web/actions/runs/202",
+              status: "pending",
+              dispatched: false,
+            },
+            {
+              id: 203,
+              name: "macOS suite",
+              url: "https://github.com/acme/web/actions/runs/203",
+              status: "success",
+              dispatched: true,
             },
           ]),
         listWorkflowRunsRequiringApproval: () => Effect.succeed([]),
@@ -563,7 +580,7 @@ it.effect("discovers workflow approval for a same-repository bot pull request", 
       Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
         revalidateChecks: (_input, read) => read,
         getPullRequestDetail: () => Effect.succeed({ ...openDetail, isCrossRepository: false }),
-        listUnfinishedWorkflowRuns: () => Effect.succeed([]),
+        listHeadWorkflowRuns: () => Effect.succeed([]),
         listWorkflowRunsRequiringApproval: () =>
           Effect.succeed([
             {
@@ -612,7 +629,7 @@ it.effect("keeps an unsafe workflow approval scope visible as unknown", () =>
       Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
         revalidateChecks: (_input, read) => read,
         getPullRequestDetail: () => Effect.succeed(openDetail),
-        listUnfinishedWorkflowRuns: () => Effect.succeed([]),
+        listHeadWorkflowRuns: () => Effect.succeed([]),
         listWorkflowRunsRequiringApproval: () =>
           Effect.fail(
             new GitHubPullRequestApi.GitHubWorkflowApprovalRefusedError({

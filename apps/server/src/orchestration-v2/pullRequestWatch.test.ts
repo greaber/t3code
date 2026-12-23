@@ -697,6 +697,49 @@ describe("evaluatePullRequestWatch", () => {
     assert.deepEqual(evaluatePullRequestWatch(final.next, recovered, noRemarks).changes, []);
   });
 
+  it("owes the result of a run started by hand after the required checks passed", () => {
+    const gate = { ...check("gate", "success"), required: true };
+    const suite = (status: PullRequestCheck["status"]) => ({
+      ...check("macOS suite", status),
+      dispatched: true,
+    });
+    const passed = evaluatePullRequestWatch(watch(), detail({ checks: [gate] }), noRemarks);
+    const running = evaluatePullRequestWatch(
+      passed.next,
+      detail({ checks: [gate, suite("pending")] }),
+      noRemarks,
+    );
+    assert.deepEqual(running.changes, []);
+
+    const done = detail({ checks: [gate, suite("success")] });
+    const finished = evaluatePullRequestWatch(running.next, done, noRemarks);
+    assert.deepEqual(finished.changes, [{ kind: "checks-passed", count: 2, required: false }]);
+    assert.deepEqual(evaluatePullRequestWatch(finished.next, done, noRemarks).changes, []);
+  });
+
+  it("says the owed checks finished when another optional one failed before them", () => {
+    const gate = { ...check("gate", "success"), required: true };
+    const read = (rust: PullRequestCheck["status"], macos: PullRequestCheck["status"]) =>
+      detail({ checks: [gate, check("rust", rust), check("macos", macos)] });
+    const first = evaluatePullRequestWatch(watch(), read("pending", "pending"), noRemarks);
+    const failed = evaluatePullRequestWatch(first.next, read("failure", "pending"), noRemarks);
+    assert.deepEqual(failed.changes, [
+      { kind: "checks-failed", failed: [check("rust", "failure")] },
+    ]);
+
+    const finished = evaluatePullRequestWatch(failed.next, read("failure", "success"), noRemarks);
+    assert.deepEqual(finished.changes, [
+      { kind: "checks-finished", passed: 2, failing: [check("rust", "failure")] },
+    ]);
+    const repeated = evaluatePullRequestWatch(finished.next, read("failure", "success"), noRemarks);
+    assert.deepEqual(repeated.changes, []);
+    // The failed one is still owed, so a rerun that passes wakes once more.
+    assert.deepEqual(
+      evaluatePullRequestWatch(repeated.next, read("success", "success"), noRemarks).changes,
+      [{ kind: "checks-passed", count: 3, required: false }],
+    );
+  });
+
   it("clears old-head owed checks when a new head is pushed", () => {
     const required = { ...check("test", "success"), required: true };
     const early = detail({ checks: [required, check("e2e", "pending")] });

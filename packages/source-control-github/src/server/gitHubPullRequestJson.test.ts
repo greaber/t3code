@@ -1975,6 +1975,7 @@ describe("pull request watch fingerprints", () => {
       readonly reviews: number;
       readonly removals: number;
       readonly timelineItems: number;
+      readonly checkSuites: number;
     }) => ({
       state: "OPEN",
       mergeable: "MERGEABLE",
@@ -1987,6 +1988,7 @@ describe("pull request watch fingerprints", () => {
         nodes: [
           {
             commit: {
+              checkSuites: { totalCount: input.checkSuites },
               statusCheckRollup: {
                 contexts: {
                   checkRunCountsByState: [
@@ -2011,6 +2013,7 @@ describe("pull request watch fingerprints", () => {
       reviews: 1,
       removals: 0,
       timelineItems: 3,
+      checkSuites: 2,
     };
     const before = fingerprint(base);
     const checkFinished = fingerprint({ ...base, running: 1, failed: 1 });
@@ -2018,6 +2021,10 @@ describe("pull request watch fingerprints", () => {
     const replied = fingerprint({ ...base, reviews: 2 });
 
     expect(checkFinished.status).not.toBe(before.status);
+    // A run started by hand joins no count of the pull request's checks, only the commit's suites.
+    const dispatched = fingerprint({ ...base, checkSuites: 3 });
+    expect(dispatched.status).not.toBe(before.status);
+    expect(dispatched.remarks).toBe(before.remarks);
     expect(checkFinished.remarks).toBe(before.remarks);
     expect(summaryEdited.remarks).not.toBe(before.remarks);
     expect(summaryEdited.status).toBe(before.status);

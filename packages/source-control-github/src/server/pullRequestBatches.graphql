@@ -119,6 +119,9 @@ query PullRequestWatchFingerprint(
       commits(last: 1) {
         nodes {
           commit {
+            checkSuites {
+              totalCount
+            }
             statusCheckRollup {
               contexts {
                 checkRunCountsByState {
