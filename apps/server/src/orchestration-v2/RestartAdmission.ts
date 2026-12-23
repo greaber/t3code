@@ -1,3 +1,4 @@
+import type { ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
@@ -15,6 +16,7 @@ export function makeRestartAdmission() {
   const settled = Latch.makeUnsafe(true);
   let shuttingDown = false;
   let active = 0;
+  const owedReports = new Set<ThreadId>();
   const enter = Effect.sync(() => {
     if (!accepting.isOpen()) return false;
     active++;
@@ -36,6 +38,14 @@ export function makeRestartAdmission() {
       () => !shuttingDown && settled.isOpen() && active === 0 && accepting.closeUnsafe(),
     ),
     whenOpen: accepting.await,
+    /** Threads whose finished background work could not report because of a reservation. */
+    owedReports: owedReports as ReadonlySet<ThreadId>,
+    whenOpenForReport: (threadId: ThreadId) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => owedReports.add(threadId)),
+        () => accepting.await,
+        () => Effect.sync(() => owedReports.delete(threadId)),
+      ),
     /**
      * From now on nothing is reserved or given up. Sessions are parked as they are, or closed.
      * Reading them again or releasing their tool calls would come after T3's tool endpoint has

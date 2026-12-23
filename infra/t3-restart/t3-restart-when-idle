@@ -442,6 +442,8 @@ def record(key, action, thread=None):
             require((prior == "attempted") == (action == "declined"), DONE["attempted"])
             for name in ("last", "tries", "said") if action == "arm" else ("last",):
                 (STATE / name).unlink(missing_ok=True)
+            if action == "arm":
+                write("armed", f"{time.time()}\n")
             return
         require(not prior, f"This update was already {prior}.")
         if action == "notify":
@@ -606,7 +608,6 @@ def follow(*, clock=time.monotonic, pause=time.sleep):
                 journal = Journal(key)
                 say(f"Staged: {MARKER.read_text().strip()}.")
             if (reason := ended(key)):
-                closed = None
                 if reason != journal.said:
                     tell(reason, alert=reason == STOPPED)
                     journal.said = reason
@@ -618,9 +619,9 @@ def follow(*, clock=time.monotonic, pause=time.sleep):
             reasons, answer = look(identity, group, acts())
             if reasons or answer:
                 closed = None
-            # Something could have been open in a gap between the checks.
-            elif not closed or closed[1:] != (key, identity) or clock() - checked > 3 * SAMPLE:
-                closed = (clock(), key, identity)
+            # Something could have been open in a gap between the checks. Once armed again, it starts anew.
+            elif not closed or closed[1:] != (key, identity, read("armed")) or clock() - checked > 3 * SAMPLE:
+                closed = (clock(), key, identity, read("armed"))
             checked = clock()
             _, left = tries(key)
             if not reasons and closed and checked - closed[0] < CLOSED:

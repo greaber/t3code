@@ -107,7 +107,7 @@ import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullR
 import { outputRequestProblem } from "./runOutput.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
-import { asyncAnswerPrefix, withOptionLabels } from "./asyncAnswer.ts";
+import { asyncAnswerPrefix } from "./asyncAnswer.ts";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
   backgroundWorkHoldsCompletion,
@@ -12429,7 +12429,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: "The provider for this project is disabled.",
           });
         }
-        answers = withOptionLabels(approvalTurnItem.questions, answers ?? {});
+        answers ??= {};
         const reply = formatAsyncAnswer(
           approvalTurnItem.questions,
           answers,
@@ -12442,7 +12442,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: reply.error,
           });
         }
-        replyText = reply.text;
+        // Its agent asked in a call that ended without the answer.
+        replyText = approvalTurnItem.responseMode === "message" ? reply.text : reply.lateText;
       }
 
       const now = yield* DateTime.now;

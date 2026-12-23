@@ -135,6 +135,18 @@ export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTa
   };
 }
 
+/** A finished job's report that was still queued. Its process is gone, and nothing else tells the agent. */
+export function unshownReportWork(
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "text" | "notification">,
+): Work {
+  return {
+    kind: message.notification?.source.kind === "monitor" ? "monitor" : "task",
+    label: compactLabel(message.text) ?? "background task",
+    id: message.id,
+    finished: true,
+  };
+}
+
 const MAX_NOTE_ENTRIES = 10;
 
 /** Why background work stopped: a T3 server restart, or the provider process exiting under a live server. */
@@ -145,11 +157,29 @@ export function restartCancelledBackgroundWorkNote(
   work: ReadonlyArray<Work>,
   cause: BackgroundWorkLossCause = "server_restart",
 ): string {
-  const omitted = work.length - MAX_NOTE_ENTRIES;
+  const list = (entries: ReadonlyArray<Work>) => [
+    ...entries.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
+    ...(entries.length > MAX_NOTE_ENTRIES
+      ? [`- and ${entries.length - MAX_NOTE_ENTRIES} more`]
+      : []),
+  ];
+  const finished = work.filter((entry) => entry.finished === true);
+  const cancelled = work.filter((entry) => entry.finished !== true);
+  const event =
+    cause === "provider_exit" ? "the agent runtime process exited" : "the T3 server restarted";
   return [
-    `Note: ${cause === "provider_exit" ? "the agent runtime process exited" : "the T3 server restarted"}, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:`,
-    ...work.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
-    ...(omitted > 0 ? [`- and ${omitted} more`] : []),
+    ...(cancelled.length === 0
+      ? []
+      : [
+          `Note: ${event}, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:`,
+          ...list(cancelled),
+        ]),
+    ...(finished.length === 0
+      ? []
+      : [
+          `Note: ${event} before you could act on these reports. The background work had already ended, so check its result before you start it again:`,
+          ...list(finished),
+        ]),
   ].join("\n");
 }
 

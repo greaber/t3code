@@ -869,6 +869,8 @@ export const OrchestrationV2RestartCancelledBackgroundWork = Schema.Struct({
   id: Schema.optional(TrimmedNonEmptyString),
   /** The agent was waiting on this work, so its restart note wakes the agent even for a shell. */
   awaited: Schema.optional(Schema.Literal(true)),
+  /** The work had already ended. Only its report was lost. */
+  finished: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RestartCancelledBackgroundWork =
   typeof OrchestrationV2RestartCancelledBackgroundWork.Type;
@@ -1697,7 +1699,22 @@ const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
 );
 
-/** Keep the question on its card. A reply is user input, even if it looks like a command. */
+const LATE_QUESTION_CHARS = 120;
+
+/** The question in a line, for an agent that was cut before it got the answer. */
+const lateQuestion = (question: string) => {
+  const line = Array.from(question.replace(/\s+/g, " ").trim());
+  const brief =
+    line.length > LATE_QUESTION_CHARS
+      ? `${line.slice(0, LATE_QUESTION_CHARS).join("").trimEnd()}…`
+      : line.join("");
+  return /\p{P}$/u.test(brief) ? brief : `${brief}:`;
+};
+
+/**
+ * Keep the question on its card. A reply is user input, even if it looks like a command. `lateText`
+ * is for a question that lost its agent: it names the question and says which option a value means.
+ */
 export function formatAsyncAnswer(
   questions: readonly OrchestrationV2UserInputQuestion[],
   answers: ProviderUserInputAnswers,
@@ -1712,10 +1729,12 @@ export function formatAsyncAnswer(
   )
     return missing;
   const replies: string[] = [];
+  const late: string[] = [];
   const legacy: string[] = [];
   for (const [index, question] of questions.entries()) {
     const value = answers[question.id];
     let text: string;
+    let named: string | undefined;
     if (
       question.multiSelect &&
       question.required !== true &&
@@ -1724,7 +1743,17 @@ export function formatAsyncAnswer(
     ) {
       text = "None selected";
     } else if (isMessageQuestionAnswer(value)) {
-      text = (typeof value === "string" ? value : value.join(", ")).trim();
+      const values = typeof value === "string" ? [value] : value;
+      text = values.join(", ").trim();
+      named = values
+        .map((entry) => {
+          const at = question.options.findIndex(
+            (option) => (option.value ?? option.label) === entry,
+          );
+          return at < 0 ? entry : `${question.options[at]?.label} (option ${at + 1})`;
+        })
+        .join(", ")
+        .trim();
     } else if (attachments[question.id]?.length) {
       text = "";
     } else if (question.required === false) {
@@ -1734,12 +1763,17 @@ export function formatAsyncAnswer(
     }
     legacy.push(text ? `${question.question}\n${text}` : question.question);
     const reply = text || "[Attachment]";
-    replies.push(
-      questions.length > 1 || LEADING_COMMAND.test(reply) ? `${index + 1}. ${reply}` : reply,
-    );
+    const literal = (line: string) =>
+      questions.length > 1 || LEADING_COMMAND.test(line) ? `${index + 1}. ${line}` : line;
+    replies.push(literal(reply));
+    late.push(literal(`${lateQuestion(question.question)} ${named ?? reply}`));
   }
   if (replies.length === 0) return { error: "Enter an answer before sending." } as const;
-  return { text: replies.join("\n\n"), legacyText: legacy.join("\n\n") };
+  return {
+    text: replies.join("\n\n"),
+    lateText: late.join("\n\n"),
+    legacyText: legacy.join("\n\n"),
+  };
 }
 
 export function formatAsyncQuestions(questions: readonly OrchestrationV2UserInputQuestion[]) {

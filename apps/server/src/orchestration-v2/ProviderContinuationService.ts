@@ -298,7 +298,7 @@ export const layer = Layer.effectDiscard(
           Effect.repeat({
             while: (outcome) =>
               outcome === "refused" && admission !== undefined
-                ? Effect.as(admission.whenOpen, true)
+                ? Effect.as(admission.whenOpenForReport(request.threadId), true)
                 : false,
           }),
           Effect.catchCause((cause) =>

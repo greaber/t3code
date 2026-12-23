@@ -613,6 +613,24 @@ class LiveHandoff(unittest.TestCase):
             self.assertEqual((lab.hosts(), alive(model.runs("gap-fg")[0])), ([], False))
             self.assertEqual(lab.runs(last)[-1][1], "cancelled")
 
+    def test_a_report_that_is_lost_with_its_agent_reaches_the_next_one(self):
+        with self.lab() as lab:
+            model = lab.model
+            statuses = lambda: [status for _, status in lab.runs(back)]
+            with lab.server(crash=True):
+                back = self.begin(lab, "back", "back-bg", "back-fg")
+            # Claude reports the lost job while its continued turn runs, so the report waits.
+            with lab.server(planned=True) as second:
+                model.wait(lambda: model.runs("back-next"), "continued command")
+                lab.until(second, lambda: statuses() == ["cancelled", "running", "queued"], "queued report")
+            self.assertEqual(len(lab.hosts()), 1)
+            # Then the next server can't take the session over.
+            lab.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "4096"
+            with lab.server():
+                told = lambda: [raw for _, _, raw in model.requests if "before you could act on these reports" in raw]
+                model.wait(told, "note about the report")
+                self.assertRegex(told()[0], r"before you start it again:\\n- task: [^\n]*back-bg")
+
     @unittest.skipUnless(os.getenv("T3_HANDOFF_NEXT_CLI"), "requires a second build")
     def test_a_turn_survives_an_update_that_rolls_back_and_one_that_commits(self):
         with self.lab() as lab:

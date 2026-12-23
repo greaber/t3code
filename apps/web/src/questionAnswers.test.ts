@@ -178,6 +178,17 @@ describe("asyncAnswer", () => {
     expect(replyMessage(message, reply!).attachments).toEqual([previewed]);
   });
 
+  it.each([
+    "database? Postgres (option 1)",
+    // Sent before the text said which question and option it was.
+    "pg",
+    "database?\npg",
+  ])("shows the chosen option of an answer that was sent as %j", (text) => {
+    expect(asyncAnswer(sent(text), card({ database: "pg" })).replies).toEqual([
+      { questions: ["database?"], text: "Postgres", attachments: [], typed: false },
+    ]);
+  });
+
   it("shows an edited message as it was sent, not what the card recorded", () => {
     expect(asyncAnswer(sent("Neither, use files"), card({ database: "pg" })).replies).toEqual([
       { questions: ["database?"], text: "Neither, use files", attachments: [], typed: true },

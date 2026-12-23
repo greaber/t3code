@@ -639,7 +639,7 @@ describe("a restart the server decides itself", () => {
     const question = { otherWork: Effect.succeed([]), nextAdopts: Effect.succeed(() => true) };
     /** The server takes new work again. */
     const accepts = admission.track(Effect.succeed(true), Effect.succeed(false));
-    return { layer, calls, question, accepts, projections };
+    return { layer, calls, question, accepts, projections, admission };
   }
 
   const answerFor = (
@@ -711,14 +711,22 @@ describe("a restart the server decides itself", () => {
         status: "pending",
         nodeId: "question",
         providerTurnId: "turn-g",
+        nativeRequestRef: { driver: "antigravity", nativeId: "question-g" },
         responseCapability: { type: "live", providerSessionId: "session-g" },
       },
     ],
     turnItems: [
-      item("dynamic_tool", { status: "pending", ordinal: 1, ...tool }),
+      item("dynamic_tool", {
+        status: "pending",
+        ordinal: 1,
+        toolName: "Run ask_question",
+        providerTurnId: "turn-g",
+        ...tool,
+      }),
       item("user_input_request", {
         status: "waiting",
         ordinal: 2,
+        providerTurnId: "turn-g",
         requestId: "ask",
         nodeId: "question",
         questions: [{ id: "q1", question: "Which branch?" }],
@@ -726,62 +734,94 @@ describe("a restart the server decides itself", () => {
       }),
     ],
   });
+  const asked = asks();
   const other = (kind: string, type = "live") => ({
-    ...asks().runtimeRequests[0],
+    ...asked.runtimeRequests[0],
     id: "other",
     kind,
     nodeId: "other",
     responseCapability: { type },
   });
-  const delegated = thread("g", "antigravity").thread;
+  const inThread = (change: Overrides) => ({
+    ...asked,
+    thread: { ...thread("g", "antigravity").thread, ...change },
+  });
+  const beside = (field: "runtimeRequests" | "turnItems", entry: Overrides) => ({
+    ...asked,
+    [field]: [...asked[field], entry],
+  });
+  const alone = thread("g", "antigravity");
 
   it.effect.each([
-    ["nothing else", asks(), 1, 0],
+    ["nothing else", asked, true],
     [
       "an older question from before a restart",
-      { ...asks(), runtimeRequests: [...asks().runtimeRequests, other("user_input", "message")] },
-      1,
-      0,
+      beside("runtimeRequests", other("user_input", "message")),
+      true,
     ],
-    // These would be lost, or nobody could answer the question afterwards.
+    ["another agent", asked, false, "cursor"],
     [
-      "an approval",
-      { ...asks(), runtimeRequests: [...asks().runtimeRequests, other("command")] },
-      0,
-      1,
+      "a conversation nobody can resume",
+      {
+        ...asked,
+        providerThreads: [
+          {
+            ...alone.providerThreads[0],
+            nativeThreadRef: { ...alone.providerThreads[0]?.nativeThreadRef, strength: "weak" },
+          },
+        ],
+      },
+      false,
     ],
-    ["a tool that runs and asks", asks({ status: "running" }), 0, 1],
-    ["another tool call", asks({ ordinal: 0 }), 0, 1],
-    ["a command", { ...asks(), turnItems: [...asks().turnItems, item("command_execution")] }, 0, 1],
     [
-      "a subagent in the background",
-      { ...asks(), subagents: [{ origin: "provider_native", status: "running" }] },
-      0,
-      1,
+      "a queued message",
+      { ...asked, runs: [...alone.runs, { ...alone.runs[0], id: "next", status: "queued" }] },
+      false,
     ],
-    ["a question without text", asks({}, { questions: [{ id: "q1", question: " " }] }), 0, 1],
+    [
+      "a subagent of its own",
+      { ...asked, subagents: [{ origin: "provider_native", status: "running" }] },
+      false,
+    ],
+    [
+      "a T3 subagent, whose report starts a turn",
+      { ...asked, subagents: [{ origin: "app_owned", status: "running" }] },
+      false,
+    ],
     [
       "a parent that waits for it",
-      {
-        ...asks(),
-        thread: {
-          ...delegated,
-          lineage: { ...delegated.lineage, relationshipToParent: "subagent" },
-        },
-      },
-      0,
-      1,
+      inThread({
+        lineage: { ...alone.thread.lineage, relationshipToParent: "subagent" },
+      }),
+      false,
     ],
-  ] as const)(
-    "cuts an Antigravity turn that waits for an answer, with %s",
-    ([, change, continued, running]) =>
+    [
+      "a parent on a linked machine",
+      inThread({ delegatedFrom: { environmentId: "box", threadId: "parent" } }),
+      false,
+    ],
+    ["a workflow that waits for it", inThread({ workflowRun: { runId: "flow" } }), false],
+    ["a second question", beside("runtimeRequests", other("user_input")), false],
+    ["an approval", beside("runtimeRequests", other("command")), false],
+    ["another tool call", asks({ toolName: "Run view_file" }), false],
+    ["a tool call before it", asks({ ordinal: 0 }), false],
+    ["a tool of an earlier turn", asks({ providerTurnId: "turn-before" }), false],
+    ["a tool that runs and asks", asks({ status: "running" }), false],
+    ["a command", beside("turnItems", item("command_execution")), false],
+    ["a question without text", asks({}, { questions: [{ id: "q1", question: " " }] }), false],
+  ] as ReadonlyArray<readonly [string, Overrides, boolean, string?]>)(
+    "cuts a turn that waits for an answer, with %s",
+    ([, change, cut, driver = "antigravity"]) =>
       Effect.gen(function* () {
-        const answer = yield* answerFor({ g: thread("g", "antigravity", change) });
-        assert.deepEqual(answer.cuts, { antigravity: { running, continued } });
+        const counts = (continued: boolean) => ({
+          [driver]: { running: continued ? 0 : 1, continued: continued ? 1 : 0 },
+        });
+        const answer = yield* answerFor({ g: thread("g", driver, change) });
+        assert.deepEqual(answer.cuts, counts(cut));
         // What it left running ends with it all the same.
         const programs = new Map([["g", 1]]);
-        const busy = yield* answerFor({ g: thread("g", "antigravity", change) }, {}, { programs });
-        assert.deepEqual(busy.cuts, { antigravity: { running: 1, continued: 0 } });
+        const busy = yield* answerFor({ g: thread("g", driver, change) }, {}, { programs });
+        assert.deepEqual(busy.cuts, counts(false));
       }),
   );
 
@@ -970,6 +1010,24 @@ describe("a restart the server decides itself", () => {
       assert.isFalse(yield* hold!.confirm);
       yield* hold!.cancel;
       assert.isTrue(yield* test.accepts);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("doesn't restart before an idle agent's last job has reported", () => {
+    const test = setup({ a: thread("a", "claudeAgent") });
+    return Effect.gen(function* () {
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const { hold } = yield* recovery.reserveUpdate!(test.question);
+      // This session moves, and its report with it.
+      yield* Effect.forkChild(test.admission.whenOpenForReport(ThreadId.make("a")));
+      yield* Effect.yieldNow;
+      assert.isTrue(yield* hold!.confirm);
+      const idle = yield* Effect.forkChild(test.admission.whenOpenForReport(ThreadId.make("idle")));
+      yield* Effect.yieldNow;
+      assert.isFalse(yield* hold!.confirm);
+      yield* hold!.cancel;
+      yield* Fiber.join(idle);
+      assert.isTrue((yield* recovery.reserveUpdate!(test.question)).answer.allowed);
     }).pipe(Effect.provide(test.layer));
   });
 

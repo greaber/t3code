@@ -6760,12 +6760,15 @@ interface SavedClaudeSession {
   readonly updates: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
   /** Buffered outcomes the subagents' cards already show. */
   readonly appliedOutcomes: ReadonlyArray<SDKMessage>;
-  /** What buffered results cost, measured when they arrived. Releases before .38 save nothing. */
-  readonly bufferedCosts?: ReadonlyArray<{
+  /** What was noted about buffered messages when they arrived. Releases before .38 save neither. */
+  readonly arrivals?: ReadonlyArray<{
     readonly message: SDKMessage;
+    readonly at: DateTime.Utc | undefined;
     readonly usage: ClaudeLedgerUsage | undefined;
     readonly reportsContextWindow: boolean;
+    readonly startsMonitorWake: boolean;
   }>;
+  readonly contextWindows?: ReadonlyMap<string, number>;
 }
 
 interface ParkedClaudeSession {
@@ -12045,7 +12048,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           token: symbol,
         ) {
           const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
-          if (latch?.token !== token) return;
+          // What came after it was retired belongs to the next wake.
+          if (latch?.token !== token || latch.retired !== null) return;
           const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages;
           const messages = buffered ?? [];
           const endIndex =
@@ -16721,11 +16725,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               live,
               updates,
               appliedOutcomes: buffered.filter((message) => appliedSubagentOutcomes.has(message)),
-              bufferedCosts: buffered.map((message) => ({
+              arrivals: buffered.map((message) => ({
                 message,
+                at: bufferedResultArrivals.get(message),
                 usage: resultLedgerUsage.get(message),
                 reportsContextWindow: resultsReportingNewContextWindow.has(message),
+                startsMonitorWake: monitorEventWakeStarts.has(message),
               })),
+              contextWindows: reportedContextWindows,
             } satisfies SavedClaudeSession,
             // Belongs to this process. Rejoining makes new ones.
             (value) =>
@@ -16962,10 +16969,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           for (const { bytes } of pendingSubagentFrames.byToolUseId.values())
             pendingSubagentFrames.bytes += bytes;
           for (const message of saved.appliedOutcomes) appliedSubagentOutcomes.add(message);
-          for (const { message, usage, reportsContextWindow } of saved.bufferedCosts ?? []) {
-            if (usage !== undefined) resultLedgerUsage.set(message, usage);
-            if (reportsContextWindow) resultsReportingNewContextWindow.add(message);
+          for (const { message, ...noted } of saved.arrivals ?? []) {
+            if (noted.at !== undefined) bufferedResultArrivals.set(message, noted.at);
+            if (noted.usage !== undefined) resultLedgerUsage.set(message, noted.usage);
+            if (noted.reportsContextWindow) resultsReportingNewContextWindow.add(message);
+            if (noted.startsMonitorWake) monitorEventWakeStarts.add(message);
           }
+          for (const [model, window] of saved.contextWindows ?? [])
+            reportedContextWindows.set(model, window);
           const { live, turn } = saved;
           if (live.modelLedger !== undefined) modelLedgers.set(nativeThreadId, live.modelLedger);
           if (turn !== null) {
@@ -17004,10 +17015,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             yield* startTaskOutputTail(nativeItemId, task);
           for (const [toolUseId, { progress }] of forkedSkillTranscripts)
             yield* startForkedSkillTranscript(toolUseId, progress);
+          // Once open, Claude can bring another wake, which asks for itself.
+          const wakes = yield* Ref.get(requestedContinuations);
           const context = yield* openQuery(turnInput, live.nativeThreadId, queryPolicy, adoption);
           yield* Deferred.succeed(restored, undefined);
           requestedQueries.add(context.query);
-          for (const [id, { token, retired, offer }] of yield* Ref.get(requestedContinuations))
+          for (const [id, { token, retired, offer }] of wakes)
             if (retired === null && offer !== undefined) yield* requestWake(id, token, offer);
           if (turn?.unansweredRequestSince !== undefined)
             yield* watchUnansweredRequest(turn, turn.unansweredRequestSince);

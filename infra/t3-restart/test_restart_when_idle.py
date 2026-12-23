@@ -672,8 +672,12 @@ class WatcherTest(unittest.TestCase):
         def skipped():
             watcher.record(self.key, "skipped")
 
+        def armed_again():
+            watcher.record(self.key, "skipped")
+            watcher.record(self.key, "arm")
+
         self.ordinary()
-        for change, restarts in ((skipped, 300 + 300), (another_server, 240 + 300), (restaged, 240 + 300), (slow, 240 + 120 + 300), (unreadable, 270 + 300)):
+        for change, restarts in ((skipped, 300 + 300), (armed_again, 240 + 300), (another_server, 240 + 300), (restaged, 240 + 300), (slow, 240 + 120 + 300), (unreadable, 270 + 300)):
             with self.subTest(change=change.__name__):
                 self.marker.write_text(NEW)
                 self.key = watcher.generation()

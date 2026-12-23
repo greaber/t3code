@@ -154,7 +154,7 @@ function sentAsRecorded(sentAnswer: SentAnswer, card: QuestionCard): boolean {
     attachments.map(({ id }) => id).join("\n");
   return (
     !("error" in sent) &&
-    (sent.text === sentAnswer.text || sent.legacyText === sentAnswer.text) &&
+    [sent.text, sent.lateText, sent.legacyText].includes(sentAnswer.text) &&
     attachmentIds(Object.values(answer.attachmentsByQuestionId).flat()) ===
       attachmentIds(sentAnswer.attachments)
   );

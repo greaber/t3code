@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  isDelegatedAppThread,
   isProviderNativeSubagentThread,
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
@@ -62,6 +63,7 @@ import {
   latestStartedRun,
   neverStarted,
   restartContinuationBlocked,
+  unshownReportWork,
 } from "./RestartBackgroundNote.ts";
 
 export class ProviderRuntimeRecoveryError extends Schema.TaggedError<ProviderRuntimeRecoveryError>()(
@@ -263,32 +265,42 @@ const answerableLater = (
   });
 
 /**
- * Whether a cut costs a turn nothing, because it does nothing but wait for a person. A delegated one
- * is different: its parent would hear that the task ended.
+ * An Antigravity turn without the question it waits for, which stays open after a cut. If recovery
+ * could continue what is left, the answer can too. Unchanged where that isn't sure.
  */
-const onlyWaitsForAnswer = (projection: RecoveryState) => {
+const withoutQuestion = (projection: RecoveryState, driver: string): RecoveryState => {
+  const { thread, runtimeRequests, subagents, turnItems } = projection;
   const questionItems = questionItemsOf(projection);
-  const asked = answerableLater(projection, questionItems);
-  // The tool call that asked never started. It is the item right before the question.
-  const before = new Set(asked.map(({ id }) => (questionItems.get(id)?.ordinal ?? Number.NaN) - 1));
-  return (
-    asked.length > 0 &&
-    projection.runtimeRequests.every(
-      (request) =>
-        request.status !== "pending" ||
-        asked.includes(request) ||
-        request.responseCapability.type === "message",
-    ) &&
-    nonterminalRuns(projection).every((run) => run.status === "running") &&
-    projection.thread.lineage.relationshipToParent !== "subagent" &&
-    !hasRunningWork({
-      ...projection,
-      turnItems: projection.turnItems.filter(
-        (item) =>
-          !(item.type === "dynamic_tool" && item.status === "pending" && before.has(item.ordinal)),
-      ),
-    })
-  );
+  const [asked, ...others] = answerableLater(projection, questionItems);
+  const question = asked && questionItems.get(asked.id);
+  if (
+    question === undefined ||
+    others.length > 0 ||
+    driver !== "antigravity" ||
+    isDelegatedAppThread(thread) ||
+    thread.workflowRun !== undefined ||
+    nonterminalRuns(projection).length !== 1 ||
+    // A queued message or a subagent's report would start the next turn before the answer does.
+    projection.runs.some(({ status }) => status === "queued") ||
+    subagents.some(({ status }) => isOrchestrationV2WorkActive(status))
+  )
+    return projection;
+  return {
+    ...projection,
+    runtimeRequests: runtimeRequests.filter((request) => request !== asked),
+    turnItems: turnItems.filter(
+      (item) =>
+        item !== question &&
+        // The tool that asks is pending until the answer comes.
+        !(
+          item.type === "dynamic_tool" &&
+          item.status === "pending" &&
+          item.toolName?.endsWith("ask_question") &&
+          item.providerTurnId === question.providerTurnId &&
+          item.ordinal === question.ordinal - 1
+        ),
+    ),
+  };
 };
 
 const handedThreadIds = (turns: readonly HandoffTurn[]) => [
@@ -601,11 +613,11 @@ export const make = Effect.gen(function* () {
         )
           ? "a T3 tool call is running"
           : undefined);
+      const rest = withoutQuestion(projection, owner.driver);
       session.continues &&=
-        onlyWaitsForAnswer(projection) ||
-        (work.turns !== undefined &&
-          !running &&
-          restartContinuationRun(projection, now) !== undefined);
+        work.turns !== undefined &&
+        !hasRunningWork(rest) &&
+        restartContinuationRun(rest, now) !== undefined;
       if (canMove(owner.driver)) moving.add(projection.thread.id);
       else cuts.set(projection.thread.id, session);
       if (canMove(owner.driver) && work.sessionId !== undefined)
@@ -637,6 +649,9 @@ export const make = Effect.gen(function* () {
       const programs = beside && ((yield* beside) ?? ["unknown"]);
       if (programs?.length) left.push({ agent: "codex", threadId: undefined, programs });
     }
+    // Its last job ended just now, so nothing stored says that its session has to move.
+    if ([...(outbox.restartAdmission?.owedReports ?? [])].some((id) => !moving.has(id)))
+      serverWork.push("an idle agent's report is on its way");
     // Its agent ends with the server and takes the program along.
     if (left.length > 0) serverWork.push("an idle agent left a program running");
     return {
@@ -1006,9 +1021,19 @@ export const make = Effect.gen(function* () {
                   ),
                 )).values(),
             ];
-      const bufferedMessageIds = new Set(
-        queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
+      const reports = new Map(
+        queuedMessages
+          .filter(isBufferedProviderNotification)
+          .map((message) => [message.id, message] as const),
       );
+      for (const run of pendingRuns) {
+        const report = reports.get(run.userMessageId);
+        if (report !== undefined)
+          recordCancelledBackgroundWork(
+            run.providerThreadId ?? projection.thread.activeProviderThreadId,
+            unshownReportWork(report),
+          );
+      }
       const retryableMessageIds = new Set(
         queuedMessages
           .filter(
@@ -1165,7 +1190,7 @@ export const make = Effect.gen(function* () {
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
       for (const [index, run] of heldRuns.entries()) {
-        if (bufferedMessageIds.has(run.userMessageId)) {
+        if (reports.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }

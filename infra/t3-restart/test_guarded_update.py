@@ -656,8 +656,7 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
             (first, session, _), (second, resumed, text) = prompts()
             self.assertNotEqual(first, second)
             self.assertEqual(session, resumed)
-            # The agent's own session holds its question, so the answer comes alone, in words rather than as option 2.
-            self.assertIn("<user_request>\nBeta\n</user_request>", text)
+            self.assertIn("<user_request>\nWhich branch? Beta (option 2)\n</user_request>", text)
             self.assertEqual(lab.pending(thread), [])
 
     def test_an_antigravity_turn_is_cut_only_between_commands_and_goes_on_by_itself(self):

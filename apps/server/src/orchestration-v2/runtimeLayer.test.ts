@@ -2365,8 +2365,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
     singleQuestion = false,
     suffix = "",
-    options: OrchestrationV2UserInputQuestion["options"] = [],
+    /** Its agent asked in a call and was cut before the answer. */
+    lost?: { readonly options: OrchestrationV2UserInputQuestion["options"] },
   ) {
+    const options = lost?.options ?? [];
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
     const requestId = RuntimeRequestId.make(`${threadId}${suffix}:request`);
@@ -2440,6 +2442,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
             completedAt: null,
             updatedAt: now,
             requestId,
+            ...(responseCapability.type === "message" && !lost
+              ? { responseMode: "message" as const }
+              : {}),
             questions: [
               {
                 id: "color",
@@ -2637,7 +2642,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         assert.equal(answered.turnItems.find((row) => row.id === itemId)?.status, "completed");
         assert.lengthOf(answered.runs, recovered.runs.length + 1);
         assert.equal(answered.messages.at(-1)?.runId, answered.runs.at(-1)?.id);
-        assert.equal(answered.messages.at(-1)?.text, "1. Blue\n\n2. Small, Large");
+        assert.equal(
+          answered.messages.at(-1)?.text,
+          "1. Which color? Blue\n\n2. Which sizes? Small, Large",
+        );
         assert.deepEqual(
           (yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
             CommandId.make(`recovery-answer-${trigger}-${scope}`),
@@ -2785,35 +2793,39 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       }),
   );
 
-  it.effect("tells the agent which options were chosen, not the values only its call knew", () =>
+  it.effect("names the question and the option for an agent that was cut before the answer", () =>
     Effect.gen(function* () {
-      const { orchestrator, threadId } = yield* createAnswerThread("option-labels");
+      const { orchestrator, threadId } = yield* createAnswerThread("lost-agent");
       const { requestId } = yield* seedPendingQuestion(
         threadId,
         null,
         { type: "message" },
         false,
         "",
-        [
-          { label: "Dark", description: "First", value: "1" },
-          { label: "Light", description: "Second", value: "2" },
-        ],
+        {
+          options: [
+            { label: "Dark", description: "First", value: "1" },
+            { label: "Light", description: "Second", value: "2" },
+          ],
+        },
       );
+      const answers = { color: "2", sizes: ["1", "3 of each"], note: "2" };
       yield* orchestrator.dispatch({
         type: "runtime-request.respond",
         commandId: CommandId.make(`${threadId}:answer`),
         threadId,
         requestId,
-        answers: { color: "2", sizes: ["1", "3 of each"], note: "2" },
+        answers,
       });
       const result = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        result.messages[0]?.text,
+        "1. Which color? Light (option 2)\n\n2. Which sizes? Dark (option 1), 3 of each\n\n3. Anything else? 2",
+      );
+      // Every client looks the option up by its value.
       const card = result.turnItems.find((row) => row.type === "user_input_request")!;
-      assert.equal(result.messages[0]?.text, "1. Light\n\n2. Dark, 3 of each\n\n3. 2");
-      assert.deepEqual(card.questionAnswer?.answers, {
-        color: "Light",
-        sizes: ["Dark", "3 of each"],
-        note: "2",
-      });
+      assert.deepEqual(card.questionAnswer?.answers, answers);
+      assert.deepEqual(result.runtimeRequests[0]?.answers, answers);
     }),
   );
 
