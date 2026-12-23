@@ -16,6 +16,7 @@ import {
   resolveClaudeModelCatalog,
   resolveClaudeModelsForVersion,
   resolveClaudeModelSlug,
+  resolveClaudeReportedModelSlug,
   resolveClaudeUpdateRequiredModels,
   scopeClaudeModelCatalog,
   scopeClaudeUpgradeMessageToChannel,
@@ -609,5 +610,24 @@ describe("Claude model catalog", () => {
       maxLabel([{ maxEffortLevel: "medium" }, perModel({ opus: "high" })]),
       "Max (capped to Medium)",
     );
+  });
+
+  it("normalizes 1M-suffixed, cloud-decorated, and routed reported model IDs to catalog slugs", () => {
+    const routed = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, [
+      { value: "opus", resolvedModel: "us.anthropic.claude-opus-5-5-v1:0" },
+    ]);
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "claude-opus-5-5[1m]"),
+      "claude-opus-5-5",
+    );
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "us.anthropic.claude-opus-5-5-v1:0"),
+      "claude-opus-5-5",
+    );
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "claude-opus-5-5@20260205"),
+      "claude-opus-5-5",
+    );
+    assert.strictEqual(resolveClaudeReportedModelSlug(routed, "opus[1m]"), "claude-opus-5-5");
   });
 });

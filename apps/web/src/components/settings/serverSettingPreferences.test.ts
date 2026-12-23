@@ -280,7 +280,7 @@ describe("deciding when to write preferences", () => {
     expect
       .soft(
         planServerSettingPreferencesPatch(modelPreference, settings(), undefined, [provider], {
-          ...desktop,
+          ...DEFAULT_CLIENT_SETTINGS,
           desktopHiddenModels: { codex: ["example"] },
         }),
       )

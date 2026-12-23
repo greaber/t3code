@@ -992,19 +992,50 @@ export class ClaudeModelSelectionError extends Schema.TaggedError<ClaudeModelSel
   "ClaudeModelSelectionError",
   {
     model: Schema.String,
-    detail: Schema.String,
+    reason: Schema.String,
+    fallbackModel: Schema.optionalKey(Schema.String),
+    detail: Schema.optionalKey(Schema.String),
     cause: Schema.Defect(),
   },
 ) {
   override get message(): string {
-    return this.detail;
+    if (this.reason === "restricted_by_org") {
+      return this.fallbackModel !== undefined
+        ? `Claude Code could not switch to model "${this.model}": it is restricted by your organization's settings (allowed fallback: "${this.fallbackModel}"). Choose an allowed model and send the message again.`
+        : `Claude Code could not switch to model "${this.model}": it is restricted by your organization's settings. Choose an allowed model and send the message again.`;
+    }
+    if (this.detail !== undefined && this.detail.length > 0) {
+      const sentence = /[.!?]$/u.test(this.detail) ? this.detail : `${this.detail}.`;
+      return `Claude Code could not switch to model "${this.model}": ${sentence} Choose another model and send the message again.`;
+    }
+    return `Claude Code could not switch to model "${this.model}". Choose another model and send the message again.`;
   }
 }
 
 const isClaudeModelSelectionError = Schema.is(ClaudeModelSelectionError);
 
+const CLAUDE_SET_MODEL_REJECTION_CODES = new Set([
+  "restricted_by_org",
+  "catalog_unknown",
+  "not_found",
+  "unavailable_for_account",
+  "not_offered",
+  "alias_1m_disabled",
+  "alias_1m_unsupported",
+  "invalid_request",
+  "blocked_by_hook",
+  "check_rejected",
+]);
+
 const CLAUDE_MODEL_RESTRICTION_MESSAGE =
-  /^Model "([^"]+)" is restricted by your organization's settings(?:\. Using ([^.\s]+) instead)?\.?$/u;
+  /^Model "([^"]+)" is restricted by your organization's settings(?:\. Using ([^\s]+?) instead)?\.?$/u;
+
+function sanitizeClaudeSetModelDetail(message: string | undefined): string | undefined {
+  if (message === undefined) return undefined;
+  const compact = message.replace(/\s+/gu, " ").trim();
+  if (compact.length === 0) return undefined;
+  return compact.length <= 240 ? compact : `${compact.slice(0, 239).trimEnd()}…`;
+}
 
 function classifyClaudeSetModelError(
   model: string,
@@ -1022,31 +1053,40 @@ function classifyClaudeSetModelError(
     const fallback = restriction?.[2];
     return new ClaudeModelSelectionError({
       model: requested,
-      detail:
-        fallback !== undefined
-          ? `Claude Code could not switch to model "${requested}": it is restricted by your organization's settings (allowed fallback: "${fallback}"). Choose an allowed model and send the message again.`
-          : `Claude Code could not switch to model "${requested}": it is restricted by your organization's settings. Choose an allowed model and send the message again.`,
+      reason: "restricted_by_org",
+      ...(fallback === undefined ? {} : { fallbackModel: fallback }),
       cause: error,
     });
   }
-  if (errorClass === "control_request_failed") {
+  if (
+    errorClass === "control_request_failed" &&
+    errorCode !== undefined &&
+    CLAUDE_SET_MODEL_REJECTION_CODES.has(errorCode)
+  ) {
+    const detail = sanitizeClaudeSetModelDetail(message);
     return new ClaudeModelSelectionError({
       model,
-      detail: `Claude Code could not switch to model "${model}". Choose another model and send the message again.`,
+      reason: errorCode,
+      ...(detail === undefined ? {} : { detail }),
       cause: error,
     });
   }
   return error;
 }
 
-function extractClaudeModelRestriction(
-  message: unknown,
-): { readonly requestedModel: string; readonly effectiveModel: string } | null {
+interface ClaudeModelRestrictionNotice {
+  readonly requestedModel: string;
+  readonly effectiveModel: string;
+  readonly at: "start" | "switch" | undefined;
+}
+
+function extractClaudeModelRestriction(message: unknown): ClaudeModelRestrictionNotice | null {
   if (typeof message !== "object" || message === null) return null;
   const restriction = (message as Record<string, unknown>).model_restriction;
   if (typeof restriction !== "object" || restriction === null) return null;
   const requested = (restriction as Record<string, unknown>).requested_model;
   const effective = (restriction as Record<string, unknown>).effective_model;
+  const rawAt = (restriction as Record<string, unknown>).at;
   if (typeof requested !== "string" || typeof effective !== "string") return null;
   const requestedModel = requested.trim();
   const effectiveModel = effective.trim();
@@ -1057,7 +1097,8 @@ function extractClaudeModelRestriction(
   ) {
     return null;
   }
-  return { requestedModel, effectiveModel };
+  const at = rawAt === "start" || rawAt === "switch" ? rawAt : undefined;
+  return { requestedModel, effectiveModel, at };
 }
 
 export class ClaudeAppendSystemPromptFileError extends Schema.TaggedError<ClaudeAppendSystemPromptFileError>()(
@@ -6216,6 +6257,13 @@ interface ClaudeLiveQueryContext {
   pendingSelection: CompiledClaudeModelSelection | undefined;
   readonly program: string | undefined;
   readonly startedWithApiModelId: string;
+  pendingStartupModelRestriction: ClaudeModelRestrictionNotice | undefined;
+  startupModelFallback:
+    | {
+        readonly requestedApiModelId: string;
+        readonly effectiveApiModelId: string;
+      }
+    | undefined;
   readonly promptCacheTtl: string | undefined;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
@@ -7255,6 +7303,71 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               updatedAt: now,
             },
           });
+        });
+        const applyModelRestriction = Effect.fnUntraced(function* (
+          live: ClaudeLiveQueryContext,
+          turn: ActiveClaudeTurnContext,
+          restriction: ClaudeModelRestrictionNotice,
+        ) {
+          const catalog = yield* routeModelCatalog(
+            modelCatalog,
+            live.settingsCwd,
+            live.launchArgSettings,
+          );
+          const requestedSlug = resolveClaudeReportedModelSlug(catalog, restriction.requestedModel);
+          const effectiveSlug = resolveClaudeReportedModelSlug(catalog, restriction.effectiveModel);
+          if (requestedSlug === effectiveSlug) return;
+          if (restriction.at === "switch") {
+            yield* emitProviderEvent({
+              type: "thread_model_selection.updated",
+              driver: CLAUDE_PROVIDER,
+              threadId: turn.input.threadId,
+              instanceId: turn.input.modelSelection.instanceId,
+              changes: [],
+              modelChange: {
+                from: requestedSlug,
+                to: effectiveSlug,
+              },
+            });
+            return;
+          }
+          const launchSlug = resolveClaudeReportedModelSlug(catalog, live.startedWithApiModelId);
+          if (
+            requestedSlug !== launchSlug &&
+            restriction.requestedModel !== live.startedWithApiModelId
+          ) {
+            return;
+          }
+          const effectiveCompiled = compileClaudeModelSelection(
+            { ...turn.input.modelSelection, model: effectiveSlug },
+            catalog,
+          );
+          yield* selectionApplyLock.withPermits(1)(
+            Effect.sync(() => {
+              if (live.selection.apiModelId === live.startedWithApiModelId) {
+                live.startupModelFallback = {
+                  requestedApiModelId: live.startedWithApiModelId,
+                  effectiveApiModelId: effectiveCompiled.apiModelId,
+                };
+              }
+            }),
+          );
+          const turnSlug = resolveClaudeReportedModelSlug(catalog, turn.input.modelSelection.model);
+          const fromModel =
+            turnSlug === requestedSlug ? turn.input.modelSelection.model : requestedSlug;
+          if (fromModel !== effectiveSlug) {
+            yield* emitProviderEvent({
+              type: "thread_model_selection.updated",
+              driver: CLAUDE_PROVIDER,
+              threadId: turn.input.threadId,
+              instanceId: turn.input.modelSelection.instanceId,
+              changes: [],
+              modelChange: {
+                from: fromModel,
+                to: effectiveSlug,
+              },
+            });
+          }
         });
         const openedNativeThreads = yield* Ref.make(new Set<string>());
         // Sessions Claude Code reported gone on resume; resumeThread fails them into a fresh session.
@@ -12423,6 +12536,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (isClaudeLocalCommandEcho(message)) {
               return;
             }
+            if (
+              message.type === "system" &&
+              message.subtype === "informational" &&
+              input.replayed !== true
+            ) {
+              const restriction = extractClaudeModelRestriction(message);
+              if (restriction !== null && restriction.at !== "switch") {
+                const attached = yield* Effect.sync(() => {
+                  if (liveQuery.lastTurn !== null) return liveQuery.lastTurn;
+                  liveQuery.pendingStartupModelRestriction = restriction;
+                  return null;
+                });
+                if (attached !== null) {
+                  yield* applyModelRestriction(liveQuery, attached, restriction);
+                }
+              }
+            }
             yield* applyWorkflowProgressWithoutTurn(message);
             // Buffer wake evidence before clearing the task from the roster.
             if (message.type === "system" && message.subtype === "task_notification") {
@@ -12973,6 +13103,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           if (
             message.type === "system" &&
+            message.subtype === "informational" &&
+            input.replayed !== true
+          ) {
+            const restriction = extractClaudeModelRestriction(message);
+            if (restriction !== null) {
+              yield* applyModelRestriction(liveQuery, context, restriction);
+            }
+          }
+
+          if (
+            message.type === "system" &&
             (message.subtype === "model_refusal_fallback" ||
               (message.subtype === "informational" && message.level !== "info"))
           ) {
@@ -13018,36 +13159,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 updatedAt: now,
               },
             });
-            const restriction =
-              input.replayed === true ? null : extractClaudeModelRestriction(message);
-            if (restriction !== null) {
-              const catalog = yield* routeModelCatalog(
-                modelCatalog,
-                liveQuery.settingsCwd,
-                liveQuery.launchArgSettings,
-              );
-              const effectiveModel = resolveClaudeReportedModelSlug(
-                catalog,
-                restriction.effectiveModel,
-              );
-              liveQuery.selection = compileClaudeModelSelection(
-                { ...context.input.modelSelection, model: effectiveModel },
-                catalog,
-              );
-              if (effectiveModel !== context.input.modelSelection.model) {
-                yield* emitProviderEvent({
-                  type: "thread_model_selection.updated",
-                  driver: CLAUDE_PROVIDER,
-                  threadId: context.input.threadId,
-                  instanceId: context.input.modelSelection.instanceId,
-                  changes: [],
-                  modelChange: {
-                    from: context.input.modelSelection.model,
-                    to: effectiveModel,
-                  },
-                });
-              }
-            }
             return;
           }
 
@@ -14841,10 +14952,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           selection: CompiledClaudeModelSelection,
         ) {
           live.pendingSelection = undefined;
+          const alreadyRunningModel =
+            live.selection.queryIdentity !== "" &&
+            (live.selection.apiModelId === selection.apiModelId ||
+              live.startupModelFallback?.effectiveApiModelId === selection.apiModelId);
           // Preserve launcher-selected models unless the model changed or a failed update left it unknown.
           yield* (
-            live.selection.queryIdentity === "" ||
-            live.selection.apiModelId !== selection.apiModelId
+            !alreadyRunningModel
               ? live.query
                   .setModel(selection.apiModelId)
                   .pipe(
@@ -14860,10 +14974,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Effect.tapError(() =>
               Effect.sync(() => {
                 live.selection = { ...live.selection, queryIdentity: "" };
+                live.startupModelFallback = undefined;
               }),
             ),
           );
           live.selection = selection;
+          if (
+            live.startupModelFallback !== undefined &&
+            selection.apiModelId !== live.startupModelFallback.requestedApiModelId
+          ) {
+            live.startupModelFallback = undefined;
+          }
         });
         const applySelectionLive = (
           live: ClaudeLiveQueryContext,
@@ -15056,6 +15177,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
             canApplyClaudeSelectionLive(existing.selection, compiledSelection) &&
             (existing.selection.apiModelId === compiledSelection.apiModelId ||
+              existing.startupModelFallback?.effectiveApiModelId === compiledSelection.apiModelId ||
               existing.openedPermissionMode === queryPolicy.permissionMode)
           ) {
             yield* applySelectionLive(existing, compiledSelection);
@@ -15288,6 +15410,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             pendingSelection: undefined,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,
+            pendingStartupModelRestriction: undefined,
+            startupModelFallback: undefined,
             promptCacheTtl: queryOptions.env?.CLAUDE_CODE_PROMPT_CACHE_TTL,
             closed,
             lastTurn: null,
@@ -15699,12 +15823,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               yield* Ref.set(activeTurn, context);
               const attached = yield* Ref.modify(queryContext, (current) => {
                 if (current?.query !== querySession.query || querySession.stopping) {
-                  return [false, current];
+                  return [null, current];
                 }
                 querySession.lastTurn = context;
-                return [true, current];
+                const pendingRestriction = querySession.pendingStartupModelRestriction;
+                querySession.pendingStartupModelRestriction = undefined;
+                return [{ pendingRestriction }, current];
               });
-              if (!attached) {
+              if (attached === null) {
                 yield* Ref.update(activeTurn, (current) => (current === context ? null : current));
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: CLAUDE_PROVIDER,
@@ -15713,6 +15839,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ? {}
                     : { cause: querySession.exitCause }),
                 });
+              }
+              if (attached.pendingRestriction !== undefined) {
+                yield* applyModelRestriction(querySession, context, attached.pendingRestriction);
               }
               if (
                 !isClaudeProviderContinuationTurn(turnInput) &&

@@ -260,7 +260,6 @@ const isProviderAdapterOpenSessionError = Schema.is(
  * rejected resume point) never received the prompt either.
  */
 const PROMPT_REFUSAL_TAGS = [
-  "ClaudeModelSelectionError",
   "ClaudeBackgroundWorkBlocksQueryReplacementError",
   "ClaudeAppendSystemPromptFileError",
   "ClaudeAppendSystemPromptMissingValueError",

@@ -1020,6 +1020,7 @@ export function EnvironmentProviderSettings({
             : false
         }
         modelPreferences={readInstanceModelPreferences(settings, row.instanceId, row.driver)}
+        serverHiddenModels={settings.providerModelPreferences?.[row.instanceId]?.hiddenModels}
         favorites={favorites}
         actions={actions}
       />
@@ -1309,6 +1310,7 @@ function ProviderInstanceRow({
   projectOverrideValue,
   projectOverrideEffectiveEnabled,
   modelPreferences,
+  serverHiddenModels,
   favorites,
   actions,
 }: {
@@ -1331,6 +1333,7 @@ function ProviderInstanceRow({
   readonly modelPreferences:
     | { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> }
     | undefined;
+  readonly serverHiddenModels: ReadonlyArray<string> | undefined;
   readonly favorites: UnifiedSettings["favorites"];
   readonly actions: ProviderInstanceRowActions;
 }) {
@@ -1482,7 +1485,7 @@ function ProviderInstanceRow({
       modelOrder={modelOrder}
       onHiddenModelsChange={(next, affectedModels) => {
         if (isElectron) {
-          void updateDesktopModelVisibility(driver, affectedModels, next);
+          void updateDesktopModelVisibility(driver, affectedModels, next, serverHiddenModels);
           return;
         }
         const hidden = new Set(next);

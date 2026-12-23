@@ -296,15 +296,22 @@ export function resolveClaudeModelSlug(catalog: ClaudeModelCatalog, slugOrAlias:
   return resolveClaudeCatalogModel(catalog, slugOrAlias)?.model.slug ?? slugOrAlias;
 }
 
-/** Claude reports dated IDs, such as `claude-opus-4-5-20251101`, that the catalog may not list. */
+/** Claude reports dated, 1M-suffixed, or cloud-decorated IDs that the catalog may not list verbatim. */
 export function resolveClaudeReportedModelSlug(
   catalog: ClaudeModelCatalog,
   reported: string,
 ): string {
+  const withoutWindow = stripClaudeContextWindowSuffix(reported);
+  const undecorated = stripClaudeBackendDecoration(withoutWindow);
   return (
     (
       resolveClaudeCatalogModel(catalog, reported) ??
-      resolveClaudeCatalogModel(catalog, reported.replace(/-\d{8}$/, ""))
+      resolveClaudeCatalogModel(catalog, withoutWindow) ??
+      resolveClaudeCatalogModel(catalog, undecorated) ??
+      resolveClaudeCatalogModel(catalog, undecorated.replace(/-\d{8}$/, "")) ??
+      catalog.models.find(
+        (entry) => entry.apiModel === reported || entry.apiModel === withoutWindow,
+      )
     )?.model.slug ?? reported
   );
 }

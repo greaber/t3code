@@ -360,18 +360,36 @@ it("uses the environment's model preferences after migration, including empty li
   expect(merged.providerModelPreferences).toEqual({});
 });
 
-it("tracks desktop-hidden and explicitly shown models separately", async () => {
+it("tracks desktop-hidden and server-hidden overrides separately", async () => {
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     desktopHiddenModels: { claudeAgent: ["model-a"] },
   });
-  await updateDesktopModelVisibility("claudeAgent", ["model-a", "model-b"], ["model-b"]);
+  // Unhiding a Desktop-only hidden model clears desktopHiddenModels without populating desktopShownModels.
+  await updateDesktopModelVisibility("claudeAgent", ["model-a", "model-b"], ["model-b"], []);
   expect(getClientSettings().desktopHiddenModels).toEqual({ claudeAgent: ["model-b"] });
-  expect(getClientSettings().desktopShownModels).toEqual({ claudeAgent: ["model-a"] });
+  expect(getClientSettings().desktopShownModels).toBeUndefined();
 
-  await updateDesktopModelVisibility("claudeAgent", ["model-a"], ["model-a"]);
+  // Unhiding a model that is currently hidden on the server records an explicit desktop override.
+  await updateDesktopModelVisibility(
+    "claudeAgent",
+    ["server-restricted"],
+    [],
+    ["server-restricted"],
+  );
+  expect(getClientSettings().desktopShownModels).toEqual({
+    claudeAgent: ["server-restricted"],
+  });
+
+  // Hiding it again removes the desktop override.
+  await updateDesktopModelVisibility(
+    "claudeAgent",
+    ["server-restricted"],
+    ["server-restricted"],
+    ["server-restricted"],
+  );
   expect(getClientSettings().desktopHiddenModels).toEqual({
-    claudeAgent: ["model-b", "model-a"],
+    claudeAgent: ["model-b", "server-restricted"],
   });
   expect(getClientSettings().desktopShownModels).toEqual({ claudeAgent: [] });
 });
