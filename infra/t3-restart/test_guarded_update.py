@@ -28,6 +28,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from test_claude_handoff import MODEL, Lab, Model, alive  # noqa: E402
 
 WATCHER = Path(__file__).with_name("t3-restart-when-idle")
+# The last one that decided by itself. fork-release.md says how to go back to it.
+OLD_WATCHER = "2e4f9398f59:infra/t3-restart/t3-restart-when-idle"
 READY = all(os.getenv(f"T3_HANDOFF_{name}") for name in ("CLI", "NEXT_CLI", "CLAUDE", "CODEX"))
 UNIT = "t3-guarded-update-test"
 
@@ -366,24 +368,80 @@ class GuardedUpdate(unittest.TestCase):
         print(f"Reserved in {reserved - started:.1f} s, committed in {committed - reserved:.1f} s, "
               f"stopped in {stopped - committed:.1f} s, serving {serving - stopped:.1f} s later.")
 
-    def test_the_installed_watcher_still_moves_codex_turns(self):
+    @contextmanager
+    def watcher(self, lab, script=WATCHER, act=False):
+        """The running watcher, and a function that waits until it said something."""
+        out = lab.home / "watcher.log"
+        # A check every second instead of every thirty.
+        code = f"""import sys, types
+watcher = types.ModuleType("watcher"); exec(open({str(script)!r}).read(), watcher.__dict__)
+watcher.SAMPLE = 1; sys.argv = ["watcher", "--follow"]; watcher.main()"""
+        with out.open("w") as log:
+            process = subprocess.Popen([sys.executable, "-I", "-u", "-c", code], stdout=log, stderr=log, env=self.watcher_env(lab, act))
+
+        def says(*lines):
+            deadline = time.monotonic() + 60
+            while not all(line in out.read_text() for line in lines):
+                self.assertLess(time.monotonic(), deadline, out.read_text())
+                if process.poll() is not None:
+                    self.assertTrue(all(line in out.read_text() for line in lines), out.read_text())
+                time.sleep(0.05)
+
+        try:
+            yield says
+        finally:
+            process.terminate()
+            process.wait(30)
+            print(out.read_text())
+
+    def watcher_env(self, lab, act=False):
+        return dict(HOME=str(lab.home), PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"], **(dict(T3_RESTART_ACT="1") if act else {}))
+
+    def test_the_watcher_only_reports_until_it_may_act_and_waits_for_what_the_server_itself_runs(self):
+        with self.lab() as (lab, pid):
+            threads = [self.codex(lab), lab.start("fall")]
+            lab.model.wait(lambda: lab.model.runs("fall-fg"), "Claude command")
+            before = [lab.runs(thread) for thread in threads]
+            target = lab.versions[-1]
+            shutil.copy("/usr/bin/sleep", lab.home / "clone")
+            clone = subprocess.Popen([lab.home / "clone", "200"])
+            try:
+                group = Path("/sys/fs/cgroup" + systemctl("show", "t3code.service", "-p", "ControlGroup", "--value"))
+                (group / "cgroup.procs").write_text(str(clone.pid))
+                lab.stage(target)
+                with self.watcher(lab) as says:
+                    says("Only reporting.", "Waiting: the server itself runs clone")
+                    clone.kill()
+                    clone.wait()
+                    says(f"Would restart into {target} now: moving 1 Claude turn, 1 Codex turn.")
+                    status = subprocess.run([sys.executable, "-I", WATCHER], capture_output=True, text=True, env=self.watcher_env(lab), timeout=60).stdout
+                    self.assertIn("Nothing holds it back: moving 1 Claude turn, 1 Codex turn.", status)
+                    time.sleep(2)
+            finally:
+                clone.kill()
+                clone.wait()
+            self.assertTrue(alive(pid))
+            self.assertFalse((lab.home / ".local/state/t3-restart-when-idle").exists())
+            with self.watcher(lab, act=True) as says:
+                says(f"Requested the restart into {target}: moving 1 Claude turn, 1 Codex turn.", f"Running {target}. Finished.", "All 2 moved turns went on.")
+            lab.serving(target)
+            self.finish(lab, threads, before)
+
+    def test_the_watcher_before_this_one_can_take_over_again(self):
         with self.lab() as (lab, _):
+            old = lab.home / "old-watcher"
+            old.write_text(subprocess.run(["git", "-C", Path(__file__).parent, "show", OLD_WATCHER], capture_output=True, text=True, check=True).stdout)
             threads = [self.codex(lab), self.codex(lab)]
             before = [lab.runs(thread) for thread in threads]
             lab.stage(lab.versions[-1])
-            out = lab.home / "watcher.log"
-            with out.open("w") as log:
-                watcher = subprocess.Popen([sys.executable, "-I", "-u", WATCHER, "--follow"], stdout=log, stderr=log,
-                                           env=dict(HOME=str(lab.home), PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"]))
-                try:
-                    watcher.wait(120)
-                finally:
-                    if watcher.poll() is None:
-                        watcher.terminate()
-                        watcher.wait()
-            said = out.read_text()
-            for line in ("Requested guarded activation of", f"Running {lab.versions[-1]}. Finished.", "Confirmed 2 original provider turns."):
-                self.assertIn(line, said)
+            with self.watcher(lab) as says:
+                says("Would restart into")
+            command = lambda script, action: subprocess.run([sys.executable, "-I", script, action], check=True, env=self.watcher_env(lab), timeout=60)
+            command(WATCHER, "--cancel")
+            with self.watcher(lab, old) as says:
+                says("Current update skipped.")
+                command(old, "--arm")
+                says("Requested guarded activation of", f"Running {lab.versions[-1]}. Finished.", "Confirmed 2 original provider turns.")
             lab.serving(lab.versions[-1])
             self.finish(lab, threads, before)
 

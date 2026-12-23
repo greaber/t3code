@@ -86,18 +86,50 @@ curl -fsSL https://raw.githubusercontent.com/greaber/t3code/v<version>/scripts/i
 
 ## Guarded activation on Grant’s Linux hosts
 
-The [watcher](../../infra/t3-restart/t3-restart-when-idle) runs independently of the server
-and the checkout, under the existing systemd user path unit. It needs the system Python 3
-and its standard library. Run its tests separately with
+The [watcher](../../infra/t3-restart/t3-restart-when-idle) activates a staged update as soon as the
+running server says that nothing would be lost. It runs independently of the server and the checkout,
+as the user unit `t3-restart-when-idle.service`, which a path unit starts for each staged update. It
+needs the system Python 3 and its standard library. Run its tests separately with
 `python3 -B infra/t3-restart/test_restart_when_idle.py`.
 
-After publication, back up the installed watcher and `~/.t3/service.env` privately. Install the
-watcher at `~/.local/bin/t3-restart-when-idle` and set both `T3CODE_DURABLE_CODEX=1` and
-`T3CODE_RESTART_READINESS=1` in the owner-only service environment file (mode `0600`).
+Stage the latest published fork release approved for the host using the noninteractive command below.
+Leave activation to the watcher.
 
-Stage the latest published fork release approved for the host using the noninteractive
-command below. Leave activation to the watcher. The first activation after enabling
-these settings waits for ordinary idle. Only subsequent updates can reserve live turns.
+### Installing the watcher
+
+1. Set `T3CODE_DURABLE_CODEX=1`, `T3CODE_DURABLE_CLAUDE=1` and `T3CODE_RESTART_READINESS=1` in
+   `~/.t3/service.env` (mode `0600`) and restart the server. Sessions that are open at that moment
+   can't be converted, so this one restart interrupts them. A later change to the file also keeps
+   running agents from moving until the next restart.
+2. Keep the old watcher and install the new one:
+
+   ```bash
+   cp -pn ~/.local/bin/t3-restart-when-idle ~/.local/bin/t3-restart-when-idle.before
+   install -m 755 infra/t3-restart/t3-restart-when-idle ~/.local/bin/t3-restart-when-idle
+   systemctl --user try-restart t3-restart-when-idle.service
+   ```
+
+3. It only reports now. It never reserves or restarts anything, and an update stays staged. Compare
+   its journal with what you know was running. After every two hours it says how often it could have
+   restarted.
+4. Let it act with `systemctl --user edit t3-restart-when-idle.service`:
+
+   ```ini
+   [Service]
+   Environment=T3_RESTART_ACT=1
+   ```
+
+   Then run `systemctl --user try-restart t3-restart-when-idle.service`. Remove the line and do the
+   same to go back to reporting.
+
+To go back to the previous watcher, put its file back and restart the unit. Both keep their records of
+skipped and attempted updates in the same form, and servers still answer both. The unit's variable
+means nothing to the old one, which acts by itself.
+
+```bash
+cp -p ~/.local/bin/t3-restart-when-idle.before ~/.local/bin/t3-restart-when-idle
+systemctl --user try-restart t3-restart-when-idle.service
+```
 
 ### Replacing a pending release
 
@@ -140,65 +172,31 @@ the original recipient.
 After activation, verify the running version, the private `restart-<pid>.sock` in the state
 directory and the active `t3-restart-when-idle.path` unit.
 
-A detached benchmark started by Codex can stay in its durable systemd scope through
-a guarded update. The watcher
-matches the session’s host lock, PID, start time and scope before and during the
-reservation. Starting with an outgoing `0.1.13-grant.19` server, a native Codex command
-can keep running if the watcher and server verify its identity and owner through
-commit. Earlier servers need a gap between commands. In-flight MCP calls and dynamic
-tools still have to finish. Ordinary idle restarts still wait for all benchmark workers
-to exit. Workers launched before durable hosting was enabled need to finish or reach a
-checkpoint before that first restart.
+Run `~/.local/bin/t3-restart-when-idle` without arguments to see what the update waits for and for how
+long. It changes nothing. The journal of `t3-restart-when-idle.service` says so whenever that changes.
 
-The **running** server must already be `0.1.13-grant.32` or later to transfer
-turns with the additional work described below. An earlier server can lose
-a child's question notification even if the restart is cancelled. Starting with
-this release, T3 rechecks the question when the server accepts messages again
-and picks up questions saved while the new server is reconnecting sessions.
+- **Who decides.** The server answers what a restart would move, wait for and cut, and reserves it. See
+  [What a restart would move](#what-a-restart-would-move). The watcher checks every 30 seconds, and
+  asks for at most one reservation each time.
+- **What the watcher adds.** It checks that systemd runs this server and will start the staged version,
+  that this version is complete and passes its preflight, and that the server itself runs no program,
+  such as a clone. It looks again while the restart is reserved.
+- **Afterwards.** It verifies the new server and that every moved turn went on. If the same server
+  still runs a minute after the request, nothing was restarted, and it tries again. Any other failure
+  leaves the staging `attempted`, and it never tries that one again. Check the service before you
+  stage again.
+- **Without a reservation.** Servers before `0.1.13-grant.37`, a downgrade and a server that has
+  `T3CODE_RESTART_READINESS` or `T3CODE_DURABLE_CODEX` switched off take no questions. The watcher then
+  waits until no agent, terminal or other work was open for ten checks in a row, and restarts the
+  service. An agent stays open for 30 minutes after its last turn.
+- **A restart that never happened** can leave `~/.t3/runtime/desktop-update-restart` behind, which
+  blocks every reservation. The watcher removes it once it is a minute old.
 
-A queued follow-up must still be unsent on a transferring thread.
-Provider notifications with buffered output and deferred steers must finish
-first. A linked worker needs a saved remote run that T3 can follow again.
-A local delegated worker needs its own transferable Codex turn tied to the
-original task or its follow-up.
-A claimed result must belong to a saved message on a transferring or queued run.
-An asynchronous question can outlive its turn. A delegated question needs a
-saved parent notification. A blocking wait can return a live question directly
-without saving a notification. In that case the update waits for the question
-to be answered or dismissed. The watcher checks the same identities again
-after preflight and while admission is paused. Missing records or a change
-during either check defer the update.
-
-If a reinstall unlinks the running resource monitor, the watcher checks the
-server's launcher, arguments and installed bytes before accepting the old process.
-A different or missing binary still blocks activation.
-
-Running `~/.local/bin/t3-restart-when-idle` without arguments gives a read-only sample of
-the same checks the watcher uses. The watcher requests a reservation on the first
-eligible sample, including just after a turn starts or finishes. The running server
-pauses new work while both sides recheck. A request that arrives during the pause
-may need a retry. Tasks due in the next five minutes still block activation.
-
-An idle server can grant this reservation starting with a **running** version of
-`0.1.13-grant.25`. An older idle server or a server without a guard still requires
-a minute free of recent turns followed by five quiet minutes and a final check.
-Saved feedback, thread-move and environment-link cards survive idle updates.
-Pending runtime requests still block idle activation. Only transferring a live
-turn requires the incoming runtime to support the current Codex handoff format. The
-first upgrade from an earlier release to `0.1.13-grant.27` or later waits for idle.
-Older Codex hosts can include the Claude SDK probe in their launch identity.
-For compatible live updates the watcher also checks the original runs, attempts
-and provider turns after activation.
-
-Use the watcher for that first upgrade. On older Linux services with durable
-Codex sessions, the app checks for active turns but cannot reserve the idle
-window. While turns are active, the check blocks both Update and prefetch.
-Agent commands carry a thread ID and can still stage the release. With the
-watcher active and `version` set to the target release, run
+To stage a release from an agent, with `version` set to it and the watcher active, run
 `t3 update "$version" </dev/null`. If an unmarked shell inherited the service’s
 launcher context, use `env -u T3_SERVICE_LAUNCHER_CONTEXT t3 update "$version" </dev/null`.
 With input from `/dev/null` and no `--yes`, the CLI defers the restart to
-the watcher. Verify the idle reservation in the journal before resuming work.
+the watcher.
 
 When pausing work for an update, a local coordinator can register once after
 staging and before ending its turn. For example, with the version and thread ID
@@ -224,8 +222,7 @@ queued follow-up through two consecutive restarts and checks result delivery.
 
 Claude sessions survive a planned restart if `T3CODE_DURABLE_CLAUDE=1` is also set in the service
 environment file. Sessions already open cannot be converted, so the restart that turns it on is an
-ordinary one. The watcher still waits until no Claude turn or background task is running, so only a
-restart or update started another way uses this handoff today. A session with a T3 tool call that
+ordinary one. In a restart started another way than by the watcher, a session with a T3 tool call that
 outlasts the restart, such as a long `t3_thread_wait`, is interrupted and continued. Claude is only
 hosted where a systemd user manager gives each agent its own scope. Elsewhere the server log says
 the session will not survive a restart.
@@ -245,8 +242,7 @@ the answer changes, at most once a minute. `allowed` means that a restart loses 
 are repeated. `moves` counts the turns that go on in the next version, and `waits` gives the reasons
 to wait. `cuts` counts turns that can never move, such as Antigravity's: `running` ones block the
 restart, and `continued` ones are cut and pick up by themselves. `left` names the thread and up
-to five programs that an idle agent left running. The log holds no text from threads and no arguments. The
-installed watcher doesn't use this yet.
+to five programs that an idle agent left running. The log holds no text from threads and no arguments.
 
 To exercise it in isolation, set `T3_HANDOFF_CLI` and optionally `T3_HANDOFF_NEXT_CLI` to two
 unpacked Linux `t3` executables and `T3_HANDOFF_CLAUDE` to the native Claude Code executable. Run
@@ -257,27 +253,3 @@ limits and a slice of their own.
 `python3 -B infra/t3-restart/test_guarded_update.py` runs whole updates with a real service, launcher
 and watcher. Set `T3_HANDOFF_CODEX` too, and make `T3_HANDOFF_NEXT_CLI` the newer version. It starts
 its own systemd user manager in a limited scope, so it never touches the machine's service or agents.
-
-An environment-link card can still say “waiting” after its thread settles. It stops
-blocking handoff only if it predates settlement, the owning run, attempt and turn had
-all finished by then, and the thread has no pending request.
-
-A persistent preview profile can keep Chromium running after the last tab closes.
-For both ordinary idle updates and guarded handoffs, the watcher verifies the browser
-belongs to this server and checks its whole process tree and network activity.
-Chromium’s audio helper can stay open if its only connections are inherited
-log sockets and quiet streams to the browser. An open page, a download in
-progress, an audio device, an external audio connection or an unrecognized
-helper or file descriptor still blocks the update.
-
-Check the user journal for
-`t3-restart-when-idle.service`. After a refusal the watcher retries on the next
-sample, normally 30 seconds later.
-If the launch outcome is unknown, check the running server and staging before restaging.
-To return to idle-only updates, remove `T3CODE_RESTART_READINESS` from the private
-service environment file. On the next idle reservation the running server declines
-and withdraws its socket. The watcher then requires the full ordinary idle window.
-A change to the launch environment rules out live transfer. If both flags are still
-enabled, the guard withdraws on an idle attempt. An expired restart marker also
-requires the ordinary idle window. A fresh marker or an unverifiable environment
-still blocks activation.
