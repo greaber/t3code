@@ -1,0 +1,496 @@
+"""Opt-in Linux test of a whole guarded update, with a real service, launcher and watcher.
+
+Needs T3_HANDOFF_CLI and a newer T3_HANDOFF_NEXT_CLI, T3_HANDOFF_CLAUDE and T3_HANDOFF_CODEX, and a
+systemd user manager. Run it plainly:
+  python3 -B infra/t3-restart/test_guarded_update.py
+It starts itself again in a limited scope with a user manager of its own. The units there have T3's
+real names, but the machine's own service, agents and watcher are in another manager.
+"""
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_claude_handoff import MODEL, Lab, Model, alive  # noqa: E402
+
+WATCHER = Path(__file__).with_name("t3-restart-when-idle")
+READY = all(os.getenv(f"T3_HANDOFF_{name}") for name in ("CLI", "NEXT_CLI", "CLAUDE", "CODEX"))
+UNIT = "t3-guarded-update-test"
+
+
+def enter():
+    """Runs this file again inside a scope of its own, next to a private user manager."""
+    limits = ("Delegate=yes", "TasksMax=900", "MemoryMax=12G", "RuntimeMaxSec=280")
+    os.execvp("systemd-run", [
+        "systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={UNIT}-{os.getpid()}",
+        *(part for limit in limits for part in ("-p", limit)),
+        sys.executable, "-B", __file__, "--inside", *sys.argv[1:]])
+
+
+@contextmanager
+def user_manager():
+    scope = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip()[3:])
+    if UNIT not in scope.name:
+        raise RuntimeError("Not in a scope of its own")
+    # A delegated group keeps its processes in children.
+    for name in ("test", "manager"):
+        (scope / name).mkdir()
+    (scope / "test/cgroup.procs").write_text(str(os.getpid()))
+    with tempfile.TemporaryDirectory() as run:
+        join = f"echo $$ > {shlex.quote(str(scope / 'manager/cgroup.procs'))}; exec /usr/lib/systemd/systemd --user --unit=basic.target"
+        # systemd reads units from the home the test installs its service in.
+        manager = subprocess.Popen(["/bin/sh", "-c", join], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=dict(HOME=os.environ["T3_TEST_HOME"], XDG_RUNTIME_DIR=run, PATH="/usr/bin:/bin"))
+        os.environ["XDG_RUNTIME_DIR"] = run
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        try:
+            deadline = time.monotonic() + 20
+            while systemctl("is-system-running", check=False) not in ("running", "degraded"):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("The private user manager did not start")
+                time.sleep(0.05)
+            yield
+        finally:
+            systemctl("stop", "t3code.service", "app.slice", check=False)
+            manager.terminate()
+            manager.wait(20)
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["/usr/bin/systemctl", "--user", *args], capture_output=True, text=True, check=check, timeout=60).stdout.strip()
+
+
+class CodexModel:
+    """A Responses stub: each conversation runs one command, then answers."""
+
+    def __init__(self, model):
+        self.threads = []
+        self.command = model.hold
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outputs = [str(item["output"]) for item in body["input"] if item["type"] == "function_call_output"]
+                running = re.search(r"session ID (\d+)", outputs[-1]) if outputs else None
+                key = uuid.uuid4().hex
+                if running:
+                    # A command that outlasts the call goes on in the background of the same turn.
+                    item = dict(type="function_call", id="fc_" + key, call_id="call_" + key, name="write_stdin",
+                                arguments=json.dumps(dict(session_id=int(running[1]), chars="", yield_time_ms=30000)))
+                elif outputs:
+                    item = dict(type="message", role="assistant", id="msg_" + key, status="completed",
+                                content=[dict(type="output_text", text="done", annotations=[])])
+                else:
+                    name = f"codex{len(stub.threads)}"
+                    stub.threads.append(name)
+                    item = dict(type="function_call", id="fc_" + key, call_id="call_" + key, name="exec_command",
+                                arguments=json.dumps(dict(cmd=stub.command(name), yield_time_ms=30000)))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                response = dict(id="resp_" + key, object="response", status="in_progress", output=[])
+                for kind, fields in (("response.created", dict(response=response)),
+                                     ("response.output_item.added", dict(output_index=0, item=item)),
+                                     ("response.output_item.done", dict(output_index=0, item=item)),
+                                     ("response.completed", dict(response={**response, "status": "completed", "output": [item]}))):
+                    with suppress(OSError):
+                        self.wfile.write(f"event: {kind}\ndata: {json.dumps(dict(type=kind, **fields))}\n\n".encode())
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+# An Antigravity CLI: one process that thinks, runs a command and thinks again. Told to continue, it answers.
+AGY = """#!/usr/bin/python3 -I
+import json, os, signal, subprocess, sys, threading, urllib.request
+
+# Real agents clean up on SIGTERM, so one that can't run code then doesn't end by it.
+def ended(*_):
+    with open(HOME + "/agy-ended", "a") as log:
+        log.write(f"{os.getpid()}\\n")
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, ended)
+
+def send(**message):
+    os.write(1, json.dumps(dict(jsonrpc="2.0", **message)).encode() + b"\\n")
+
+def update(session, change, **fields):
+    send(method="session/update", params=dict(sessionId=session, update=dict(sessionUpdate=change, **fields)))
+
+def prompt(id, session, text):
+    with open(HOME + "/prompts.jsonl", "a") as log:
+        log.write(json.dumps([os.getpid(), session, text]) + "\\n")
+    if "script: agy" in text:
+        call = dict(toolCallId="call", title="Run command", kind="execute", rawInput=dict(CommandLine="hold"))
+        update(session, "tool_call", status="in_progress", **call)
+        subprocess.run(["/bin/bash", "-c", COMMAND], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        update(session, "tool_call_update", status="completed", **call)
+        urllib.request.urlopen(f"{ORIGIN}/hold/agy-thought/{os.getpid()}", timeout=100).read()
+    update(session, "agent_message_chunk", content=dict(type="text", text="agy done"))
+    send(id=id, result=dict(stopReason="end_turn"))
+
+MODEL = dict(id="model", name="Model", category="model", type="select", currentValue="neon", options=[dict(value="neon", name="Neon")])
+SESSION = dict(configOptions=[MODEL], modes=dict(currentModeId="default", availableModes=[dict(id="default", name="Default")]))
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get("method"), message.get("params") or {}
+    if "id" not in message or method is None:
+        continue
+    if method == "session/prompt":
+        text = " ".join(block.get("text", "") for block in params["prompt"])
+        threading.Thread(target=prompt, args=(message["id"], params["sessionId"], text), daemon=True).start()
+        continue
+    send(id=message["id"], result={
+        "initialize": dict(protocolVersion=1, agentInfo=dict(name="agy", version="1.5.8"),
+                           agentCapabilities=dict(loadSession=True, sessionCapabilities=dict(resume={})),
+                           authMethods=[dict(id="gemini-api-key", name="Key")]),
+        "session/new": dict(sessionId=f"agy-{os.getpid()}", **SESSION),
+        "session/resume": SESSION, "session/load": SESSION,
+        "session/set_config_option": dict(configOptions=[MODEL]),
+    }.get(method, {}))
+"""
+
+
+# An MCP server that a user configured. It serves nothing and says where it runs.
+MCP = """
+import json, os, sys
+open(sys.argv[1], "a").write(f"{os.getpid()}\\n")
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" in message:
+        answers = dict(initialize=dict(protocolVersion=(message.get("params") or {}).get("protocolVersion"), capabilities=dict(tools={}),
+                                       serverInfo=dict(name="helper", version="1")))
+        answers["tools/list"] = dict(tools=[])
+        print(json.dumps(dict(jsonrpc="2.0", id=message["id"], result=answers.get(message["method"], {}))), flush=True)
+"""
+
+
+class ServiceLab(Lab):
+    """T3 as its installer sets it up: a systemd service whose launcher starts the selected version."""
+
+    def __init__(self, home, model):
+        super().__init__(home, model)
+        # Units in the private manager need no other names or limits.
+        for name in ("systemd-run", "systemctl"):
+            (home / "bin" / name).unlink()
+        self.codex = CodexModel(model)
+        (home / ".codex").mkdir()
+        (home / ".codex/config.toml").write_text(f"""
+            model_provider = "fixture"
+            check_for_update_on_startup = false
+            [model_providers.fixture]
+            name = "fixture"
+            base_url = "http://127.0.0.1:{self.codex.server.server_port}/v1"
+            wire_api = "responses"
+            requires_openai_auth = false
+            supports_websockets = false
+            [mcp_servers.helper]
+            command = "/bin/sh"
+            args = {json.dumps(self.helper("codex"))}
+        """)
+        (home / ".claude.json").write_text(json.dumps(dict(
+            hasCompletedOnboarding=True, mcpServers=dict(helper=dict(command="/bin/sh", args=self.helper("claude"))))))
+        self.settings["providerInstances"]["codex"] = dict(driver="codex", enabled=True, config=dict(
+            binaryPath=str(Path(os.environ["T3_HANDOFF_CODEX"]).resolve(strict=True)), homePath=str(home / ".codex")))
+        # T3 only starts Antigravity if this keeps it from opening a browser.
+        self.shim("node", """printf '__T3_ANTIGRAVITY_AUTH_URL__"%s"\\n' "${@: -1}" >&2""")
+        agy = home / "bin/agy"
+        agy.write_text(AGY.replace("HOME", repr(str(home))).replace("COMMAND", repr(model.hold("agy-command"))).replace("{ORIGIN}", model.origin))
+        agy.chmod(0o755)
+        self.settings["providerInstances"]["antigravity"] = dict(driver="antigravity", enabled=True, config=dict(
+            binaryPath=str(agy), authMethod="gemini-api-key", apiKey="stub"))
+        self.save_settings()
+        flags = dict(T3CODE_DURABLE_CODEX="1", T3CODE_DURABLE_CLAUDE="1", T3CODE_RESTART_READINESS="1")
+        self.flags = self.data.parent / "service.env"
+        self.flags.write_text("".join(f"{key}={value}\n" for key, value in flags.items()))
+        self.flags.chmod(0o600)
+
+    def helper(self, agent):
+        """Behind a launcher that waits for it, as npx does."""
+        return ["-c", shlex.join(["/usr/bin/python3", "-c", MCP, str(self.home / f"{agent}-helpers")]) + "; exit"]
+
+    def install(self, source):
+        version = super().install(source)
+        target = self.runtime / "versions" / version
+        # The watcher recognizes this process by its path.
+        (target / "resource-monitor").unlink()
+        shutil.copytree(source.parent / "resource-monitor", target / "resource-monitor")
+        return version
+
+    def write_unit(self, version):
+        unit = self.home / ".config/systemd/user/t3code.service"
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        environment = {**self.env, "T3_BOOT_SERVICE_UNIT": "t3code.service"}
+        environment.pop("T3CODE_DURABLE_CLAUDE", None)
+        unit.write_text("\n".join([
+            "[Service]", "Type=simple", f"WorkingDirectory={self.repo}",
+            *(f'Environment="{key}={value}"' for key, value in environment.items()), f"EnvironmentFile={self.flags}",
+            f"ExecStart={self.runtime / 'versions' / version / 't3'} __service-launcher",
+            "KillMode=mixed", "Restart=always", "RestartSec=1",
+            f"StandardOutput=append:{self.log}", f"StandardError=append:{self.log}", ""]))
+
+    def serving(self, version, seconds=60):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with suppress(OSError, ValueError, KeyError):
+                state = json.loads((self.data / "server-runtime.json").read_text())
+                if state["serverVersion"] == version and alive(state["pid"]) and (self.data / f"restart-{state['pid']}.sock").exists():
+                    self.select(version)
+                    return state["pid"]
+            time.sleep(0.05)
+        raise TimeoutError(f"{version} is not serving")
+
+    def stage(self, version):
+        """What `t3 update` leaves behind when it defers the restart."""
+        self.save_numbers(version)
+        self.write_unit(version)
+        (self.runtime / "service-state.json").write_text(json.dumps(dict(protocol=4, activeVersion=version)))
+        (self.runtime / ".restart-pending").write_text(version + "\n")
+
+    @contextmanager
+    def ask(self, pid, question, version):
+        """The server's answer. Closing the socket gives up what it reserved."""
+        deadline = time.monotonic() + 10
+        while True:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(15)
+                sock.connect(str(self.data / f"restart-{pid}.sock"))
+                reply = b""
+                # It hangs up on a second client, also while it still releases what the first one held.
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    sock.sendall(json.dumps(dict(pid=pid, targetVersion=version, ask=question)).encode() + b"\n")
+                    with sock.makefile("rb") as replies:
+                        reply = replies.readline()
+                if reply:
+                    yield json.loads(reply), sock
+                    return
+            if time.monotonic() > deadline:
+                raise TimeoutError("The server takes no question")
+            time.sleep(0.05)
+
+
+@unittest.skipUnless(READY, "requires two T3 CLIs, native Claude Code and native Codex")
+class GuardedUpdate(unittest.TestCase):
+    maxDiff = None
+
+    @contextmanager
+    def lab(self):
+        model = Model()
+        home = Path(tempfile.mkdtemp(dir=os.environ["T3_TEST_HOME"]))
+        os.environ["HOME"] = str(home)
+        systemctl("set-environment", f"HOME={home}")
+        lab = ServiceLab(home, model)
+        # The manager looks for units in the home it was started with.
+        units = Path(os.environ["T3_TEST_HOME"]) / ".config/systemd"
+        units.mkdir(parents=True, exist_ok=True)
+        (units / "user").unlink(missing_ok=True)
+        (units / "user").symlink_to(home / ".config/systemd/user")
+        try:
+            with lab.server(bootstrap=True):
+                pass
+            lab.write_unit(lab.version)
+            systemctl("daemon-reload")
+            systemctl("start", "t3code.service")
+            yield lab, lab.serving(lab.version)
+        except BaseException:
+            print(lab.log.read_text()[-9000:], model.started, sep="\n")
+            raise
+        finally:
+            model.release(*{name for name, _ in model.started})
+            systemctl("stop", "t3code.service", "app-t3code.slice", check=False)
+            model.server.shutdown()
+
+    def codex(self, lab):
+        started = len(lab.codex.threads)
+        thread = json.loads(lab.t3("thread", "start", ".", "test", "--provider", "codex", "--model", "gpt-6.3-astra", "--json"))["threadId"]
+        lab.model.wait(lambda: lab.model.runs(f"codex{started}"), "Codex command")
+        return thread
+
+    def finish(self, lab, threads, before):
+        """The same runs go on after the update, and no command ran twice."""
+        self.assertEqual([lab.runs(thread) for thread in threads], before)
+        lab.model.release(*(name for name, _ in lab.model.started), "fall-next")
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and any(lab.runs(thread)[-1][1] != "completed" for thread in threads):
+            time.sleep(0.1)
+        self.assertEqual([lab.runs(thread) for thread in threads], [[(run, "completed") for run, _ in runs] for runs in before])
+        names = [name for name, _ in lab.model.started]
+        self.assertEqual(sorted(names), sorted(set(names)))
+
+    def answer(self, lab, pid, question):
+        with lab.ask(pid, question, lab.versions[-1]) as (answer, _):
+            return answer
+
+    def settles(self, lab, pid, expected):
+        deadline = time.monotonic() + 30
+        while (answer := self.answer(lab, pid, "answer")) != expected:
+            self.assertLess(time.monotonic(), deadline, answer)
+            time.sleep(0.2)
+
+    def commit(self, lab, pid):
+        old = os.pidfd_open(pid)
+        started = time.monotonic()
+        with lab.ask(pid, "reserve", lab.versions[-1]) as (held, sock):
+            self.assertIn("ready", held)
+            reserved = time.monotonic()
+            sock.sendall(b"commit\n")
+            self.assertEqual(sock.recv(32), b"requested\n")
+        committed = time.monotonic()
+        self.assertTrue(select.select([old], [], [], 30)[0], "The old server is still running")
+        os.close(old)
+        stopped = time.monotonic()
+        # The launcher kills a server that hangs for 15 s, so this one ended by itself.
+        self.assertLess(stopped - committed, 14)
+        lab.serving(lab.versions[-1])
+        serving = time.monotonic()
+        print(f"Reserved in {reserved - started:.1f} s, committed in {committed - reserved:.1f} s, "
+              f"stopped in {stopped - committed:.1f} s, serving {serving - stopped:.1f} s later.")
+
+    def test_the_installed_watcher_still_moves_codex_turns(self):
+        with self.lab() as (lab, _):
+            threads = [self.codex(lab), self.codex(lab)]
+            before = [lab.runs(thread) for thread in threads]
+            lab.stage(lab.versions[-1])
+            out = lab.home / "watcher.log"
+            with out.open("w") as log:
+                watcher = subprocess.Popen([sys.executable, "-I", "-u", WATCHER, "--follow"], stdout=log, stderr=log,
+                                           env=dict(HOME=str(lab.home), PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"]))
+                try:
+                    watcher.wait(120)
+                finally:
+                    if watcher.poll() is None:
+                        watcher.terminate()
+                        watcher.wait()
+            said = out.read_text()
+            for line in ("Requested guarded activation of", f"Running {lab.versions[-1]}. Finished.", "Confirmed 2 original provider turns."):
+                self.assertIn(line, said)
+            lab.serving(lab.versions[-1])
+            self.finish(lab, threads, before)
+
+    def test_the_server_decides_reserves_and_moves_both_agents(self):
+        with self.lab() as (lab, pid):
+            threads = [self.codex(lab), lab.start("fall")]
+            lab.model.wait(lambda: lab.model.runs("fall-fg"), "Claude command")
+            before = [lab.runs(thread) for thread in threads]
+            target = lab.versions[-1]
+            lab.stage(target)
+            moves = dict(allowed=True, moves=dict(claudeAgent=1, codex=1), waits={}, cuts={})
+            ask = lambda question: self.answer(lab, pid, question)
+            settles = lambda: self.settles(lab, pid, moves)
+
+            settles()
+            held = ask("reserve")
+            self.assertCountEqual(held.pop("ready"), [runs[-1][0] for runs in before])
+            self.assertEqual(held, moves)
+            # Everything is released: another turn starts and its T3 tool call is answered.
+            self.assertIn(lab.versions[0], lab.tool("t3_environment_read"))
+            settles()
+
+            # Each agent needs its own number, and a version that recorded none takes over neither.
+            numbers = lab.runtime / "versions" / target / "handoff.json"
+            saved = numbers.read_text()
+            numbers.write_text(json.dumps(dict(codexHandoff=2, claudeHandoff=99)))
+            refused = "the next version cannot take it over"
+            self.assertEqual(ask("reserve")["waits"], {f"claudeAgent: {refused}": 1})
+            numbers.unlink()
+            self.assertEqual(ask("reserve")["waits"], {f"claudeAgent: {refused}": 1, f"codex: {refused}": 1})
+            numbers.write_text(saved)
+
+            self.commit(lab, pid)
+            self.finish(lab, threads, before)
+
+    def test_a_program_an_idle_agent_left_holds_it_back_but_an_mcp_server_does_not(self):
+        with self.lab() as (lab, pid):
+            lab.stage(lab.versions[-1])
+            free = dict(allowed=True, moves={}, waits={}, cuts={})
+            left = dict(allowed=False, moves={}, waits={"an idle agent left a program running": 1}, cuts={})
+            running = lambda agent: [int(line) for line in (lab.home / f"{agent}-helpers").read_text().split() if alive(int(line))]
+
+            lab.start("nothing")
+            self.codex(lab)
+            lab.model.release("codex0")
+            self.settles(lab, pid, free)
+            self.assertTrue(running("claude") and running("codex"))
+
+            lab.start("leave")
+            lab.model.wait(lambda: lab.model.runs("claude-left"), "a program Claude left")
+            self.settles(lab, pid, left)
+            lab.model.release("claude-left")
+            self.settles(lab, pid, free)
+
+            # Every Codex thread shares this process, and no thread of its own leads to it.
+            lab.codex.command = lab.model.detach
+            self.codex(lab)
+            self.settles(lab, pid, left)
+            lab.model.release("codex1")
+            self.settles(lab, pid, free)
+
+    def test_an_antigravity_turn_is_cut_only_between_commands_and_goes_on_by_itself(self):
+        with self.lab() as (lab, pid):
+            claude = lab.start("fall")
+            thread = json.loads(lab.t3("thread", "start", ".", "script: agy", "--provider", "antigravity", "--model", "neon", "--json"))["threadId"]
+            lab.model.wait(lambda: lab.model.runs("fall-fg") and lab.model.runs("agy-command"), "both commands")
+            lab.stage(lab.versions[-1])
+            answer = lambda **cut: dict(allowed=cut["running"] == 0, moves=dict(claudeAgent=1), waits={}, cuts=dict(antigravity=cut))
+            self.settles(lab, pid, answer(running=1, continued=0))
+            self.assertNotIn("ready", self.answer(lab, pid, "reserve"))
+            command, = lab.model.runs("agy-command")
+            self.assertTrue(alive(command))
+            lab.model.release("agy-command")
+            lab.model.wait(lambda: lab.model.runs("agy-thought"), "the next thought")
+            self.settles(lab, pid, answer(running=0, continued=1))
+
+            agent, = lab.model.runs("agy-thought")
+            before = [lab.runs(claude)]
+            held = self.answer(lab, pid, "reserve")
+            self.assertEqual(held["ready"], [before[0][-1][0]])
+            self.assertTrue(alive(agent))
+
+            cut, = lab.runs(thread)
+            started = time.monotonic()
+            self.commit(lab, pid)
+            self.assertFalse(alive(agent))
+            self.assertEqual((lab.home / "agy-ended").read_text().split(), [str(agent)])
+            deadline = started + 60
+            while len(runs := lab.runs(thread)) < 2 or runs[-1][1] != "completed":
+                self.assertLess(time.monotonic(), deadline, runs)
+                time.sleep(0.05)
+            print(f"The cut turn went on and ended {time.monotonic() - started:.1f} s after the commit.")
+            self.assertEqual([runs[0][0], len(runs)], [cut[0], 2])
+            # The same conversation, told to go on. Its finished command did not run again.
+            (first, session, _), (second, resumed, text) = map(json.loads, (lab.home / "prompts.jsonl").read_text().splitlines())
+            self.assertNotEqual(first, second)
+            self.assertEqual(session, resumed)
+            self.assertIn("Continue where you left off", text)
+            self.finish(lab, [claude], before)
+
+
+if __name__ == "__main__":
+    if "--inside" not in sys.argv:
+        enter() if READY else unittest.main()
+    else:
+        sys.argv.remove("--inside")
+        with tempfile.TemporaryDirectory() as home:
+            os.environ["T3_TEST_HOME"] = home
+            with user_manager():
+                unittest.main()

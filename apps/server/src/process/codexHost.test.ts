@@ -631,8 +631,15 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
       expect(await host.park({})).toBe(false);
       expect(await identify(host)).toEqual(original);
       expect(await test.parked()).toBe(false);
+      // Cancelling ends a wait for it at once.
+      const abandoned = host.reserveRestart(60_000);
+      await host.cancelRestart();
+      expect(await abandoned).toBe(false);
+      const reserved = host.reserveRestart(5_000);
       reply.writeHead(204).end();
       expect(await response).toBe(204);
+      expect(await reserved).toBe(true);
+      await host.cancelRestart();
       await host.close();
       await expect(NodeFSP.stat(host.socketPath)).rejects.toMatchObject({ code: "ENOENT" });
     } finally {

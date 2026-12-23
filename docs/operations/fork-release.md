@@ -232,15 +232,30 @@ the session will not survive a restart.
 
 Changing a thread's permissions while its background work runs ends that work at the next restart.
 
-Releases up to `0.1.13-grant.35` don't know this handoff. T3 checks the version the launcher is about
-to start and interrupts Claude instead of parking it. If you downgrade another way, for example by
-replacing files by hand, stop the service normally first.
+T3 parks Claude only for a version whose `handoff.json`, next to its executable in
+`~/.t3/runtime/versions/<version>`, holds the same `claudeHandoff` number. `t3 update` and app updates
+write that file from `0.1.13-grant.36` on. A version staged by an older release has none, so the
+restart into it interrupts Claude. If you downgrade another way, for example by replacing files by
+hand, stop the service normally first.
+
+### What a restart would move
+
+From `0.1.13-grant.36` a server with both restart flags logs `orchestration-v2.restart-answer` when
+the answer changes, at most once a minute. `allowed` means that a restart loses nothing but steps that
+are repeated. `moves` counts the turns that go on in the next version, and `waits` gives the reasons
+to wait. `cuts` counts turns that can never move, such as Antigravity's: `running` ones block the
+restart, and `continued` ones are cut and pick up by themselves. The log holds no text from threads.
+The installed watcher doesn't use this yet.
 
 To exercise it in isolation, set `T3_HANDOFF_CLI` and optionally `T3_HANDOFF_NEXT_CLI` to two
 unpacked Linux `t3` executables and `T3_HANDOFF_CLAUDE` to the native Claude Code executable. Run
 `python3 -B infra/t3-restart/test_claude_handoff.py` in a scope with task and memory limits. It uses
 a local model stub and no account. It needs a systemd user manager, and gives the agents it starts
 limits and a slice of their own.
+
+`python3 -B infra/t3-restart/test_guarded_update.py` runs whole updates with a real service, launcher
+and watcher. Set `T3_HANDOFF_CODEX` too, and make `T3_HANDOFF_NEXT_CLI` the newer version. It starts
+its own systemd user manager in a limited scope, so it never touches the machine's service or agents.
 
 An environment-link card can still say “waiting” after its thread settles. It stops
 blocking handoff only if it predates settlement, the owning run, attempt and turn had

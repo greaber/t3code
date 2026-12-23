@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- fake systemd binaries live in a temp dir.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -349,7 +350,14 @@ describe("AgentScope service", () => {
               false,
             );
             // A hosted Claude's group is killed alone, so its host keeps the session until it is gone.
-            NodeFS.mkdirSync(NodePath.join(cgroupRoot, survivor, "claude"));
+            const claude = NodePath.join(cgroupRoot, survivor, "claude");
+            const populate = (populated: number) =>
+              NodeFS.writeFileSync(
+                NodePath.join(claude, "cgroup.events"),
+                `populated ${populated}\nfrozen 0\n`,
+              );
+            NodeFS.mkdirSync(claude);
+            populate(1);
             NodeFS.rmSync(NodePath.join(cgroupRoot, survivor, "cgroup.kill"));
             expect(yield* scope.kill("c")).toBe(true);
             expect(
@@ -358,9 +366,19 @@ describe("AgentScope service", () => {
                 "utf8",
               ),
             ).toBe("1");
+            // Killing the host instead would free the session with Claude still alive.
+            NodeFS.rmSync(NodePath.join(claude, "cgroup.kill"));
+            NodeFS.mkdirSync(NodePath.join(claude, "cgroup.kill"));
+            expect(yield* scope.kill("c")).toBe(false);
             expect(NodeFS.existsSync(NodePath.join(cgroupRoot, survivor, "cgroup.kill"))).toBe(
               false,
             );
+            // Claude is gone and its host still there, so the host hangs.
+            populate(0);
+            expect(yield* scope.kill("c")).toBe(true);
+            expect(
+              NodeFS.readFileSync(NodePath.join(cgroupRoot, survivor, "cgroup.kill"), "utf8"),
+            ).toBe("1");
             expect(calls.filter(([, verb]) => verb === "kill")).toEqual([]);
           }),
         { oomPolicy },
@@ -396,6 +414,87 @@ describe("AgentScope service", () => {
         ]);
       }),
     ),
+  );
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(
+    "counts the commands an agent started, but not its helpers",
+    () =>
+      withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
+        Effect.gen(function* () {
+          const root = NodePath.join(cgroupRoot, "agents");
+          const owned = NodePath.join(root, ownedAgentSlice(stateDir));
+          units.set("app-t3code-agents.slice", {
+            activeState: "active",
+            result: "success",
+            controlGroup: "/agents",
+          });
+          const group = (directory: string, pids: ReadonlyArray<number>) => {
+            NodeFS.mkdirSync(directory, { recursive: true });
+            const list = pids.map((pid) => `${pid}\n`).join("");
+            NodeFS.writeFileSync(NodePath.join(directory, "cgroup.procs"), list);
+          };
+          const start = Effect.fnUntraced(function* (threadId: string, survivesRestart = false) {
+            const launch = { command: "agent", args: [], name: "acp", threadId, survivesRestart };
+            const unit = unitOf(yield* scope.wrap(launch));
+            return NodePath.join(survivesRestart ? root : owned, unit);
+          });
+          // This process stands in for T3 and the shell for its agent. Everything ends with stdin.
+          const socket = "/tmp/t3-codex/codex.sock";
+          const agent = NodeChildProcess.spawn(
+            "/bin/sh",
+            [
+              "-c",
+              [
+                "exec 3<&0",
+                // An MCP server behind a launcher, and something that server runs.
+                "sh -c 'cat <&3 >/dev/null & echo helped $!; wait' <&3 & echo helper $!",
+                "cat <&3 >/dev/null & echo command $!",
+                "(cat <&3 >/dev/null & echo detached $!)",
+                // An agent can run T3's own command line.
+                '"$1" -e "process.stdin.resume()" <&3 >/dev/null & echo cli $!',
+                "echo; wait",
+              ].join("\n"),
+              "agent",
+              process.execPath,
+              `unix://${socket}`,
+            ],
+            { stdio: ["pipe", "pipe", "ignore"] },
+          );
+          yield* Effect.addFinalizer(() => Effect.sync(() => agent.stdin.end()));
+          const pids = yield* Effect.promise(async () => {
+            let text = "";
+            for await (const chunk of agent.stdout) if ((text += chunk).includes("\n\n")) break;
+            return Object.fromEntries(
+              [...text.matchAll(/(\w+) (\d+)/g)].map(([, name, pid]) => [name, Number(pid)]),
+            ) as Record<"helped" | "helper" | "command" | "detached" | "cli", number>;
+          });
+          group(yield* start("alone"), [agent.pid!, pids.helper, pids.helped]);
+          group(yield* start("busy"), [agent.pid!, pids.command, pids.cli]);
+          // Whatever nests its own groups is still found.
+          const nested = yield* start("nested", true);
+          group(nested, [agent.pid!]);
+          group(NodePath.join(nested, "claude"), [pids.detached]);
+          // Another user's, which can't be looked at. Its number is not a dead one's.
+          group(yield* start("sudo"), [agent.pid!, 1, 2 ** 22 + 1]);
+          group(yield* start("moving"), [pids.command]);
+          yield* start("ended");
+          expect(Object.fromEntries(yield* scope.programs!(new Set(["moving"])))).toEqual({
+            alone: 0,
+            busy: 2,
+            nested: 1,
+            sudo: 1,
+          });
+
+          // The shared Codex is found by its socket, also after an earlier server started it.
+          expect(yield* scope.codexPrograms!(socket)).toBeUndefined();
+          const codex = NodePath.join(root, "t3code-codex-0123abcd.scope");
+          group(NodePath.join(root, "t3code-codex-00000000.scope"), [pids.command]);
+          group(codex, [agent.pid!, pids.helper]);
+          expect(yield* scope.codexPrograms!(socket)).toBe(0);
+          group(codex, [agent.pid!, pids.helper, pids.detached]);
+          expect(yield* scope.codexPrograms!(socket)).toBe(1);
+        }).pipe(Effect.scoped),
+      ),
   );
 
   it.effect("keeps a running scope while hundreds of other threads launch", () =>

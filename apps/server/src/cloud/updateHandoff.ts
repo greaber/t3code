@@ -7,10 +7,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import { readAdoptedAgents } from "./handoffFormats.ts";
 import {
   SERVICE_STATE_FILE,
   SERVICE_STOP_MARKER_FILE,
-  compareExactServiceVersions,
   parseServiceState,
   serviceStateHasPendingUpdate,
 } from "./serviceProtocol.ts";
@@ -31,10 +31,10 @@ export const pendingServiceUpdateExists = Effect.gen(function* () {
   return Option.isSome(stateText) && serviceStateHasPendingUpdate(stateText.value);
 });
 
-// The last release that cannot see a parked Claude. It would start a second one beside it.
-const LAST_WITHOUT_CLAUDE_HANDOFF = "0.1.13-grant.35";
-
-/** Whether the version this restart starts can rejoin Claude. Without a launcher it is this one. */
+/**
+ * Whether the version this restart starts can rejoin Claude. Without a launcher it is this one. A
+ * version that can't would start a second Claude beside a parked one.
+ */
 export const nextServerRejoinsClaude = Effect.fn("updateHandoff.nextServerRejoinsClaude")(
   function* (runningVersion: string) {
     const config = yield* ServerConfig.ServerConfig;
@@ -51,9 +51,7 @@ export const nextServerRejoinsClaude = Effect.fn("updateHandoff.nextServerRejoin
     return (
       next === undefined ||
       next === runningVersion ||
-      // Upstream releases have no such handoff, whatever their number.
-      (/-grant\.\d+$/.test(next) &&
-        compareExactServiceVersions(next, LAST_WITHOUT_CLAUDE_HANDOFF) > 0)
+      (yield* readAdoptedAgents(next))("claudeAgent")
     );
   },
 );

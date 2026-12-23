@@ -2240,6 +2240,10 @@ describe("CodexAdapterV2 session initialize", () => {
         runningCommandIds: ["exec-live"],
       };
       assert.isFalse(yield* reservation.reserve([{ ...turn, runningCommandIds: ["other"] }]));
+      // A question tolerates commands that come and go. A reservation holds them still first.
+      assert.isUndefined(yield* reservation.check([{ ...turn, runningCommandIds: ["other"] }]));
+      assert.isTrue(yield* reservation.holdTools(1_500));
+      assert.equal(yield* reservation.check([]), "it is between steps");
       if (scenario === "normal") {
         yield* watcher!.onStop(command.id);
         assert.isFalse(yield* reservation.reserve([turn]));

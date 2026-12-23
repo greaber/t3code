@@ -436,13 +436,13 @@ export async function createCodexMcpRelay() {
       reserved = true;
       const timeout = AbortSignal.timeout(timeoutMs);
       while (!canPark()) {
-        if (timeout.aborted || !server.listening) {
+        if (timeout.aborted || !server.listening || !reserved) {
           cancelRestart();
           return false;
         }
         await NodeTimersPromises.setTimeout(20);
       }
-      return true;
+      return reserved;
     },
     park(): boolean {
       if (!canPark()) return false;

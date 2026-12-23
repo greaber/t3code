@@ -40,7 +40,11 @@ export interface CodexHostConnection {
   readonly metadata: unknown;
   register(input: Credential & { threadId: string }): Promise<Credential>;
   unregister(threadId: string): Promise<void>;
-  reserveRestart(): Promise<boolean>;
+  /**
+   * Holds new T3 tool calls until the reservation is cancelled or the session is parked. A running
+   * call refuses it, or gets `waitMs` to finish. A host from before that option refuses at once.
+   */
+  reserveRestart(waitMs?: number): Promise<boolean>;
   cancelRestart(): Promise<void>;
   park(metadata: unknown): Promise<boolean>;
   close(): Promise<void>;
@@ -72,7 +76,7 @@ export type HostRequest =
   | { type: "adopt"; identity: string }
   | { type: "register"; input: Credential & { threadId: string } }
   | { type: "unregister"; threadId: string }
-  | { type: "reserveRestart"; controllerPid: number }
+  | { type: "reserveRestart"; controllerPid: number; waitMs?: number | undefined }
   | { type: "cancelRestart" }
   | { type: "drainTools"; timeoutMs: number }
   | { type: "park"; metadata: unknown }
@@ -399,9 +403,9 @@ function connect(paths: HostPaths) {
 
 // Disconnecting the owner would stop Codex. Time out only the caller and leave the
 // request in the FIFO so its late reply cannot satisfy a different command.
-function restartProbe(reply: Promise<unknown>) {
+function restartProbe(reply: Promise<unknown>, waitMs = 0) {
   return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(false), 1_000);
+    const timer = setTimeout(() => resolve(false), 1_000 + waitMs);
     const finish = (value: unknown) => {
       clearTimeout(timer);
       resolve(value === true);
@@ -570,9 +574,10 @@ async function connectHost(paths: HostPaths, handshake: HostRequest): Promise<Ho
         if ((await request({ type: "unregister", threadId })) !== true)
           throw new Error("Codex MCP unregistration failed.");
       },
-      async reserveRestart() {
+      async reserveRestart(waitMs) {
         if (!canReserve || closing || reserving || cancelling) return false;
-        const probe = restartProbe(request({ type: "reserveRestart", controllerPid: process.pid }));
+        const command = { type: "reserveRestart", controllerPid: process.pid, waitMs } as const;
+        const probe = restartProbe(request(command), waitMs);
         reserving = probe;
         if (!(await probe) || reserving !== probe || closing) return false;
         reserving = undefined;

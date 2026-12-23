@@ -820,12 +820,18 @@ export interface ProviderAdapterV2SessionRuntime {
   /** Retrieve delegated reports with task_status instead of putting child output in user input. */
   readonly prefersDelegatedTaskReferences?: boolean;
   readonly restartReservation?: {
+    /** Why the next server could not take these turns over now. Changes nothing. */
+    readonly check: (turns: readonly RunningProviderTurn[]) => Effect.Effect<string | undefined>;
+    /** Holds new T3 tool calls until `cancel`, and gives running ones `waitMs` to finish. */
+    readonly holdTools: (waitMs: number) => Effect.Effect<boolean>;
     readonly reserve: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
     readonly confirm: (
       turns: readonly ReservableProviderTurn[],
       sessionCount: number,
     ) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
+    /** Programs running beside a process that several threads share. Undefined if unknown. */
+    readonly programs?: Effect.Effect<number | undefined>;
   };
   /**
    * Call before a planned restart closes T3's tool endpoint: holds new calls and waits for running

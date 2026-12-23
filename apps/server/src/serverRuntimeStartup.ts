@@ -24,14 +24,19 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import packageJson from "../package.json" with { type: "json" };
-import { listenForRestart } from "./cloud/restartReadiness.ts";
+import { readAdoptedAgents } from "./cloud/handoffFormats.ts";
+import { listenForRestart, type RestartTarget } from "./cloud/restartReadiness.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
+import * as DeviceService from "./device/DeviceService.ts";
+import * as TerminalManager from "./terminal/Manager.ts";
+import { describesSameAnswer, type RestartAnswer } from "./orchestration-v2/RestartAnswer.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import { plannedRestart } from "./cloud/updateHandoff.ts";
@@ -58,6 +63,9 @@ import { getServerOwners } from "./telemetry/Identify.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { headlessServeOutput, resolveLocalOrigin } from "./startupAccess.ts";
+
+// Frequent enough to compare the answers with real work, and cheap: under a second of reads.
+const RESTART_ANSWER_INTERVAL = Duration.minutes(1);
 
 export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
   "ServerRuntimeStartupError",
@@ -455,6 +463,8 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+  const versionContext =
+    yield* Effect.context<Effect.Services<ReturnType<typeof readAdoptedAgents>>>();
   const restarting = plannedRestart.pipe(
     Effect.provideService(ServerConfig.ServerConfig, serverConfig),
     Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem),
@@ -710,10 +720,46 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     }),
   );
 
-  const reserve = providerRuntimeRecovery.reserveRestart;
+  const { reserveRestart: reserve, answerRestart, reserveUpdate } = providerRuntimeRecovery;
   const restart = launcher.restartStaged;
-  if (launcher.managed && reserve && restart) {
+  if (launcher.managed && reserve && restart && answerRestart && reserveUpdate) {
     const run = Effect.runPromiseWith(yield* Effect.context<never>());
+    const terminals = yield* Effect.serviceOption(TerminalManager.TerminalManager);
+    const devices = yield* Effect.serviceOption(DeviceService.DeviceService);
+    const otherWork = Effect.gen(function* () {
+      if (Option.isNone(terminals) || Option.isNone(devices))
+        return ["terminals or devices cannot be checked"];
+      const work: string[] = [];
+      if (yield* terminals.value.hasRunningProgram) work.push("a terminal program is running");
+      if ((yield* devices.value.state).sessions.length > 0) work.push("a device session is open");
+      return work;
+    });
+    // An agent's host was launched with the environment the server had then.
+    const question = ({ version, environmentChanged }: RestartTarget) => ({
+      otherWork,
+      nextAdopts: environmentChanged
+        ? Effect.succeed(() => false)
+        : Effect.provideContext(readAdoptedAgents(version), versionContext),
+    });
+    let logged: RestartAnswer | undefined;
+    yield* commandGate.awaitCommandReady.pipe(
+      Effect.andThen(
+        answerRestart({ otherWork, nextAdopts: Effect.succeed(() => true) }).pipe(
+          Effect.timed,
+          Effect.tap(([took, answer]) => {
+            if (logged && describesSameAnswer(logged, answer)) return Effect.void;
+            logged = answer;
+            // A reservation surveys three times and has ten seconds.
+            const surveyMs = Math.round(Duration.toMillis(took));
+            return Effect.logInfo("orchestration-v2.restart-answer", { ...answer, surveyMs });
+          }),
+          Effect.delay(RESTART_ANSWER_INTERVAL),
+          Effect.forever,
+        ),
+      ),
+      Effect.ignore,
+      Effect.forkScoped,
+    );
     yield* Effect.forkScoped(
       commandGate.awaitCommandReady.pipe(
         Effect.andThen(
@@ -726,6 +772,8 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
                     stateDir: serverConfig.stateDir,
                     version: packageJson.version,
                     reserve,
+                    answer: (update) => answerRestart(question(update)),
+                    reserveUpdate: (update) => reserveUpdate(question(update)),
                     restart,
                   },
                   run,

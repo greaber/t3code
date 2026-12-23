@@ -102,6 +102,10 @@ class Model:
                 f"print(u.urlopen('{self.origin}/hold/{name}/' + str(os.getpid()), timeout=100).read().decode())")
         return shlex.join(["python3", "-c", code])
 
+    def detach(self, name):
+        """The same command, left running by a shell that returns at once."""
+        return f"setsid -f {self.hold(name)} </dev/null >/dev/null 2>&1"
+
     def release(self, *names):
         with self.changed:
             self.released.update(names)
@@ -142,6 +146,8 @@ class Model:
             "approval": [bash("approved")],
             "fall": [bash("fall-fg"), bash("fall-next")],
             "gap": [bash("gap-fg"), t3("t3_environment_read")],
+            "ending": [bash("ending-fg")],
+            "leave": [("Bash", dict(command=self.detach("claude-left"), description="leave"))],
             "steer": [bash("steer-fg"), bash("steer-next")],
             "tool": [self.tool],
             "blocked": [t3("t3_thread_wait", threadId=self.blocked_on, timeoutMs=60000)],
@@ -207,7 +213,7 @@ class Lab:
 
     def __init__(self, home, model, durable=True):
         self.home, self.model = home, model
-        base = home / "t3"
+        base = home / ".t3"
         self.data, self.runtime, self.repo = base / "userdata", base / "runtime", home / "project"
         for path in (self.repo, home / "tmp", home / "bin", self.data, self.runtime):
             path.mkdir(mode=0o700, parents=True)
@@ -279,6 +285,14 @@ exec /usr/bin/systemctl "$@"''')
                 (target / name).symlink_to(source.parent / name)
         (target / ".install-complete").write_text(version)
         return version
+
+    def save_numbers(self, version, target=None):
+        """What an update saves beside a version once its preflight passes: the agents it can take over."""
+        report = json.loads(subprocess.check_output(
+            [self.runtime / "versions" / version / "t3", "__service-preflight", "--database-path", self.data / "statev2.sqlite",
+             "--launcher-protocol", "4"], env=self.env, timeout=60))
+        (self.runtime / "versions" / (target or version) / "handoff.json").write_text(
+            json.dumps({key: report[key] for key in ("codexHandoff", "claudeHandoff")}))
 
     def select(self, version):
         self.version = version
@@ -449,6 +463,7 @@ class LiveHandoff(unittest.TestCase):
                     "idle": self.begin(lab, "idle", "idle-bg"),
                     "nap": self.begin(lab, "nap", "nap-bg"),
                     "gap": self.begin(lab, "gap", "gap-fg"),
+                    "ending": self.begin(lab, "ending", "ending-fg"),
                     "steer": self.begin(lab, "steer", "steer-fg"),
                     "stream": self.begin(lab, "stream", "stream-pause"),
                     **{f"launch{n}": self.begin(lab, f"launch{n}", f"kid{n}-fg") for n in "123"},
@@ -479,25 +494,30 @@ class LiveHandoff(unittest.TestCase):
                 settled = lambda: all(state()[name][-1][1] == "completed" for name in ("idle", "nap", "nest", "launch2")) \
                     and len(state()["launch2"]) == 2 and state()
                 before = lab.until(first, settled, "idle threads")
-                working = {name: before[name][-1][1] for name in ("main", "gap", "steer", "stream", "launch1", "question", "approval")}
+                working = {name: before[name][-1][1] for name in ("main", "gap", "ending", "steer", "stream", "launch1", "question", "approval")}
                 self.assertEqual(set(working.values()), {"running"})
             jobs = dict(model.started)
             self.assertEqual(len(jobs), len(model.started))
             self.assertTrue(all(alive(pid) for name, pid in jobs.items() if name != "outer-fg"))
             # These finish while no server is running.
-            model.release("gap-fg", "nap-bg")
+            model.release("gap-fg", "nap-bg", "ending-fg")
+            # This turn gets its last answer, so Claude asks T3's Stop hook and nobody replies.
+            model.wait(lambda: any(script == "ending" and results for script, results, _ in model.requests), "last answer")
+            time.sleep(1)
             with lab.server(planned=True) as second:
                 self.assertEqual(requests(), asked)
                 lab.until(second, lambda: state()["gap"][-1][1] == "completed", "command from the gap")
                 lab.until(second, lambda: len(state()["nap"]) == 2 and state()["nap"][-1][1] == "completed", "wake from the gap")
-                self.assertEqual({k: v for k, v in state().items() if k not in ("gap", "nap")},
-                                 {k: v for k, v in before.items() if k not in ("gap", "nap")})
+                lab.until(second, lambda: state()["ending"] == [(before["ending"][0][0], "completed")], "turn that ended in the gap")
+                self.assertEqual(self.replies(lab, threads["ending"]), ["ending done: ending-fg finished"])
+                self.assertEqual({k: v for k, v in state().items() if k not in ("gap", "nap", "ending")},
+                                 {k: v for k, v in before.items() if k not in ("gap", "nap", "ending")})
                 self.assertEqual(snoozed(), [until])
             lab.select(lab.versions[-1])
             with lab.server() as third:
                 self.assertEqual(requests(), asked)
                 self.assertEqual(snoozed(), [until])
-                self.assertTrue(all(alive(jobs[name]) for name in jobs if name not in ("gap-fg", "nap-bg", "outer-fg")))
+                self.assertTrue(all(alive(jobs[name]) for name in jobs if name not in ("gap-fg", "nap-bg", "ending-fg", "outer-fg")))
                 lab.dispatch(type="runtime-request.respond", threadId=threads["question"], requestId=asked[0][0],
                              answers={"Which branch?": "Beta"})
                 lab.dispatch(type="runtime-request.respond", threadId=threads["approval"], requestId=asked[1][0],
@@ -598,6 +618,9 @@ class LiveHandoff(unittest.TestCase):
             (broken / "t3").write_text("#!/bin/sh\nexit 1\n")
             (broken / "t3").chmod(0o755)
             (broken / ".install-complete").write_text(broken.name)
+            # It passed its preflight and fails only later.
+            lab.save_numbers(new)
+            lab.save_numbers(new, broken.name)
             with lab.server(planned=True, update=broken.name):
                 fall = self.begin(lab, "fall", "fall-fg")
                 before = lab.runs(fall)

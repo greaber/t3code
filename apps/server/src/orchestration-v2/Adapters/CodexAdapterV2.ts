@@ -122,6 +122,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -2132,6 +2133,7 @@ export interface CodexAppServerClientFactoryShape {
     CodexClient.CodexAppServerClient["Service"] & {
       readonly host?: CodexHost.CodexHostConnection;
       readonly intake?: Latch.Latch;
+      readonly programs?: Effect.Effect<number | undefined>;
     },
     ProviderAdapter.ProviderAdapterOpenSessionError,
     Scope.Scope
@@ -2596,6 +2598,7 @@ export const layerAppServerClientFactory: Layer.Layer<
               ...(yield* connectCodexSocket(host.socketPath, clientOptions, intake.await)),
               host,
               intake,
+              programs: agentScope.codexPrograms?.(host.socketPath) ?? Effect.undefined,
             };
           });
           return yield* client.pipe(
@@ -10236,6 +10239,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const restartSnapshot = Effect.fn("CodexAdapterV2.restartSnapshot")(function* (
           turns: readonly ProviderAdapter.RunningProviderTurn[],
           sessionCount?: number,
+          // Commands and tool calls come and go. A reservation holds them still first.
+          ignoresItems = false,
         ) {
           const automated = sessionCount !== undefined;
           const active = yield* Ref.get(activeTurns);
@@ -10298,9 +10303,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               (automated &&
                 (ctx.runningWebSearchItems.size ||
                   ctx.runningCompactionItemIds.size ||
-                  (commands?.size ?? 0) !== expectedCommands.length ||
-                  expectedCommands.some((id) => !commands?.has(id) || stopped.has(id)) ||
-                  (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)) ||
+                  (!ignoresItems &&
+                    ((commands?.size ?? 0) !== expectedCommands.length ||
+                      expectedCommands.some((id) => !commands?.has(id) || stopped.has(id)) ||
+                      (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)))) ||
               ctx.turnRetryPending ||
               ctx.promptPending ||
               ctx.unrecordedUserPrompt ||
@@ -10388,6 +10394,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const restartReservation =
           host && intake
             ? {
+                programs: client.programs ?? Effect.undefined,
+                check: Effect.fn("CodexAdapterV2.checkRestart")(function* (
+                  turns: readonly ProviderAdapter.RunningProviderTurn[],
+                ) {
+                  if (yield* restartSnapshot(turns, 1, true)) return undefined;
+                  const active = [...(yield* Ref.get(activeTurns)).values()];
+                  if (active.some((ctx) => ctx.runningWebSearchItems.size > 0))
+                    return "a web search is running";
+                  if (active.some((ctx) => ctx.runningCompactionItemIds.size > 0))
+                    return "its history is being compacted";
+                  if ((yield* Ref.get(settledTurns)).size > 0) return "a command outlives its turn";
+                  return "it is between steps";
+                }),
+                holdTools: Effect.fn("CodexAdapterV2.holdTools")(function* (waitMs: number) {
+                  const held = Effect.promise(() => host.reserveRestart(waitMs));
+                  if (!(yield* held.pipe(Effect.catchCause(() => Effect.succeed(false)))))
+                    return false;
+                  // The last result still has to come back through Codex before nothing else may.
+                  yield* Ref.get(runningDynamicToolsByTurn).pipe(
+                    Effect.repeat({
+                      until: (tools) => [...tools.values()].every((items) => items.size === 0),
+                      schedule: Schedule.spaced("20 millis"),
+                    }),
+                    Effect.timeoutOption("500 millis"),
+                  );
+                  yield* intake.close;
+                  return true;
+                }),
                 reserve: Effect.fn("CodexAdapterV2.reserveRestart")(function* (
                   turns: readonly ProviderAdapter.RunningProviderTurn[],
                 ) {

@@ -1394,6 +1394,47 @@ it.layer(
     }),
   );
 
+  it.effect("looks for running programs now, and assumes one if it can't look", () =>
+    Effect.gen(function* () {
+      let look = (): Effect.Effect<boolean> => Effect.succeed(false);
+      const { manager } = yield* createManager(5, {
+        // The poll that fills the cached answer never comes round again here.
+        subprocessPollIntervalMs: 3_600_000,
+        subprocessInspector: () =>
+          Effect.map(Effect.suspend(look), (hasRunningSubprocess) => ({
+            hasRunningSubprocess,
+            childCommand: null,
+            processIds: [],
+          })),
+      });
+      yield* manager.open(openInput({ stopOnSettle: true }));
+      expect(yield* manager.hasRunningProgram).toBe(false);
+      look = () => Effect.succeed(true);
+      expect(yield* manager.hasRunningProgram).toBe(true);
+      look = () => Effect.fail("unreadable") as unknown as Effect.Effect<boolean>;
+      expect(yield* manager.hasRunningProgram).toBe(true);
+    }),
+  );
+
+  it.effect("holds input while a restart is reserved", () =>
+    Effect.gen(function* () {
+      const admission = makeRestartAdmission();
+      const { manager, ptyAdapter } = yield* createManager(5).pipe(
+        Effect.provide(layerWithHostPlatform("linux")),
+        Effect.provideService(RestartAdmission, admission),
+      );
+      yield* manager.open(openInput());
+      expect(yield* admission.pause).toBe(true);
+      const input = { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID };
+      const typing = yield* Effect.forkChild(manager.write({ ...input, data: "make\n" }));
+      yield* Effect.yieldNow;
+      expect(ptyAdapter.processes[0]?.writes).toEqual([]);
+      yield* admission.resume;
+      yield* Fiber.join(typing);
+      expect(ptyAdapter.processes[0]?.writes).toEqual(["make\n"]);
+    }),
+  );
+
   it.effect.each([true, false])(
     "attaching with stopOnSettle %s overrides the open value",
     (stopOnSettle) =>

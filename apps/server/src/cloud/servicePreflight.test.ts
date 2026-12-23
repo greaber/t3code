@@ -12,7 +12,8 @@ import {
 } from "../persistence/databaseMigrationHead.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 
-import { runServicePreflight } from "./servicePreflight.ts";
+import type * as ProcessRunner from "../processRunner.ts";
+import { runServicePreflight, runStagedServicePreflight } from "./servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 // regression: #13239 a stale CLI shadowing the updated one kept "updating" to itself
@@ -124,5 +125,40 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         BUILD_MIGRATION_HEAD,
       );
     }),
+  );
+});
+
+it.layer(NodeServices.layer)("staged service preflight", (it) => {
+  it.effect("saves the handoff numbers a ready version reports beside it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const versionDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-staged-" });
+      const saved = path.join(versionDir, "handoff.json");
+      const ready = { status: "ready", version: "9.8.7", launcherProtocol: 4 };
+      const check = (answer: object) =>
+        runStagedServicePreflight({
+          fs,
+          path,
+          runner: {
+            run: () => Effect.succeed({ code: 0, stdout: JSON.stringify(answer), stderr: "" }),
+          } as unknown as ProcessRunner.ProcessRunner["Service"],
+          runtime: { versionDir, entryPath: "t3", sentinelPath: "done" },
+          targetVersion: "9.8.7",
+          databasePath: "/db",
+          launcherProtocol: 4,
+        });
+      const blocked = { status: "blocked", version: "9.8.7", reason: "no" };
+      yield* Effect.flip(check(blocked));
+      expect(yield* fs.exists(saved)).toBe(false);
+      yield* check({ ...ready, codexHandoff: 2, claudeHandoff: 7 });
+      expect(JSON.parse(yield* fs.readFileString(saved))).toEqual({
+        codexHandoff: 2,
+        claudeHandoff: 7,
+      });
+      // A release from before the numbers leaves none, so nothing is parked for it.
+      yield* check(ready);
+      expect(JSON.parse(yield* fs.readFileString(saved))).toEqual({});
+    }).pipe(Effect.scoped),
   );
 });

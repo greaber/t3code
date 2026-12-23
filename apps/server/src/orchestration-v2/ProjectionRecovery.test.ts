@@ -1000,6 +1000,30 @@ it.effect("includes shared sessions and provider-owned background rosters in rec
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("finds an idle thread by a subagent that outlasts the item that launched it", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const add = Effect.fnUntraced(function* (name: string, origin: string, status: string) {
+      const threadId = yield* createThread(name);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_sessions
+          (provider_session_id, thread_id, provider, status, updated_at, payload_json)
+        VALUES (${name}, ${threadId}, 'claudeAgent', 'ready', '2026-12-23', '{}')`;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents
+          (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+        VALUES (${name}, ${threadId}, 'node', 'claudeAgent', ${origin}, ${status}, '2026-12-23', '{}')`;
+      return threadId;
+    });
+    const working = yield* add("background-subagent", "provider_native", "running");
+    yield* add("ended-subagent", "provider_native", "completed");
+    // That one works in a thread of its own.
+    yield* add("delegated-task", "app_owned", "running");
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("restart-continuations"), [working]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("bounds streaming recovery reads by candidate runs and preserves message ordering", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

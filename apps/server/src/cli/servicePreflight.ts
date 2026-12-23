@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
 
+import { HANDOFF_FORMATS } from "../cloud/handoffFormats.ts";
 import { runServicePreflight } from "../cloud/servicePreflight.ts";
 import {
   compareExactServiceVersions,
@@ -67,12 +68,7 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
           };
         }
       }
-      return {
-        ...result,
-        // Bump when a parked host, Codex launch identity or turn snapshot from
-        // earlier releases can no longer be adopted without restarting the turn.
-        codexHandoff: 2,
-      };
+      return { ...result, ...HANDOFF_FORMATS };
     }).pipe(Effect.flatMap(encodeResult), Effect.flatMap(Console.log)),
   ),
 );

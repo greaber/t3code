@@ -220,14 +220,18 @@ export function makeLatestUpdates() {
         const request = open ? requestOf(event) : undefined;
         if (request !== undefined && !isWaiting(request)) latest.delete(key);
       }
-      // An ended run stops listening once its last subagent ends, so that update comes last. The
+      // An ended run stops listening once its last subagent ends, so that update comes late. The
       // active run needs its own first, to accept what else happened in that subagent's thread.
-      const comesLast = ({ event, open }: { readonly event: Update; readonly open: boolean }) =>
-        event.type === "subagent.updated" && !open && event.subagent.runId !== activeRunId;
-      const entries = [...latest.values()];
-      return [...entries.filter((entry) => !comesLast(entry)), ...entries.filter(comesLast)].map(
-        ({ event }) => event,
-      );
+      // A run that failed stops listening at its own end, so that comes after everything else.
+      const place = ({ event, open }: { readonly event: Update; readonly open: boolean }) =>
+        event.type === "turn.terminal"
+          ? 2
+          : event.type === "subagent.updated" && !open && event.subagent.runId !== activeRunId
+            ? 1
+            : 0;
+      return [...latest.values()]
+        .sort((left, right) => place(left) - place(right))
+        .map(({ event }) => event);
     },
   };
 }

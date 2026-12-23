@@ -345,6 +345,10 @@ export interface ProviderSessionManagerV2Shape {
     Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>,
     ProviderSessionManagerV2Error
   >;
+  /** `get` for looking only: it doesn't count as use, so an idle session still closes on time. */
+  readonly peek?: (
+    providerSessionId: ProviderSessionId,
+  ) => Effect.Effect<Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>>;
   readonly isLive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
   readonly close: (
     providerSessionId: ProviderSessionId,
@@ -3955,6 +3959,13 @@ export const layerWithOptions = (
               yield* scheduleIdleRelease(input.providerSessionId);
               return exposedRuntime;
             }),
+          ),
+        peek: (providerSessionId) =>
+          Effect.map(Ref.get(sessions), (current) =>
+            Option.map(
+              Option.fromNullishOr(current.get(sessionKey(providerSessionId))),
+              (entry) => entry.exposedRuntime,
+            ),
           ),
         isLive: (providerSessionId) =>
           Ref.get(sessions).pipe(
