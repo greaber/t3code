@@ -147,7 +147,7 @@ export async function runCodexHost(
   }
 
   const handshake = (metadata: unknown) =>
-    JSON.stringify({ metadata, restartReservation: true }) + "\n";
+    JSON.stringify({ metadata, restartReservation: true, keepsRequests: true }) + "\n";
 
   function ready(socket: NodeNet.Socket) {
     if (stopping || socket.destroyed || nativeInode !== undefined) return;

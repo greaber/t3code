@@ -83,6 +83,7 @@ import {
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import { RestartAdmission, trackWhenOpen } from "./RestartAdmission.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
@@ -607,6 +608,7 @@ export const layerWithOptions = (
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const agentScope = yield* AgentScope;
+      const admitted = trackWhenOpen(yield* RestartAdmission);
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
@@ -2847,7 +2849,7 @@ export const layerWithOptions = (
       ): ProviderAdapter.ProviderAdapterV2SessionRuntime => {
         const providerSessionId = runtime.providerSessionId;
         const subscribeEvents = makeEventSubscription(eventSubscribers);
-        const { parkForRestart, rejoinTurn } = runtime;
+        const { mcpApps, mcpSignIn, parkForRestart, rejoinTurn } = runtime;
         const turnMetrics = (operation: string, model?: string) =>
           withMetrics({
             counter: providerTurnsTotal,
@@ -3143,6 +3145,20 @@ export const layerWithOptions = (
                     ),
                   ),
               }),
+          // These reach the agent without a command, so they wait for a reserved restart by themselves.
+          ...(mcpApps && {
+            mcpApps: {
+              listTools: (input) => admitted(mcpApps.listTools(input)),
+              callTool: (input) => admitted(mcpApps.callTool(input)),
+              readResource: (input) => admitted(mcpApps.readResource(input)),
+            } satisfies ProviderAdapter.ProviderAdapterV2McpApps,
+          }),
+          ...(mcpSignIn && {
+            mcpSignIn: {
+              start: (input) => admitted(mcpSignIn.start(input)),
+              complete: (input) => admitted(mcpSignIn.complete(input)),
+            } satisfies ProviderAdapter.ProviderAdapterV2McpSignIn,
+          }),
           steerTurn: (input) =>
             observeActivity(providerSessionId, scheduleIdleRelease(providerSessionId)).pipe(
               Effect.andThen(runtime.steerTurn(input).pipe(turnMetrics("steer"))),

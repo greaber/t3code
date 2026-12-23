@@ -830,8 +830,8 @@ export interface ProviderAdapterV2SessionRuntime {
       sessionCount: number,
     ) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
-    /** Programs running beside a process that several threads share. Undefined if unknown. */
-    readonly programs?: Effect.Effect<number | undefined>;
+    /** Names of programs running beside a process that several threads share, if known. */
+    readonly programs?: Effect.Effect<readonly string[] | undefined>;
   };
   /**
    * Call before a planned restart closes T3's tool endpoint: holds new calls and waits for running

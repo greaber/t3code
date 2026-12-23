@@ -17,6 +17,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -24,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -184,11 +186,14 @@ const agent = (subtype: string, id: string, extra: object) =>
 const agentEnded = (id: string) =>
   agent("task_notification", id, { status: "completed", summary: `${id} done`, output_file: "" });
 
-const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) {
+const setup = Effect.fnUntraced(function* (
+  environment: NodeJS.ProcessEnv = {},
+  settings = defaultSettings,
+) {
   const woken = yield* Deferred.make<void>();
   const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
     instanceId,
-    settings: defaultSettings,
+    settings,
     environment,
     attachmentsDir: "/attachments",
     fileSystem: yield* FileSystem.FileSystem,
@@ -198,7 +203,13 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     hostStateDir: "/state",
     // A rejoin that waited for the model check would hang here, as it did in the research.
     routeModelCatalog: (catalog) => (rejoining ? Effect.never : Effect.succeed(catalog)),
-    continuationRequests: { offer: () => Deferred.succeed(woken, undefined).pipe(Effect.asVoid) },
+    continuationRequests: {
+      offer: (request) =>
+        Effect.andThen(
+          Effect.sync(() => offered.push(request)),
+          Deferred.succeed(woken, undefined),
+        ).pipe(Effect.asVoid),
+    },
     queryRunner: {
       allocateSessionId: Effect.succeed(NATIVE),
       open: (input) =>
@@ -216,7 +227,10 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
               releaseTools: Effect.sync(() => void (held = false)),
               routeTools: (servers) => Effect.succeed(servers),
               settled: () => settled,
-              detach: Effect.sync(() => (detaches++, ++detached > 0)),
+              canPause: () => canPause,
+              paused: () => detached > 0,
+              // Like any promise, it goes on when nobody waits for it any more.
+              detach: Effect.promise(() => detaching.then(() => (detaches++, ++detached > 0))),
               reattach: Effect.sync(() => void --detached),
               park: (metadata) => Effect.sync(() => ((parked = metadata), true)),
             },
@@ -262,6 +276,9 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
   let applyFlags = Effect.void;
   let held = false;
   let settled = true;
+  let canPause = true;
+  let detaching = Promise.resolve();
+  const offered: ProviderContinuationRequest[] = [];
   let extraSetup = {};
   const holds: Array<number | undefined> = [];
   let rejoining = false;
@@ -325,6 +342,13 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     },
     settleWith: (next: boolean) => {
       settled = next;
+    },
+    offered,
+    detachAfter: (gate: Promise<void>) => {
+      detaching = gate;
+    },
+    hostFromBefore: () => {
+      canPause = false;
     },
     setupWith: (next: object) => {
       extraSetup = next;
@@ -426,8 +450,8 @@ const layerTest = Layer.mergeAll(
 ).pipe(Layer.provideMerge(NodeCrypto.layer));
 
 describe("a Claude session that changes servers", () => {
-  const begin = Effect.fnUntraced(function* (environment?: NodeJS.ProcessEnv) {
-    const lab = yield* setup(environment);
+  const begin = Effect.fnUntraced(function* (...options: Parameters<typeof setup>) {
+    const lab = yield* setup(...options);
     const first = yield* lab.open(false);
     const providerThread = yield* first.runtime.ensureThread({
       threadId,
@@ -522,6 +546,12 @@ describe("a Claude session that changes servers", () => {
       yield* second.emit(toolUse("report", "Read", { file_path: "/log" }));
       yield* second.emit(result("The build finished"));
       yield* Deferred.await(lab.woken);
+      const [wake] = lab.offered;
+      const dispatch = wake!.dispatchIfCurrent!(Effect.succeed("dispatched"));
+      assert.deepEqual(yield* dispatch, Option.some("dispatched"));
+      // Its report was dropped, for example because the thread was archived meanwhile.
+      yield* wake!.clearIfCurrent!();
+      assert.deepEqual(yield* dispatch, Option.none());
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -859,14 +889,18 @@ describe("a Claude session that changes servers", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("reserves without touching Claude, and releases what it held", () =>
+  it.effect("stops reading Claude for a reservation, and parks from there or reads on", () =>
     Effect.gen(function* () {
       const { lab, first, input, target } = yield* begin();
       const reservation = first.runtime.restartReservation!;
       assert.isUndefined(yield* reservation.check([target]));
       assert.isFalse(lab.held);
+      assert.strictEqual(lab.detaches, 0);
       assert.isTrue(yield* reservation.holdTools(1_500));
+      // The agent's last updates can arrive late, so this is tried again.
       assert.isTrue(yield* reservation.reserve([target]));
+      assert.isTrue(yield* reservation.reserve([target]));
+      assert.strictEqual(lab.detached, 1);
       const prepared = {
         ...target,
         runtimePolicy,
@@ -884,7 +918,7 @@ describe("a Claude session that changes servers", () => {
       yield* reservation.cancel;
       assert.isFalse(lab.held);
       assert.deepEqual(lab.holds, [1_500, undefined]);
-      assert.strictEqual(lab.detaches, 0);
+      assert.deepEqual([lab.detaches, lab.detached], [1, 0]);
 
       const other = { ...target.providerTurn, id: "other" as typeof target.providerTurn.id };
       assert.equal(yield* reservation.check([{ ...target, providerTurn: other }]), "another turn");
@@ -896,6 +930,116 @@ describe("a Claude session that changes servers", () => {
       assert.equal(yield* reservation.check([target]), "no matching live process");
       assert.isFalse(yield* reservation.holdTools(1_500));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("parks what the commit was allowed for, without reading Claude in between", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      assert.isTrue(yield* first.runtime.restartReservation!.reserve([target]));
+      assert.isTrue(yield* first.park([target]));
+      assert.strictEqual(lab.detaches, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["interrupted", "too slow"])(
+    "gives Claude back if its reservation is %s while it stops reading",
+    (reason) =>
+      Effect.gen(function* () {
+        const { lab, first, target } = yield* begin();
+        const { cancel, reserve } = first.runtime.restartReservation!;
+        const gate = Promise.withResolvers<void>();
+        lab.detachAfter(gate.promise);
+        const reserving = yield* Effect.forkChild(
+          reserve([target]).pipe(
+            Effect.timeoutOrElse({ duration: "4 seconds", orElse: () => Effect.succeed(false) }),
+            Effect.ensuring(cancel),
+          ),
+          { startImmediately: true },
+        );
+        const ending = yield* Effect.forkChild(
+          reason === "interrupted" ? Fiber.interrupt(reserving) : TestClock.adjust("5 seconds"),
+          { startImmediately: true },
+        );
+        yield* Effect.yieldNow;
+        gate.resolve();
+        yield* Effect.promise(() => gate.promise);
+        yield* Fiber.join(ending);
+        yield* Fiber.await(reserving);
+        assert.deepEqual([lab.detaches, lab.detached], [1, 0]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("reserves no Claude whose host would lose its requests, but still parks it", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      lab.hostFromBefore();
+      const { check, reserve } = first.runtime.restartReservation!;
+      assert.equal(yield* check([target]), "its host is from an older release");
+      assert.isFalse(yield* reserve([target]));
+      assert.strictEqual(lab.detaches, 0);
+      assert.isTrue(yield* first.park([target]));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("refuses the commit once Claude's own settings forbid what this turn may do", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-home-" });
+      const { first, target } = yield* begin({ CLAUDE_CONFIG_DIR: home });
+      const prepared = {
+        ...target,
+        runtimePolicy,
+        modelSelection,
+        isItemCompleted: () => Effect.succeed(true),
+      };
+      const { confirm, reserve } = first.runtime.restartReservation!;
+      assert.isTrue(yield* reserve([target]));
+      assert.isTrue(yield* confirm([prepared], 0));
+      yield* fileSystem.writeFileString(
+        `${home}/settings.json`,
+        JSON.stringify({ permissions: { disableBypassPermissionsMode: "disable" } }),
+      );
+      assert.isFalse(yield* confirm([prepared], 0));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["edited", "removed"])(
+    "keeps Claude once a file its launch arguments name was %s",
+    (change) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-launch-" });
+        const file = `${home}/prompt.md`;
+        yield* fileSystem.writeFileString(file, "Be brief.");
+        const launchArgs = `--append-system-prompt-file ${file}`;
+        const { lab, first, input, target } = yield* begin({}, { ...defaultSettings, launchArgs });
+        const prepared = {
+          ...target,
+          runtimePolicy,
+          modelSelection,
+          isItemCompleted: () => Effect.succeed(true),
+        };
+        const { check, confirm, reserve } = first.runtime.restartReservation!;
+        assert.isTrue(yield* reserve([target]));
+        assert.isTrue(yield* confirm([prepared], 0));
+        // The next server would look for a host with the new text, and end this one.
+        yield* change === "edited"
+          ? fileSystem.writeFileString(file, "Be thorough.")
+          : fileSystem.remove(file);
+        assert.isFalse(yield* confirm([prepared], 0));
+        const reason = "a file its launch arguments name has changed";
+        assert.equal(yield* check([target]), reason);
+        assert.isFalse(yield* first.park([target]));
+        assert.isUndefined(lab.parked);
+
+        yield* fileSystem.writeFileString(file, "Be brief.");
+        assert.isTrue(yield* first.park([target]));
+        const second = yield* lab.open(true);
+        yield* second.runtime.rejoinTurn!(input, target);
+        assert.isUndefined(yield* second.runtime.restartReservation!.check([target]));
+        yield* fileSystem.writeFileString(file, "Be thorough.");
+        assert.isFalse(yield* second.park([target]));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("reserves nothing it could not park", () =>

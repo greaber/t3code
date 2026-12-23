@@ -6083,6 +6083,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       AND item.status IN ('pending', 'running', 'waiting')
                       AND item.run_id IS NOT NULL
                   )
+                  -- One launched in the background outlasts the item that launched it.
+                  OR run.run_id IN (
+                    SELECT task.run_id FROM orchestration_v2_projection_subagents AS task
+                    WHERE task.thread_id = ${threadId} AND task.origin = 'provider_native'
+                      AND task.status IN ('pending', 'running', 'waiting')
+                      AND task.run_id IS NOT NULL
+                  )
                 )
               ORDER BY run.ordinal ASC
             `,
@@ -6234,6 +6241,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
                     WHERE item.thread_id = ${threadId}
                       AND item.status IN ('pending', 'running', 'waiting')
+                  )
+                  OR provider_thread.provider_thread_id IN (
+                    SELECT run.provider_thread_id
+                    FROM orchestration_v2_projection_subagents AS task
+                    JOIN orchestration_v2_projection_runs AS run ON run.run_id = task.run_id
+                    WHERE task.thread_id = ${threadId} AND task.origin = 'provider_native'
+                      AND task.status IN ('pending', 'running', 'waiting')
                   )
                 )
               ORDER BY COALESCE(provider_thread.first_run_ordinal, 0), provider_thread.provider_thread_id ASC

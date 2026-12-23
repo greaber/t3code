@@ -998,6 +998,41 @@ it.layer(
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect("reserves no restart while input is on its way or a paste is open", () =>
+    Effect.gen(function* () {
+      const admission = makeRestartAdmission();
+      const { manager, ptyAdapter } = yield* createManager().pipe(
+        Effect.provideService(RestartAdmission, admission),
+      );
+      yield* manager.open(openInput());
+      const target = { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID };
+      const process = ptyAdapter.processes[0]!;
+      process.onKill = () => process.emitExit({ exitCode: 0, signal: 0 });
+      const paste = (data: string, plainWrite: "start" | "continue" | "end" | "abort") =>
+        manager.write({ ...target, data, plainWrite }, "paste");
+      for (const outcome of ["end", "abort", "expire"] as const) {
+        yield* paste("first ", "start");
+        expect(yield* admission.pause).toBe(false);
+        yield* TestClock.adjust("10 seconds");
+        yield* paste("next ", "continue");
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* admission.pause).toBe(false);
+        // This one waits for the paste to end.
+        const command = yield* Effect.forkChild(manager.write({ ...target, data: "make\n" }), {
+          startImmediately: true,
+        });
+        if (outcome === "expire") yield* TestClock.adjust("5 seconds");
+        else yield* paste("last", outcome);
+        yield* Fiber.join(command);
+        expect(process.writes.splice(0)).toEqual(
+          outcome === "end" ? ["first ", "next ", "last", "make\n"] : ["first ", "next ", "make\n"],
+        );
+        expect(yield* admission.pause).toBe(true);
+        yield* admission.resume;
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("checks permission for project command input after a pending paste", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();

@@ -70,6 +70,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
@@ -512,6 +513,8 @@ function unimplemented(detail: string) {
   );
 }
 
+type DirectCalls = Pick<ProviderAdapter.ProviderAdapterV2SessionRuntime, "mcpApps" | "mcpSignIn">;
+
 const makeProviderAdapter = Effect.fnUntraced(function* (
   state: Ref.Ref<TestProviderRuntimeState>,
   options: {
@@ -537,6 +540,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
     readonly archive?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly direct?: DirectCalls;
     readonly spawnBeforeOpen?: boolean;
     readonly scopeCloseReached?: Deferred.Deferred<void>;
     readonly scopeCloseGate?: Deferred.Deferred<void>;
@@ -704,6 +708,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
           rollbackThread: () => unimplemented("rollbackThread unused in test"),
           forkThread: () => unimplemented("forkThread unused in test"),
+          ...options.direct,
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
       }),
   });
@@ -744,6 +749,8 @@ function layerTest(input: {
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
   readonly archive?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly direct?: DirectCalls;
+  readonly admission?: ReturnType<typeof makeRestartAdmission>;
   readonly spawnBeforeOpen?: boolean;
   readonly scopeCloseReached?: Deferred.Deferred<void>;
   readonly scopeCloseGate?: Deferred.Deferred<void>;
@@ -806,6 +813,7 @@ function layerTest(input: {
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
       ...(input.archive === undefined ? {} : { archive: input.archive }),
+      ...(input.direct === undefined ? {} : { direct: input.direct }),
       ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
       ...(input.scopeCloseReached === undefined
         ? {}
@@ -867,6 +875,7 @@ function layerTest(input: {
           layerConfiguredMcpRegistry,
           layerTestStores,
           input.installationGateLayer ?? ProviderInstallationGate.layer,
+          Layer.succeed(RestartAdmission, input.admission),
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
         ),
@@ -2129,6 +2138,68 @@ it.effect("ProviderSessionManagerV2 resumes a thread natively again after its st
         }),
       ),
     );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 holds calls that reach the agent without a command", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const admission = makeRestartAdmission();
+    const calls: string[] = [];
+    const running = yield* Deferred.make<void>();
+    const call = (name: string) => () =>
+      Effect.andThen(
+        Effect.sync(() => calls.push(name)),
+        Deferred.await(running),
+      ) as Effect.Effect<never>;
+    const direct: DirectCalls = {
+      mcpApps: {
+        listTools: call("list tools"),
+        callTool: call("call tool"),
+        readResource: call("read resource"),
+      },
+      mcpSignIn: { start: call("start sign-in"), complete: call("complete sign-in") },
+    };
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threadId = ThreadId.make("thread-provider-session-manager-direct-calls");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const open = { threadId, providerSessionId, modelSelection, runtimePolicy };
+      const { mcpApps, mcpSignIn } = yield* manager.open(open);
+      assert.isTrue(yield* admission.pause);
+      const input = {} as never;
+      const calling = yield* Effect.forkChild(
+        Effect.all(
+          [
+            mcpApps!.listTools(input),
+            mcpApps!.callTool(input),
+            mcpApps!.readResource(input),
+            mcpSignIn!.start(input),
+            mcpSignIn!.complete(input),
+          ],
+          { concurrency: "unbounded" },
+        ),
+        { startImmediately: true },
+      );
+      assert.deepEqual(calls, []);
+      yield* admission.beginCancellation;
+      yield* admission.resume;
+      yield* Effect.yieldNow;
+      assert.lengthOf(calls, 5);
+      // One under way has no answer yet, so nothing can be reserved.
+      assert.isFalse(yield* admission.pause);
+      yield* Deferred.succeed(running, undefined);
+      yield* Fiber.join(calling);
+      assert.isTrue(yield* admission.pause);
+    }).pipe(Effect.provide(layerTest({ state, admission, direct })));
   }),
 );
 

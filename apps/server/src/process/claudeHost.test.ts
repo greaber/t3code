@@ -30,9 +30,10 @@ const linux = HostProcess.Platform.defaultValue() === "linux";
 const cli = `
   const { spawn } = require("node:child_process");
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-    const { type, print = [], job, exit, request } = JSON.parse(line);
+    const { type, print = [], error, job, exit, request } = JSON.parse(line);
     if (type === "control_request") console.log(JSON.stringify({ type: "setup", request }));
     for (const item of print) console.log(JSON.stringify(item));
+    if (error) console.error(error);
     if (job) {
       const child = spawn("sleep", ["600"], { detached: true, stdio: "ignore" });
       console.log(JSON.stringify({ type: "job", pid: child.pid }));
@@ -73,6 +74,7 @@ async function fixture(group = fakeGroup(() => (group.members = 0)), script = cl
     const claude = new HostedClaude(
       Promise.resolve({
         socketPath,
+        keepsRequests: true,
         closed: released.promise,
         park: async (metadata: unknown) => ((parked = metadata), true),
         // The old server gives up a parked Claude, or ends its own.
@@ -177,6 +179,73 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
     await line("later");
     // A prompt still on its way to Claude would be lost.
     expect(await claude.detach(3)).toBe(false);
+  });
+
+  it.each(["the same server", "the next one"])(
+    "keeps what Claude asks while nobody reads it for %s",
+    async (reader) => {
+      await using test = await fixture();
+      const first = test.connect();
+      const { claude } = first;
+      first.say({ type: "user", print: [{ type: "ready" }] });
+      await first.line("ready");
+      // Its last message is still on the way here, so nobody may take it for paused yet.
+      claude.stdout.pause();
+      const reservation = claude.detach(1);
+      await vi.waitFor(() => expect(claude.stdout.readableLength).toBeGreaterThan(0));
+      expect(claude.paused).toBe(false);
+      const shutdown = claude.detach(1);
+      claude.stdout.resume();
+      expect([await reservation, await shutdown]).toEqual([true, true]);
+      expect(claude.paused).toBe(true);
+      const requests = ["can_use_tool", "hook_callback", "request_user_dialog"].map((subtype) => ({
+        type: "control_request",
+        request_id: subtype,
+        request: { subtype },
+      }));
+      const { stdin, stdout } = test.bridge.child;
+      const printed = new Promise<void>((resolve) =>
+        stdout!.on("data", (text) => String(text).includes('"later"') && resolve()),
+      );
+      stdin?.write(
+        JSON.stringify({ type: "user", print: [...requests, { type: "later" }] }) + "\n",
+      );
+      await printed;
+      expect(first.lines).toEqual([{ type: "ready" }]);
+      if (reader === "the same server") {
+        // Claude would not ask a server it already knows again, and waits for the answers.
+        claude.reattach();
+        expect(await claude.park({ setup: {} })).toBe(false);
+        await first.line("later");
+        expect(first.lines).toEqual([{ type: "ready" }, ...requests, { type: "later" }]);
+
+        expect(await claude.detach(1)).toBe(true);
+        expect(claude.settled(1)).toBe(true);
+        // The next server would never know that this one asked for another model.
+        const request = { subtype: "set_model" };
+        first.say({ type: "control_request", request_id: "model", request });
+        await vi.waitFor(() => expect(claude.settled(1)).toBe(false));
+      } else {
+        expect(await claude.park({ setup: {} })).toBe(true);
+        const second = test.adopt();
+        await second.line("later");
+        expect(second.lines).toEqual([{ type: "later" }]);
+      }
+    },
+  );
+
+  it("still tells a server that paused it what Claude said before it ended", async () => {
+    await using test = await fixture();
+    const first = test.connect();
+    first.say({ type: "user", print: [{ type: "ready" }] });
+    await first.line("ready");
+    expect(await first.claude.detach(1)).toBe(true);
+    const exited = NodeEvents.EventEmitter.once(first.claude, "exit");
+    const last = { type: "user", print: [{ type: "result" }], error: "no space left", exit: 3 };
+    test.bridge.child.stdin?.write(JSON.stringify(last) + "\n");
+    expect(await exited).toEqual([3, null]);
+    expect(first.lines).toEqual([{ type: "ready" }, { type: "result" }]);
+    expect(test.errors).toEqual(["no space left\n"]);
   });
 
   it("holds what a server writes while it hands Claude over", async () => {
@@ -438,9 +507,13 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     const host = await (await prepareCodexHost(test.input)).start(test.stdio);
     const claude = new HostedClaude(Promise.resolve(host), { onStderr: () => {} });
     const job = Promise.withResolvers<number>();
-    readLines(claude.stdout, (line) => job.resolve((JSON.parse(line) as { pid: number }).pid));
+    readLines(claude.stdout, (line) => {
+      const message = JSON.parse(line) as { type: string; pid: number };
+      if (!claude.readsDetachMarker(message)) job.resolve(message.pid);
+    });
     claude.stdin.write(JSON.stringify({ type: "user", job: true }) + "\n");
     const pid = await job.promise;
+    expect(await claude.detach(1)).toBe(true);
     expect(await claude.park({})).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow("ESRCH"), 10_000);
     await vi.waitFor(

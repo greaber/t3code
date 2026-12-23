@@ -144,6 +144,7 @@ class Model:
                 question="Which branch?", header="Branch", multiSelect=False,
                 options=[dict(label="Alpha", description="A"), dict(label="Beta", description="B")])]))],
             "approval": [bash("approved")],
+            "late": [bash("late-fg")],
             "fall": [bash("fall-fg"), bash("fall-next")],
             "gap": [bash("gap-fg"), t3("t3_environment_read")],
             "ending": [bash("ending-fg")],
@@ -180,6 +181,8 @@ class Model:
                 self.prompts.setdefault(script, set()).add(stable)
             self.requests.append((script, results, json.dumps(body["messages"])))
             self.changed.notify_all()
+            if script == "late" and body.get("tools") and not results:
+                self.changed.wait_for(lambda: "late" in self.released, timeout=90)
 
         def send(kind, **fields):
             write(f"event: {kind}\ndata: {json.dumps(dict(type=kind, **fields))}\n\n".encode())

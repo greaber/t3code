@@ -84,7 +84,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
-import { RestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
+import { RestartAdmission, trackWhenOpen } from "../orchestration-v2/RestartAdmission.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
@@ -4165,6 +4165,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }),
     );
 
+  // Input could start a command after the last look and be lost. So it waits while a restart is
+  // reserved, and none can be reserved while input is on its way.
+  const admitted = trackWhenOpen(restartAdmission);
+
   const performWrite = Effect.fn("terminal.write")(function* (
     input: TerminalWriteInput,
     viewerId?: string,
@@ -4318,17 +4322,20 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             if (Option.isSome(finished)) return;
           }
           if (activePastes.get(process) === paste) releasePaste(process);
-        }).pipe(Effect.interruptible, Effect.forkIn(workerScope));
+        }).pipe(
+          Effect.interruptible,
+          // Counts as input on its way until it ends. It starts inside the write that does.
+          admitted,
+          Effect.forkIn(workerScope, { startImmediately: true }),
+        );
       }),
     );
   });
 
-  // While a restart is reserved, a new command could start after the last look and be lost.
-  const whenOpen = restartAdmission?.whenOpen ?? Effect.void;
   const write: TerminalManager["Service"]["write"] = (input, viewerId) =>
-    Effect.andThen(whenOpen, performWrite(input, viewerId)).pipe(Effect.asVoid);
+    admitted(performWrite(input, viewerId)).pipe(Effect.asVoid);
   const writeAuthorized: TerminalManager["Service"]["writeAuthorized"] = (input, canWrite) =>
-    Effect.andThen(whenOpen, performWrite(input, undefined, canWrite)).pipe(
+    admitted(performWrite(input, undefined, canWrite)).pipe(
       Effect.map((written) => written === true),
     );
 

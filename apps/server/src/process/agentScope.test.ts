@@ -14,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -145,7 +146,9 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) =>
-          noBinSh && path === "/bin/sh" ? Effect.succeed(false) : fileSystem.exists(path),
+          noBinSh && path === "/bin/sh"
+            ? Effect.succeed(false)
+            : fileSystem.exists(path.replace("/sys/fs/cgroup", cgroupRoot)),
         readFileString: (path, encoding) =>
           path === "/proc/meminfo"
             ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
@@ -417,7 +420,7 @@ describe("AgentScope service", () => {
   );
 
   it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(
-    "counts the commands an agent started, but not its helpers",
+    "looks for programs in every scope of this server, also one its thread has left",
     () =>
       withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
         Effect.gen(function* () {
@@ -438,63 +441,137 @@ describe("AgentScope service", () => {
             const unit = unitOf(yield* scope.wrap(launch));
             return NodePath.join(survivesRestart ? root : owned, unit);
           });
-          // This process stands in for T3 and the shell for its agent. Everything ends with stdin.
+          // This process stands in for T3 and the shell for its agent. Both end with stdin.
           const socket = "/tmp/t3-codex/codex.sock";
           const agent = NodeChildProcess.spawn(
             "/bin/sh",
-            [
-              "-c",
-              [
-                "exec 3<&0",
-                // An MCP server behind a launcher, and something that server runs.
-                "sh -c 'cat <&3 >/dev/null & echo helped $!; wait' <&3 & echo helper $!",
-                "cat <&3 >/dev/null & echo command $!",
-                "(cat <&3 >/dev/null & echo detached $!)",
-                // An agent can run T3's own command line.
-                '"$1" -e "process.stdin.resume()" <&3 >/dev/null & echo cli $!',
-                "echo; wait",
-              ].join("\n"),
-              "agent",
-              process.execPath,
-              `unix://${socket}`,
-            ],
+            ["-c", "exec 3<&0; cat <&3 >/dev/null & echo $!; wait", "agent", `unix://${socket}`],
             { stdio: ["pipe", "pipe", "ignore"] },
           );
           yield* Effect.addFinalizer(() => Effect.sync(() => agent.stdin.end()));
-          const pids = yield* Effect.promise(async () => {
-            let text = "";
-            for await (const chunk of agent.stdout) if ((text += chunk).includes("\n\n")) break;
-            return Object.fromEntries(
-              [...text.matchAll(/(\w+) (\d+)/g)].map(([, name, pid]) => [name, Number(pid)]),
-            ) as Record<"helped" | "helper" | "command" | "detached" | "cli", number>;
-          });
-          group(yield* start("alone"), [agent.pid!, pids.helper, pids.helped]);
-          group(yield* start("busy"), [agent.pid!, pids.command, pids.cli]);
+          const command = yield* Effect.promise(
+            () =>
+              new Promise<number>((resolve) =>
+                agent.stdout.once("data", (line) => resolve(Number(line))),
+              ),
+          );
+          const programs = ["cat"];
+          group(yield* start("alone"), [agent.pid!]);
+          group(yield* start("busy"), [agent.pid!, command]);
           // Whatever nests its own groups is still found.
           const nested = yield* start("nested", true);
           group(nested, [agent.pid!]);
-          group(NodePath.join(nested, "claude"), [pids.detached]);
-          // Another user's, which can't be looked at. Its number is not a dead one's.
-          group(yield* start("sudo"), [agent.pid!, 1, 2 ** 22 + 1]);
-          group(yield* start("moving"), [pids.command]);
+          group(NodePath.join(nested, "claude"), [command]);
+          group(yield* start("left"), [command]);
+          yield* scope.clear("left");
+          // This one's host is not in the server's own slice, and its session can still be open.
+          const hosted = yield* start("changed", true);
+          group(hosted, [command]);
+          yield* scope.clear("changed");
+          group(yield* start("moving"), [command]);
           yield* start("ended");
-          expect(Object.fromEntries(yield* scope.programs!(new Set(["moving"])))).toEqual({
-            alone: 0,
-            busy: 2,
-            nested: 1,
-            sudo: 1,
-          });
+          // An open preview page is no agent's program, and another server's agents are its own.
+          group(NodePath.join(owned, "t3code-preview-browser-01234567.scope"), [command]);
+          group(NodePath.join(root, "t3code-claude-01234567.scope"), [command]);
+          const found = yield* scope.programs!(new Set(["moving"]));
+          expect(found.toSorted((a, b) => `${a.threadId}`.localeCompare(`${b.threadId}`))).toEqual([
+            { agent: "acp", threadId: "alone", programs: [] },
+            { agent: "acp", threadId: "busy", programs },
+            { agent: "acp", threadId: "nested", programs },
+            { agent: "acp", threadId: undefined, programs },
+            { agent: "acp", threadId: undefined, programs },
+          ]);
+          NodeFS.rmSync(hosted, { recursive: true });
+          expect(yield* scope.programs!(new Set(["moving"]))).toHaveLength(4);
+          // Forgotten once it was gone, whatever comes up there later.
+          group(hosted, [command]);
+          expect(yield* scope.programs!(new Set(["moving"]))).toHaveLength(4);
 
           // The shared Codex is found by its socket, also after an earlier server started it.
           expect(yield* scope.codexPrograms!(socket)).toBeUndefined();
           const codex = NodePath.join(root, "t3code-codex-0123abcd.scope");
-          group(NodePath.join(root, "t3code-codex-00000000.scope"), [pids.command]);
-          group(codex, [agent.pid!, pids.helper]);
-          expect(yield* scope.codexPrograms!(socket)).toBe(0);
-          group(codex, [agent.pid!, pids.helper, pids.detached]);
-          expect(yield* scope.codexPrograms!(socket)).toBe(1);
+          group(NodePath.join(root, "t3code-codex-00000000.scope"), [command]);
+          group(codex, [agent.pid!]);
+          expect(yield* scope.codexPrograms!(socket)).toEqual([]);
+          group(codex, [agent.pid!, command]);
+          expect(yield* scope.codexPrograms!(socket)).toEqual(programs);
         }).pipe(Effect.scoped),
       ),
+  );
+
+  it.effect("remembers a hosted scope from its launch until it is gone", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const slice = { activeState: "active", result: "success", controlGroup: "/agents" };
+        units.set("app-t3code-agents.slice", slice);
+        const start = Effect.fnUntraced(function* (threadId: string) {
+          const launch = { command: "agent", args: [], name: "acp", threadId };
+          return unitOf(yield* scope.wrap({ ...launch, survivesRestart: true }));
+        });
+        const directory = (unit: string) => NodePath.join(cgroupRoot, "agents", unit);
+        const appear = (unit: string) => {
+          NodeFS.mkdirSync(directory(unit), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(directory(unit), "cgroup.procs"), "");
+        };
+        const threads = Effect.map(scope.programs!(new Set()), (found) =>
+          found.map(({ threadId, programs }) => [threadId, ...programs]),
+        );
+        const slow = yield* start("slow");
+        const failed = yield* start("failed");
+        const adopted = "t3code-claude-0123abcd.scope";
+        yield* scope.adopt!("adopted", adopted);
+        expect(yield* threads).toEqual([]);
+        // The adopted one ran already, so it is gone now. A launch gets its time.
+        appear(adopted);
+        yield* TestClock.adjust("59 seconds");
+        expect(yield* threads).toEqual([]);
+        appear(slow);
+        yield* TestClock.adjust("1 second");
+        expect(yield* threads).toEqual([["slow"]]);
+        appear(failed);
+        expect(yield* threads).toEqual([["slow"]]);
+
+        // A group inside it can end during the search. It is no reason to forget the rest.
+        const inner = NodePath.join(directory(slow), "command", "cgroup.procs");
+        NodeFS.mkdirSync(NodePath.dirname(inner));
+        NodeFS.symlinkSync("ended", inner);
+        expect(yield* threads).toEqual([["slow", "unknown"]]);
+        NodeFS.rmSync(NodePath.dirname(inner), { recursive: true });
+        expect(yield* threads).toEqual([["slow"]]);
+      }),
+    ),
+  );
+
+  it.effect("leaves an agent that several threads share to its own search", () =>
+    withFakeSystemd(
+      ({ scope, units, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const slice = { activeState: "active", result: "success", controlGroup: "/agents" };
+          units.set("app-t3code-agents.slice", slice);
+          const launch = { command: "agent", args: [], name: "codex", threadId: "one" };
+          const unit = unitOf(
+            yield* scope.wrap({ ...launch, survivesRestart: true, shared: true }),
+          );
+          NodeFS.mkdirSync(NodePath.join(cgroupRoot, "agents", unit), { recursive: true });
+          expect(yield* scope.programs!(new Set())).toEqual([]);
+        }),
+      { oomPolicy: false },
+    ),
+  );
+
+  it.effect("doesn't take an unanswered question to systemd for an empty slice", () =>
+    withFakeSystemd(({ scope, units, failingVerbs }) =>
+      Effect.gen(function* () {
+        expect(yield* scope.programs!(new Set())).toEqual([]);
+        failingVerbs.add("show");
+        const unknown = [{ agent: "unknown", threadId: undefined, programs: ["unknown"] }];
+        expect(yield* scope.programs!(new Set())).toEqual(unknown);
+        failingVerbs.delete("show");
+        const slice = { activeState: "active", result: "success", controlGroup: "/agents" };
+        units.set("app-t3code-agents.slice", slice);
+        expect(yield* scope.programs!(new Set())).toEqual([]);
+      }),
+    ),
   );
 
   it.effect("keeps a running scope while hundreds of other threads launch", () =>

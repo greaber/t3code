@@ -79,6 +79,12 @@ describe("the answer to a restart", () => {
     assert.isFalse(
       describesSameAnswer(waiting, answerRestart([claude, antigravity], ["other work"])),
     );
+    const left = (threadId: string, ...programs: string[]) => ({
+      ...waiting,
+      left: [{ agent: "acp", threadId, programs }],
+    });
+    assert.isTrue(describesSameAnswer(left("a", "make"), left("a", "make", "cc")));
+    assert.isFalse(describesSameAnswer(left("a", "make"), left("b", "make")));
   });
 });
 

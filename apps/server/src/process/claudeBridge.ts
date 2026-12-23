@@ -152,11 +152,19 @@ export function startClaudeBridge(
 
   let reader: NodeNet.Socket | undefined;
   let live = false;
-  const kept: string[] = [];
+  /** `only` is the server an entry is for, if another one must not get it. */
+  const kept: Array<{ readonly frame: string; readonly only: NodeNet.Socket | undefined }> = [];
   let keptSize = 0;
   let keptStderr = "";
   const attached = Promise.withResolvers<void>();
 
+  /** What Claude said while nobody read it. */
+  const sendKept = () => {
+    if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
+    keptStderr = "";
+    for (const { frame, only } of kept.splice(0)) if (!only || only === reader) send(frame);
+    keptSize = 0;
+  };
   const setFlow = (flow: "pause" | "resume") => {
     child.stdout[flow]();
     child.stderr[flow]();
@@ -167,9 +175,10 @@ export function startClaudeBridge(
   readLines(child.stdout, (line) => {
     if (live) return send(BRIDGE.line + line);
     const frame = controlFrame(line);
-    // An answer belongs to the server that asked.
-    if (frame?.type === "control_response" || (frame && repeatsRequest(frame))) return;
-    kept.push(BRIDGE.line + line);
+    // An answer belongs to the server that asked, and Claude repeats these requests to a new one.
+    const own = frame !== undefined && (frame.type === "control_response" || repeatsRequest(frame));
+    if (own && !reader) return;
+    kept.push({ frame: BRIDGE.line + line, only: own ? reader : undefined });
     keptSize += line.length;
     if (keptSize > KEPT_LIMIT) child.stdout.pause();
   });
@@ -198,10 +207,7 @@ export function startClaudeBridge(
         reader = socket;
         live = true;
         attached.resolve();
-        if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
-        keptStderr = "";
-        for (const line of kept.splice(0)) send(line);
-        keptSize = 0;
+        sendKept();
         // Otherwise its own "drain" resumes Claude, once this server has read what was kept.
         if (!socket.writableNeedDrain) setFlow("resume");
         return;
@@ -227,6 +233,8 @@ export function startClaudeBridge(
     await Promise.race([Promise.allSettled(ended), pause(500)]);
     // Claude can fail before its first server attaches, and its error says why.
     await Promise.race([attached.promise, pause(2_000)]);
+    // Claude can end while a server has paused it, and its last words say how the turn went.
+    sendKept();
     send(BRIDGE.exit + JSON.stringify({ code, signal, jobsLeft: !emptied }));
   }
   return {

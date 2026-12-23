@@ -855,6 +855,9 @@ export interface ClaudeAgentSdkQuerySession {
     readonly releaseTools: Effect.Effect<void>;
     /** Whether every message and request either side sent has been taken up. */
     readonly settled: () => boolean;
+    /** Whether `detach` loses nothing if `reattach` follows. */
+    readonly canPause: () => boolean;
+    readonly paused: () => boolean;
     readonly routeTools: (
       servers: NonNullable<ClaudeQueryOptions["mcpServers"]>,
     ) => Effect.Effect<NonNullable<ClaudeQueryOptions["mcpServers"]>>;
@@ -2200,6 +2203,8 @@ export const layerQueryRunner: Layer.Layer<
                   (await hostConnection)?.cancelRestart(),
                 ).pipe(Effect.ignoreCause({ log: true })),
                 settled: () => hostedCli.settled(offeredPrompts),
+                canPause: () => hostedCli.canPause,
+                paused: () => hostedCli.paused,
                 detach: Effect.promise(() => hostedCli.detach(offeredPrompts)),
                 reattach: Effect.sync(() => hostedCli.reattach()),
                 park: (metadata: unknown) =>
@@ -6946,7 +6951,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     const { setup, scope } = parked;
     if (scope !== undefined) yield* agentScope.adopt?.(threadId, scope) ?? Effect.void;
     const saved = ClaudeHandoff.loadGraph(parked.session) as SavedClaudeSession;
-    return { connection, setup, scope, saved };
+    return { connection, setup, scope, saved, launchSettings: hostLaunch.settings };
   });
 
   return ProviderAdapter.ProviderAdapterV2.of({
@@ -7079,6 +7084,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const interruptedTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
+        let hostedWith:
+          | { readonly cwd: string | null; readonly settings: string | undefined }
+          | undefined;
         const querySessions = new WeakSet<object>();
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
@@ -7087,7 +7095,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         let bypassCache: { cwd: string | null; availability: ClaudeBypassAvailability } | null =
           null;
         const queryPolicyForTurn = Effect.fnUntraced(function* (
-          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+          turnInput: Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "runtimePolicy">,
+          /** What a new server would find, whatever this one found before. */
+          fresh = false,
         ) {
           if (
             permissionModeForClaudeRuntimePolicy(turnInput.runtimePolicy) !== "bypassPermissions"
@@ -7095,7 +7105,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy);
           }
           const cwd = turnInput.runtimePolicy.cwd;
-          if (bypassCache === null || bypassCache.cwd !== cwd) {
+          let known = fresh || bypassCache?.cwd !== cwd ? null : bypassCache;
+          if (known === null) {
             const resolved = yield* resolveBypassAvailability(cwd).pipe(Effect.option);
             if (Option.isNone(resolved)) {
               return claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy, {
@@ -7103,11 +7114,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 autoDisabled: false,
               });
             }
-            bypassCache = { cwd, availability: resolved.value };
+            known = { cwd, availability: resolved.value };
+            if (!fresh) bypassCache = known;
           }
           return claudeRuntimeQueryPolicyForRuntimePolicy(
             turnInput.runtimePolicy,
-            bypassCache.availability,
+            known.availability,
           );
         });
         // Claude says at init whether it runs in auto mode; settings are only one of its reasons.
@@ -11769,6 +11781,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             detail: buffered?.detail ?? null,
             ...(notification === null ? {} : { notification }),
             clearIfCurrent: retire,
+            dispatchIfCurrent: (dispatch) =>
+              Effect.flatMap(Ref.get(requestedContinuations), (current) => {
+                const latch = current.get(nativeThreadId);
+                return latch?.token === token && latch.retired === null
+                  ? Effect.asSome(dispatch)
+                  : Effect.succeedNone;
+              }),
             onRunEndedWithoutStarting: retire,
           });
         });
@@ -15078,6 +15097,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             adopting === undefined
               ? yield* describeHostLaunch(turnInput.runtimePolicy.cwd)
               : undefined;
+          hostedWith = {
+            cwd: turnInput.runtimePolicy.cwd,
+            settings: adopting?.launchSettings ?? hostLaunch?.settings,
+          };
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
             .pipe(Effect.orElseSucceed(() => turnInput.runtimePolicy.cwd));
@@ -16349,6 +16372,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           model: "a model change on its way",
           request: "a request to Claude is unanswered",
         };
+        // Files that the launch arguments name can change meanwhile. Then the next server would look
+        // for a host started another way, and stop this one.
+        const isLaunchUnchanged = Effect.suspend(() =>
+          describeHostLaunch(hostedWith?.cwd ?? null).pipe(
+            Effect.map((launch) => launch?.settings === hostedWith?.settings),
+            Effect.orElseSucceed(() => false),
+          ),
+        );
         /** What parking saves, or why this process can't move now. Changes nothing. */
         const prepareHandover = Effect.fnUntraced(function* (
           turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>,
@@ -16360,6 +16391,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (Option.isNone(yield* selectionApplyLock.withPermitsIfAvailable(1)(Effect.void)))
             return MOMENTARY.model;
           if (!hosted.settled()) return MOMENTARY.request;
+          if (!(yield* isLaunchUnchanged)) return "a file its launch arguments name has changed";
           const session = yield* sdkMessageLock.withPermits(1)(saveSession(target, live));
           if ("unsupported" in session) return session.unsupported;
           const parked = {
@@ -16386,7 +16418,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const { hosted } = handover;
           if (Option.isNone(yield* awaitSelectionApply.pipe(Effect.timeoutOption("1 second"))))
             return yield* refuse(MOMENTARY.model);
-          if (!(yield* hosted.detach)) return yield* refuse(MOMENTARY.request);
+          // A reservation has already stopped at a line and saw what this one saves.
+          if (!hosted.paused() && !(yield* hosted.detach)) return yield* refuse(MOMENTARY.request);
           const ready = yield* prepareHandover(turns);
           const refusal =
             typeof ready === "string"
@@ -16402,7 +16435,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const checkRestart = Effect.fn("ClaudeAdapterV2.checkRestart")(
           (turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>) =>
             prepareHandover(turns).pipe(
-              Effect.map((ready) => (typeof ready === "string" ? ready : undefined)),
+              Effect.map((ready) =>
+                typeof ready === "string"
+                  ? ready
+                  : ready.hosted.canPause()
+                    ? undefined
+                    : "its host is from an older release",
+              ),
               Effect.repeat({
                 until: (reason) => reason !== MOMENTARY.model && reason !== MOMENTARY.request,
                 times: 5,
@@ -16421,19 +16460,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           check: checkRestart,
           holdTools: (waitMs) => whileHosted((hosted) => hosted.holdTools(waitMs), false),
           // The caller tries this again while the agent's last updates arrive.
-          reserve: (turns) =>
-            Effect.map(prepareHandover(turns), (ready) => typeof ready !== "string"),
+          reserve: Effect.fn("ClaudeAdapterV2.reserveRestart")(function* (turns) {
+            const hosted = (yield* Ref.get(queryContext))?.query.hosted;
+            if (!hosted?.canPause()) return false;
+            // From here on nothing Claude does can change what the commit was allowed for. Once begun,
+            // a detach ends within moments, and giving up on it would leave nobody to undo it.
+            const pause = Effect.uninterruptible(hosted.detach);
+            if (!hosted.paused() && !(hosted.settled() && (yield* pause))) return false;
+            return typeof (yield* prepareHandover(turns)) !== "string";
+          }),
           confirm: Effect.fn("ClaudeAdapterV2.confirmRestart")(function* (turns) {
             if ((yield* checkRestart(turns)) !== undefined) return false;
-            const running =
-              (yield* Ref.get(activeTurn)) ?? (yield* Ref.get(queryContext))?.lastTurn;
+            const live = yield* Ref.get(queryContext);
+            const startedWith = ((yield* Ref.get(activeTurn)) ?? live?.lastTurn)?.input;
             const next = turns.find((turn) => turn.listensOnly !== true);
+            // The next server refuses a session whose permissions it would set differently.
             return (
-              ClaudeHandoff.sameSavedValue(running?.input.runtimePolicy, next?.runtimePolicy) &&
+              next !== undefined &&
+              ClaudeHandoff.sameSavedValue(startedWith?.runtimePolicy, next.runtimePolicy) &&
+              ClaudeHandoff.sameSavedValue(
+                live?.queryPolicy,
+                yield* queryPolicyForTurn(next, true),
+              ) &&
               (yield* whileHosted((hosted) => hosted.holdTools(), false))
             );
           }),
-          cancel: whileHosted((hosted) => hosted.releaseTools, undefined),
+          cancel: whileHosted(
+            (hosted) =>
+              Effect.andThen(
+                Effect.suspend(() => (hosted.paused() ? hosted.reattach : Effect.void)),
+                hosted.releaseTools,
+              ),
+            undefined,
+          ),
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime["restartReservation"];
 
         const closeWithdrawnRequests = Effect.fnUntraced(function* (

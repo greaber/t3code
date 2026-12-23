@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 
 import {
   type AgentControlGroups,
+  type AgentPrograms,
   AgentScope,
   agentScopeCommand,
   type AgentScopeShape,
@@ -11,6 +12,7 @@ import {
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -19,7 +21,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
-import { countPrograms } from "./agentPrograms.ts";
+import { findPrograms } from "./agentPrograms.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 
@@ -46,6 +48,12 @@ const isGone = (error: PlatformError.PlatformError) => {
   const code = (error.reason.cause as NodeJS.ErrnoException | undefined)?.code ?? "";
   return error.reason._tag === "NotFound" || code === "ESRCH" || code === "ENODEV";
 };
+
+// A host gives up on its launch after ten seconds.
+const LAUNCH_MS = 60_000;
+
+/** What launched a scope, from its name. */
+const agentOf = (unit: string) => /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
 
 const GiB = 1024 ** 3;
 
@@ -281,10 +289,10 @@ export const make = Effect.gen(function* () {
   yield* systemd;
 
   // `shared` scopes serve other threads too: tracked only for OOM diagnosis on old systemd.
-  const scopeByThread = new Map<
-    string,
-    { unit: string; oomKilled: boolean; shared: boolean; survivesRestart: boolean }
-  >();
+  const scopeByThread = new Map<string, { unit: string; oomKilled: boolean; shared: boolean }>();
+  // Agents hosted beside the owned slice, where other servers have theirs too. A scope that is
+  // missing is still being launched until this time, and gone after it.
+  const hostedUnits = new Map<string, number>();
 
   const readScope = Effect.fn("agentScope.readScope")(function* (systemctl: string, unit: string) {
     const shown = yield* run(systemctl, [
@@ -346,12 +354,11 @@ export const make = Effect.gen(function* () {
     systemctl: string,
     threadId: string,
     unit: string | undefined,
-    { shared = false, survivesRestart = false } = {},
+    shared = false,
   ) {
     const previous = scopeByThread.get(threadId);
     scopeByThread.delete(threadId);
-    if (unit !== undefined)
-      scopeByThread.set(threadId, { unit, oomKilled: false, shared, survivesRestart });
+    if (unit !== undefined) scopeByThread.set(threadId, { unit, oomKilled: false, shared });
     if (previous !== undefined) yield* forget(systemctl, previous.unit);
     if (scopeByThread.size > MAX_TRACKED_THREADS) yield* evictOldest(systemctl);
   });
@@ -455,27 +462,23 @@ export const make = Effect.gen(function* () {
   });
 
   let sliceControlGroup: string | undefined;
+  /** Null if systemd doesn't say. Undefined without scopes, or before the first one starts the slice. */
   const readSliceControlGroup = Effect.gen(function* () {
     const scope = yield* systemd;
-    if (scope === undefined) return undefined;
-    if (sliceControlGroup === undefined) {
-      const shown = yield* run(scope.systemctl, [
-        "--user",
-        "show",
-        AGENT_SLICE,
-        "--property=ControlGroup",
-      ]);
-      const controlGroup =
-        shown._tag === "Some" ? parseKeyValues(shown.value.stdout).get("ControlGroup") : undefined;
-      // Empty until the first agent starts the slice.
-      if (controlGroup === undefined || controlGroup.length === 0) return undefined;
-      sliceControlGroup = controlGroup;
-    }
+    if (scope === undefined || sliceControlGroup !== undefined) return sliceControlGroup;
+    const shown = yield* run(scope.systemctl, [
+      "--user",
+      "show",
+      AGENT_SLICE,
+      "--property=ControlGroup",
+    ]);
+    if (shown._tag === "None" || shown.value.code !== 0) return null;
+    sliceControlGroup = parseKeyValues(shown.value.stdout).get("ControlGroup") || undefined;
     return sliceControlGroup;
   });
   const controlGroups: AgentScopeShape["controlGroups"] = Effect.gen(function* () {
     const sliceControlGroup = yield* readSliceControlGroup;
-    if (sliceControlGroup === undefined) return undefined;
+    if (!sliceControlGroup) return undefined;
     const ownedControlGroup = path.join(sliceControlGroup, ownedSlice);
     const entries = yield* fileSystem
       .readDirectory(path.join("/sys/fs/cgroup", ownedControlGroup))
@@ -488,7 +491,7 @@ export const make = Effect.gen(function* () {
     return {
       slice: sliceControlGroup,
       scopes: entries.flatMap((unit) => {
-        const agent = /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
+        const agent = agentOf(unit);
         return agent === undefined
           ? []
           : [{ path: path.join(ownedControlGroup, unit), threadId: threadByUnit.get(unit), agent }];
@@ -500,31 +503,54 @@ export const make = Effect.gen(function* () {
     const files = yield* fileSystem.readDirectory(directory, { recursive: true });
     const lists = yield* Effect.forEach(
       files.filter((file) => path.basename(file) === "cgroup.procs"),
-      (file) =>
-        fileSystem
-          .readFileString(path.join(directory, file))
-          .pipe(Effect.catchIf(isGone, () => Effect.succeed(""))),
+      (file) => fileSystem.readFileString(path.join(directory, file)),
     );
     return new Set(lists.flatMap((pids) => pids.split("\n").filter(Boolean)));
   });
   /** Undefined if the scope is gone. One that can't be read counts as a running program. */
   const programsIn = (directory: string) =>
     scopeProcesses(directory).pipe(
-      Effect.map((pids) => countPrograms(pids, isT3Executable)),
-      Effect.catch((error) => Effect.succeed(isGone(error) ? undefined : 1)),
+      Effect.map((pids) => findPrograms(pids, isT3Executable)),
+      // A group inside can end during the search, which says nothing about the scope.
+      Effect.catch(() =>
+        fileSystem.exists(directory).pipe(
+          Effect.map((exists) => (exists ? ["unknown"] : undefined)),
+          Effect.orElseSucceed(() => ["unknown"]),
+        ),
+      ),
     );
   const programs: NonNullable<AgentScopeShape["programs"]> = Effect.fn("AgentScope.programs")(
     function* (skip) {
-      const counts = new Map<string, number>();
       const slice = yield* readSliceControlGroup;
-      if (slice === undefined) return counts;
-      for (const [threadId, { unit, shared, survivesRestart }] of scopeByThread) {
-        if (shared || skip.has(threadId)) continue;
-        const parent = survivesRestart ? slice : path.join(slice, ownedSlice);
-        const count = yield* programsIn(path.join("/sys/fs/cgroup", parent, unit));
-        if (count !== undefined) counts.set(threadId, count);
+      if (slice === null) return [{ agent: "unknown", threadId: undefined, programs: ["unknown"] }];
+      if (slice === undefined) return [];
+      const root = path.join("/sys/fs/cgroup", slice);
+      const owned = path.join(root, ownedSlice);
+      const units = yield* fileSystem.readDirectory(owned).pipe(
+        Effect.catchIf(isGone, () => Effect.succeed<ReadonlyArray<string>>([])),
+        Effect.orDie,
+      );
+      const threadOf = new Map(
+        [...scopeByThread].flatMap(([threadId, { unit, shared }]) =>
+          shared ? [] : [[unit, threadId] as const],
+        ),
+      );
+      const found: AgentPrograms[] = [];
+      // A thread can leave a scope behind, for example when it changes providers.
+      for (const unit of [...units, ...hostedUnits.keys()]) {
+        const agent = agentOf(unit);
+        const threadId = threadOf.get(unit);
+        if (agent === undefined || agent === "preview-browser") continue;
+        if (threadId !== undefined && skip.has(threadId)) continue;
+        const missingUntil = hostedUnits.get(unit);
+        const directory = path.join(missingUntil === undefined ? owned : root, unit);
+        const programs = yield* programsIn(directory);
+        if (programs !== undefined) found.push({ agent, threadId, programs });
+        if (missingUntil === undefined) continue;
+        if (programs !== undefined) hostedUnits.set(unit, 0);
+        else if (missingUntil <= (yield* Clock.currentTimeMillis)) hostedUnits.delete(unit);
       }
-      return counts;
+      return found;
     },
   );
   // Several threads share it and a later server adopts it, so no thread's scope leads here.
@@ -532,7 +558,7 @@ export const make = Effect.gen(function* () {
     "AgentScope.codexPrograms",
   )(function* (socketPath) {
     const slice = yield* readSliceControlGroup;
-    if (slice === undefined) return undefined;
+    if (!slice) return undefined;
     const root = path.join("/sys/fs/cgroup", slice);
     const none = () => Effect.succeed<ReadonlyArray<string>>([]);
     for (const unit of yield* fileSystem.readDirectory(root).pipe(Effect.catch(none))) {
@@ -576,10 +602,9 @@ export const make = Effect.gen(function* () {
       const continuing = shared === true && scope.supportsOomPolicy;
       const owned = threadId !== undefined && !continuing;
       if (threadId !== undefined)
-        yield* track(scope.systemctl, threadId, owned ? unit : undefined, {
-          shared: shared === true,
-          survivesRestart: survivesRestart === true,
-        });
+        yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
+      if (owned && survivesRestart === true && shared !== true)
+        hostedUnits.set(unit, (yield* Clock.currentTimeMillis) + LAUNCH_MS);
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
@@ -607,8 +632,9 @@ export const make = Effect.gen(function* () {
     clear,
     adopt: Effect.fn("AgentScope.adopt")(function* (threadId, unit) {
       const scope = yield* systemd;
-      if (scope !== undefined)
-        yield* track(scope.systemctl, threadId, unit, { survivesRestart: true });
+      if (scope === undefined) return;
+      yield* track(scope.systemctl, threadId, unit);
+      hostedUnits.set(unit, 0);
     }),
     programs,
     codexPrograms,

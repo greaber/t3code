@@ -1,3 +1,5 @@
+import type { AgentPrograms } from "@t3tools/shared/AgentScope";
+
 /** One provider process with work. Several threads can share it, and then they move together. */
 export interface RestartSession {
   readonly driver: string;
@@ -17,6 +19,8 @@ export interface RestartAnswer {
   readonly waits: Readonly<Record<string, number>>;
   /** Turns of agents that can never move: `running` ones block, `continued` ones are cut. */
   readonly cuts: Readonly<Record<string, { readonly running: number; readonly continued: number }>>;
+  /** Whose programs it waits for, if an idle agent left any running. */
+  readonly left?: readonly AgentPrograms[];
 }
 
 // Other agents have no host that outlives the server.
@@ -52,7 +56,13 @@ export function answerRestart(
   };
 }
 
-/** Counts change with every turn. This changes only when the answer does. */
-export const describesSameAnswer = (left: RestartAnswer, right: RestartAnswer) =>
-  left.allowed === right.allowed &&
-  Object.keys(left.waits).sort().join() === Object.keys(right.waits).sort().join();
+/** Counts and programs change all the time. This changes only when the answer does. */
+export const describesSameAnswer = (one: RestartAnswer, other: RestartAnswer) => {
+  const reasons = ({ allowed, waits, left = [] }: RestartAnswer) =>
+    [
+      String(allowed),
+      ...Object.keys(waits).sort(),
+      ...left.map(({ agent, threadId }) => `${agent} ${threadId}`).sort(),
+    ].join();
+  return reasons(one) === reasons(other);
+};

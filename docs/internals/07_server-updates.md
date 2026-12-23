@@ -111,10 +111,21 @@ that, but then the agent can't end cleanly.
 
 A program that an idle agent left behind blocks the restart too, because it would end with the agent.
 An MCP server is not such a program. T3 tells the two apart by stdin and stdout: agents talk to their
-helpers over both and give no command a pipe on both.
+helpers over both and give no command a pipe on both. Only that one process is a helper, or the one it
+hands its own pipes on to, as `npx` does. Everything else counts as a program, also what an MCP server
+starts, because the opposite mistake would lose a job.
 
-T3 tool calls get a moment to finish before a reservation, and new ones wait for its end. All Codex
+T3 tool calls get a moment to finish before a reservation, and new ones wait for its end. So do
+terminal input, an open split paste, MCP app calls, MCP sign-ins and stops of a single task. All Codex
 threads share one process, so one of them can hold back the rest.
+
+A reservation also stops reading Codex and Claude, so what the commit was allowed for is what moves. If
+it is given up, the server reads on, but not once its shutdown has begun: the tool endpoint closes
+before the sessions are parked, so a tool call that is let go then would fail. Claude repeats its open
+permission and hook requests only to a new server, so the host keeps them for the old one. A host from
+`0.1.13-grant.36` drops them, so its session can't be reserved while it has work. A planned restart
+without a reservation still moves it. A wake that a reservation refuses is not lost either. It waits
+for the end, and is then decided anew.
 
 ### Live Claude turns on Linux
 

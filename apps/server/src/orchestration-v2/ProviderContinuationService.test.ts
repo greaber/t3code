@@ -12,6 +12,7 @@ import {
   type OrchestrationV2Notification,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -26,6 +27,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
+import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 const threadId = ThreadId.make("thread-provider-continuation");
@@ -96,7 +98,9 @@ const makeGuard = Effect.fnUntraced(function* (completed?: Deferred.Deferred<voi
 function layerTest(input: {
   readonly dispatched: Queue.Queue<unknown>;
   readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
-  readonly beforeDispatch?: (threadId: ThreadId) => Effect.Effect<void>;
+  readonly beforeDispatch?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<void, Orchestrator.OrchestratorRestartPendingError>;
 }) {
   const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadRecords: input.getThreadRecords,
@@ -535,6 +539,127 @@ describe("ProviderContinuationService", () => {
       );
     });
   });
+
+  it.effect.each(["Claude", "ACP"])(
+    "keeps a %s wake that a reserved restart refused until the restart is given up",
+    (agent) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Queue.unbounded<unknown>();
+        const admission = makeRestartAdmission();
+        let forgotten = false;
+        const forget = Effect.sync(() => void (forgotten = true));
+        const refusals = yield* Queue.unbounded<void>();
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          assert.isTrue(yield* admission.pause);
+          yield* requests.offer({
+            ...request(
+              agent === "ACP"
+                ? // It drops the wake on any failure.
+                  (effect) =>
+                    forgotten
+                      ? Effect.succeedNone
+                      : effect.pipe(
+                          Effect.tapError(() => forget),
+                          Effect.asSome,
+                        )
+                : undefined,
+            ),
+            clearIfCurrent: () => forget,
+          });
+          yield* Queue.take(refusals);
+          yield* Effect.yieldNow;
+          assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
+          yield* admission.beginCancellation;
+          yield* admission.resume;
+          yield* Queue.take(dispatched);
+          assert.isFalse(forgotten);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              dispatched,
+              getThreadRecords: () => Effect.succeed(projection),
+              beforeDispatch: () =>
+                admission.track(
+                  Effect.void,
+                  Effect.andThen(
+                    Queue.offer(refusals, undefined),
+                    new Orchestrator.OrchestratorRestartPendingError({
+                      commandId: CommandId.make("refused"),
+                    }),
+                  ),
+                ),
+            }).pipe(Layer.provide(Layer.succeed(RestartAdmission, admission))),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
+
+  it.effect.each(["stopped", "archived", "without reservations"])(
+    "decides about a refused wake anew when it is %s",
+    (change) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Queue.unbounded<unknown>();
+        const admission = makeRestartAdmission();
+        const refusals = yield* Queue.unbounded<void>();
+        const cleared = yield* Deferred.make<void>();
+        const asked = yield* Queue.unbounded<void>();
+        let current = true;
+        let thread = projection.thread;
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          assert.isTrue(yield* admission.pause);
+          yield* requests.offer({
+            // Cursor decides as soon as it is asked.
+            ...request((effect) =>
+              Effect.andThen(
+                Queue.offer(asked, undefined),
+                current ? Effect.asSome(effect) : Effect.succeedNone,
+              ),
+            ),
+            clearIfCurrent: () => Deferred.succeed(cleared, undefined).pipe(Effect.asVoid),
+          });
+          yield* Queue.take(asked);
+          yield* Queue.take(refusals);
+          if (change === "stopped") current = false;
+          if (change === "archived") thread = { ...thread, archivedAt: yield* DateTime.now };
+          if (change === "without reservations") {
+            yield* Deferred.await(cleared);
+            assert.isTrue(Option.isNone(yield* Queue.poll(refusals)));
+          }
+          yield* admission.resume;
+          if (change === "archived") yield* Deferred.await(cleared);
+          if (change === "stopped") yield* Queue.take(asked);
+          assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              dispatched,
+              getThreadRecords: () => Effect.succeed({ ...projection, thread }),
+              beforeDispatch: () =>
+                admission.track(
+                  Effect.void,
+                  Effect.andThen(
+                    Queue.offer(refusals, undefined),
+                    new Orchestrator.OrchestratorRestartPendingError({
+                      commandId: CommandId.make("refused"),
+                    }),
+                  ),
+                ),
+            }).pipe(
+              Layer.provide(
+                Layer.succeed(
+                  RestartAdmission,
+                  change === "without reservations" ? undefined : admission,
+                ),
+              ),
+            ),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
 
   it.effect("dispatches a current request exactly once", () => {
     return Effect.gen(function* () {

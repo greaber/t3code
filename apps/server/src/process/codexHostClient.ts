@@ -51,6 +51,11 @@ export interface CodexHostConnection {
 }
 
 export interface HostConnection extends CodexHostConnection {
+  /**
+   * Whether requests that Claude makes while nobody reads it still reach this server afterwards.
+   * Hosts from 0.1.13-grant.36 drop them.
+   */
+  readonly keepsRequests: boolean;
   /** Holds new T3 tool calls and waits for running ones. Parking or a timeout ends the hold. */
   drainTools(timeoutMs: number): Promise<boolean>;
   /** The host has released this session, or is gone. */
@@ -549,6 +554,7 @@ async function connectHost(paths: HostPaths, handshake: HostRequest): Promise<Ho
     }
     // Older helpers destroy the controller socket on an unknown command.
     const canReserve = "restartReservation" in response && response.restartReservation === true;
+    const keepsRequests = "keepsRequests" in response && response.keepsRequests === true;
     let closing: Promise<void> | undefined;
     const close = () => (closing ??= request({ type: "close" }).then(disconnect, disconnect));
     let reserving: Promise<boolean> | undefined;
@@ -556,6 +562,7 @@ async function connectHost(paths: HostPaths, handshake: HostRequest): Promise<Ho
     return {
       socketPath: paths.native,
       metadata,
+      keepsRequests,
       async register(input) {
         const result = await request({ type: "register", input });
         if (

@@ -37,7 +37,9 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
 import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
 
@@ -999,6 +1001,164 @@ it.effect("includes shared sessions and provider-owned background rosters in rec
     );
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("a survey moves an idle thread whose only work is a subagent of an earlier run", () => {
+  const instanceId = ProviderInstanceId.make("claudeAgent");
+  const claude = ProviderDriverKind.make("claudeAgent");
+  const checked: string[][] = [];
+  const session = {
+    restartReservation: {
+      check: (turns: ReadonlyArray<{ readonly runId: string }>) =>
+        Effect.sync(() => void checked.push(turns.map((turn) => turn.runId))),
+    },
+  } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  return Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { answerRestart } = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    const now = yield* DateTime.now;
+    const threadId = yield* createThread("idle-subagent", { providerInstanceId: instanceId });
+    const sessionId = ProviderSessionId.make(`session:${threadId}`);
+    const providerThreadId = ProviderThreadId.make(`provider-thread:${threadId}`);
+    const event = (name: string) => ({
+      id: EventId.make(`event:${threadId}:${name}`),
+      threadId,
+      driver: claude,
+      providerInstanceId: instanceId,
+      occurredAt: now,
+    });
+    const from = { driver: claude, providerInstanceId: instanceId, createdAt: now, updatedAt: now };
+    yield* projections.apply({
+      ...event("session"),
+      type: "provider-session.attached",
+      payload: {
+        ...from,
+        id: sessionId,
+        status: "ready",
+        cwd: "/workspace",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        lastError: null,
+      },
+    });
+    yield* projections.apply({
+      ...event("thread"),
+      type: "provider-thread.updated",
+      payload: {
+        ...from,
+        id: providerThreadId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        providerSessionId: sessionId,
+        nativeThreadRef: { driver: claude, nativeId: "native-thread", strength: "strong" },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 2,
+        handoffIds: [],
+        forkedFrom: null,
+        // Claude's own list can leave the subagent out.
+        pendingBackgroundTasks: [],
+      },
+    });
+    const runs: RunId[] = [];
+    for (const ordinal of [1, 2]) {
+      const attemptId = RunAttemptId.make(`attempt:${ordinal}`);
+      const providerTurnId = ProviderTurnId.make(`turn:${ordinal}`);
+      const nodeId = NodeId.make(`node:${ordinal}`);
+      const runId = yield* createRun(threadId, "completed", {
+        ordinal,
+        providerInstanceId: instanceId,
+        providerThreadId,
+        activeAttemptId: attemptId,
+        rootNodeId: nodeId,
+      });
+      runs.push(runId);
+      yield* projections.apply({
+        ...event(`attempt-${ordinal}`),
+        type: "run-attempt.created",
+        runId,
+        payload: {
+          id: attemptId,
+          runId,
+          attemptOrdinal: 1,
+          rootNodeId: nodeId,
+          providerInstanceId: instanceId,
+          providerThreadId,
+          providerTurnId,
+          reason: "initial",
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* projections.apply({
+        ...event(`turn-${ordinal}`),
+        type: "provider-turn.updated",
+        nodeId,
+        payload: {
+          id: providerTurnId,
+          providerThreadId,
+          nodeId,
+          runAttemptId: attemptId,
+          nativeTurnRef: { driver: claude, nativeId: `native-${ordinal}`, strength: "strong" },
+          ordinal,
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+    }
+    yield* projections.apply({
+      ...event("subagent"),
+      type: "subagent.updated",
+      payload: {
+        ...from,
+        id: NodeId.make("node:subagent"),
+        threadId,
+        runId: runs[0]!,
+        origin: "provider_native",
+        parentNodeId: NodeId.make("node:1"),
+        createdBy: "agent",
+        providerThreadId: null,
+        childThreadId: yield* createThread("idle-subagent:child"),
+        nativeTaskRef: { driver: claude, nativeId: "task", strength: "strong" },
+        prompt: "audit src",
+        title: null,
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    const answer = yield* answerRestart!({
+      otherWork: Effect.succeed([]),
+      nextAdopts: Effect.succeed(() => true),
+    });
+    assert.deepEqual(answer, { allowed: true, moves: { claudeAgent: 1 }, waits: {}, cuts: {} });
+    // The earlier run only listens for its subagent.
+    assert.deepEqual(checked, [runs]);
+  }).pipe(
+    Effect.provide(
+      layerRecoveryTest.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, "linux"),
+            Layer.succeed(HostProcess.Environment, {
+              T3CODE_DURABLE_CODEX: "1",
+              T3CODE_DURABLE_CLAUDE: "1",
+              T3CODE_RESTART_READINESS: "1",
+            }),
+            Layer.mock(ProviderSessionManagerV2)({
+              peek: () => Effect.succeedSome(session),
+              preservesSession: () => Effect.succeed(true),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("finds an idle thread by a subagent that outlasts the item that launched it", () =>
   Effect.gen(function* () {

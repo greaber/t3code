@@ -50,6 +50,8 @@ export class HostedClaude extends NodeEvents.EventEmitter {
   private exited = false;
   private released = false;
   private detached = false;
+  /** Whether a pause loses nothing if this server reads on afterwards. */
+  canPause = false;
   /** Input written since the detach. The saved session doesn't know what Claude would do with it. */
   private readonly held: string[] = [];
   /** Detach requests sent, and markers for their answers that the reader has passed. */
@@ -92,7 +94,14 @@ export class HostedClaude extends NodeEvents.EventEmitter {
     );
   }
 
+  private detaching: Promise<boolean> | undefined;
+  /** No longer read, and every earlier message was handled. */
+  get paused() {
+    return this.detached && !this.detaching;
+  }
+
   private connect(host: HostConnection) {
+    this.canPause = host.keepsRequests;
     const socket = NodeNet.createConnection(host.socketPath);
     socket.on("error", () => socket.destroy());
     readLines(socket, (frame) => this.receive(frame[0], frame.slice(1)));
@@ -168,14 +177,33 @@ export class HostedClaude extends NodeEvents.EventEmitter {
 
   /** False while the next server would miss an answer or a prompt. */
   settled(offeredPrompts: number) {
-    return !!this.socket && !this.exit && this.open.size === 0 && this.prompts === offeredPrompts;
+    return (
+      !!this.socket &&
+      !this.exit &&
+      this.open.size === 0 &&
+      this.prompts === offeredPrompts &&
+      !this.holdsRequest()
+    );
+  }
+
+  /** Claude asks for a held answer again, but the next server would never know of the rest. */
+  private holdsRequest() {
+    return this.held.some((line) => controlFrame(line)?.type !== "control_response");
   }
 
   /**
    * Stops reading at a line boundary and waits until every earlier message was handled. The host
    * keeps later output. False leaves this server reading.
    */
-  async detach(offeredPrompts: number): Promise<boolean> {
+  detach(offeredPrompts: number): Promise<boolean> {
+    // A shutdown can find a reservation still at it.
+    this.detaching ??= this.stopReading(offeredPrompts).finally(() => {
+      this.detaching = undefined;
+    });
+    return this.detaching;
+  }
+
+  private async stopReading(offeredPrompts: number): Promise<boolean> {
     if (!this.socket || this.exited || this.detached) return false;
     if (!(await within(DETACH_MS, () => this.settled(offeredPrompts)))) return false;
     this.detached = true;
@@ -201,10 +229,10 @@ export class HostedClaude extends NodeEvents.EventEmitter {
 
   /**
    * Hands Claude to the next server. Nothing this server does afterwards reaches it. False if a
-   * message or request is held, which would be lost. Claude asks for a held answer again.
+   * message or request is held, which would be lost, or if this server reads Claude again.
    */
   async park(metadata: unknown): Promise<boolean> {
-    if (this.held.some((line) => controlFrame(line)?.type !== "control_response")) return false;
+    if (!this.paused || this.holdsRequest()) return false;
     if (!(await (await this.host).park(metadata))) return false;
     this.released = true;
     this.socket?.end();

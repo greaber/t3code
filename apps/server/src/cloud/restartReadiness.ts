@@ -125,8 +125,11 @@ export async function listenForRestart(
       const { T3CODE_RESTART_READINESS: readiness, T3CODE_DURABLE_CODEX: durable } =
         NodeUtil.parseEnv(config.contents);
       off = readiness === "0" || durable === "0";
-      if (!off && !(durable === "1" && (readiness === undefined || readiness === "1")))
-        return "refused";
+      const valid = [readiness, durable].every((flag) => flag === undefined || flag === "1");
+      if (!off && !valid) return "refused";
+      // A request that names its turns is refused then, and keeps the socket.
+      if (!off && durable === undefined) return "unset";
+      off ||= readiness === undefined;
     }
     // The launcher needs exclusive creation. Never overwrite another restart's intent.
     const marker = await NodeFSP.lstat(restartMarker).catch((error: NodeJS.ErrnoException) => {
@@ -146,7 +149,8 @@ export async function listenForRestart(
   };
   const selected = async (version: string, idle: boolean, now: number) => {
     const state = await inspect(version, now);
-    if (state === "selected" || state === "refused") return state === "selected";
+    if (state === "selected" || state === "refused" || state === "unset")
+      return state === "selected";
     // Only an idle probe can retire an obsolete guard. Never turn a live
     // handoff, an in-progress reservation or a work refusal into a fallback.
     if (idle) server.close();
@@ -171,6 +175,8 @@ export async function listenForRestart(
         ),
         { signal },
       );
+      // The watcher then waits until everything is idle, as it does without this socket.
+      if (state === "switched off" || state === "unset") server.close();
       return state === "selected" || state === "changed"
         ? { version, environmentChanged: state === "changed" }
         : undefined;
