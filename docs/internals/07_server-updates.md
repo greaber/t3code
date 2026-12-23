@@ -90,7 +90,31 @@ Those cases retain ordinary shutdown recovery. After a failed claim, T3 reconcil
 runs and preserves eligible questions as messages even if the old host might still be running.
 If T3 cannot confirm that the host stopped, it skips automatic continuation for that session.
 The next attempt to open it must confirm shutdown before starting a replacement. A pending question
-or approval also blocks automatic continuation. An unclaimed host expires even if the server never returns.
+or approval also blocks automatic continuation. An unclaimed host expires after ten minutes, even if
+the server never returns. That is time to repair a failed update, because this path has no rollback.
+A server that does start claims or retires every host at once.
+
+#### Asking the server
+
+A watcher can also let the server decide, over the same private socket. `{"ask":"answer"}` pauses
+nothing and returns what a restart would move, wait for and cut. `{"ask":"reserve"}` holds every
+session at once if the [rule](../../apps/server/src/orchestration-v2/RestartAnswer.ts) allows the
+restart, and names the turns it holds. Closing the socket releases them, and a commit checks
+everything again.
+
+Codex and Claude always have to move. Agents without a host of their own, such as Antigravity, can't.
+Such a turn may be cut only if nothing it started is running and recovery continues it, so it loses
+no more than its current step. Records alone can't prove that, so T3 also counts the programs in the
+agent's scope. An agent without a scope of its own blocks the restart. A command it starts after the
+last check, in the seconds before the server stops, is cut with it. Freezing the scope would prevent
+that, but then the agent can't end cleanly.
+
+A program that an idle agent left behind blocks the restart too, because it would end with the agent.
+An MCP server is not such a program. T3 tells the two apart by stdin and stdout: agents talk to their
+helpers over both and give no command a pipe on both.
+
+T3 tool calls get a moment to finish before a reservation, and new ones wait for its end. All Codex
+threads share one process, so one of them can hold back the rest.
 
 ### Live Claude turns on Linux
 
@@ -124,7 +148,8 @@ the Codex setting. The rules above apply, with these differences:
   launch. A matching name proves nothing: a T3 server that an agent starts runs inside that agent's
   scope. Without such a scope Claude is not hosted, and a restart interrupts it as before. Force
   stop kills only that child group, so the host holds the session until Claude is gone.
-- **Older releases.** One without this handoff can't see a parked Claude and would start a second.
-  A server that knows an older version comes next does not park.
+- **The next version.** One that can't take over a parked Claude would start a second. Each version's
+  preflight reports the handoff numbers it accepts, and the installer saves them in `handoff.json`
+  beside it. A server parks Claude only for a version that saved its own number.
 
 The idle watcher does not move Claude sessions yet. It still waits for their turns and background work.
