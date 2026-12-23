@@ -230,6 +230,9 @@ function planRead(
 const checksPendingBeforeOf = ({ watch }: WatchTarget) =>
   watch.checksPending === undefined ? {} : { checksPendingBefore: watch.checksPending };
 
+const dispatchedRunsKey = ({ dispatchedRuns }: ThreadPullRequestWatch) =>
+  dispatchedRuns?.map((run) => `${run.url} ${run.attempt} ${run.owed}`).join("\n");
+
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
     left.startedAt === right.startedAt &&
@@ -249,6 +252,7 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.awaitingBaseline === right.awaitingBaseline &&
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
+    dispatchedRunsKey(left) === dispatchedRunsKey(right) &&
     left.until === right.until
   );
 }
@@ -848,7 +852,10 @@ export const make = Effect.gen(function* () {
       fingerprint: group.fingerprint,
       inFlight:
         detail.mergeability === "unknown" ||
-        detail.checks.some((check) => check.status === "pending"),
+        detail.checks.some((check) => check.status === "pending") ||
+        // An owed run can be missing from a read, and nothing on the host says when it is back.
+        detail.dispatchedRuns === null ||
+        group.targets.some(({ watch }) => watch.dispatchedRuns?.some((run) => run.owed)),
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
       watches: new Set(group.targets.map(watchKey)),
       status: fingerprint?.status ?? null,

@@ -22,6 +22,7 @@ import type {
   PullRequestListState,
   PullRequestMergeCapabilities,
   PullRequestMergeMethod,
+  PullRequestDispatchedRun,
   PullRequestMergeQueueRemoval,
   PullRequestMergeability,
   PullRequestOmittedFileStat,
@@ -286,6 +287,7 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly autoMergeEnabled?: boolean;
   readonly autoMergeMethod?: PullRequestMergeMethod;
   readonly workflowApprovalsRequired?: number;
+  readonly dispatchedRuns?: ReadonlyArray<PullRequestDispatchedRun> | null;
   readonly mergeQueueRemoval?: PullRequestMergeQueueRemoval;
 }
 

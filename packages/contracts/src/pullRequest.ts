@@ -122,10 +122,18 @@ export const PullRequestCheck = Schema.Struct({
    * approval when that read fails, so nothing waits on it or counts it as passing.
    */
   placeholder: Schema.optional(Schema.Boolean),
-  /** Someone started this run by hand, so whoever watches the pull request is owed its result. */
-  dispatched: Schema.optional(Schema.Boolean),
 });
 export type PullRequestCheck = typeof PullRequestCheck.Type;
+
+/** A workflow run someone started by hand on the head. Hosts leave these off the checks. */
+export const PullRequestDispatchedRun = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  status: PullRequestCheckStatus,
+  url: TrimmedNonEmptyString,
+  /** Rises when the same run is run again. */
+  attempt: PositiveInt,
+});
+export type PullRequestDispatchedRun = typeof PullRequestDispatchedRun.Type;
 
 export const PullRequestReactionContent = Schema.Literals([
   "thumbs-up",
@@ -695,6 +703,11 @@ export const PullRequestDetail = Schema.Struct({
   autoMergeEnabled: Schema.optional(Schema.Boolean),
   autoMergeMethod: Schema.optional(PullRequestMergeMethod),
   workflowApprovalsRequired: Schema.optional(NonNegativeInt),
+  /**
+   * Finished ones included. Null when this read could not list them, absent where the host has
+   * none. Unfinished ones are also in `checks`.
+   */
+  dispatchedRuns: Schema.optional(Schema.NullOr(Schema.Array(PullRequestDispatchedRun))),
   /** Absent where the host has no merge queue or does not report one. */
   mergeQueueRemoval: Schema.optional(PullRequestMergeQueueRemoval),
   maintainerCanModify: Schema.optional(Schema.Boolean),

@@ -3299,45 +3299,19 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
-  it.effect("lists the head's unfinished runs and each dispatched workflow's last result", () =>
+  it.effect("lists the head's unfinished workflow runs, and every one started by hand", () =>
     Effect.gen(function* () {
-      const run = (
-        id: number,
-        status: string | null,
-        extra: {
-          readonly event?: string;
-          readonly workflow_id?: number;
-          readonly conclusion?: string;
-          readonly updated_at?: string;
-        } = {},
-      ) => ({ id, name: `run ${id}`, html_url: null, status, event: "pull_request", ...extra });
-      const dispatched = (id: number, workflow_id: number, conclusion: string, minute: number) =>
-        run(id, "completed", {
-          event: "workflow_dispatch",
-          workflow_id,
-          conclusion,
-          updated_at: `2026-12-23T03:${minute}:00Z`,
-        });
+      const url = (id: number) => `https://github.com/acme/web/actions/runs/${id}`;
+      const unfinished = ["queued", "in_progress", "completed", "action_required", null].map(
+        (status, index) => ({ id: index, name: `${status}`, html_url: null, status }),
+      );
+      const dispatched = [
+        { id: 10, status: "in_progress", conclusion: null, run_attempt: 2 },
+        { id: 11, status: "completed", conclusion: "success", run_attempt: 1 },
+        { id: 12, status: "completed", conclusion: "failure", run_attempt: 1 },
+      ].map((run) => ({ ...run, name: "ci", html_url: url(run.id), event: "workflow_dispatch" }));
       mockedExecute.mockImplementation(() =>
-        Effect.succeed(
-          output(
-            encodeJson({
-              workflow_runs: [
-                run(1, "queued"),
-                run(21, "in_progress", { event: "workflow_dispatch", workflow_id: 20 }),
-                run(3, "completed", { conclusion: "failure" }),
-                run(4, "action_required"),
-                run(5, null),
-                // Two overlapping runs of a workflow: the older one finished last, and failed.
-                dispatched(12, 10, "success", 30),
-                dispatched(11, 10, "failure", 40),
-                // Cancelled by the run still in progress.
-                dispatched(6, 20, "cancelled", 50),
-                dispatched(7, 30, "cancelled", 50),
-              ],
-            }),
-          ),
-        ),
+        Effect.succeed(output(encodeJson({ workflow_runs: [...unfinished, ...dispatched] }))),
       );
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
@@ -3351,12 +3325,18 @@ layer("GitHubPullRequestApi.layer", (it) => {
       expect(restCallsTo("actions/runs?")[0]?.path).toBe(
         "repos/acme/web/actions/runs?head_sha=abc123&per_page=100",
       );
-      expect(runs).toEqual([
-        { id: 1, name: "run 1", url: null, status: "pending", dispatched: false },
-        { id: 21, name: "run 21", url: null, status: "pending", dispatched: true },
-        { id: 11, name: "run 11", url: null, status: "failure", dispatched: true },
-        { id: 7, name: "run 7", url: null, status: "cancelled", dispatched: true },
-      ]);
+      expect(runs).toEqual({
+        unfinished: [
+          { pullRequestNumbers: [], id: 0, name: "queued", url: null },
+          { pullRequestNumbers: [], id: 1, name: "in_progress", url: null },
+          { pullRequestNumbers: [], id: 10, name: "ci", url: url(10) },
+        ],
+        dispatched: [
+          { name: "ci", status: "pending", url: url(10), attempt: 2 },
+          { name: "ci", status: "success", url: url(11), attempt: 1 },
+          { name: "ci", status: "failure", url: url(12), attempt: 1 },
+        ],
+      });
     }),
   );
 

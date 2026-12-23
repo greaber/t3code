@@ -2021,10 +2021,7 @@ describe("pull request watch fingerprints", () => {
     const replied = fingerprint({ ...base, reviews: 2 });
 
     expect(checkFinished.status).not.toBe(before.status);
-    // A run started by hand joins no count of the pull request's checks, only the commit's suites.
-    const dispatched = fingerprint({ ...base, checkSuites: 3 });
-    expect(dispatched.status).not.toBe(before.status);
-    expect(dispatched.remarks).toBe(before.remarks);
+    expect(fingerprint({ ...base, checkSuites: 3 }).status).not.toBe(before.status);
     expect(checkFinished.remarks).toBe(before.remarks);
     expect(summaryEdited.remarks).not.toBe(before.remarks);
     expect(summaryEdited.status).toBe(before.status);

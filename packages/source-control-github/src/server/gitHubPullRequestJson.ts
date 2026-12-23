@@ -11,6 +11,7 @@ import type {
   PullRequestPreview,
   PullRequestCheck,
   PullRequestCheckStatus,
+  PullRequestDispatchedRun,
   PullRequestChecksState,
   PullRequestComment,
   PullRequestCommit,
@@ -233,8 +234,7 @@ const RawWorkflowRunsSchema = Schema.Struct({
       status: Schema.optional(Schema.NullOr(Schema.String)),
       conclusion: Schema.optional(Schema.NullOr(Schema.String)),
       event: Schema.optional(Schema.NullOr(Schema.String)),
-      workflow_id: Schema.optional(Schema.NullOr(Schema.Int)),
-      updated_at: Schema.optional(Schema.NullOr(Schema.String)),
+      run_attempt: Schema.optional(Schema.NullOr(Schema.Int)),
     }),
   ),
 });
@@ -1061,7 +1061,7 @@ export function toPullRequestWatchFingerprint(
       pr.state,
       pr.mergeable,
       pr.headRefOid,
-      // A dispatched workflow run changes no count below, but it adds a check suite.
+      // A run started by hand joins none of the counts below, but it adds a check suite.
       commit?.checkSuites?.totalCount ?? 0,
       stateCounts(contexts?.checkRunCountsByState ?? null),
       stateCounts(contexts?.statusContextCountsByState ?? null),
@@ -1202,51 +1202,42 @@ const UNFINISHED_WORKFLOW_RUN_STATUSES = new Set([
   "in_progress",
 ]);
 
-export interface GitHubHeadWorkflowRun {
-  readonly id: number;
-  readonly name: string;
-  readonly url: string | null;
-  readonly status: PullRequestCheckStatus;
-  readonly dispatched: boolean;
+export interface GitHubHeadWorkflowRuns {
+  /** Runs GitHub has not finished, which may have no check runs on the head yet. */
+  readonly unfinished: ReadonlyArray<GitHubWorkflowRunApproval>;
+  /** Every run started by hand. GitHub never lists these on the pull request. */
+  readonly dispatched: ReadonlyArray<PullRequestDispatchedRun>;
 }
 
-/**
- * The head's workflow runs a pull request's own checks can miss. Unfinished ones may have no check
- * runs yet. GitHub never lists a manually dispatched run on the pull request, so those stay after
- * they finish: per workflow the one that finished last, ignoring any a newer run cancelled.
- */
 export function decodeHeadWorkflowRunsJson(
   raw: string,
-): Result.Result<ReadonlyArray<GitHubHeadWorkflowRun>, DecodeFailure> {
+): Result.Result<GitHubHeadWorkflowRuns, DecodeFailure> {
   const decoded = decodeWorkflowRuns(raw);
   if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
   const runs = decoded.success.workflow_runs;
-  const lastFinished = new Map<number, (typeof runs)[number]>();
-  for (const run of runs) {
-    if (run.event !== "workflow_dispatch" || run.status !== "completed" || run.workflow_id == null)
-      continue;
-    const superseded =
-      run.conclusion === "cancelled" &&
-      runs.some((other) => other.workflow_id === run.workflow_id && other.id > run.id);
-    const last = lastFinished.get(run.workflow_id);
-    if (!superseded && (last === undefined || (run.updated_at ?? "") > (last.updated_at ?? ""))) {
-      lastFinished.set(run.workflow_id, run);
-    }
-  }
-  const finishedIds = new Set([...lastFinished.values()].map((run) => run.id));
-  return Result.succeed(
-    runs
-      .filter(
-        (run) => UNFINISHED_WORKFLOW_RUN_STATUSES.has(run.status ?? "") || finishedIds.has(run.id),
-      )
+  return Result.succeed({
+    dispatched: runs.flatMap((run) => {
+      const url = trimmed(run.html_url);
+      return run.event !== "workflow_dispatch" || url === null
+        ? []
+        : [
+            {
+              name: trimmed(run.name) ?? `Workflow run ${run.id}`,
+              status: toCheckStatus({ status: run.status, conclusion: run.conclusion }),
+              url,
+              attempt: run.run_attempt ?? 1,
+            },
+          ];
+    }),
+    unfinished: runs
+      .filter((run) => UNFINISHED_WORKFLOW_RUN_STATUSES.has(run.status ?? ""))
       .map((run) => ({
+        pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
         id: run.id,
         name: trimmed(run.name) ?? `Workflow run ${run.id}`,
         url: trimmed(run.html_url),
-        status: toCheckStatus({ status: run.status, conclusion: run.conclusion }),
-        dispatched: run.event === "workflow_dispatch",
       })),
-  );
+  });
 }
 
 export function toPullRequestHeads(result: PullRequestHeads.Result): {

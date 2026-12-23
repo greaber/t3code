@@ -7707,6 +7707,118 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  // regression: a read missed a running suite, so the watch forgot it and nobody heard it pass
+  it.effect("wakes for a run started by hand after a read that missed it", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-pull-request-watch-dispatched");
+      const projectId = ProjectId.make("pr-watch-dispatched-project");
+      yield* seedProject({
+        projectId,
+        title: "Watch a dispatched run",
+        workspaceRoot: "/workspace/watch-dispatched",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("pr-watch-dispatched-create"),
+        threadId,
+        projectId,
+        title: "Watch a dispatched run",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 16 };
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-dispatched-start"),
+        threadId,
+        ...key,
+        watching: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/16", source: "agent" },
+      });
+
+      const suite = {
+        name: "macOS suite",
+        url: "https://github.com/pingdotgg/t3code/actions/runs/1",
+        attempt: 1,
+      };
+      let dispatchedRuns: PullRequestDetail["dispatchedRuns"] = [{ ...suite, status: "pending" }];
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(PullRequestService.PullRequestService)({
+          // The host's own checks never change, so nothing prompts a read of the run's result.
+          watchFingerprint: () => Effect.succeed({ status: "quiet", remarks: "none" }),
+          invalidate: () => Effect.void,
+          detail: () =>
+            Effect.sync(() => ({
+              ...watchedPullRequestDetail({
+                projectId,
+                number: 16,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: "6074dd48ff",
+              checks: [
+                { name: "gate", status: "success", description: null, url: null, required: true },
+                // Hosts list an unfinished run here too, until it finishes.
+                ...(dispatchedRuns ?? []).flatMap(({ name, status, url }) =>
+                  status === "pending" ? [{ name, status, description: null, url }] : [],
+                ),
+              ],
+              dispatchedRuns,
+            })),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+        }),
+      );
+      const wakes = Effect.map(
+        orchestrator.getThreadRecords(threadId, ["messages"]),
+        ({ messages }) => messages.filter((message) => message.text.includes("macOS suite")),
+      );
+      const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sweep = reactor.sweep.pipe(
+        Effect.andThen(worker.drain()),
+        Effect.andThen(TestClock.adjust("2 minutes")),
+      );
+
+      yield* sweep;
+      dispatchedRuns = [];
+      yield* sweep;
+      yield* sweep;
+      assert.lengthOf(yield* wakes, 0);
+
+      dispatchedRuns = [{ ...suite, status: "success" }];
+      yield* sweep;
+      yield* sweep;
+      const told = yield* wakes;
+      assert.lengthOf(told, 1);
+      assert.include(told[0]!.text, `macOS suite: success ${suite.url}`);
+
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-dispatched-end"),
+        threadId,
+        ...key,
+        watching: false,
+      });
+      yield* worker.drain();
+    }),
+  );
+
   // regression: #21155 watching a pull request again repeated news the thread already got
   it.effect("watching a dismissed stack layer again keeps what its last watch told", () =>
     Effect.gen(function* () {

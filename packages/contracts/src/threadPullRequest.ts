@@ -129,6 +129,15 @@ export const ThreadPullRequestWatch = Schema.Struct({
    * watch keep its thread waiting; absent on watches not read since it existed.
    */
   checksPending: Schema.optional(Schema.Boolean),
+  /**
+   * Runs started by hand that were seen on the head. One is owed until the agent is told how it
+   * finished, even through reads that miss it. Absent until a read lists them.
+   */
+  dispatchedRuns: Schema.optional(
+    Schema.Array(
+      Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt, owed: Schema.Boolean }),
+    ),
+  ),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),
 });

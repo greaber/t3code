@@ -76,7 +76,6 @@ import {
   decodeHeadWorkflowRunsJson,
   type GitHubPullRequestCore,
   type GitHubPullRequestFileStat,
-  type GitHubHeadWorkflowRun,
   type GitHubPullRequestWatchFingerprint,
   isSubjectOfPullRequest,
   LenientPullRequestList,
@@ -124,6 +123,7 @@ import {
   type GitHubPullRequestStack,
   type GitHubReviewThreadComments,
   type GitHubRepositoryAccess,
+  type GitHubHeadWorkflowRuns,
   type GitHubWorkflowRunApproval,
   type GitHubReviewThreadEntry,
   type GitHubReviewThreadPage,
@@ -605,13 +605,13 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly isCrossRepository: boolean;
     }) => Effect.Effect<ReadonlyArray<GitHubWorkflowRunApproval>, GitHubPullRequestApiError>;
 
-    /** Workflow runs on the head, of its latest 100, that its checks can miss. */
+    /** Of the head's latest 100 workflow runs. */
     readonly listHeadWorkflowRuns: (input: {
       readonly cwd: string;
       readonly repository: string;
       readonly host: string;
       readonly headSha: string;
-    }) => Effect.Effect<ReadonlyArray<GitHubHeadWorkflowRun>, GitHubPullRequestApiError>;
+    }) => Effect.Effect<GitHubHeadWorkflowRuns, GitHubPullRequestApiError>;
 
     readonly getPullRequestStack: (input: {
       readonly cwd: string;

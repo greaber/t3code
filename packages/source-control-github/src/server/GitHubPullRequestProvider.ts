@@ -28,7 +28,6 @@ import type { GitHubCredentialSource } from "./GitHubCredentials.ts";
 import type {
   GitHubRepositoryAccess,
   GitHubViewerAccess,
-  GitHubHeadWorkflowRun,
   GitHubWorkflowRunApproval,
 } from "./gitHubPullRequestJson.ts";
 import { definition } from "../shared/definition.ts";
@@ -220,30 +219,25 @@ function withWorkflowApprovals(
 }
 
 // GitHub adds a run's check runs only as its jobs start, so a queued run can have none yet.
-function withHeadWorkflowRuns(
+function withUnfinishedWorkflowRuns(
   checks: ReadonlyArray<PullRequestCheck>,
-  runs: ReadonlyArray<GitHubHeadWorkflowRun>,
+  runs: ReadonlyArray<GitHubWorkflowRunApproval>,
 ): ReadonlyArray<PullRequestCheck> {
   const runningRunIds = new Set<number>();
-  const listedRunIds = new Set<number>();
   for (const check of checks) {
+    if (check.status !== "pending" && check.status !== "action-required") continue;
     const id = workflowRunIdOf(check.url);
-    if (id === null) continue;
-    listedRunIds.add(Number(id));
-    if (check.status === "pending" || check.status === "action-required") {
-      runningRunIds.add(Number(id));
-    }
+    if (id !== null) runningRunIds.add(Number(id));
   }
   return [
     ...checks,
     ...runs
-      .filter((run) => !(run.status === "pending" ? runningRunIds : listedRunIds).has(run.id))
+      .filter((run) => !runningRunIds.has(run.id))
       .map((run): PullRequestCheck => ({
         name: run.name,
-        status: run.status,
-        description: run.status === "pending" ? "This workflow run has not finished." : null,
+        status: "pending",
+        description: "This workflow run has not finished.",
         url: run.url,
-        ...(run.dispatched ? { dispatched: true } : {}),
       })),
   ];
 }
@@ -391,13 +385,13 @@ export const make = Effect.gen(function* () {
         ).pipe(
           Effect.zip(
             pullRequest.state !== "open" || pullRequest.headSha == null
-              ? Effect.succeed([] as ReadonlyArray<GitHubHeadWorkflowRun>)
+              ? Effect.succeed(null)
               : cli.listHeadWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
                   Effect.catchIf(
                     (error) =>
                       error._tag !== "GitHubApiRateLimitError" &&
                       error._tag !== "SourceControlRateLimitPausedError",
-                    () => Effect.succeed([] as ReadonlyArray<GitHubHeadWorkflowRun>),
+                    () => Effect.succeed(null),
                   ),
                 ),
             { concurrent: true },
@@ -406,10 +400,11 @@ export const make = Effect.gen(function* () {
             ...pullRequest,
             author: withAvatar(pullRequest.author, new Map(), input.host),
             checks: withWorkflowApprovals(
-              withHeadWorkflowRuns(pullRequest.checks, headRuns),
+              withUnfinishedWorkflowRuns(pullRequest.checks, headRuns?.unfinished ?? []),
               workflowApprovals.runs,
               workflowApprovals.unavailable,
             ),
+            dispatchedRuns: headRuns?.dispatched ?? null,
             ...(workflowApprovals.unavailable
               ? {}
               : { workflowApprovalsRequired: workflowApprovals.runs.length }),
