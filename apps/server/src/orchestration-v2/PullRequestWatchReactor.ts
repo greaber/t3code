@@ -408,31 +408,32 @@ export const make = Effect.gen(function* () {
       },
     }).pipe(Effect.tap(() => woke(target)));
 
+  /** Ends a watch nobody stopped, so the run results it already queued still arrive. */
+  const giveUp = (target: WatchTarget, wake: Wake) =>
+    record(target, null, wake, target.watch).pipe(
+      Effect.tap(() => woke(target)),
+      Effect.tap(() => ended(target, "not-found")),
+    );
+
   const giveUpUnavailable = (target: WatchTarget, unusable: string) =>
-    record(target, null, {
+    giveUp(target, {
       text: `T3 Code stopped watching pull request #${target.link.number} (${target.link.url}) because the T3 Code server cannot use the host: ${unusable} Fix that on the server, then call watch_pull_request only if it is still open.`,
       notification: {
         source: { kind: "monitor" },
         outcome: "failed",
         summary: `#${target.link.number}: stopped watching, host not set up on the server`,
       },
-    }).pipe(
-      Effect.tap(() => woke(target)),
-      Effect.tap(() => ended(target, "not-found")),
-    );
+    });
 
   const endNotFound = (target: WatchTarget) =>
-    record(target, null, {
+    giveUp(target, {
       text: `T3 Code stopped watching pull request #${target.link.number} (${target.link.url}) because the host has reported it as not found for 7 days. Check it yourself, and call watch_pull_request to watch it again.`,
       notification: {
         source: { kind: "monitor" },
         outcome: "failed",
         summary: `#${target.link.number}: stopped watching, not found`,
       },
-    }).pipe(
-      Effect.tap(() => woke(target)),
-      Effect.tap(() => ended(target, "not-found")),
-    );
+    });
 
   const recordFailedRead = Effect.fn("PullRequestWatchReactor.recordFailedRead")(function* (
     target: WatchTarget,

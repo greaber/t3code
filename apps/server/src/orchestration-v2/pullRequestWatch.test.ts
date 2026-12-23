@@ -342,6 +342,12 @@ describe("evaluatePullRequestWatch", () => {
     ]);
   });
 
+  it("keeps which earlier results still count through a read", () => {
+    const resultsSince = "2026-10-01T12:00:00.000Z";
+    const { next } = evaluatePullRequestWatch(watch({ resultsSince }), detail({}), []);
+    assert.equal(next.resultsSince, resultsSince);
+  });
+
   it("keeps a baseline taken without a head SHA once the SHA appears", () => {
     const green = detail({ checks: [check("test", "success")] });
     const baseline = evaluatePullRequestWatch(

@@ -5288,7 +5288,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             snapshotAt: shell?.updatedAt ?? now,
           }),
         );
-      const early = yield* autoSettle("pr-watch-held-wake-early").pipe(Effect.flip);
+      const early = yield* autoSettle("pr-watch-held-wake-early").pipe(Effect.exit);
       assert.equal(early._tag, "Failure");
 
       yield* TestClock.adjust(Orchestrator.QUEUED_TURN_START_GRACE_MS);
@@ -5505,8 +5505,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           orchestrator.getThreadShell(threadId),
           (thread) => thread?.pullRequests?.[0]?.watch,
         );
+        // Nobody stopped the watch, so run results it had queued are still wanted.
+        const endedUnstopped = Effect.map(orchestrator.getThreadShell(threadId), (thread) => {
+          const link = thread?.pullRequests?.[0];
+          return link?.watch === undefined && link?.endedWatch?.stopped === undefined;
+        });
         if (reason === "cli-unauthenticated") {
           assert.isUndefined(yield* watchOf);
+          assert.isTrue(yield* endedUnstopped);
           const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
           const stopped = messages.filter((message) => message.notification !== undefined);
           assert.deepEqual(
@@ -5532,6 +5538,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* TestClock.adjust("7 days");
           yield* sweep;
           assert.isUndefined(yield* watchOf);
+          assert.isTrue(yield* endedUnstopped);
           assert.deepEqual(
             yield* summaries,
             [...unreadable, "#8: stopped watching, not found"].toSorted(),
