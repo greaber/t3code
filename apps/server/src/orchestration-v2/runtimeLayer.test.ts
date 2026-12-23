@@ -7748,6 +7748,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         name: "macOS suite",
         url: "https://github.com/pingdotgg/t3code/actions/runs/1",
         attempt: 1,
+        headSha: "6074dd48ff",
       };
       let headSha = "6074dd48ff";
       let dispatchedRuns: PullRequestDetail["dispatchedRuns"] = [{ ...suite, status: "pending" }];

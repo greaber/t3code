@@ -125,8 +125,9 @@ export const ThreadPullRequestWatch = Schema.Struct({
   /** When the host first reported the pull request missing in the current run of failed reads. */
   notFoundSince: Schema.optional(IsoDateTime),
   /**
-   * Whether the host was still running checks on the head at the last read. Only then does the
-   * watch keep its thread waiting; absent on watches not read since it existed.
+   * Whether the host was still running checks on the head at the last read. Only then, or while
+   * a dispatched run is owed, does the watch keep its thread waiting; absent on watches not read
+   * since it existed.
    */
   checksPending: Schema.optional(Schema.Boolean),
   /**

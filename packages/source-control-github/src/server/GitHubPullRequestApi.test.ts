@@ -3309,7 +3309,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
         { id: 10, status: "in_progress", conclusion: null, run_attempt: 2 },
         { id: 11, status: "completed", conclusion: "success", run_attempt: 1 },
         { id: 12, status: "completed", conclusion: "failure", run_attempt: 1 },
-      ].map((run) => ({ ...run, name: "ci", html_url: url(run.id), event: "workflow_dispatch" }));
+      ].map((run) => ({
+        ...run,
+        name: "ci",
+        html_url: url(run.id),
+        head_sha: "abc123",
+        event: "workflow_dispatch",
+      }));
       mockedExecute.mockImplementation(() =>
         Effect.succeed(output(encodeJson({ workflow_runs: [...unfinished, ...dispatched] }))),
       );
@@ -3332,9 +3338,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
           { pullRequestNumbers: [], id: 10, name: "ci", url: url(10) },
         ],
         dispatched: [
-          { name: "ci", status: "pending", url: url(10), attempt: 2 },
-          { name: "ci", status: "success", url: url(11), attempt: 1 },
-          { name: "ci", status: "failure", url: url(12), attempt: 1 },
+          { name: "ci", status: "pending", url: url(10), attempt: 2, headSha: "abc123" },
+          { name: "ci", status: "success", url: url(11), attempt: 1, headSha: "abc123" },
+          { name: "ci", status: "failure", url: url(12), attempt: 1, headSha: "abc123" },
         ],
       });
     }),
@@ -3353,6 +3359,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
               status: "completed",
               conclusion: "timed_out",
               run_attempt: 3,
+              head_sha: "def456",
             }),
           ),
         ),
@@ -3367,7 +3374,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       });
 
       expect(restCallsTo("actions/runs/")[0]?.path).toBe("repos/acme/web/actions/runs/12");
-      expect(run).toEqual({ name: "ci", status: "failure", url, attempt: 3 });
+      expect(run).toEqual({ name: "ci", status: "failure", url, attempt: 3, headSha: "def456" });
     }),
   );
 

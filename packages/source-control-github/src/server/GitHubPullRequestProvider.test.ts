@@ -488,6 +488,7 @@ const finishedSuite = {
   status: "success",
   url: "https://github.com/acme/web/actions/runs/203",
   attempt: 1,
+  headSha: "abc123",
 } as const;
 
 it.effect("adds unstarted same-repository workflow runs as pending, not as approvals", () =>

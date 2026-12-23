@@ -737,13 +737,17 @@ export const make = Effect.gen(function* () {
         pullRequests.dispatchedRun({ ...referenceOf(group), url }).pipe(
           Effect.map((run) => void runs.push(run)),
           // Any other failure leaves the run owed for the next read.
-          Effect.catchCause((cause) =>
-            providerFailureReason(cause) === "not-found"
-              ? Effect.sync(() => void gone.push(url))
+          Effect.catchCause((cause) => {
+            const reason = providerFailureReason(cause);
+            if (reason === "not-found" || reason === "forbidden") {
+              return Effect.sync(() => void gone.push(url));
+            }
+            return reason === "rate-limited"
+              ? Effect.void
               : logFailure("pull request watch run read failed", { pullRequest: group.key, url })(
                   cause,
-                ),
-          ),
+                );
+          }),
         ),
       { concurrency: GROUP_READS, discard: true },
     );
@@ -894,6 +898,8 @@ export const make = Effect.gen(function* () {
       inFlight:
         detail.mergeability === "unknown" ||
         detail.checks.some((check) => check.status === "pending") ||
+        // A failed list may hide a new run, and the fingerprint already counts it.
+        detail.dispatchedRuns === null ||
         // Nothing the fingerprint covers says when an owed run finishes.
         [...reports.values()].some((report) => report.runsWaiting > 0),
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
