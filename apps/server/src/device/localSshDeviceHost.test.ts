@@ -53,7 +53,7 @@ const provide = <A, E>(
 ) =>
   effect.pipe(
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    Effect.provideService(LocalDeviceHostAddresses, new Set(["100.65.180.100"])),
+    Effect.provideService(LocalDeviceHostAddresses, Effect.succeed(new Set(["100.65.180.100"]))),
     Effect.provide(NodeServices.layer),
   );
 

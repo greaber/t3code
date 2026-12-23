@@ -1,9 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no SOCKS proxy or address block list.
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
-import * as NodeOS from "node:os";
 
 import * as Effect from "effect/Effect";
+
+import { readNetworkInterfaces } from "../environment/networkInterfaces.ts";
 
 const LOCAL_ADDRESSES = new NodeNet.BlockList();
 for (const [network, prefix] of [
@@ -66,28 +67,33 @@ const embeddedIPv4 = (address: string) => {
   return [high >> 8, high & 0xff, low >> 8, low & 0xff].join(".");
 };
 
-const ownAddresses = () => {
+const ownAddresses = async () => {
   const own = new NodeNet.BlockList();
-  for (const entry of Object.values(NodeOS.networkInterfaces()).flat()) {
+  for (const entry of Object.values(await Effect.runPromise(readNetworkInterfaces)).flat()) {
     if (entry) own.addAddress(entry.address, entry.family === "IPv6" ? "ipv6" : "ipv4");
   }
   return own;
 };
 
-const isLocal = (address: string, family: number): boolean => {
+const isLocal = (address: string, family: number, own: NodeNet.BlockList): boolean => {
   const type = family === 6 ? "ipv6" : "ipv4";
-  if (LOCAL_ADDRESSES.check(address, type) || ownAddresses().check(address, type)) return true;
+  if (LOCAL_ADDRESSES.check(address, type) || own.check(address, type)) return true;
   const embedded = family === 6 ? embeddedIPv4(address) : undefined;
-  return embedded !== undefined && isLocal(embedded, 4);
+  return embedded !== undefined && isLocal(embedded, 4, own);
 };
 
 // Connect only to checked addresses to prevent DNS rebinding.
-const publicAddresses = async (host: string, fakeIpHosts: Map<string, string>) => {
+const publicAddresses = async (
+  host: string,
+  fakeIpHosts: Map<string, string>,
+  own: ReturnType<typeof ownAddresses>,
+) => {
   const addresses = NodeNet.isIP(host)
     ? [{ address: host, family: NodeNet.isIP(host) }]
     : await NodeDnsPromises.lookup(host, { all: true, verbatim: true }).catch(() => []);
   if (addresses.length === 0) return undefined;
-  const local = addresses.some(({ address, family }) => isLocal(address, family));
+  const held = await own;
+  const local = addresses.some(({ address, family }) => isLocal(address, family, held));
   if (!local) return addresses;
   const fake =
     !NodeNet.isIP(host) &&
@@ -137,6 +143,7 @@ export const publicProxy = Effect.acquireRelease(
   >((resume) => {
     const sockets = new Set<NodeNet.Socket>();
     const fakeIpHosts = new Map<string, string>();
+    const own = ownAddresses();
     const track = (socket: NodeNet.Socket) => {
       sockets.add(socket);
       socket.on("close", () => sockets.delete(socket));
@@ -172,7 +179,7 @@ export const publicProxy = Effect.acquireRelease(
           early.push(chunk);
         };
         client.on("data", holdEarly);
-        void publicAddresses(request.host, fakeIpHosts).then((addresses) => {
+        void publicAddresses(request.host, fakeIpHosts, own).then((addresses) => {
           if (client.destroyed) return;
           client.off("data", holdEarly);
           if (addresses === undefined) return refuse(client, 2);

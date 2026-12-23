@@ -5,17 +5,17 @@ import * as Effect from "effect/Effect";
 import type * as NodeDns from "node:dns";
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
-import * as NodeOS from "node:os";
 
+import type * as NetworkInterfaces from "../environment/networkInterfaces.ts";
+import { readNetworkInterfaces } from "../environment/networkInterfaces.ts";
 import { publicProxy } from "./publicProxy.ts";
 
 const OWN_PUBLIC_IPV4 = "198.51.100.7";
-vi.mock("node:os", async (importOriginal) => {
-  const actual = await importOriginal<typeof NodeOS>();
+vi.mock("../environment/networkInterfaces.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof NetworkInterfaces>();
   return {
-    ...actual,
-    networkInterfaces: () => ({
-      ...actual.networkInterfaces(),
+    readNetworkInterfaces: Effect.map(actual.readNetworkInterfaces, (interfaces) => ({
+      ...interfaces,
       "t3-test": [
         {
           address: OWN_PUBLIC_IPV4,
@@ -26,7 +26,7 @@ vi.mock("node:os", async (importOriginal) => {
           cidr: `${OWN_PUBLIC_IPV4}/24`,
         },
       ],
-    }),
+    })),
   };
 });
 
@@ -139,7 +139,7 @@ describe("publicProxy", () => {
   it.effect("refuses every address this machine holds, even a public one", () =>
     Effect.gen(function* () {
       const { port } = yield* publicProxy;
-      const own = Object.values(NodeOS.networkInterfaces())
+      const own = Object.values(yield* readNetworkInterfaces)
         .flatMap((entries) => entries ?? [])
         .filter((entry) => !entry.internal && !entry.address.startsWith("fe80"));
       const targets = own.flatMap((entry) =>
