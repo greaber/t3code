@@ -229,25 +229,29 @@ function LinkRowImpl({
           }
           title={snapshot?.title ?? link.repository}
           signals={
-            open ? (
+            open || watching ? (
               <>
                 {watching ? (
                   <SharedTooltipTrigger
                     render={<span className="inline-flex shrink-0" />}
                     label={
-                      <>
+                      open ? (
                         <T>
                           Watching: the agent wakes when checks finish, someone comments, or the
                           branch conflicts
                         </T>
-                      </>
+                      ) : (
+                        <T>Watching: the agent wakes when its workflow runs finish</T>
+                      )
                     }
                   >
                     <EyeIcon role="img" aria-label={gt("Watching")} className="size-3.5" />
                   </SharedTooltipTrigger>
                 ) : null}
-                {snapshot?.checksState ? <ChecksGlyph state={snapshot.checksState} /> : null}
-                {snapshot?.reviewDecision ? (
+                {open && snapshot?.checksState ? (
+                  <ChecksGlyph state={snapshot.checksState} />
+                ) : null}
+                {open && snapshot?.reviewDecision ? (
                   <PullRequestReviewDecisionGlyph decision={snapshot.reviewDecision} />
                 ) : null}
               </>
@@ -384,7 +388,7 @@ function LinkRowImpl({
               <ArrowUpRightIcon className="size-3.5" />
               <T context="verb, open a link">Open</T>
             </MenuItem>
-            {onSetWatching !== null && open && (watching || canStartWatch) ? (
+            {onSetWatching !== null && (watching || (open && canStartWatch)) ? (
               <MenuItem onClick={() => onSetWatching(link, !watching)}>
                 {watching ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
                 {watching ? gt("Stop watching") : gt("Watch for changes")}

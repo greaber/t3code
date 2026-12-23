@@ -596,44 +596,33 @@ it.effect.each([
   ),
 );
 
-it.effect("lists runs started by hand on a merged pull request, outside its checks", () =>
+it.effect.each([
+  { status: 200, runs: [finishedSuite] },
+  { status: 403, runs: [] },
+  { status: 502, runs: undefined },
+])("lists a commit's runs started by hand ($status)", ({ status, runs }) =>
   Effect.gen(function* () {
     const provider = yield* make;
-    const detail = yield* provider.getChangeRequest({
+    const read = yield* provider.listDispatchedRuns!({
       cwd: "/w",
       repository: "acme/web",
       host: "github.com",
-      number: 7,
-    });
-
-    expect(detail.dispatchedRuns).toEqual([{ ...finishedSuite, status: "pending" }]);
-    expect(detail.checks).toEqual(sameRepositoryChecks);
+      headSha: "abc123",
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    expect(read).toEqual(runs);
   }).pipe(
     Effect.provide(
       Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-        getPullRequestDetail: () =>
-          Effect.succeed({
-            ...openDetail,
-            state: "merged",
-            isCrossRepository: false,
-            checks: sameRepositoryChecks,
-          }),
         listHeadWorkflowRuns: () =>
-          Effect.succeed({
-            unfinished: [
-              { pullRequestNumbers: [], id: 203, name: "macOS suite", url: finishedSuite.url },
-            ],
-            dispatched: [{ ...finishedSuite, status: "pending" }],
-          }),
-        getViewerAccess: () =>
-          Effect.succeed({
-            canWrite: true,
-            canTriage: true,
-            canUpdate: true,
-            didAuthor: false,
-            mergeCapabilities: { merge: true, squash: true, rebase: true },
-            autoMergeAllowed: true,
-          }),
+          status === 200
+            ? Effect.succeed({ unfinished: [], dispatched: [finishedSuite] })
+            : Effect.fail(
+                new GitHubRequestPolicy.GitHubApiResponseError({
+                  host: "github.com",
+                  operation: "listHeadWorkflowRuns",
+                  status,
+                }),
+              ),
       }),
     ),
   ),

@@ -1,5 +1,6 @@
 import {
   CommandId,
+  type OrchestrationV2Command,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type PullRequestChecksState,
@@ -118,16 +119,50 @@ const make = Effect.gen(function* () {
     }
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;
-    // A watch on an ended PR could only report that it ended, so report it now instead.
-    const alreadyEnded = (state: "merged" | "closed") => ({
-      ...target,
-      // Its watch stays on for the runs it owes.
-      watching: before?.watch?.dispatchedRuns?.some((run) => run.owed) === true,
-      wasWatching,
-      state,
+    const setWatch = (
+      extra: Partial<Extract<OrchestrationV2Command, { type: "thread.pull-request.watch" }>>,
+    ) =>
+      random.uuidV4().pipe(
+        Effect.orDie,
+        Effect.flatMap((uuid) =>
+          engine.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
+            threadId: thread.id,
+            host: target.host,
+            repository: target.repository,
+            number: target.number,
+            watching,
+            ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
+            ...extra,
+          }),
+        ),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause as Cause.Cause<never>)
+            : Effect.fail(new PullRequestWatchFailedError({ cause })),
+        ),
+      );
+    const owesRuns = before?.watch?.dispatchedRuns?.some((run) => run.owed) === true;
+    // A watch on an ended PR has only its unfinished runs left to report.
+    const alreadyEnded = Effect.fnUntraced(function* (state: "merged" | "closed") {
+      const reference = { projectId: thread.projectId, ...target };
+      const running = yield* pullRequests.detail({ ...reference, allowStale: true }).pipe(
+        Effect.flatMap(({ headSha }) =>
+          headSha == null
+            ? Effect.succeed([])
+            : pullRequests.dispatchedRuns({ ...reference, headSha }),
+        ),
+        Effect.map((runs) => runs.filter((run) => run.status === "pending")),
+        Effect.orElseSucceed(() => []),
+      );
+      if (running.length > 0) {
+        yield* setWatch({ endedRuns: running.map(({ url, attempt }) => ({ url, attempt })) });
+      }
+      return { ...target, watching: owesRuns || running.length > 0, wasWatching, state };
     });
     // A closed snapshot still gets a read below, since the PR may have reopened.
-    if (watching && before?.snapshot?.state === "merged") return alreadyEnded("merged");
+    if (watching && before?.snapshot?.state === "merged") return yield* alreadyEnded("merged");
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
@@ -151,33 +186,21 @@ const make = Effect.gen(function* () {
             PullRequestOperationError: () => Effect.undefined,
           }),
         );
-      if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
+      if (read?.state === "merged" || read?.state === "closed") {
+        return yield* alreadyEnded(read.state);
+      }
+      if (read === undefined && before?.watch?.endedAt !== undefined) {
+        return { ...target, watching: true, wasWatching };
+      }
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
     }
-    const uuid = yield* random.uuidV4().pipe(Effect.orDie);
-    yield* engine
-      .dispatch({
-        type: "thread.pull-request.watch",
-        commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
-        threadId: thread.id,
-        host: target.host,
-        repository: target.repository,
-        number: target.number,
-        watching,
-        ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
-        ...(watching && input.until !== undefined && { until: input.until }),
-        ...(watching && checksPendingAtStart !== undefined
-          ? { checksPending: checksPendingAtStart }
-          : {}),
-      })
-      .pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.failCause(cause as Cause.Cause<never>)
-            : Effect.fail(new PullRequestWatchFailedError({ cause })),
-        ),
-      );
+    yield* setWatch({
+      ...(watching && input.until !== undefined && { until: input.until }),
+      ...(watching && checksPendingAtStart !== undefined
+        ? { checksPending: checksPendingAtStart }
+        : {}),
+    });
     const after = yield* requireThread(thread.id);
     return {
       ...target,

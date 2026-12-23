@@ -1718,15 +1718,26 @@ describe("pullRequestWatchEndMessage", () => {
       ending: Ending | null,
     ) => pullRequestWatchEndMessage({ number: 7, url, ending, report });
 
-    it("keeps following them, tells each result, then stops", () => {
-      const merged = evaluateEndedPullRequestWatch(
-        owing([1, 2]),
-        // One the watch had not seen yet was started just before the merge.
-        { headSha: "aaaaaaaaaa", dispatchedRuns: [suite(1, "success"), suite(3, "pending")] },
-        { runs: [suite(2, "pending")], gone: [] },
-        0,
+    const pass = (
+      current: ThreadPullRequestWatch,
+      runs: ReadonlyArray<PullRequestDispatchedRun>,
+      now: number,
+      listed?: ReadonlyArray<PullRequestDispatchedRun> | null,
+    ) =>
+      evaluateEndedPullRequestWatch(
+        current,
+        { headSha: "aaaaaaaaaa", listed, followed: { runs, gone: [] } },
+        now,
       );
+
+    it("keeps following them, tells each result, then stops", () => {
+      // Suite 3 was started just before the merge, so no earlier read had seen it.
+      const merged = pass(owing([1, 2]), [suite(2, "pending")], 0, [
+        suite(1, "success"),
+        suite(3, "pending"),
+      ]);
       assert.equal(merged.waiting, 2);
+      assert.isFalse(merged.done);
       assert.isFalse(merged.next.checksPending);
       const wake = tell(merged, { state: "merged", baseBranch: "main" })!;
       assert.include(wake.text, "was merged into main. 2 workflow runs started by hand are still");
@@ -1734,22 +1745,12 @@ describe("pullRequestWatchEndMessage", () => {
       assert.equal(wake.notification.summary, "#7: merged, workflow runs finished");
 
       // The agent merged it, so nothing changed for it until a run ends.
-      const quiet = evaluateEndedPullRequestWatch(
-        merged.next,
-        {},
-        { runs: [suite(2, "pending"), suite(3, "pending")], gone: [] },
-        60_000,
-      );
+      const quiet = pass(merged.next, [suite(2, "pending"), suite(3, "pending")], 60_000);
       assert.isNull(tell(quiet, null));
       assert.equal(quiet.next.endedAt, merged.next.endedAt);
 
-      const last = evaluateEndedPullRequestWatch(
-        quiet.next,
-        {},
-        { runs: [suite(2, "failure"), suite(3, "cancelled")], gone: [] },
-        120_000,
-      );
-      assert.equal(last.waiting, 0);
+      const last = pass(quiet.next, [suite(2, "failure"), suite(3, "cancelled")], 120_000);
+      assert.isTrue(last.done);
       const final = tell(last, null)!;
       assert.include(final.text, "has ended, so T3 Code stopped watching it.");
       assert.include(final.text, `suite 2: failure ${run(2)}`);
@@ -1757,12 +1758,25 @@ describe("pullRequestWatchEndMessage", () => {
       assert.equal(final.notification.outcome, "failed");
     });
 
-    it("gives up on a run that has not finished a day after the merge", () => {
+    it("retries a failed list for a while, since it may hide a run", () => {
+      const minute = 60_000;
+      const failed = pass(owing([]), [], 0, null);
+      assert.isFalse(failed.done);
+      const found = pass(failed.next, [], minute, [suite(1, "pending")]);
+      assert.equal(found.waiting, 1);
+      assert.isUndefined(found.next.runsUnlisted);
+      assert.isTrue(pass(failed.next, [], minute, []).done);
+      assert.isTrue(pass(failed.next, [], 10 * minute, null).done);
+    });
+
+    it("gives up a day after the merge on a run it still sees unfinished", () => {
       const day = 24 * 60 * 60_000;
       const stuck = owing([1], { endedAt: "1970-01-01T00:00:00.000Z" });
-      const read = { runs: [suite(1, "pending")], gone: [] };
-      assert.isFalse(evaluateEndedPullRequestWatch(stuck, {}, read, day - 1).expired);
-      const report = evaluateEndedPullRequestWatch(stuck, {}, read, day);
+      assert.isFalse(pass(stuck, [suite(1, "pending")], day - 1).expired);
+      // One failed read, as after a laptop wakes, says nothing about the run.
+      assert.isFalse(pass(stuck, [], day).expired);
+      assert.isTrue(pass(stuck, [], 2 * day).expired);
+      const report = pass(stuck, [suite(1, "pending")], day);
       assert.isTrue(report.expired);
       const wake = tell(report, null)!;
       assert.include(wake.text, "stopped waiting for 1 workflow run started by hand");

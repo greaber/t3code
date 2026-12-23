@@ -285,6 +285,10 @@ export class PullRequestService extends Context.Service<
     readonly runAction: (
       input: PullRequestActionInput,
     ) => Effect.Effect<PullRequestSummary | undefined, PullRequestError>;
+    /** Runs started by hand on a commit; none on a host without them. */
+    readonly dispatchedRuns: (
+      input: PullRequestRef & { readonly headSha: string },
+    ) => Effect.Effect<ReadonlyArray<PullRequestDispatchedRun>, PullRequestError>;
     /** One workflow run by its URL, wherever its commit is now. */
     readonly dispatchedRun: (
       input: PullRequestRef & { readonly url: string },
@@ -651,6 +655,9 @@ function withRateLimitBackoff(
       ? {}
       : { getFileRevisions: wrap("getFileRevisions", api.getFileRevisions) }),
     runAction: interactive("runAction", api.runAction),
+    ...(api.listDispatchedRuns === undefined
+      ? {}
+      : { listDispatchedRuns: wrap("listDispatchedRuns", api.listDispatchedRuns) }),
     ...(api.getDispatchedRun === undefined
       ? {}
       : { getDispatchedRun: wrap("getDispatchedRun", api.getDispatchedRun) }),
@@ -4053,6 +4060,20 @@ export const make = Effect.gen(function* () {
     }));
   });
 
+  const dispatchedRuns: PullRequestService["Service"]["dispatchedRuns"] = Effect.fn(
+    "PullRequestService.dispatchedRuns",
+  )(function* (input) {
+    const project = yield* requireProject(input);
+    const read = project.api.listDispatchedRuns;
+    if (read === undefined) return [];
+    return yield* read({
+      cwd: project.project.workspaceRoot,
+      repository: project.repository,
+      host: project.host,
+      headSha: input.headSha,
+    }).pipe(Effect.mapError(toPullRequestError("dispatchedRuns")));
+  });
+
   const dispatchedRun: PullRequestService["Service"]["dispatchedRun"] = Effect.fn(
     "PullRequestService.dispatchedRun",
   )(function* (input) {
@@ -4370,6 +4391,7 @@ export const make = Effect.gen(function* () {
       Cache.get(changeBreakdownCache, refCacheKey(input)),
     ),
     runAction: runActionAndInvalidate,
+    dispatchedRuns,
     dispatchedRun,
     checkLogs,
     rerunChecks,

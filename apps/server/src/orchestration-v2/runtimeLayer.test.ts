@@ -5739,6 +5739,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 ? { state: "merged" as const, mergedAt: "2026-10-02T12:00:00.000Z" }
                 : { dispatchedRuns: [suite(number)] }),
             })),
+          dispatchedRuns: () => Effect.succeed([]),
           dispatchedRun: ({ number }) => Effect.sync(() => suite(number)),
           activity: () =>
             Effect.succeed({
@@ -5799,9 +5800,117 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.include(told, "#32: workflow runs finished");
       assert.notInclude(told, "#33");
       assert.deepEqual(yield* watching, [32]);
+      yield* watch(32, false);
       if (!busy) return;
 
-      // A wake that waited for the busy turn is still news, although the pull request merged.
+      // Wakes that waited for the busy turn are still news, although the pull request merged.
+      let projection = yield* orchestrator.getThreadProjection(threadId);
+      const wakes = projection.messages.filter((message) => message.notification !== undefined);
+      let active = projection.runs[0]!;
+      for (const wake of wakes.slice(0, 2)) {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: id(`interrupt-${active.id}`),
+          threadId,
+          runId: active.id,
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        projection = yield* orchestrator.getThreadProjection(threadId);
+        active = projection.runs.find((candidate) => candidate.userMessageId === wake.id)!;
+        assert.notInclude(["queued", "cancelled"], active.status);
+      }
+      const texts = projection.messages
+        .filter((message) => message.notification !== undefined)
+        .map((message) => message.text);
+      assert.notInclude(texts[0]!, "#33");
+      assert.include(texts[1]!, "#31");
+    }),
+  );
+
+  it.effect.each([
+    { label: "delivers", stop: false },
+    { label: "drops, once unwatched,", stop: true },
+  ])("$label a result that queued before the agent merged without a word", ({ stop }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`runtime-pull-request-watch-queued-${stop}`);
+      const projectId = ProjectId.make(`pr-watch-queued-project-${stop}`);
+      const id = (step: string) => CommandId.make(`pr-watch-queued-${stop}-${step}`);
+      yield* seedProject({
+        projectId,
+        title: "Watch queued",
+        workspaceRoot: "/workspace/watch-queued",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("create"),
+        threadId,
+        projectId,
+        title: "Watch queued",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 41 };
+      const url = "https://github.com/pingdotgg/t3code/pull/41";
+      const watch = (watching: boolean) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: id(`watch-${watching}`),
+          threadId,
+          ...key,
+          watching,
+          ...(watching && { link: { url, source: "agent" as const } }),
+        });
+      yield* watch(true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("busy"),
+        threadId,
+        messageId: MessageId.make(`pr-watch-queued-${stop}-busy`),
+        text: "Keep this run active.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const watched = (yield* orchestrator.getThreadShell(threadId))!.pullRequests![0]!.watch!;
+      const sync = {
+        type: "thread.pull-request-watch.sync" as const,
+        threadId,
+        ...key,
+        startedAt: watched.startedAt,
+      };
+      const messageId = MessageId.make(`pr-watch-queued-${stop}-result`);
+      yield* orchestrator.dispatch({
+        ...sync,
+        commandId: id("result"),
+        watch: { ...watched, dispatchedRuns: [] },
+        wake: {
+          messageId,
+          text: "suite: failure",
+          includesRuns: true,
+          notification: {
+            source: { kind: "monitor" },
+            outcome: "failed",
+            summary: "#41: workflow runs finished",
+          },
+        },
+      });
+      yield* orchestrator.dispatch({
+        ...sync,
+        commandId: id("merged"),
+        watch: null,
+        endedWatch: { ...watched, endedAt: "2026-10-02T12:00:00.000Z" },
+      });
+      if (stop) yield* watch(false);
       const before = yield* orchestrator.getThreadProjection(threadId);
       yield* orchestrator.dispatch({
         type: "run.interrupt",
@@ -5810,15 +5919,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         runId: before.runs[0]!.id,
       });
       yield* orchestrator.resumeQueuedRuns;
-      const after = yield* orchestrator.getThreadProjection(threadId);
-      const wakes = after.messages.filter((message) => message.notification !== undefined);
-      assert.notInclude(wakes[0]!.text, "#33");
-      for (const wake of wakes) {
-        assert.notEqual(
-          after.runs.find((candidate) => candidate.userMessageId === wake.id)?.status,
-          "cancelled",
-        );
-      }
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      const status = runs.find((run) => run.userMessageId === messageId)!.status;
+      if (stop) assert.equal(status, "cancelled");
+      else assert.notInclude(["queued", "cancelled"], status);
     }),
   );
 
@@ -7717,9 +7821,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             watchFingerprint: () =>
               Effect.succeed(fingerprinted ? { status: "quiet", remarks: "none" } : null),
             invalidate: () => Effect.void,
-            detail: () =>
+            detail: (input) =>
               Effect.sync(() => {
-                reads++;
+                // Watches left by earlier cases in this layer are swept too.
+                if (input.projectId === projectId) reads++;
                 return {
                   ...watchedPullRequestDetail({
                     projectId,

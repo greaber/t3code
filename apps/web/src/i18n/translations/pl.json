@@ -4471,6 +4471,7 @@
     }
   ],
   "159ddd0d146a0f22": "Obserwacja: agent budzi się, gdy zakończą się sprawdzenia, ktoś doda komentarz lub gałęzie wejdą w konflikt. Kliknij, aby zatrzymać.",
+  "d778851f10675e22": "Obserwowanie: agent budzi się, gdy zakończą się uruchomienia workflow. Kliknij, aby zatrzymać.",
   "1cbc8b5db51b4c77": "Scal",
   "f55c5e2d516fc269": "Nie rozpoczęto",
   "7342bfc328008926": "W toku",
@@ -7574,6 +7575,7 @@
   "ff700a2d719110d8": "Środowisko tego wątku jest niedostępne.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} otwarte} few {{openCount} otwarte} many {{openCount} otwartych} other {{openCount} otwartych}} · {linkCount, plural, one {{linkCount} powiązane} few {{linkCount} powiązane} many {{linkCount} powiązanych} other {{linkCount} powiązanych}}",
   "106c1bf3308a8c33": "Obserwowanie: agent budzi się, gdy sprawdzenia się zakończą, ktoś skomentuje albo gałąź wchodzi w konflikt",
+  "7d0c9fd89b3f07f7": "Obserwowanie: agent budzi się, gdy zakończą się uruchomienia workflow",
   "15a560968264b0ed": "Otwarte",
   "a4e0e1e0bad3dcd8": "Brak powiązanych pull requestów",
   "973b668999e33451": "Pull requesty otwierane przez agenta z tego wątku trafiają tutaj. Powiąż sam któryś z adresu URL albo numeru.",

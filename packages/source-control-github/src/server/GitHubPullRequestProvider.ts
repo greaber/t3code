@@ -384,7 +384,7 @@ export const make = Effect.gen(function* () {
                 )
         ).pipe(
           Effect.zip(
-            pullRequest.headSha == null
+            pullRequest.state !== "open" || pullRequest.headSha == null
               ? Effect.undefined
               : cli.listHeadWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
                   Effect.catchIf(
@@ -404,10 +404,7 @@ export const make = Effect.gen(function* () {
             ...pullRequest,
             author: withAvatar(pullRequest.author, new Map(), input.host),
             checks: withWorkflowApprovals(
-              withUnfinishedWorkflowRuns(
-                pullRequest.checks,
-                pullRequest.state === "open" ? (headRuns?.unfinished ?? []) : [],
-              ),
+              withUnfinishedWorkflowRuns(pullRequest.checks, headRuns?.unfinished ?? []),
               workflowApprovals.runs,
               workflowApprovals.unavailable,
             ),
@@ -777,6 +774,16 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("runAction"))),
 
+    listDispatchedRuns: (input) =>
+      cli.listHeadWorkflowRuns(input).pipe(
+        Effect.map((runs) => runs.dispatched),
+        Effect.mapError(fail("listDispatchedRuns")),
+        // Without access to Actions there is nothing to follow.
+        Effect.catchIf(
+          (error) => error.reason === "forbidden" || error.reason === "not-found",
+          () => Effect.succeed([]),
+        ),
+      ),
     getDispatchedRun: (input) =>
       cli.getWorkflowRun(input).pipe(Effect.mapError(fail("getDispatchedRun"))),
     getCheckLogs: (input) => cli.readCheckLogs(input).pipe(Effect.mapError(fail("getCheckLogs"))),

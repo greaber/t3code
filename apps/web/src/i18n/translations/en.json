@@ -4471,6 +4471,7 @@
     }
   ],
   "159ddd0d146a0f22": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop.",
+  "d778851f10675e22": "Watching: the agent wakes when its workflow runs finish. Click to stop.",
   "1cbc8b5db51b4c77": "Merge",
   "f55c5e2d516fc269": "Pending",
   "7342bfc328008926": "Running",
@@ -7574,6 +7575,7 @@
   "ff700a2d719110d8": "The thread's environment is not available.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} open} other {{openCount} open}} · {linkCount, plural, one {{linkCount} linked} other {{linkCount} linked}}",
   "106c1bf3308a8c33": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
+  "7d0c9fd89b3f07f7": "Watching: the agent wakes when its workflow runs finish",
   "15a560968264b0ed": "Open",
   "a4e0e1e0bad3dcd8": "No linked pull requests",
   "973b668999e33451": "Pull requests the agent opens from this thread land here. Link one yourself from a URL or a number.",
