@@ -636,5 +636,25 @@ describe("Claude model catalog", () => {
       resolveClaudeReportedModelSlug(routed, "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
       "claude-haiku-4-5",
     );
+    // Exact custom model slugs win over stripped built-in slugs.
+    const { apiModel: _ignoredApiModel, model: baseModel, ...baseRest } = routed.models[0]!;
+    const { aliases: _ignoredAliases, ...baseModelRest } = baseModel;
+    const withCustomPinned: ClaudeModelCatalog = {
+      models: [
+        ...routed.models,
+        {
+          ...baseRest,
+          model: {
+            ...baseModelRest,
+            slug: "claude-opus-5-5-20260101",
+            name: "Pinned Opus",
+          },
+        },
+      ],
+    };
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(withCustomPinned, "claude-opus-5-5-20260101"),
+      "claude-opus-5-5-20260101",
+    );
   });
 });

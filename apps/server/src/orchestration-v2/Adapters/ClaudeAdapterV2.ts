@@ -7308,6 +7308,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ClaudeLiveQueryContext,
           {
             readonly requestedApiModelId: string;
+            readonly requestedSlug: string;
             readonly effectiveApiModelId: string;
             readonly effectiveSlug: string;
           }
@@ -7351,6 +7352,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (live.selection.apiModelId === live.startedWithApiModelId) {
                 startupModelFallbacks.set(live, {
                   requestedApiModelId: live.startedWithApiModelId,
+                  requestedSlug,
                   effectiveApiModelId: restriction.effectiveModel,
                   effectiveSlug,
                 });
@@ -15851,20 +15853,31 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 const startupFallback = startupModelFallbacks.get(querySession);
                 if (
                   startupFallback !== undefined &&
+                  !isClaudeProviderContinuationTurn(turnInput) &&
                   querySession.selection.apiModelId === startupFallback.requestedApiModelId &&
                   turnInput.modelSelection.model !== startupFallback.effectiveSlug
                 ) {
-                  yield* emitProviderEvent({
-                    type: "thread_model_selection.updated",
-                    driver: CLAUDE_PROVIDER,
-                    threadId: turnInput.threadId,
-                    instanceId: turnInput.modelSelection.instanceId,
-                    changes: [],
-                    modelChange: {
-                      from: turnInput.modelSelection.model,
-                      to: startupFallback.effectiveSlug,
-                    },
-                  });
+                  const catalog = yield* routedCatalogFor(querySession);
+                  const incomingSlug = resolveClaudeReportedModelSlug(
+                    catalog,
+                    turnInput.modelSelection.model,
+                  );
+                  if (
+                    incomingSlug === startupFallback.requestedSlug ||
+                    turnInput.modelSelection.model === startupFallback.requestedApiModelId
+                  ) {
+                    yield* emitProviderEvent({
+                      type: "thread_model_selection.updated",
+                      driver: CLAUDE_PROVIDER,
+                      threadId: turnInput.threadId,
+                      instanceId: turnInput.modelSelection.instanceId,
+                      changes: [],
+                      modelChange: {
+                        from: turnInput.modelSelection.model,
+                        to: startupFallback.effectiveSlug,
+                      },
+                    });
+                  }
                 }
               }
               if (
