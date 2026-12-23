@@ -12,6 +12,8 @@ import * as DateTime from "effect/DateTime";
 export const PULL_REQUEST_WATCH_WAKE_LIMIT = 10;
 /** How long a head may go without any check before the agent is told none reported. */
 export const PULL_REQUEST_WATCH_NO_CHECKS_MS = 15 * 60_000;
+/** A run can stay queued forever, and its watch must not hold a merged thread that long. */
+const ENDED_RUNS_LIMIT_MS = 24 * 60 * 60_000;
 const LISTED_ITEMS = 10;
 const SNIPPET_LENGTH = 200;
 
@@ -136,6 +138,48 @@ function evaluateDispatchedRuns(input: {
             ),
             gone: followed.gone,
           },
+  };
+}
+
+type RunsFinished = Extract<PullRequestWatchChange, { readonly kind: "runs-finished" }>;
+
+export interface EndedPullRequestReport {
+  readonly next: ThreadPullRequestWatch;
+  readonly change: RunsFinished | null;
+  readonly waiting: number;
+  /** The owed runs took too long, so the watch ends without them. */
+  readonly expired: boolean;
+}
+
+/** Once the pull request has merged or closed, only the runs its watch owes are news. */
+export function evaluateEndedPullRequestWatch(
+  watch: ThreadPullRequestWatch,
+  detail: Partial<Pick<PullRequestDetail, "headSha" | "dispatchedRuns">>,
+  followed: FollowedRuns,
+  now: number,
+): EndedPullRequestReport {
+  const headSha = detail.headSha ?? watch.headSha;
+  const { next, waiting, change } = evaluateDispatchedRuns({
+    watch,
+    headMoved: watch.headSha !== null && headSha !== watch.headSha,
+    headSha,
+    listed: detail.dispatchedRuns ?? null,
+    followed,
+  });
+  const endedAt = watch.endedAt ?? DateTime.formatIso(DateTime.makeUnsafe(now));
+  return {
+    next: {
+      ...watch,
+      headSha,
+      endedAt,
+      owedChecks: [],
+      checksAwaitedSince: null,
+      checksPending: false,
+      ...(next !== undefined && { dispatchedRuns: next }),
+    },
+    change,
+    waiting,
+    expired: waiting > 0 && now - Date.parse(endedAt) >= ENDED_RUNS_LIMIT_MS,
   };
 }
 
@@ -531,6 +575,21 @@ function listed<T>(items: ReadonlyArray<T>, line: (item: T) => string): Array<st
 const failedCheckLine = (check: PullRequestCheck) =>
   `  - ${check.name}${check.status === "failure" ? "" : ` (${check.status})`}${check.url ? ` ${check.url}` : ""}`;
 
+const runsFinishedLines = (change: RunsFinished): Array<string> => [
+  "- Workflow runs started by hand finished:",
+  ...listed(
+    change.finished,
+    (run) =>
+      `  - ${run.name}: ${run.status}${run.onHead ? "" : " (on an earlier commit)"} ${run.url}`,
+  ),
+  ...listed(change.gone, (url) => `  - can no longer be read: ${url}`),
+];
+
+const runCount = (count: number) => `${count} workflow ${count === 1 ? "run" : "runs"}`;
+
+const runsFailed = ({ finished }: RunsFinished) =>
+  finished.some((run) => run.status === "failure" || run.status === "cancelled");
+
 function changeLines(
   change: PullRequestWatchChange,
   context: { readonly baseBranch: string; readonly commit: string },
@@ -544,15 +603,7 @@ function changeLines(
         ...listed(change.failing, failedCheckLine),
       ];
     case "runs-finished":
-      return [
-        "- Workflow runs started by hand finished:",
-        ...listed(
-          change.finished,
-          (run) =>
-            `  - ${run.name}: ${run.status}${run.onHead ? "" : " (on an earlier commit)"} ${run.url}`,
-        ),
-        ...listed(change.gone, (url) => `  - can no longer be read: ${url}`),
-      ];
+      return runsFinishedLines(change);
     case "checks-awaiting-approval":
       return [
         `- Checks are waiting for approval or action from a maintainer${context.commit}:`,
@@ -637,29 +688,59 @@ export function combinePullRequestWatchWakes(
   };
 }
 
+/** Null when the agent has nothing to hear: it ended the pull request itself and no run finished. */
 export function pullRequestWatchEndMessage(input: {
   readonly number: number;
   readonly url: string;
-  readonly detail: Pick<PullRequestDetail, "state" | "baseBranch" | "mergeCommitSha" | "mergedBy">;
-}): { readonly text: string; readonly notification: OrchestrationV2Notification } {
-  const { detail } = input;
-  const merged = detail.state === "merged";
-  const how = merged
-    ? [
-        `was merged into ${detail.baseBranch}`,
-        detail.mergedBy ? ` by ${detail.mergedBy.login}` : "",
-        detail.mergeCommitSha ? ` as ${detail.mergeCommitSha.slice(0, 7)}` : "",
-      ].join("")
-    : "was closed without merging";
+  /** How the pull request ended, unless the agent knows. */
+  readonly ending: Pick<
+    PullRequestDetail,
+    "state" | "baseBranch" | "mergeCommitSha" | "mergedBy"
+  > | null;
+  readonly report: Omit<EndedPullRequestReport, "next">;
+}): PullRequestWatchWake | null {
+  const { ending } = input;
+  const { change, waiting, expired } = input.report;
+  if (ending === null && change === null && !expired) return null;
+  const merged = ending?.state === "merged";
+  const how =
+    ending === null
+      ? "has ended"
+      : merged
+        ? [
+            `was merged into ${ending.baseBranch}`,
+            ending.mergedBy ? ` by ${ending.mergedBy.login}` : "",
+            ending.mergeCommitSha ? ` as ${ending.mergeCommitSha.slice(0, 7)}` : "",
+          ].join("")
+        : "was closed without merging";
+  const watching = expired
+    ? `. T3 Code stopped waiting for ${runCount(waiting)} started by hand that did not finish within a day.`
+    : waiting > 0
+      ? `. ${runCount(waiting)} started by hand ${waiting === 1 ? "is" : "are"} still running, and T3 Code wakes you as each finishes. Call unwatch_pull_request if you do not need the results.`
+      : ", so T3 Code stopped watching it.";
+  const failed = expired || (change !== null && runsFailed(change));
   return {
     text: [
-      `Pull request #${input.number} (${input.url}) ${how}, so T3 Code stopped watching it.`,
-      ...(merged ? [] : ["If it is reopened, call watch_pull_request to watch it again."]),
-    ].join(" "),
+      [
+        `Pull request #${input.number} (${input.url}) ${how}${watching}`,
+        ...(ending === null || merged
+          ? []
+          : ["If it is reopened, call watch_pull_request to watch it again."]),
+      ].join(" "),
+      ...(change === null ? [] : runsFinishedLines(change)),
+    ].join("\n"),
     notification: {
       source: { kind: "monitor" },
-      outcome: merged ? "completed" : "updated",
-      summary: `#${input.number}: ${merged ? "merged" : "closed"}, stopped watching`,
+      outcome: failed
+        ? "failed"
+        : merged || (ending === null && change?.gone.length === 0)
+          ? "completed"
+          : "updated",
+      summary: `#${input.number}: ${[
+        ...(ending === null ? [] : [merged ? "merged" : "closed"]),
+        ...(change === null ? [] : [SUMMARY["runs-finished"]]),
+        ...(waiting > 0 && !expired ? [] : ["stopped watching"]),
+      ].join(", ")}`,
     },
   };
 }
@@ -683,7 +764,7 @@ export function pullRequestWatchMessage(input: {
     ...(runsWaiting === 0 || exhausted
       ? []
       : [
-          `- Still running: ${runsWaiting} workflow ${runsWaiting === 1 ? "run" : "runs"} started by hand. T3 Code wakes you as each finishes while this pull request is open.`,
+          `- Still running: ${runCount(runsWaiting)} started by hand. T3 Code wakes you as each finishes, even after a merge, unless you unwatch.`,
         ]),
     "",
     exhausted
@@ -694,8 +775,7 @@ export function pullRequestWatchMessage(input: {
     (change) =>
       change.kind === "checks-failed" ||
       change.kind === "checks-finished" ||
-      (change.kind === "runs-finished" &&
-        change.finished.some((run) => run.status === "failure" || run.status === "cancelled")) ||
+      (change.kind === "runs-finished" && runsFailed(change)) ||
       change.kind === "conflicting" ||
       change.kind === "needs-rebase" ||
       change.kind === "merge-queue-removed",

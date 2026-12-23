@@ -277,6 +277,9 @@ export type WatchPullRequestResult = typeof WatchPullRequestResult.Type;
 export const alreadyEndedWatchNext = (state: "merged" | "closed") =>
   `This PR is already ${state}, so there is nothing to watch. Continue any remaining authorized work or report the result.`;
 
+export const endedWatchFollowsRunsNext = (state: "merged" | "closed") =>
+  `This PR is already ${state}. The watch stays on only for its unfinished workflow runs and wakes you as each finishes.`;
+
 export const CHECKS_ALREADY_PASSED_WATCH_NEXT =
   "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.";
 
@@ -409,7 +412,7 @@ const WatchPullRequestInput = Schema.Struct({
 
 const WatchPullRequestTool = Tool.make("watch_pull_request", {
   description:
-    "Watch an open PR for this thread, linking it if needed. T3 wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Handle old comments first; only new ones wake you. End your turn only when waiting for a future event. An active watch persists across wakes. A wake is not a merge decision. Check readiness yourself.",
+    "Watch an open PR for this thread, linking it if needed. T3 wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Workflow runs started by hand wake you as each finishes, even after a merge. Handle old comments first; only new ones wake you. End your turn only when waiting for a future event. An active watch persists across wakes. A wake is not a merge decision. Check readiness yourself.",
   parameters: WatchPullRequestInput,
   success: WatchPullRequestResult,
   failure: PullRequestToolError,

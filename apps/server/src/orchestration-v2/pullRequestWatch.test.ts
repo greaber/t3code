@@ -8,6 +8,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   PULL_REQUEST_WATCH_WAKE_LIMIT,
+  evaluateEndedPullRequestWatch,
   evaluatePullRequestWatch as evaluate,
   owedRunsLeftOut,
   pullRequestWatchEndMessage,
@@ -1659,12 +1660,14 @@ Review triggered.
 
 describe("pullRequestWatchEndMessage", () => {
   const url = "https://git.cafe/pingdotgg/t3code/pull/7";
-  const end = (overrides: Partial<Parameters<typeof pullRequestWatchEndMessage>[0]["detail"]>) =>
+  type Ending = NonNullable<Parameters<typeof pullRequestWatchEndMessage>[0]["ending"]>;
+  const end = (overrides: Partial<Ending>) =>
     pullRequestWatchEndMessage({
       number: 7,
       url,
-      detail: { state: "merged", baseBranch: "main", ...overrides },
-    });
+      ending: { state: "merged", baseBranch: "main", ...overrides },
+      report: { change: null, waiting: 0, expired: false },
+    })!;
   const mergeCommitSha = "3b2f958603a51d8c42c4ede02eee7b8cb310b2d9";
 
   it("says how the pull request ended, with the merge commit and merger the host reports", () => {
@@ -1693,5 +1696,77 @@ describe("pullRequestWatchEndMessage", () => {
       `Pull request #7 (${url}) was closed without merging, so T3 Code stopped watching it. If it is reopened, call watch_pull_request to watch it again.`,
     );
     assert.equal(closed.notification.summary, "#7: closed, stopped watching");
+  });
+
+  describe("with runs still owed", () => {
+    const suite = (id: number, status: PullRequestCheck["status"]): PullRequestDispatchedRun => ({
+      name: `suite ${id}`,
+      status,
+      url: run(id),
+      attempt: 1,
+      headSha: "aaaaaaaaaa",
+    });
+    const owing = (ids: ReadonlyArray<number>, overrides: Partial<ThreadPullRequestWatch> = {}) =>
+      watch({
+        headSha: "aaaaaaaaaa",
+        checksPending: true,
+        dispatchedRuns: ids.map((id) => ({ url: run(id), attempt: 1, owed: true })),
+        ...overrides,
+      });
+    const tell = (
+      report: ReturnType<typeof evaluateEndedPullRequestWatch>,
+      ending: Ending | null,
+    ) => pullRequestWatchEndMessage({ number: 7, url, ending, report });
+
+    it("keeps following them, tells each result, then stops", () => {
+      const merged = evaluateEndedPullRequestWatch(
+        owing([1, 2]),
+        // One the watch had not seen yet was started just before the merge.
+        { headSha: "aaaaaaaaaa", dispatchedRuns: [suite(1, "success"), suite(3, "pending")] },
+        { runs: [suite(2, "pending")], gone: [] },
+        0,
+      );
+      assert.equal(merged.waiting, 2);
+      assert.isFalse(merged.next.checksPending);
+      const wake = tell(merged, { state: "merged", baseBranch: "main" })!;
+      assert.include(wake.text, "was merged into main. 2 workflow runs started by hand are still");
+      assert.include(wake.text, `suite 1: success ${run(1)}`);
+      assert.equal(wake.notification.summary, "#7: merged, workflow runs finished");
+
+      // The agent merged it, so nothing changed for it until a run ends.
+      const quiet = evaluateEndedPullRequestWatch(
+        merged.next,
+        {},
+        { runs: [suite(2, "pending"), suite(3, "pending")], gone: [] },
+        60_000,
+      );
+      assert.isNull(tell(quiet, null));
+      assert.equal(quiet.next.endedAt, merged.next.endedAt);
+
+      const last = evaluateEndedPullRequestWatch(
+        quiet.next,
+        {},
+        { runs: [suite(2, "failure"), suite(3, "cancelled")], gone: [] },
+        120_000,
+      );
+      assert.equal(last.waiting, 0);
+      const final = tell(last, null)!;
+      assert.include(final.text, "has ended, so T3 Code stopped watching it.");
+      assert.include(final.text, `suite 2: failure ${run(2)}`);
+      assert.include(final.text, `suite 3: cancelled ${run(3)}`);
+      assert.equal(final.notification.outcome, "failed");
+    });
+
+    it("gives up on a run that has not finished a day after the merge", () => {
+      const day = 24 * 60 * 60_000;
+      const stuck = owing([1], { endedAt: "1970-01-01T00:00:00.000Z" });
+      const read = { runs: [suite(1, "pending")], gone: [] };
+      assert.isFalse(evaluateEndedPullRequestWatch(stuck, {}, read, day - 1).expired);
+      const report = evaluateEndedPullRequestWatch(stuck, {}, read, day);
+      assert.isTrue(report.expired);
+      const wake = tell(report, null)!;
+      assert.include(wake.text, "stopped waiting for 1 workflow run started by hand");
+      assert.equal(wake.notification.outcome, "failed");
+    });
   });
 });

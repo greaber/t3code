@@ -71,6 +71,7 @@ import {
   PullRequestsToolkit,
   type ThreadPullRequestEntry,
   alreadyEndedWatchNext,
+  endedWatchFollowsRunsNext,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
   CHILD_PULL_REQUEST_REPORT_NEXT,
   NO_PULL_REQUEST_FORGE,
@@ -426,7 +427,12 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.map((result) =>
           result.state !== undefined
-            ? { ...result, next: alreadyEndedWatchNext(result.state) }
+            ? {
+                ...result,
+                next: result.watching
+                  ? endedWatchFollowsRunsNext(result.state)
+                  : alreadyEndedWatchNext(result.state),
+              }
             : result.checksState === "passing"
               ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
               : result,

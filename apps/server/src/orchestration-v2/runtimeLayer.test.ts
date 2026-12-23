@@ -5648,6 +5648,180 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect.each([
+    ["an idle", false],
+    ["a busy", true],
+  ] as const)("tells %s thread how runs ended after one of its pull requests merged", ([, busy]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`runtime-pull-request-watch-past-merge-${busy}`);
+      const projectId = ProjectId.make(`pr-watch-past-merge-project-${busy}`);
+      const id = (name: string) => CommandId.make(`pr-watch-past-merge-${busy}-${name}`);
+      yield* seedProject({
+        projectId,
+        title: "Watch past a merge",
+        workspaceRoot: "/workspace/watch-past-merge",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("create"),
+        threadId,
+        projectId,
+        title: "Watch past a merge",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const keyOf = (number: number) => ({
+        host: "github.com",
+        repository: "pingdotgg/t3code",
+        number,
+      });
+      const watch = (number: number, watching: boolean) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: id(`watch-${number}-${watching}`),
+          threadId,
+          ...keyOf(number),
+          watching,
+          ...(watching && {
+            link: {
+              url: `https://github.com/pingdotgg/t3code/pull/${number}`,
+              source: "agent" as const,
+            },
+          }),
+        });
+      for (const number of [31, 32, 33]) yield* watch(number, true);
+      if (busy) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: id("busy"),
+          threadId,
+          messageId: MessageId.make("pr-watch-past-merge-busy"),
+          text: "Keep this run active.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+      }
+
+      const merged = new Set<number>();
+      const results = new Map<number, "success" | "failure">();
+      const suite = (number: number) => ({
+        name: `suite of ${number}`,
+        url: `https://github.com/pingdotgg/t3code/actions/runs/${number}`,
+        attempt: 1,
+        headSha: `head${number}`,
+        status: results.get(number) ?? ("pending" as const),
+      });
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(PullRequestService.PullRequestService)({
+          detail: ({ number }) =>
+            Effect.sync(() => ({
+              ...watchedPullRequestDetail({
+                projectId,
+                number,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: `head${number}`,
+              checks: [],
+              ...(merged.has(number)
+                ? { state: "merged" as const, mergedAt: "2026-10-02T12:00:00.000Z" }
+                : { dispatchedRuns: [suite(number)] }),
+            })),
+          dispatchedRun: ({ number }) => Effect.sync(() => suite(number)),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+        }),
+      );
+      const summaries = Effect.map(
+        orchestrator.getThreadRecords(threadId, ["messages"]),
+        ({ messages }) => messages.flatMap((message) => message.notification?.summary ?? []),
+      );
+      const watching = Effect.map(orchestrator.getThreadShell(threadId), (thread) =>
+        (thread?.pullRequests ?? [])
+          .filter((link) => link.watch !== undefined)
+          .map((link) => link.number)
+          .toSorted(),
+      );
+      const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+      const sweep = TestClock.adjust("2 minutes").pipe(Effect.andThen(reactor.sweep));
+      yield* reactor.sweep;
+      assert.deepEqual(yield* summaries, []);
+
+      for (const number of [31, 33]) {
+        merged.add(number);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: id(`merged-${number}`),
+          threadId,
+          ...keyOf(number),
+          snapshot: {
+            state: "merged",
+            title: "Watched pull request",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: null,
+            syncedAt: "2026-10-02T12:30:00.000Z",
+            mergedAt: "2026-10-02T12:30:00.000Z",
+          },
+          stack: null,
+        });
+      }
+      yield* sweep;
+      assert.deepEqual(yield* summaries, ["#31: merged; #33: merged"]);
+      assert.deepEqual(yield* watching, [31, 32, 33]);
+
+      // The agent no longer wants one of them; the other two still wake it.
+      yield* watch(33, false);
+      for (const number of [31, 32, 33]) results.set(number, "failure");
+      yield* sweep;
+      yield* sweep;
+      const told = (yield* summaries).slice(1).join("; ");
+      assert.include(told, "#31: workflow runs finished, stopped watching");
+      assert.include(told, "#32: workflow runs finished");
+      assert.notInclude(told, "#33");
+      assert.deepEqual(yield* watching, [32]);
+      if (!busy) return;
+
+      // A wake that waited for the busy turn is still news, although the pull request merged.
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: id("interrupt"),
+        threadId,
+        runId: before.runs[0]!.id,
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const wakes = after.messages.filter((message) => message.notification !== undefined);
+      assert.notInclude(wakes[0]!.text, "#33");
+      for (const wake of wakes) {
+        assert.notEqual(
+          after.runs.find((candidate) => candidate.userMessageId === wake.id)?.status,
+          "cancelled",
+        );
+      }
+    }),
+  );
+
   it.effect("keeps the source thread idle if its watched pull request merges after a move", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

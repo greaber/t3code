@@ -295,6 +295,46 @@ describe("PullRequestWatchService", () => {
     }),
   );
 
+  it.effect("says a watch stays on for the runs it owes after its pull request ended", () =>
+    Effect.gen(function* () {
+      const closed = makeLink(1, { headBranch: "closed" });
+      const thread = makeThread([
+        {
+          ...closed,
+          snapshot: closed.snapshot && { ...closed.snapshot, state: "closed" },
+          watch: {
+            startedAt: "2026-08-20T00:00:00.000Z",
+            endedAt: "2026-08-20T01:00:00.000Z",
+            headSha: null,
+            failedChecks: [],
+            passed: false,
+            passedChecks: [],
+            remarksThrough: "2026-08-20T00:00:00.000Z",
+            remarkIds: [],
+            conflicting: false,
+            wakes: 0,
+            dispatchedRuns: [
+              { url: "https://github.com/t3tools/t3code/actions/runs/1", attempt: 1, owed: true },
+            ],
+          },
+        },
+      ]);
+      const target = { repository: "t3tools/t3code", number: 1 };
+      const ended = yield* makeHarness({ readState: "closed", thread });
+      expect(yield* ended.setWatching(true, target)).toMatchObject({
+        watching: true,
+        state: "closed",
+      });
+      expect(yield* Ref.get(ended.commands)).toEqual([]);
+
+      const reopened = yield* makeHarness({ readState: "open", thread });
+      yield* reopened.setWatching(true, target);
+      expect(yield* Ref.get(reopened.commands)).toMatchObject([
+        { type: "thread.pull-request.watch", watching: true },
+      ]);
+    }),
+  );
+
   it.effect("refuses a watch from a subagent thread, whose parent owns the pull request", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({

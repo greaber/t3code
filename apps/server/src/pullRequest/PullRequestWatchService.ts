@@ -121,7 +121,8 @@ const make = Effect.gen(function* () {
     // A watch on an ended PR could only report that it ended, so report it now instead.
     const alreadyEnded = (state: "merged" | "closed") => ({
       ...target,
-      watching: false,
+      // Its watch stays on for the runs it owes.
+      watching: before?.watch?.dispatchedRuns?.some((run) => run.owed) === true,
       wasWatching,
       state,
     });
@@ -130,7 +131,8 @@ const make = Effect.gen(function* () {
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
-    if (watching && !wasWatching) {
+    // A watch that outlived its PR says nothing about whether the PR reopened.
+    if (watching && (!wasWatching || before.watch?.endedAt !== undefined)) {
       const read = yield* pullRequests
         .summary(
           {

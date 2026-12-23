@@ -596,6 +596,49 @@ it.effect.each([
   ),
 );
 
+it.effect("lists runs started by hand on a merged pull request, outside its checks", () =>
+  Effect.gen(function* () {
+    const provider = yield* make;
+    const detail = yield* provider.getChangeRequest({
+      cwd: "/w",
+      repository: "acme/web",
+      host: "github.com",
+      number: 7,
+    });
+
+    expect(detail.dispatchedRuns).toEqual([{ ...finishedSuite, status: "pending" }]);
+    expect(detail.checks).toEqual(sameRepositoryChecks);
+  }).pipe(
+    Effect.provide(
+      Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+        getPullRequestDetail: () =>
+          Effect.succeed({
+            ...openDetail,
+            state: "merged",
+            isCrossRepository: false,
+            checks: sameRepositoryChecks,
+          }),
+        listHeadWorkflowRuns: () =>
+          Effect.succeed({
+            unfinished: [
+              { pullRequestNumbers: [], id: 203, name: "macOS suite", url: finishedSuite.url },
+            ],
+            dispatched: [{ ...finishedSuite, status: "pending" }],
+          }),
+        getViewerAccess: () =>
+          Effect.succeed({
+            canWrite: true,
+            canTriage: true,
+            canUpdate: true,
+            didAuthor: false,
+            mergeCapabilities: { merge: true, squash: true, rebase: true },
+            autoMergeAllowed: true,
+          }),
+      }),
+    ),
+  ),
+);
+
 it.effect("discovers workflow approval for a same-repository bot pull request", () =>
   Effect.gen(function* () {
     const provider = yield* make;

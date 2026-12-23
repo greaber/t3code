@@ -139,6 +139,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
       Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt, owed: Schema.Boolean }),
     ),
   ),
+  /** When the PR merged or closed. The watch stays on after that only for the runs it owes. */
+  endedAt: Schema.optional(IsoDateTime),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),
 });

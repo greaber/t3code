@@ -69,7 +69,8 @@ Threads can link multiple PRs (even across repos on the same host). Creating a P
 - **Agent PR tools**: Agents can read, open, update, comment on, and merge PRs in the thread's repo using your configured sign-in (refusing merges if the head moved since last read).
 - **Watch / babysit a PR**: Ask an agent to watch or babysit a PR (or toggle it in **Linked items** / click the eye icon in thread details). The server polls every 2 minutes and wakes the agent on failed checks, passed required checks, new comments/reviews from others, conflicts, merge-queue drops, or merge/close.
   - Watched threads stay in the **Working** section while checks run (or until merge/close if the agent is waiting to act) and never auto-settle. Settling keeps active watches, and a wake moves the thread back to active work (unsettle the thread before starting a new watch).
-  - Watching stops automatically on merge/close, Stop, archive, 10 comment-only wakes in a row, or when the host reports the PR as not found for 7 days. A rate limit only pauses watching; after 8 consecutive read failures, the agent is notified and the server retries less often (up to 30 minutes apart) until a read succeeds again. Subagents cannot watch PRs—the parent thread watches instead.
+  - GitHub workflow runs started by hand wake the agent as each finishes. If some are still running when the PR merges or closes, watching continues for those runs only, for up to a day.
+  - Otherwise watching stops automatically on merge/close, Stop, archive, 10 comment-only wakes in a row, or when the host reports the PR as not found for 7 days. A rate limit only pauses watching; after 8 consecutive read failures, the agent is notified and the server retries less often (up to 30 minutes apart) until a read succeeds again. Subagents cannot watch PRs—the parent thread watches instead.
 
 ## GitHub stacks
 

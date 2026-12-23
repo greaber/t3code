@@ -1569,6 +1569,8 @@ const MonitorPullRequestStamp = Schema.Struct({
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   watchEnded: Schema.optional(Schema.Boolean),
+  /** The news, such as a workflow run's result, still counts once the pull request has ended. */
+  outlivesPullRequest: Schema.optional(Schema.Boolean),
   /** Set on a wake covering several pull requests. */
   section: Schema.optional(PullRequestWakeSection),
 });
@@ -4149,6 +4151,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
           checksPendingBefore: Schema.optional(Schema.Boolean),
           endedWatch: Schema.optional(ThreadPullRequestWatch),
           includesRemarks: Schema.optional(Schema.Boolean),
+          includesRuns: Schema.optional(Schema.Boolean),
         }),
       ),
     ),
@@ -4159,6 +4162,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
         notification: OrchestrationV2Notification,
         /** Comments stay worth reading after a push, so the wake outlives a newer head. */
         includesRemarks: Schema.optional(Schema.Boolean),
+        /** Results of runs started by hand stay news after a push, a merge or a close. */
+        includesRuns: Schema.optional(Schema.Boolean),
         /** With `others`, each pull request's own part, in the same order. */
         sections: Schema.optional(Schema.Array(PullRequestWakeSection)),
       }),

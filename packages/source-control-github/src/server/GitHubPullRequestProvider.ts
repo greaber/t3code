@@ -384,7 +384,7 @@ export const make = Effect.gen(function* () {
                 )
         ).pipe(
           Effect.zip(
-            pullRequest.state !== "open" || pullRequest.headSha == null
+            pullRequest.headSha == null
               ? Effect.undefined
               : cli.listHeadWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
                   Effect.catchIf(
@@ -404,7 +404,10 @@ export const make = Effect.gen(function* () {
             ...pullRequest,
             author: withAvatar(pullRequest.author, new Map(), input.host),
             checks: withWorkflowApprovals(
-              withUnfinishedWorkflowRuns(pullRequest.checks, headRuns?.unfinished ?? []),
+              withUnfinishedWorkflowRuns(
+                pullRequest.checks,
+                pullRequest.state === "open" ? (headRuns?.unfinished ?? []) : [],
+              ),
               workflowApprovals.runs,
               workflowApprovals.unavailable,
             ),
