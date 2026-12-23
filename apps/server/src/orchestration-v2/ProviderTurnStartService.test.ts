@@ -4671,9 +4671,17 @@ effectIt.effect(
             lastError: null,
           },
           ensureThread: vi.fn(() =>
-            Effect.succeed({
-              ...stopProviderThread,
-              nativeThreadRef: { driver, nativeId: "native-stop-new", strength: "strong" as const },
+            Effect.sync(() => {
+              // Simulate Stop arriving after recovery entry and recoveryWrite, right before dispatch.
+              stopPending = true;
+              return {
+                ...stopProviderThread,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: "native-stop-new",
+                  strength: "strong" as const,
+                },
+              };
             }),
           ),
           resumeThread: () => Effect.succeed(stopProviderThread),
@@ -4689,7 +4697,11 @@ effectIt.effect(
         return Effect.void;
       });
       yield* stopHarness.start;
-      stopPending = true;
+      // First: Stop arrives mid-recovery (after entry, before dispatch) -> returns started: false with zero started turns.
+      const midStopResult = yield* callRecovery(stopCaptured!);
+      expect(midStopResult?.started).toBe(false);
+      expect(stopStartedTurns).toHaveLength(0);
+      // Second: Stop already pending at entry -> declines before ensureThread.
       expect(yield* callRecovery(stopCaptured!)).toBeUndefined();
       expect(stopStartedTurns).toHaveLength(0);
     }),

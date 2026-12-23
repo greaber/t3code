@@ -5443,7 +5443,12 @@ it.effect("drops a child's held text once the child is handed to another run", (
   }),
 );
 
-it.effect.each(["recovers", "second-block-stops", "stop-during-recovery"] as const)(
+it.effect.each([
+  "recovers",
+  "second-block-stops",
+  "stop-during-recovery",
+  "stop-aborts-dispatch",
+] as const)(
   "handles bounded 1-shot in-run fresh-session recovery after a terminal cyber block (%s)",
   (mode) =>
     Effect.gen(function* () {
@@ -5608,59 +5613,66 @@ it.effect.each(["recovers", "second-block-stops", "stop-during-recovery"] as con
           recoverCyberBlockedSession: (recovery) =>
             Ref.update(recoveryCalls, (calls) => [...calls, recovery.providerTurnOrdinal]).pipe(
               Effect.tap(() =>
-                mode === "stop-during-recovery" ? Ref.set(stopRequested, true) : Effect.void,
+                mode === "stop-during-recovery" || mode === "stop-aborts-dispatch"
+                  ? Ref.set(stopRequested, true)
+                  : Effect.void,
               ),
               Effect.andThen(
-                Queue.offerAll(events, [
-                  {
-                    type: "provider_turn.updated",
-                    driver: claudeDriver,
-                    providerTurn: {
-                      id: secondTurnId,
-                      providerThreadId,
-                      runAttemptId: attemptId,
-                      nodeId: NodeId.make(`node:cyber-recovery:${mode}`),
-                      ordinal: recovery.providerTurnOrdinal,
-                      status: "running",
-                      startedAt: now,
-                      completedAt: null,
-                      nativeTurnRef: null,
-                    },
-                  },
-                  ...(mode === "recovers"
-                    ? [
-                        {
-                          type: "turn.terminal" as const,
-                          driver: claudeDriver,
+                mode === "stop-aborts-dispatch"
+                  ? Effect.void
+                  : Queue.offerAll(events, [
+                      {
+                        type: "provider_turn.updated",
+                        driver: claudeDriver,
+                        providerTurn: {
+                          id: secondTurnId,
                           providerThreadId,
-                          providerTurnId: secondTurnId,
-                          runOrdinal: 1,
-                          status: "completed" as const,
-                          failure: null,
-                          threadDisposition: "reusable" as const,
+                          runAttemptId: attemptId,
+                          nodeId: NodeId.make(`node:cyber-recovery:${mode}`),
+                          ordinal: recovery.providerTurnOrdinal,
+                          status: "running",
+                          startedAt: now,
+                          completedAt: null,
+                          nativeTurnRef: null,
                         },
-                      ]
-                    : mode === "stop-during-recovery"
-                      ? []
-                      : [
-                          {
-                            type: "turn.terminal" as const,
-                            driver: claudeDriver,
-                            providerThreadId,
-                            providerTurnId: secondTurnId,
-                            runOrdinal: 1,
-                            status: "failed" as const,
-                            failureItemOrdinal: 102,
-                            failure: makeProviderFailure({
-                              code: "cyber_refusal",
-                              message: "Safeguards flagged response again. Details: `[cyber]`",
-                            }),
-                            threadDisposition: "reusable" as const,
-                          },
-                        ]),
-                ]),
+                      },
+                      ...(mode === "recovers"
+                        ? [
+                            {
+                              type: "turn.terminal" as const,
+                              driver: claudeDriver,
+                              providerThreadId,
+                              providerTurnId: secondTurnId,
+                              runOrdinal: 1,
+                              status: "completed" as const,
+                              failure: null,
+                              threadDisposition: "reusable" as const,
+                            },
+                          ]
+                        : mode === "stop-during-recovery"
+                          ? []
+                          : [
+                              {
+                                type: "turn.terminal" as const,
+                                driver: claudeDriver,
+                                providerThreadId,
+                                providerTurnId: secondTurnId,
+                                runOrdinal: 1,
+                                status: "failed" as const,
+                                failureItemOrdinal: 102,
+                                failure: makeProviderFailure({
+                                  code: "cyber_refusal",
+                                  message: "Safeguards flagged response again. Details: `[cyber]`",
+                                }),
+                                threadDisposition: "reusable" as const,
+                              },
+                            ]),
+                    ]),
               ),
-              Effect.as({ providerThread: recoveredProviderThread, started: true }),
+              Effect.as({
+                providerThread: recoveredProviderThread,
+                started: mode !== "stop-aborts-dispatch",
+              }),
             ),
           message: {
             messageId: MessageId.make(`message:cyber-recovery:${mode}`),
@@ -5694,7 +5706,7 @@ it.effect.each(["recovers", "second-block-stops", "stop-during-recovery"] as con
         runUpdates[0]?.payload.status,
         mode === "recovers"
           ? "completed"
-          : mode === "stop-during-recovery"
+          : mode === "stop-during-recovery" || mode === "stop-aborts-dispatch"
             ? "interrupted"
             : "failed",
       );

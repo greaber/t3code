@@ -21123,6 +21123,41 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         if (unrelatedTerminal.status === "failed") {
           assert.equal(unrelatedTerminal.failure.code, "api_error_500");
         }
+
+        // Turn 3 hits a cyber refusal whose result frame has is_error: false and stop_reason: "refusal".
+        yield* harness.runtime.startTurn(turn(3));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "stream_event",
+            event: {
+              type: "message_delta",
+              delta: {
+                stop_reason: "refusal",
+                stop_details: { type: "refusal", category: "cyber" },
+              },
+              usage: {},
+            },
+            parent_tool_use_id: null,
+            uuid: "00000000-0000-4000-8000-000000000c15",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...makeResultFrame({
+              uuid: "00000000-0000-4000-8000-000000000c16",
+              result: "",
+              isError: false,
+              terminalReason: "completed",
+            }),
+            stop_reason: "refusal",
+          }),
+        );
+        const nonErrorRefusalTerminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(nonErrorRefusalTerminal.status, "failed");
+        if (nonErrorRefusalTerminal.status === "failed") {
+          assert.equal(nonErrorRefusalTerminal.failure.code, "cyber_refusal");
+        }
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

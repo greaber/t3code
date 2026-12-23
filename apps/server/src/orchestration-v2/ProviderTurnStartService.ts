@@ -2726,6 +2726,7 @@ export const layer: Layer.Layer<
           turnInput: Parameters<typeof session.startTurn>[0],
           compact = false,
           textOverride?: string,
+          stopOnInterruptRequest = false,
         ) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
@@ -2748,7 +2749,7 @@ export const layer: Layer.Layer<
           });
           if (
             !(yield* isCurrentAttemptInStatus("running")) ||
-            (yield* runControls.hasUnpairedRunInterruptRequest())
+            (stopOnInterruptRequest && (yield* runControls.hasUnpairedRunInterruptRequest()))
           ) {
             yield* delivery.unsent.pipe(
               Effect.catchCause(() =>
@@ -3014,8 +3015,7 @@ export const layer: Layer.Layer<
                   !(yield* isCurrentAttemptInStatus("running")) ||
                   (yield* runControls.hasUnpairedRunInterruptRequest()) ||
                   (yield* hasPendingWork(recovery.providerThread)) ||
-                  (session.driver === "codex" &&
-                    recovery.providerThread.goal?.status === "active") ||
+                  recovery.providerThread.goal?.status === "active" ||
                   (recovery.turnInput.message.createdBy === "agent" &&
                     recovery.turnInput.message.creationSource === "provider")
                 ) {
@@ -3329,15 +3329,21 @@ export const layer: Layer.Layer<
                   const ownProviderThreadIds = new Set(
                     projection.providerThreads.map((candidate) => candidate.id),
                   );
+                  const keptCrossThreadHandoffs = effectiveHandoffs.filter(
+                    (candidate) =>
+                      candidate.strategy === "fork_delta_summary" ||
+                      candidate.strategy === "manual_context" ||
+                      candidate.fromProviderThreadIds.some(
+                        (sourceId) => !ownProviderThreadIds.has(sourceId),
+                      ),
+                  );
                   effectiveHandoffs = [
+                    ...keptCrossThreadHandoffs.filter(
+                      (candidate) => candidate.targetRunId !== run.id,
+                    ),
                     cyberHandoff,
-                    ...effectiveHandoffs.filter(
-                      (candidate) =>
-                        candidate.strategy === "fork_delta_summary" ||
-                        candidate.strategy === "manual_context" ||
-                        candidate.fromProviderThreadIds.some(
-                          (sourceId) => !ownProviderThreadIds.has(sourceId),
-                        ),
+                    ...keptCrossThreadHandoffs.filter(
+                      (candidate) => candidate.targetRunId === run.id,
                     ),
                   ];
                 }
@@ -3374,6 +3380,7 @@ export const layer: Layer.Layer<
                   },
                   false,
                   recoveryTextOverride,
+                  true,
                 ).pipe(
                   Effect.catchCauseIf(
                     (cause) => !Cause.hasInterruptsOnly(cause),

@@ -2078,6 +2078,7 @@ export const layer: Layer.Layer<
               (yield* Ref.get(activeChildSubagents)).size === 0 &&
               (yield* Ref.get(activeChildProviderTurns)).size === 0 &&
               !(yield* threadHasPendingBackgroundWork);
+            let settledEvent: ProviderTerminalEvent = event;
             if (
               canRecoverCyberBlock &&
               recoverCyberBlockedSession !== undefined &&
@@ -2124,10 +2125,27 @@ export const layer: Layer.Layer<
                 return;
               }
               yield* Ref.update(eventRouting, (state) => ({ ...state, rootTurnEnded: true }));
+              const stoppedDuringRecovery =
+                input.hasUnpairedRunInterruptRequest !== undefined &&
+                (yield* input
+                  .hasUnpairedRunInterruptRequest()
+                  .pipe(Effect.orElseSucceed(() => false)));
+              if (stoppedDuringRecovery) {
+                settledEvent = {
+                  type: "turn.terminal",
+                  driver: event.driver,
+                  providerThreadId: event.providerThreadId,
+                  providerTurnId: event.providerTurnId,
+                  runOrdinal: event.runOrdinal,
+                  status: "interrupted",
+                  failure: null,
+                  threadDisposition: event.threadDisposition,
+                };
+              }
             }
-            yield* Ref.set(terminalEvent, event);
+            yield* Ref.set(terminalEvent, settledEvent);
             yield* Ref.set(rootTerminalSeen, true);
-            yield* finalizeRootRun(event);
+            yield* finalizeRootRun(settledEvent);
           }
           if (event.type === "background_work.updated") {
             if (event.pending) {
