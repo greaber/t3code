@@ -419,11 +419,43 @@ class GuardedUpdate(unittest.TestCase):
             self.commit(lab, pid)
             self.finish(lab, threads, before)
 
+    def test_a_reservation_that_is_given_up_loses_nothing_claude_asked_meanwhile(self):
+        with self.lab() as (lab, pid):
+            lab.stage(lab.versions[-1])
+            project, = lab.rows("SELECT project_id FROM projection_projects")[0]
+            busy = lab.start("fall")
+            thread = json.loads(lab.tool("t3_thread_launch", projectId=project, title="late", message="script: late",
+                                         runtimeMode="approval-required", modelSelection=dict(
+                                             instanceId="claudeAgent", model=MODEL, options=dict(effort="low"))))["threadId"]
+            lab.model.wait(lambda: lab.model.runs("fall-fg") and any(script == "late" for script, *_ in lab.model.requests), "both turns")
+            self.settles(lab, pid, dict(allowed=True, moves=dict(claudeAgent=2), waits={}, cuts={}))
+            commands = lambda: [status for status, in lab.rows(
+                "SELECT status FROM orchestration_v2_projection_turn_items WHERE thread_id=? AND type='command_execution' ORDER BY rowid", busy)]
+            before = commands()
+            with lab.ask(pid, "reserve", lab.versions[-1]) as (held, _):
+                self.assertEqual(len(held["ready"]), 2)
+                # One command ends, and the other turn asks for permission. The server hears of neither.
+                command, = lab.model.runs("fall-fg")
+                lab.model.release("late", "fall-fg")
+                deadline = time.monotonic() + 5
+                while alive(command):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                time.sleep(1)
+                self.assertEqual((commands(), lab.pending(thread)), (before, []))
+            deadline = time.monotonic() + 15
+            while not (asked := lab.pending(thread)) or commands() != [*before[:-1], "completed", "running"]:
+                self.assertLess(time.monotonic(), deadline, (asked, commands()))
+                time.sleep(0.05)
+            lab.dispatch(type="runtime-request.respond", threadId=thread, requestId=asked[0], decision="accept")
+            lab.model.wait(lambda: lab.model.runs("late-fg"), "the approved command")
+
     def test_a_program_an_idle_agent_left_holds_it_back_but_an_mcp_server_does_not(self):
         with self.lab() as (lab, pid):
             lab.stage(lab.versions[-1])
             free = dict(allowed=True, moves={}, waits={}, cuts={})
-            left = dict(allowed=False, moves={}, waits={"an idle agent left a program running": 1}, cuts={})
+            left = lambda agent, **thread: dict(allowed=False, moves={}, waits={"an idle agent left a program running": 1}, cuts={},
+                                                left=[dict(agent=agent, **thread, programs=[Path("/usr/bin/python3").resolve().name])])
             running = lambda agent: [int(line) for line in (lab.home / f"{agent}-helpers").read_text().split() if alive(int(line))]
 
             lab.start("nothing")
@@ -432,16 +464,16 @@ class GuardedUpdate(unittest.TestCase):
             self.settles(lab, pid, free)
             self.assertTrue(running("claude") and running("codex"))
 
-            lab.start("leave")
+            thread = lab.start("leave")
             lab.model.wait(lambda: lab.model.runs("claude-left"), "a program Claude left")
-            self.settles(lab, pid, left)
+            self.settles(lab, pid, left("claude", threadId=thread))
             lab.model.release("claude-left")
             self.settles(lab, pid, free)
 
             # Every Codex thread shares this process, and no thread of its own leads to it.
             lab.codex.command = lab.model.detach
             self.codex(lab)
-            self.settles(lab, pid, left)
+            self.settles(lab, pid, left("codex"))
             lab.model.release("codex1")
             self.settles(lab, pid, free)
 
