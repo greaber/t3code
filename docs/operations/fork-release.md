@@ -97,11 +97,9 @@ Leave activation to the watcher.
 
 ### Installing the watcher
 
-1. Set `T3CODE_DURABLE_CODEX=1`, `T3CODE_DURABLE_CLAUDE=1` and `T3CODE_RESTART_READINESS=1` in
-   `~/.t3/service.env` (mode `0600`) and restart the server. Sessions that are open at that moment
-   can't be converted, so this one restart interrupts them. A later change to the file also keeps
-   running agents from moving until the next restart.
-2. Keep the old watcher and install the new one:
+Installing it needs no server restart and changes nothing by itself.
+
+1. Keep the old watcher and install the new one:
 
    ```bash
    cp -pn ~/.local/bin/t3-restart-when-idle ~/.local/bin/t3-restart-when-idle.before
@@ -109,10 +107,10 @@ Leave activation to the watcher.
    systemctl --user try-restart t3-restart-when-idle.service
    ```
 
-3. It only reports now. It never reserves or restarts anything, and an update stays staged. Compare
-   its journal with what you know was running. After every two hours it says how often it could have
+2. It only reports now. It never reserves or restarts anything, and an update stays staged. Compare
+   its journal with what you know was running. Every two hours it says how often it could have
    restarted.
-4. Let it act with `systemctl --user edit t3-restart-when-idle.service`:
+3. Let it act with `systemctl --user edit t3-restart-when-idle.service`:
 
    ```ini
    [Service]
@@ -120,7 +118,12 @@ Leave activation to the watcher.
    ```
 
    Then run `systemctl --user try-restart t3-restart-when-idle.service`. Remove the line and do the
-   same to go back to reporting.
+   same to go back to reporting. The first line of `t3-restart-when-idle` says which one it is.
+
+To update while agents work, the server needs `T3CODE_DURABLE_CODEX=1`, `T3CODE_DURABLE_CLAUDE=1` and
+`T3CODE_RESTART_READINESS=1` in `~/.t3/service.env` (mode `0600`). It reads them when it starts, and
+sessions that are open at that moment can't be converted, so set them before a restart that happens
+anyway. A later change to the file keeps running agents from moving until the next restart.
 
 To go back to the previous watcher, put its file back and restart the unit. Both keep their records of
 skipped and attempted updates in the same form, and servers still answer both. The unit's variable
@@ -172,25 +175,36 @@ the original recipient.
 After activation, verify the running version, the private `restart-<pid>.sock` in the state
 directory and the active `t3-restart-when-idle.path` unit.
 
-Run `~/.local/bin/t3-restart-when-idle` without arguments to see what the update waits for and for how
-long. It changes nothing. The journal of `t3-restart-when-idle.service` says so whenever that changes.
+Run `~/.local/bin/t3-restart-when-idle` without arguments. It says whether the watcher may act, what the
+update waits for right now and what the watcher itself said last. It changes nothing. The journal of
+`t3-restart-when-idle.service` has the history.
 
 - **Who decides.** The server answers what a restart would move, wait for and cut, and reserves it. See
   [What a restart would move](#what-a-restart-would-move). The watcher checks every 30 seconds, and
   asks for at most one reservation each time.
 - **What the watcher adds.** It checks that systemd runs this server and will start the staged version,
   that this version is complete and passes its preflight, and that the server itself runs no program,
-  such as a clone. It looks again while the restart is reserved.
-- **Afterwards.** It verifies the new server and that every moved turn went on. If the same server
-  still runs a minute after the request, nothing was restarted, and it tries again. Any other failure
-  leaves the staging `attempted`, and it never tries that one again. Check the service before you
-  stage again.
+  such as a clone. It looks again while the restart is reserved. A program that runs for less than a
+  few seconds, or starts in the last second, can be cut.
+- **Afterwards.** It verifies the new server, and that every moved turn went on: the new server has to
+  have taken over its session, and cancelled none of its background work. Otherwise it names the
+  threads to check.
+- **No restart after a request.** The launcher can refuse, and the same server goes on. The request held
+  every agent for up to 30 seconds, so the next one waits ten minutes. After three in a row the watcher
+  stops for this update. See why in `~/.t3/userdata/logs/boot-service.log`, then run it with `--arm`.
+- **`attempted`.** The restart was requested, and the watcher doesn't know that it failed harmlessly. It
+  never tries this staging again. If it says so and nothing about the outcome, it was itself stopped in
+  between, and a notice is lost. Check by hand that `~/.t3/userdata/server-runtime.json` names the new
+  version, that its process runs, and that no thread was left interrupted. Stage the release again if
+  the old version still runs.
 - **Without a reservation.** Servers before `0.1.13-grant.37`, a downgrade and a server that has
-  `T3CODE_RESTART_READINESS` or `T3CODE_DURABLE_CODEX` switched off take no questions. The watcher then
-  waits until no agent, terminal or other work was open for ten checks in a row, and restarts the
-  service. An agent stays open for 30 minutes after its last turn.
+  `T3CODE_RESTART_READINESS` or `T3CODE_DURABLE_CODEX` switched off can't tell what a restart would
+  interrupt. The watcher then waits until no agent, terminal, device tool or other work was open for
+  five minutes, and restarts the service. An agent stays open for 30 minutes after its last turn.
+- **Preview pages never hold an update back.** An open page, a download or a recording in a preview can
+  be lost. Waiting for every open one could hold updates for half an hour at a time.
 - **A restart that never happened** can leave `~/.t3/runtime/desktop-update-restart` behind, which
-  blocks every reservation. The watcher removes it once it is a minute old.
+  blocks every reservation. A watcher that may act removes it once it is a minute old.
 
 To stage a release from an agent, with `version` set to it and the watcher active, run
 `t3 update "$version" </dev/null`. If an unmarked shell inherited the service’s

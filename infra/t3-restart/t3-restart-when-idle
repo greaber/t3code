@@ -2,8 +2,8 @@
 """Activates a staged T3 update once the running server says that nothing would be lost.
 
 A user systemd path unit starts it for each staged update. The server decides (RestartAnswer.ts).
-This only checks what the server can't know about itself. It just reports what it would do until
-T3_RESTART_ACT=1 is set in its unit.
+This only checks what the server can't know about itself. Until T3_RESTART_ACT=1 is set in its unit it
+just reports what it would do.
 """
 import argparse
 from collections import Counter
@@ -35,10 +35,15 @@ MARKER = RT / ".restart-pending"
 RESTARTING = RT / "desktop-update-restart"
 ACT = "T3_RESTART_ACT"
 SAMPLE = 30
-CALM = 10  # Checks in a row without anything open, for a server that takes no questions.
+CLOSED = 5 * 60  # How long nothing may be open where the server can't tell what a restart would interrupt.
 LONG_WAIT = 2 * 60 * 60
-REPLY = 12  # The server hangs up after ten seconds.
+# A reservation ends after ten seconds, and the server's last check needs some of them.
+REPLY, HELD = 12, 6
+# A request that leads nowhere holds every agent for up to 30 s.
+RETRY, TRIES = 10 * 60, 3
 AGENTS = {"acp": "ACP", "claudeAgent": "Claude"}
+REPORTS = "off, only reporting what it would do"
+STOPPED = f"{TRIES} requests in a row led to no restart, so this update is not tried again. Check the service, then run this with --arm"
 
 
 class Cancel(Exception):
@@ -61,13 +66,34 @@ def say(text):
     print(text, flush=True)
 
 
+def tell(text):
+    """Says it in the journal, and keeps it for the status."""
+    say(text)
+    write("said", f"{time.time()}\n{text}\n")
+
+
+def write(name, text):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (STATE / f"{name}.tmp").write_text(text)
+    (STATE / f"{name}.tmp").replace(STATE / name)
+
+
+def read(name):
+    try:
+        return (STATE / name).read_text().splitlines()
+    except FileNotFoundError:
+        return []
+
+
 def grant_version(version):
     match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-grant\.(\d+)", version)
     return tuple(map(int, match.groups())) if match else None
 
 
-# Before this one a reservation could lose what an agent asked meanwhile.
-ANSWERS = grant_version("0.1.13-grant.37")
+def answers(current, target):
+    """Whether this server decides itself. Before .37 a reservation could lose what an agent asked meanwhile."""
+    current, target = grant_version(current), grant_version(target)
+    return current and target and grant_version("0.1.13-grant.37") <= current < target
 
 
 def database():
@@ -84,7 +110,7 @@ def snapshot():
     require(re.fullmatch(r"[a-f0-9]{32}", info["InvocationID"]), "Missing service identity.")
     require(MARKER.is_file(), "No staged restart pending.")
     version = MARKER.read_text().strip()
-    require(grant_version(version), "Unexpected version.")
+    require(grant_version(version), "The staged version is not one of this fork's releases.")
     selection = json.loads((RT / "service-state.json").read_text())
     require(selection["activeVersion"] == version and not selection.get("update"),
             "The selected version changed or another update is in progress.")
@@ -106,8 +132,9 @@ def snapshot():
 
 
 def jobs_now(group, current):
+    """What the server itself runs, and what of that it answers for."""
     runtime = RT / "versions" / current
-    jobs, terminals = Counter(), 0
+    jobs, answered = Counter(), Counter()
     for pid in {pid for members in group.rglob("cgroup.procs") for pid in members.read_text().split()}:
         proc = PROC / pid
         try:
@@ -123,13 +150,14 @@ def jobs_now(group, current):
             jobs[name] += 1
             continue
         if terminal:
-            terminals += 1
+            answered["terminal"] += 1
+        elif any(Path(arg).is_relative_to(BASE / "tools") for arg in args[:2]):
+            answered["device tool"] += 1
         elif not (exe == runtime / "t3" or exe.is_relative_to(runtime / "resource-monitor")
-                  # A shell that ends a Claude whose server is gone, and T3's device tools. The server
-                  # reports an open device session.
-                  or "t3-claude" in args or any(Path(arg).is_relative_to(BASE / "tools") for arg in args[:2])):
+                  # The shell that ends a Claude whose server is gone.
+                  or (args[0], args[1:2], args[3:4]) == ("/bin/sh", ["-c"], ["t3-claude"])):
             jobs[exe.name] += 1
-    return jobs, terminals
+    return jobs, answered
 
 
 def server_jobs(group, current, patience):
@@ -139,9 +167,9 @@ def server_jobs(group, current, patience):
     """
     deadline = time.monotonic() + patience
     while True:
-        jobs, terminals = jobs_now(group, current)
+        jobs, answered = jobs_now(group, current)
         if not jobs or time.monotonic() >= deadline:
-            return jobs, terminals
+            return jobs, answered
         time.sleep(0.2)
 
 
@@ -149,7 +177,7 @@ def counted(names):
     return ", ".join(name if n == 1 else f"{n} {name}" for name, n in sorted(names.items()))
 
 
-def another_restart():
+def another_restart(act):
     """Why someone else's restart holds this one up. One that never happened blocks for good otherwise."""
     try:
         marker = RESTARTING.lstat()
@@ -158,9 +186,9 @@ def another_restart():
     if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.getuid() or marker.st_size
             or marker.st_mode & 0o022 or time.time() - marker.st_mtime < 60):  # updateHandoff.ts
         return "another restart is under way"
-    if acts():
+    if act:
         RESTARTING.unlink(missing_ok=True)
-        say("Removed the marker of a restart that never happened.")
+        tell("Removed the marker of a restart that never happened.")
         return None
     return "the marker of a restart that never happened is in the way"
 
@@ -222,7 +250,7 @@ def reasons_of(answer):
         found.append(f"an idle {agent_name(owner['agent'])} left {', '.join(owner['programs'])} running{thread}")
     for agent, cut in answer["cuts"].items():
         if cut["running"]:
-            found.append(f"{agent_name(agent)}: {plural(cut['running'], 'turn')} can't move and would lose something that runs")
+            found.append(f"{agent_name(agent)}: {plural(cut['running'], 'turn')} can't move, and a restart would lose something of it")
     if not answer["allowed"] and not found:
         found.append("the server gives no reason")
     return found
@@ -236,7 +264,7 @@ def effects_of(answer):
 
 
 def open_work(group):
-    """Everything that could be lost on a server that takes no questions: whatever is open at all."""
+    """Everything that could be lost where the server can't tell: whatever is open at all."""
     agents = Counter()
     for scope in (group.parent / "app-t3code.slice").rglob("*.scope"):
         # An agent stays open for a while after its last turn.
@@ -244,11 +272,13 @@ def open_work(group):
             if any(members.read_text().strip() for members in scope.rglob("cgroup.procs")):
                 agents[re.sub(r"^t3code-|-[0-9a-f]{8}\.scope$", "", scope.name)] += 1
     del agents["preview-browser"]
-    found = [f"open agents: {counted(agents)}"] if agents else []
+    found = [f"{plural(n, f'open {agent_name(agent)} session')}" for agent, n in sorted(agents.items())]
     with database() as db:
         db.execute("PRAGMA query_only = ON")
         for what, query in {
-            "a running turn": "orchestration_v2_projection_runs WHERE status IN ('preparing','starting','running')",
+            # Repeated for the partial index over unfinished runs.
+            "a running turn": """orchestration_v2_projection_runs WHERE status IN ('preparing','starting','running','waiting')
+                AND status IN ('queued','preparing','starting','running','waiting')""",
             "queued server work": "orchestration_v2_effect_outbox WHERE status IN ('pending','running')",
             "a workflow": "workflow_runs WHERE status NOT IN ('completed','stopped','skipped','cancelled')",
             "a webhook": "scheduled_task_webhook_pending",
@@ -258,19 +288,17 @@ def open_work(group):
     return found
 
 
-def look(identity, group):
-    """What the update waits for, and the server's answer. None if this server takes no questions."""
+def look(identity, group, act=False):
+    """What the update waits for, and the server's answer. None if this server can't tell. Changes nothing unless told to act."""
     _, pid, current, target = identity
-    jobs, terminals = server_jobs(group, current, 5)
+    jobs, answered = server_jobs(group, current, 5)
     found = [f"the server itself runs {counted(jobs)}"] if jobs else []
-    if (blocked := another_restart()):
+    if (blocked := another_restart(act)):
         found.append(blocked)
-    if guard_socket(pid) and ANSWERS <= grant_version(current) < grant_version(target):
+    if guard_socket(pid) and answers(current, target):
         with question(identity, "answer") as (answer, _):
             return found + reasons_of(answer), answer
-    if terminals:
-        found.append("an open terminal")
-    return found + open_work(group), None
+    return found + [plural(n, f"open {what}") for what, n in sorted(answered.items())] + open_work(group), None
 
 
 def stamp(target):
@@ -289,16 +317,22 @@ def preflight(target):
     return installed
 
 
+def unchanged(identity, group, key, installed):
+    require(snapshot() == (identity, group) and key == generation(), "The service or the update changed.")
+    require(stamp(identity[3]) == installed, "The staged version changed.")
+
+
 def reserve(identity, group, key, installed):
-    """Asks for the restart and returns the runs that must go on. Raises Cancel if it won't happen."""
-    target = identity[3]
+    """Asks for the restart and returns what it moves. Raises Cancel if it won't happen."""
+    target, started = identity[3], time.monotonic()
     with question(identity, "reserve") as (held, peer):
         require("ready" in held, "Not reserved: " + "; ".join(reasons_of(held)) + ".")
         # The server admits nothing new now. What it can't see has to be checked again.
-        require(snapshot() == (identity, group) and key == generation(), "The service or the update changed.")
         jobs, _ = server_jobs(group, identity[2], 1)
         require(not jobs, f"The server itself runs {counted(jobs)}.")
-        require(stamp(target) == installed, "The staged version changed.")
+        unchanged(identity, group, key, installed)
+        moved = held_runs(held["ready"])
+        require(time.monotonic() - started < HELD, "Checking everything again took too long for one reservation.")
         # The request can reach the launcher and its acknowledgement still get lost.
         record(key, "attempted")
         reply = b""
@@ -308,9 +342,15 @@ def reserve(identity, group, key, installed):
         if reply == b"declined\n":
             record(key, "declined")
             raise Cancel("The server declined at the last check.")
-        say(f"Requested the restart into {target}: {effects_of(held)}." if reply == b"requested\n"
-            else "The server did not confirm the request. Checking what happened.")
-        return held["ready"]
+        tell(f"Requested the restart into {target}: {effects_of(held)}." if reply == b"requested\n"
+             else "The server did not confirm the request. Checking what happened.")
+        return moved
+
+
+def tries(key):
+    """How many requests in a row led to no restart, and when the last one was."""
+    saved = read("tries")
+    return (int(saved[1]), float(saved[2])) if saved[:1] == [key] else (0, 0)
 
 
 def restart(identity):
@@ -328,7 +368,7 @@ def restart(identity):
 
 
 def verify_restart(identity, pause=time.sleep):
-    """False if the same server still runs. The launcher only acts within 15 s of a request."""
+    """The new server's pid. None if the same server still runs: the launcher only acts within 15 s of a request."""
     _, old_pid, _, target = identity
     command = RT / "versions" / target / "t3"
     for attempt in range(90):
@@ -337,12 +377,12 @@ def verify_restart(identity, pause=time.sleep):
             if (server["serverVersion"] == target and server["serviceManaged"] is True
                     and str(server["pid"]) != old_pid and not MARKER.exists()
                     and (PROC / str(server["pid"]) / "exe").readlink() == command):
-                say(f"Running {target}. Finished.")
-                return True
+                tell(f"Running {target}. Finished.")
+                return server["pid"]
         if attempt >= 30:
             with contextlib.suppress(Cancel, *UNREADABLE):
                 if snapshot()[0] == identity:
-                    return False
+                    return None
         pause(2)
     raise RuntimeError("Could not verify the new service. No automatic retry.")
 
@@ -356,13 +396,10 @@ def generation():
 
 
 def disposition(key):
-    try:
-        record = (STATE / "last").read_text().splitlines()
-    except FileNotFoundError:
-        return None
-    if len(record) != 2 or record[1] not in ("skipped", "attempted"):
+    record = read("last")
+    if record and (len(record) != 2 or record[1] not in ("skipped", "attempted")):
         raise ValueError("Invalid idle restart record")
-    return record[1] if record[0] == key else None
+    return record[1] if record[:1] == [key] else None
 
 
 THREAD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9%._:-]*")
@@ -385,12 +422,10 @@ def require_local_thread(thread):
 
 
 def notification(key):
-    try:
-        staging, thread = (STATE / "notify").read_text().splitlines()
-    except FileNotFoundError:
+    saved = read("notify")
+    if saved[:1] != [key]:
         return None
-    if staging != key:
-        return None
+    _, thread = saved
     if not THREAD_ID.fullmatch(thread):
         raise ValueError("Invalid notification thread")
     return thread
@@ -410,20 +445,17 @@ def record(key, action, thread=None):
             require(prior != "attempted", "Already attempted. Check the service before staging again.")
             if prior == "skipped":
                 (STATE / "last").unlink()
+            (STATE / "tries").unlink(missing_ok=True)
             return
         require(not prior, f"This update was already {prior}.")
         if action == "notify":
             require(THREAD_ID.fullmatch(thread), "Invalid thread id.")
             require(notification(key) in (None, thread), "Another thread is already waiting.")
-            tmp = STATE / "notify.tmp"
-            tmp.write_text(f"{key}\n{thread}\n")
-            tmp.replace(STATE / "notify")
+            write("notify", f"{key}\n{thread}\n")
             return
         if action == "skipped":
             (STATE / "notify").unlink(missing_ok=True)
-        tmp = STATE / "last.tmp"
-        tmp.write_text(f"{key}\n{action}\n")
-        tmp.replace(STATE / "last")
+        write("last", f"{key}\n{action}\n")
 
 
 @contextlib.contextmanager
@@ -469,103 +501,113 @@ def original_consumed(fd):
     return False
 
 
-def went_on(runs):
-    """Whether the new server took over every run. One that it couldn't is interrupted."""
-    with contextlib.suppress(OSError, sqlite3.Error), database() as db:
-        found = db.execute("""
-            SELECT count(*) FROM orchestration_v2_projection_runs
-            WHERE run_id IN (SELECT value FROM json_each(?)) AND status IN ('running','waiting','completed')
-        """, (json.dumps(runs),)).fetchone()[0]
-        return found == len(runs)
-    return False
+def held_runs(runs):
+    """The runs, where the server's records end now, and which of the runs are active."""
+    with database() as db:
+        last, = db.execute("SELECT coalesce(max(sequence), 0) FROM orchestration_events").fetchone()
+        return runs, last, {run for run, in db.execute("""
+            SELECT run_id FROM orchestration_v2_projection_runs WHERE run_id IN (SELECT value FROM json_each(?))
+              AND status IN ('queued','preparing','starting','running','waiting')
+        """, (json.dumps(runs),))}
 
 
-def report_activation(key, target, runs, events):
+def check_moved(runs, last, active):
+    """The threads whose moved turn or background work was cut, and those where nothing shows that it went on."""
+    with database() as db:
+        rows = db.execute("""
+            WITH later AS (SELECT stream_id, event_type FROM orchestration_events WHERE aggregate_kind='thread' AND sequence > ?)
+            SELECT run_id, thread_id, status,
+                   EXISTS (SELECT 1 FROM later WHERE stream_id=thread_id AND event_type='provider-session.attached'),
+                   EXISTS (SELECT 1 FROM later WHERE stream_id=thread_id AND event_type='run.background-work-cancelled')
+            FROM orchestration_v2_projection_runs WHERE run_id IN (SELECT value FROM json_each(?))
+        """, (last, json.dumps(runs))).fetchall()
+    cut, unknown = set(), set()
+    for run, thread, status, rejoined, cancelled in rows:
+        # Recovery interrupts a run that it couldn't move. An ended one only shows by its background work.
+        if cancelled or (run in active and status not in ("running", "waiting", "completed")):
+            cut.add(thread)
+        elif not rejoined:
+            unknown.add(thread)
+    return cut, unknown
+
+
+def report_activation(key, target, pid, moved, events, pause):
     outcome = "activated successfully."
-    if runs:
-        if went_on(runs):
-            say(f"All {plural(len(runs), 'moved turn')} went on.")
+    if moved and moved[0]:
+        # The new server opens this once it has taken over or given up every session.
+        for _ in range(30):
+            if guard_socket(pid):
+                break
+            pause(2)
+        found = [f"{what} in {', '.join(sorted(threads))}"
+                 for what, threads in zip(("cut", "not confirmed"), check_moved(*moved)) if threads]
+        if found:
+            tell(f"Not every moved turn went on: {'; '.join(found)}. Check these threads.")
+            outcome = "activated, but some moved turns were cut or not confirmed. Check recovery before resuming paused work."
         else:
-            say("Could not confirm that every moved turn went on. Check recovery.")
-            outcome = "activated with moved turns unconfirmed. Check recovery before resuming paused work."
+            tell(f"Every moved turn went on ({len(moved[0])}).")
 
     # A claim is attempted at most once, even when delivery times out. Never
     # resume work for a different staging, including a re-install of this version.
     thread = notification(key)
     if thread and not MARKER.exists() and disposition(key) == "attempted":
         if not original_consumed(events):
-            say("Cannot confirm the original staging. Activation notice suppressed.")
+            tell("Cannot confirm the original staging. Activation notice suppressed.")
             return
         message = f"[T3 Code automated update. No additional approval.] T3 {target} {outcome}"
         subprocess.run([RT / "versions" / target / "t3", "thread", "send", "--base-dir", BASE,
                         "--json", thread, message], check=True, timeout=30, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        say("Activation notice sent.")
+        tell("Activation notice sent.")
 
 
-def activate(identity, group, key, installed, pause):
-    """Restarts into the staged version: with the server's reservation, or without if `installed` is None."""
+def close(identity, group, key, installed):
+    """Restarts a server on which nothing is open. Its own launcher checks none of this."""
     target = identity[3]
-    runs = []
+    reasons, answer = look(identity, group)
+    require(not reasons and answer is None, "Something was opened at the last moment.")
+    unchanged(identity, group, key, installed)
+    output("systemctl", "--user", "daemon-reload")
+    require(output("systemctl", "--user", "show", "t3code.service", "-p", "ExecStart", "--value")
+            .startswith(f"{{ path={RT / 'versions' / target / 't3'} ;"), "systemd would not start the staged version.")
+    record(key, "attempted")
+    tell(f"Nothing was open for {lasted(CLOSED)}. Restarting into {target}.")
+    restart(identity)
+
+
+def activate(identity, group, key, installed, decided, pause):
+    """Restarts into the staged version, with the server's reservation if it decided that."""
+    moved = None
     with staging_events() as events:
-        if installed:
-            runs = reserve(identity, group, key, installed)
-        else:
-            record(key, "attempted")
-            say(f"Nothing was open for {CALM} checks. Restarting into {target}.")
         try:
-            if not installed:
-                restart(identity)
-            if not verify_restart(identity, pause):
-                # Its launcher refused, or the server gave up on the request.
-                record(key, "declined")
-                raise Cancel("The same server still runs, so nothing was restarted.")
+            if decided:
+                moved = reserve(identity, group, key, installed)
+            else:
+                close(identity, group, key, installed)
+            pid = verify_restart(identity, pause)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            say(f"Restart or verification failed ({type(exc).__name__}). Check service status. No retry for this staging.")
+            if disposition(key) != "attempted":
+                raise
+            tell(f"Restart or verification failed ({type(exc).__name__}). Check the service. No retry for this update.")
             return
+        if pid is None:
+            # The launcher refused, or the server gave up on the request.
+            record(key, "declined")
+            write("tries", f"{key}\n{tries(key)[0] + 1}\n{time.time()}\n")
+            raise Cancel("The same server still runs, so nothing was restarted.")
         try:
-            report_activation(key, target, runs, events)
+            report_activation(key, identity[3], pid, moved, events, pause)
         except UNREADABLE as exc:
-            say(f"Activated, but follow-up failed ({type(exc).__name__}). Check manually.")
+            tell(f"Activated, but follow-up failed ({type(exc).__name__}). Check manually.")
 
 
-def acts():
-    return os.environ.get(ACT) == "1"
+def acts(environment=os.environ):
+    return environment.get(ACT) == "1"
 
 
 def lasted(seconds):
     minutes = int(seconds // 60)
     return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
-
-
-class Journal:
-    """Says when the outcome of the checks changes, and sums them up every two hours."""
-
-    def __init__(self):
-        self.said = None
-        self.start(None)
-
-    def start(self, key):
-        self.key, self.checks, self.free, self.seen = key, 0, 0, Counter()
-        self.sums = staged_for() // LONG_WAIT
-
-    def note(self, reasons, text=None):
-        """What the update waits for, or the text if that is nothing."""
-        # Counts and threads change all the time.
-        kinds = sorted(re.sub(r"\b\d+ | \(\d+ turns?\)| in thread \S+", "", line) for line in reasons or [text])
-        self.checks += 1
-        self.free += not reasons
-        self.seen.update(set(kinds) if reasons else ())
-        now = "Waiting: " + "; ".join(reasons) if reasons else text
-        if kinds != self.said:
-            say(now)
-            self.said = kinds
-        if staged_for() // LONG_WAIT > self.sums:
-            self.sums = staged_for() // LONG_WAIT
-            often = "; ".join(f"{kind} ({n * 100 // self.checks}%)" for kind, n in self.seen.most_common(3))
-            say(f"Still staged after {lasted(staged_for())}. "
-                f"It could have restarted at {self.free * 100 // self.checks}% of {self.checks} checks. "
-                + (f"Mostly it waited for: {often}. " if often else "") + f"Now: {now}")
 
 
 def staged_for():
@@ -574,61 +616,123 @@ def staged_for():
     return 0
 
 
-def follow(*, pause=time.sleep):
+class Journal:
+    """Says when the outcome of the checks changes, and sums them up every two hours."""
+
+    def __init__(self, key=None):
+        self.key, self.said, self.checks, self.free, self.seen = key, None, 0, 0, Counter()
+        self.sums = staged_for() // LONG_WAIT
+
+    def note(self, reasons, text=None, free=False):
+        """What the update waits for, or the text if that is nothing. Only `free` means that it could restart."""
+        # Counts and threads change all the time.
+        kinds = sorted(re.sub(r"\b\d+ | \(\d+ turns?\)| in thread \S+|(?<=turn|sion|inal|tool)s\b", "", line) for line in reasons)
+        self.checks += 1
+        self.free += free
+        self.seen.update(set(kinds))
+        now = "Waiting: " + "; ".join(reasons) if reasons else text
+        if (kinds or free) != self.said:
+            tell(now)
+            self.said = kinds or free
+        if staged_for() // LONG_WAIT > self.sums:
+            self.sums = staged_for() // LONG_WAIT
+            often = "; ".join(f"{kind} ({n * 100 // self.checks}%)" for kind, n in self.seen.most_common(3))
+            tell(f"Still staged after {lasted(staged_for())}. "
+                 + ("" if acts() else f"It could have restarted at {self.free * 100 // self.checks}% of {self.checks} checks. ")
+                 + (f"Mostly it waited for: {often}. " if often else "") + f"Now: {now}")
+
+
+def follow(*, clock=time.monotonic, pause=time.sleep):
     journal = Journal()
-    passed, calm = None, 0
-    say("Restarting when nothing is lost." if acts() else f"Only reporting. Set {ACT}=1 to let it restart.")
+    passed = closed = None
+    checked = 0
+    say("Automatic restart: " + ("on" if acts() else REPORTS))
     while MARKER.exists():
-        idle, text = False, None
+        reasons, text, free = [], None, False
         try:
             key = generation()
             if key != journal.key:
-                journal.start(key)
+                journal = Journal(key)
                 say(f"Staged: {MARKER.read_text().strip()}.")
             held = disposition(key)
             require(not held, f"This update was {held}. Waiting for another one.")
             identity, group = snapshot()
             if passed != stamp(identity[3]):
                 passed = preflight(identity[3])
-            reasons, answer = look(identity, group)
-            idle = not reasons and answer is None
-            if idle and calm < CALM:
-                text = f"Nothing is open. Waiting for {CALM} checks in a row like this."
-            elif not reasons and acts():
-                activate(identity, group, key, None if idle else passed, pause)
-            elif not reasons:
-                text = f"Would restart into {identity[3]} now: {effects_of(answer) if answer else 'nothing is open'}."
+            reasons, answer = look(identity, group, acts())
+            if reasons or answer:
+                closed = None
+            # Something could have been open in a gap between the checks.
+            elif not closed or closed[1:] != (key, identity) or clock() - checked > 3 * SAMPLE:
+                closed = (clock(), key, identity)
+            checked = clock()
+            count, last = tries(key)
+            if reasons:
+                pass
+            elif closed and checked - closed[0] < CLOSED:
+                text = f"Everything is closed. It has to stay closed for {lasted(CLOSED)}."
+            elif not acts():
+                free, text = True, f"Would restart into {identity[3]} now: {effects_of(answer) if answer else 'nothing is open'}."
+            else:
+                require(count < TRIES, STOPPED)
+                require(time.time() - last >= RETRY, f"The last request led to no restart. The next one is {lasted(RETRY)} after it.")
+                activate(identity, group, key, passed, answer is not None, pause)
         except Cancel as exc:
             reason = str(exc).removesuffix(".")
-            reasons = [reason[:1].lower() + reason[1:]]
+            reasons, closed = [reason[:1].lower() + reason[1:]], None
         except UNREADABLE as exc:
-            reasons = [f"the state of the update can't be read ({type(exc).__name__})"]
-        calm = calm + 1 if idle else 0
+            reasons, closed = [f"the state of the update can't be read ({type(exc).__name__})"], None
         if MARKER.exists():
             if reasons or text:
-                journal.note(reasons, text)
+                journal.note(reasons, text, free)
             pause(SAMPLE)
 
 
-def status():
-    if not MARKER.exists():
-        return ["No staged restart pending."]
-    key = generation()
+def permission():
+    """Whether the watcher may act, as its unit says, or its process if that runs."""
+    if output("systemctl", "--user", "show", UNIT + ".path", "-p", "ActiveState", "--value") != "active":
+        return "off, the watcher is not enabled"
+    unit = dict(line.split("=", 1) for line in output(
+        "systemctl", "--user", "show", UNIT + ".service", "-p", "Environment,MainPID").splitlines())
+    environment = unit["Environment"].split()
+    with contextlib.suppress(OSError):
+        environment = (PROC / unit["MainPID"] / "environ").read_text(errors="replace").split("\0")
+    return "on" if acts(dict(item.split("=", 1) for item in environment if "=" in item)) else REPORTS
+
+
+def staged_status(key):
     identity, group = snapshot()
-    lines = [f"Running {identity[2]}. {identity[3]} was staged {lasted(staged_for())} ago."]
+    yield f"Running {identity[2]}. {identity[3]} was staged {lasted(staged_for())} ago."
     if notification(key):
-        lines.append("Activation notice armed for this staging.")
+        yield "A thread is told once it is active."
     if (held := disposition(key)):
-        return [*lines, f"This update was {held}."]
-    unit = output("systemctl", "--user", "show", "-p", "Environment", "--value", UNIT + ".service").split()
-    if f"{ACT}=1" not in unit:
-        lines.append(f"The watcher only reports. Set {ACT}=1 in {UNIT}.service to let it restart.")
-    reasons, answer = look(identity, group)
-    if not reasons:
-        return [*lines, f"Nothing holds it back: {effects_of(answer)}." if answer
-                else f"Nothing is open. It restarts after {CALM} checks in a row like this."]
-    return [*lines, "Waiting for:" if answer else "This server takes no questions, so everything has to end:",
-            *(f"- {reason}" for reason in reasons)]
+        yield f"This update was {held}, so it is not tried again."
+    elif tries(key)[0] >= TRIES:
+        yield STOPPED + "."
+    else:
+        reasons, answer = look(identity, group)
+        if reasons:
+            yield "It waits for:" if answer else "This server can't tell what a restart would interrupt, so everything has to be closed first:"
+            yield from (f"- {reason}" for reason in reasons)
+        else:
+            yield f"Right now nothing would be lost: {effects_of(answer)}." if answer else (
+                f"Everything is closed. It has to stay closed for {lasted(CLOSED)}.")
+
+
+def status():
+    yield "Automatic restart: " + permission()
+    said = read("said")
+    if not MARKER.exists():
+        yield "No update is staged."
+    else:
+        try:
+            yield from staged_status(generation())
+        except Cancel as exc:
+            yield str(exc)
+        # What it said about an earlier update says nothing about this one.
+        said = said if said and float(said[0]) >= time.time() - staged_for() else []
+    if said:
+        yield f"The watcher, {time.strftime('%d %b %H:%M', time.localtime(float(said[0])))}: {' '.join(said[1:])}"
 
 
 def main():
@@ -658,7 +762,6 @@ def main():
         record(generation(), "skipped" if args.cancel else "arm")
         say("Skipped this update." if args.cancel else "Automatic restart enabled for this update.")
     else:
-        say("Automatic restart: " + output("systemctl", "--user", "show", "-p", "ActiveState", "--value", UNIT + ".path"))
         for line in status():
             say(line)
 

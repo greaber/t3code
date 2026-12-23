@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import shlex
 import shutil
@@ -246,17 +247,18 @@ class ServiceLab(Lab):
         environment.pop("T3CODE_DURABLE_CLAUDE", None)
         unit.write_text("\n".join([
             "[Service]", "Type=simple", f"WorkingDirectory={self.repo}",
-            *(f'Environment="{key}={value}"' for key, value in environment.items()), f"EnvironmentFile={self.flags}",
+            # Unquoted, as the installer writes them. `t3 service restart` reads its home from here.
+            *(f"Environment={key}={value}" for key, value in environment.items()), f"EnvironmentFile={self.flags}",
             f"ExecStart={self.runtime / 'versions' / version / 't3'} __service-launcher",
             "KillMode=mixed", "Restart=always", "RestartSec=1",
             f"StandardOutput=append:{self.log}", f"StandardError=append:{self.log}", ""]))
 
-    def serving(self, version, seconds=60):
+    def serving(self, version, seconds=60, asks=True):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             with suppress(OSError, ValueError, KeyError):
                 state = json.loads((self.data / "server-runtime.json").read_text())
-                if state["serverVersion"] == version and alive(state["pid"]) and (self.data / f"restart-{state['pid']}.sock").exists():
+                if state["serverVersion"] == version and alive(state["pid"]) and (self.data / f"restart-{state['pid']}.sock").exists() == asks:
                     self.select(version)
                     return state["pid"]
             time.sleep(0.05)
@@ -369,13 +371,13 @@ class GuardedUpdate(unittest.TestCase):
               f"stopped in {stopped - committed:.1f} s, serving {serving - stopped:.1f} s later.")
 
     @contextmanager
-    def watcher(self, lab, script=WATCHER, act=False):
+    def watcher(self, lab, script=WATCHER, act=False, closed=300):
         """The running watcher, and a function that waits until it said something."""
         out = lab.home / "watcher.log"
         # A check every second instead of every thirty.
         code = f"""import sys, types
 watcher = types.ModuleType("watcher"); exec(open({str(script)!r}).read(), watcher.__dict__)
-watcher.SAMPLE = 1; sys.argv = ["watcher", "--follow"]; watcher.main()"""
+watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"]; watcher.main()"""
         with out.open("w") as log:
             process = subprocess.Popen([sys.executable, "-I", "-u", "-c", code], stdout=log, stderr=log, env=self.watcher_env(lab, act))
 
@@ -400,7 +402,13 @@ watcher.SAMPLE = 1; sys.argv = ["watcher", "--follow"]; watcher.main()"""
     def test_the_watcher_only_reports_until_it_may_act_and_waits_for_what_the_server_itself_runs(self):
         with self.lab() as (lab, pid):
             threads = [self.codex(lab), lab.start("fall")]
-            lab.model.wait(lambda: lab.model.runs("fall-fg"), "Claude command")
+            # This turn ends, and its job goes on.
+            ended = lab.start("idle")
+            lab.model.wait(lambda: lab.model.runs("fall-fg") and lab.model.runs("idle-bg"), "Claude commands")
+            deadline = time.monotonic() + 20
+            while [status for _, status in lab.runs(ended)] != ["completed"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
             before = [lab.runs(thread) for thread in threads]
             target = lab.versions[-1]
             shutil.copy("/usr/bin/sleep", lab.home / "clone")
@@ -410,22 +418,56 @@ watcher.SAMPLE = 1; sys.argv = ["watcher", "--follow"]; watcher.main()"""
                 (group / "cgroup.procs").write_text(str(clone.pid))
                 lab.stage(target)
                 with self.watcher(lab) as says:
-                    says("Only reporting.", "Waiting: the server itself runs clone")
+                    says("Automatic restart: off, only reporting what it would do", "Waiting: the server itself runs clone")
                     clone.kill()
                     clone.wait()
-                    says(f"Would restart into {target} now: moving 1 Claude turn, 1 Codex turn.")
+                    says(f"Would restart into {target} now: moving 2 Claude turns, 1 Codex turn.")
                     status = subprocess.run([sys.executable, "-I", WATCHER], capture_output=True, text=True, env=self.watcher_env(lab), timeout=60).stdout
-                    self.assertIn("Nothing holds it back: moving 1 Claude turn, 1 Codex turn.", status)
+                    self.assertIn("Right now nothing would be lost: moving 2 Claude turns, 1 Codex turn.", status)
                     time.sleep(2)
             finally:
                 clone.kill()
                 clone.wait()
             self.assertTrue(alive(pid))
-            self.assertFalse((lab.home / ".local/state/t3-restart-when-idle").exists())
+            self.assertFalse((lab.home / ".local/state/t3-restart-when-idle/last").exists())
             with self.watcher(lab, act=True) as says:
-                says(f"Requested the restart into {target}: moving 1 Claude turn, 1 Codex turn.", f"Running {target}. Finished.", "All 2 moved turns went on.")
+                says(f"Requested the restart into {target}: moving 2 Claude turns, 1 Codex turn.", f"Running {target}. Finished.", "Every moved turn went on (3).")
             lab.serving(target)
+            job, = lab.model.runs("idle-bg")
+            self.assertTrue(alive(job))
             self.finish(lab, threads, before)
+
+    def test_a_server_that_cannot_tell_is_restarted_once_everything_is_closed(self):
+        with self.lab() as (lab, _):
+            # An operator who opted out. Agents close soon after their last turn here.
+            lab.flags.write_text(lab.flags.read_text().replace("T3CODE_RESTART_READINESS=1", "T3CODE_RESTART_READINESS=0") + "T3CODE_PROVIDER_IDLE_TIMEOUT_MS=4000\n")
+            systemctl("restart", "t3code.service")
+            lab.serving(lab.version, asks=False)
+            lab.start("nothing")
+            lab.stage(lab.versions[-1])
+            with self.watcher(lab, act=True, closed=3) as says:
+                says("Waiting: 1 open Claude session", "Everything is closed.", "Nothing was open for", f"Running {lab.versions[-1]}. Finished.")
+
+    def test_turns_that_a_restart_cuts_do_not_pass_as_moved(self):
+        with self.lab() as (lab, pid):
+            running, ended = lab.start("fall"), lab.start("idle")
+            lab.model.wait(lambda: lab.model.runs("fall-fg") and lab.model.runs("idle-bg"), "both commands")
+            deadline = time.monotonic() + 20
+            while [status for _, status in lab.runs(ended)] != ["completed"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            watcher = runpy.run_path(str(WATCHER))
+            watcher["database"].__globals__["DATA"] = lab.data
+            moved = watcher["held_runs"]([lab.runs(thread)[0][0] for thread in (running, ended)])
+            self.assertEqual(watcher["check_moved"](*moved), (set(), {running, ended}))
+            # Nothing is parked for a server that dies.
+            os.kill(pid, 9)
+            deadline = time.monotonic() + 60
+            while watcher["check_moved"](*moved)[0] != {running, ended}:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.2)
+            lab.serving(lab.version)
+            self.assertEqual(watcher["check_moved"](*moved), ({running, ended}, set()))
 
     def test_the_watcher_before_this_one_can_take_over_again(self):
         with self.lab() as (lab, _):

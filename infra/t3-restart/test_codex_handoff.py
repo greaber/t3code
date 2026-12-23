@@ -5,7 +5,6 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import runpy
 import select
 import shlex
 import shutil
@@ -179,23 +178,24 @@ class LiveHandoff(unittest.TestCase):
                         ORDER BY r.run_id
                     """).fetchall()
 
+            def started():
+                """Without the queued follow-up."""
+                return [row for row in turns() if row[4]]
+
             seen = set()
 
-            def reservation():
-                watcher = runpy.run_path(str(Path(__file__).with_name("t3-restart-when-idle")))
+            def waiting_work():
+                """What a restart has to keep beside the running turns: an open question and its notice, and a queued follow-up."""
                 with read_database() as db:
-                    work = watcher["work"](db)
-                    candidate = watcher["handoff"](db, work, current=watcher["grant_version"](version))
-                    if candidate is None:
-                        return None
-                    self.assertFalse(candidate.needs_gap)
-                    self.assertEqual(len(candidate.turns), 2)
-                    self.assertEqual(len(candidate.commands), 2)
-                    self.assertEqual(len(candidate.workers), 1)
-                    self.assertEqual(len(candidate.questions), 1)
-                    self.assertEqual(len(candidate.notifications), 1)
-                    self.assertEqual(len(candidate.queued), 1)
-                    return candidate
+                    questions = db.execute("""
+                        SELECT q.runtime_request_id, m.message_id FROM orchestration_v2_projection_runtime_requests q
+                        LEFT JOIN orchestration_v2_projection_messages m
+                          ON m.message_id LIKE 'message:delegated-task-question:%:' || q.runtime_request_id
+                        WHERE q.status='pending'
+                    """).fetchall()
+                    queued = db.execute("SELECT run_id FROM orchestration_v2_projection_runs WHERE status='queued'").fetchall()
+                if len(questions) == len(queued) == 1 and all(questions[0]):
+                    return questions[0], queued[0][0]
 
             def delivered():
                 with read_database() as db:
@@ -284,11 +284,10 @@ class LiveHandoff(unittest.TestCase):
                                 [cli, "thread", "send", "--json", parent, "follow-up"],
                                 cwd=repo, env=env, timeout=15))
                             self.assertEqual(sent["delivery"], "queued")
-                            saved = wait_for_write(data, first, reservation, 5)
-                            self.assertEqual(saved.queued[0]["run_id"], sent["runId"])
-                            request = saved.questions[0]["runtime_request_id"]
-                            self.assertEqual(saved.notifications[0]["message_id"],
-                                             f"message:delegated-task-question:{parent}:{request}")
+                            saved = wait_for_write(data, first, waiting_work, 5)
+                            (request, notice), queued = saved
+                            self.assertEqual(queued, sent["runId"])
+                            self.assertEqual(notice, f"message:delegated-task-question:{parent}:{request}")
                         # Old app updates run the incoming executable before the old
                         # launcher starts its trial. They do not use the watcher.
                         legacy = app_preflight("0.1.13-grant.26")
@@ -296,11 +295,11 @@ class LiveHandoff(unittest.TestCase):
                         (runtime / "desktop-update-restart").touch()
                     if delegated:
                         with server():
-                            self.assertEqual(reservation(), saved)
+                            self.assertEqual((started(), waiting_work()), (original, saved))
                             (runtime / "desktop-update-restart").touch()
                     with server() as second:
                         if delegated:
-                            self.assertEqual(reservation(), saved)
+                            self.assertEqual((started(), waiting_work()), (original, saved))
                             released.set()
                             final = wait_for_write(data, second, delivered, 20)
                             self.assertEqual(len(commands), 2)
