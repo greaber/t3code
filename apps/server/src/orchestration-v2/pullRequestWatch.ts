@@ -168,7 +168,6 @@ export function evaluatePullRequestWatch(
   let passed = headMoved ? false : watch.passed;
   let passedChecks = headMoved ? [] : watch.passedChecks;
   let owedChecks = headMoved ? [] : (watch.owedChecks ?? []);
-  const owedBefore = owedChecks;
   let awaitingApproval = headMoved ? [] : (watch.awaitingApproval ?? []);
   let approvalAnnounced = headMoved ? false : (watch.approvalAnnounced ?? false);
   // A watch with no answer (saved before the field, or since a push) waits only while the clock
@@ -195,6 +194,13 @@ export function evaluatePullRequestWatch(
         headRuns?.some((run) => run.url === check.url)
       ),
   );
+  // A watch saved before it followed runs owes them by name. A name the checks lack may be such a
+  // run, so it stays owed until a list succeeds and counts for nothing else.
+  const unlisted =
+    detail.dispatchedRuns !== undefined && watch.dispatchedRuns === undefined
+      ? owedChecks.filter((name) => !checks.some((check) => check.name === name))
+      : [];
+  const owedBefore = owedChecks.filter((name) => !unlisted.includes(name));
   const failed = checks.filter(isFailedCheck);
   const awaiting = checks.filter((check) => check.status === "action-required");
   const failedBefore = failedChecks;
@@ -317,9 +323,9 @@ export function evaluatePullRequestWatch(
   }
 
   if (dispatched.change !== null) changes.push(dispatched.change);
-  if (detail.dispatchedRuns === null && watch.dispatchedRuns === undefined && !headMoved) {
-    // Saved before the watch followed runs, so what it owes by name waits for the first list.
-    owedChecks = [...new Set([...owedChecks, ...(watch.owedChecks ?? [])])];
+  if (detail.dispatchedRuns === null && unlisted.length > 0) {
+    owedChecks = [...new Set([...owedChecks, ...unlisted])];
+    checksPending = true;
   }
 
   // Only a head never read with checks waits for them; a legacy watch's clock starts at its next

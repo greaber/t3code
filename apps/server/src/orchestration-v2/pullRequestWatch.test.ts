@@ -881,19 +881,36 @@ describe("evaluatePullRequestWatch", () => {
       assert.deepEqual(told, [["suite 1 success"]]);
     });
 
-    it("keeps what a saved watch owes by name until runs can be listed", () => {
-      const saved = watch({
-        headSha: "aaaaaaaaaa",
-        passed: true,
-        passedChecks: ["gate"],
-        owedChecks: ["suite 1"],
-      });
-      const { told } = follow(
-        [{ dispatchedRuns: null }, { dispatchedRuns: [dispatchedRun(1, "success")] }],
-        saved,
-      );
-      assert.deepEqual(told, [[], ["suite 1 success"]]);
-    });
+    it.each(["success", "failure"] as const)(
+      "keeps what a saved watch owes by name until runs can be listed (gate: %s)",
+      (status) => {
+        const saved = watch({
+          headSha: "aaaaaaaaaa",
+          passed: true,
+          passedChecks: ["gate"],
+          owedChecks: ["suite 1", "lint"],
+          checksPending: true,
+        });
+        const settled = { checks: [gate(status), check("lint", "success")] };
+        const unlisted = follow(
+          Array.from({ length: 3 }, () => ({ ...settled, dispatchedRuns: null })),
+          saved,
+        );
+        // The checks are told once, however often the list fails.
+        assert.deepEqual(unlisted.told, [
+          status === "success" ? ["checks-passed"] : ["checks-failed", "checks-finished"],
+          [],
+          [],
+        ]);
+        assert.isTrue(waits(unlisted.last));
+        const listed = follow(
+          [{ ...settled, dispatchedRuns: [dispatchedRun(1, "success")] }],
+          unlisted.last,
+        );
+        assert.deepEqual(listed.told, [["suite 1 success"]]);
+        assert.isFalse(waits(listed.last));
+      },
+    );
 
     it("keeps a required check that links to such a run", () => {
       const { told } = follow([
