@@ -25,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
@@ -266,7 +267,14 @@ it.effect.each(["startup", "shutdown"] as const)(
         assert.equal(projection.runs[0]?.status, "queued");
         assert.isTrue(projection.runs[0]?.queueHeld);
       }
-      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
+      // Only the report that is to be sent again is left to do.
+      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), bufferedThreads);
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const left = Option.getOrThrow(yield* outbox.claimNext({ workerId: "test" }));
+      assert.deepEqual(left.request, {
+        type: "background-report.send",
+        messageId: MessageId.make(`message:${bufferedThreads[0]}`),
+      });
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 

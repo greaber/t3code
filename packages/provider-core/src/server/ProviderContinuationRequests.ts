@@ -54,8 +54,11 @@ export const layer = Layer.effect(
     const open = new Set<ProviderContinuationRequest>();
     return {
       open,
-      settle: (request: ProviderContinuationRequest) =>
-        Effect.sync(() => void open.delete(request)),
+      settle: Effect.fn("ProviderContinuationRequests.settle")(function (
+        request: ProviderContinuationRequest,
+      ) {
+        return Effect.sync(() => void open.delete(request));
+      }),
       offer: Effect.fn("ProviderContinuationRequests.offer")(function (
         request: ProviderContinuationRequest,
       ) {
