@@ -1061,21 +1061,21 @@ describe("a restart the server decides itself", () => {
       b: thread("b", "codex"),
       g: thread("g", "antigravity"),
     });
-    const offered = (threadId: string, driver: string, extra: object = {}) =>
-      ({ threadId, driver, detail: null, ...extra }) as unknown as ProviderContinuationRequest;
+    const offered = (providerThreadId: string, extra: object = {}) =>
+      ({ providerThreadId, detail: null, ...extra }) as unknown as ProviderContinuationRequest;
     return Effect.gen(function* () {
       const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
       const { hold } = yield* recovery.reserveUpdate!(test.question);
       for (const [request, ready] of [
         // It moves with its session.
-        [offered("a", "claudeAgent"), true],
+        [offered("provider-thread-a"), true],
         // Stored with its task.
-        [offered("idle", "codex", { delegatedCompletion: {} }), true],
-        [offered("idle", "claudeAgent"), false],
-        [offered("b", "codex"), false],
-        [offered("g", "antigravity"), false],
-        // An older session's, which the thread has since left for Codex.
-        [offered("b", "claudeAgent"), false],
+        [offered("idle", { delegatedCompletion: {} }), true],
+        [offered("idle"), false],
+        [offered("provider-thread-b"), false],
+        [offered("provider-thread-g"), false],
+        // The thread has gone on in another Claude session since.
+        [offered("provider-thread-a-before", { threadId: "a", driver: "claudeAgent" }), false],
       ] as const) {
         test.open.add(request);
         assert.equal(yield* hold!.confirm, ready, JSON.stringify(request));
@@ -1083,7 +1083,7 @@ describe("a restart the server decides itself", () => {
       }
       assert.isTrue(yield* hold!.confirm);
       yield* hold!.cancel;
-      test.open.add(offered("idle", "claudeAgent"));
+      test.open.add(offered("idle"));
       assert.deepEqual((yield* recovery.answerRestart!(test.question)).waits, {
         "a finished job's report is on its way": 1,
       });

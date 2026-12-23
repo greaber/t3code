@@ -586,7 +586,7 @@ export const make = Effect.gen(function* () {
     type Session = { driver: string; turns: number; stays: string | undefined; continues: boolean };
     const found = new Map<string, Session>();
     const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
-    const moving = new Map<string, string>();
+    const moving = new Set<string>();
     const cuts = new Map<ThreadId, Session>();
     const serverWork: string[] = [];
     const threads = yield* Effect.forEach(
@@ -643,7 +643,7 @@ export const make = Effect.gen(function* () {
         work.turns !== undefined &&
         !hasRunningWork(rest) &&
         restartContinuationRun(rest, now) !== undefined;
-      if (canMove(owner.driver)) moving.set(projection.thread.id, owner.driver);
+      if (canMove(owner.driver)) moving.add(projection.thread.id);
       else cuts.set(projection.thread.id, session);
       if (canMove(owner.driver) && work.sessionId !== undefined)
         groups.set(work.sessionId, [...(groups.get(work.sessionId) ?? []), ...work.turns]);
@@ -658,7 +658,7 @@ export const make = Effect.gen(function* () {
       }),
       { concurrency: "unbounded", discard: true },
     );
-    const scopes = yield* agentScope.programs?.(new Set(moving.keys())) ?? Effect.succeed([]);
+    const scopes = yield* agentScope.programs?.(moving) ?? Effect.succeed([]);
     for (const [threadId, session] of cuts) {
       const own = scopes.find((scope) => scope.threadId === threadId);
       // Unknown without a scope of its own.
@@ -675,10 +675,16 @@ export const make = Effect.gen(function* () {
       if (programs?.length) left.push({ agent: "codex", threadId: undefined, programs });
     }
     // Delegated results are stored, and a Claude session that moves saves what it offered.
+    const carried = new Set(
+      [...groups.values()].flatMap((turns) =>
+        turns.flatMap(({ providerThread: { driver, id } }) =>
+          driver === "claudeAgent" ? [id] : [],
+        ),
+      ),
+    );
     const unsaved = [...(continuationRequests.open ?? [])].some(
-      ({ delegatedCompletion, driver, threadId }) =>
-        delegatedCompletion === undefined &&
-        !(driver === "claudeAgent" && moving.get(threadId) === driver),
+      ({ delegatedCompletion, providerThreadId }) =>
+        delegatedCompletion === undefined && !carried.has(providerThreadId),
     );
     if (unsaved) serverWork.push("a finished job's report is on its way");
     // Its agent ends with the server and takes the program along.
