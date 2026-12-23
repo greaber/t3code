@@ -223,16 +223,21 @@ internal fun ThreadSuggestionCard(
     }
 }
 
-/** Keeps the few values it shows, so another thread's update does not redraw the open one. */
+/**
+ * `card` shows while the open thread waits on a suggestion, so not while it is snoozed. Keeps the few
+ * values it needs, so another thread's update does not redraw the open one.
+ */
 @Composable
 internal fun NextNeedsYou(
     sidebar: StateFlow<Sidebar>,
     open: ThreadKey,
     onOpenThread: (envId: String, threadId: String) -> Unit,
+    card: @Composable () -> Unit,
 ) {
     val needsYou by remember(sidebar, open) { sidebar.map { it.needsYou(open) }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = null)
     val (need, next) = needsYou ?: return
+    if (need == NeedsYou.Need.Suggestion) card()
     NextNeedsYou(need, next?.title) { if (next != null) onOpenThread(next.key.environmentId, next.key.threadId) }
 }
 

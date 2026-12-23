@@ -137,7 +137,6 @@ import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.BindComposerAudio
 import codes.t3.android.ui.home.SnoozeMenuItem
 import codes.t3.android.ui.home.SnoozeTimesMenu
-import codes.t3.android.ui.home.questionKinds
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
@@ -580,47 +579,49 @@ internal fun ThreadScreen(
         },
         bottomBar = {
             Column {
-                val suggestion = remember(thread?.sidebar?.suggestionJson) {
-                    ThreadSuggestion.parse(thread?.sidebar?.suggestionJson)
-                }
-                // A sent draft shows in the outbox or the conversation before the server clears this.
-                if (suggestion != null && suggestion.drafts.indices.map(suggestion::messageId).none { id ->
-                        id in timeline.userMessageIds || outbox.any { it.messageId == id }
+                NextNeedsYou(home.sidebar, key, onOpenThread) {
+                    val suggestion = remember(thread?.sidebar?.suggestionJson) {
+                        ThreadSuggestion.parse(thread?.sidebar?.suggestionJson)
                     }
-                ) {
-                    ThreadSuggestionCard(
-                        suggestion = suggestion,
-                        enabled = canSendHere && !actions.isResponding(key, suggestion.id),
-                        // A message sent past the thread's own request would leave it unanswered.
-                        waitsFor = when {
-                            thread?.hasPendingRequest != true || thread?.pendingRequestKind == "auth_refresh" -> null
-                            thread?.pendingRequestKind in questionKinds -> R.string.suggestion_answer_question
-                            else -> R.string.suggestion_answer_approval
-                        },
-                        hasDraft = composerValue.text.isNotBlank(),
-                        onSend = { index ->
-                            val mode = if (isLive) activeDispatchMode else "start_immediately"
-                            val target = steerTargetRunId
-                            actions.respond(key, suggestion.id, sendFailure) {
-                                syncManager.sendMessage(
-                                    envId = envId,
-                                    threadId = threadId,
-                                    text = suggestion.drafts[index].text,
-                                    dispatchMode = mode,
-                                    targetRunId = target.takeIf { mode == "steer_active" },
-                                    messageId = suggestion.messageId(index),
-                                )
-                            }
-                        },
-                        onEdit = { text -> actions.edit(key, TextFieldValue(text, TextRange(text.length))) },
-                        onDismiss = {
-                            actions.respond(key, suggestion.id, dismissFailure) {
-                                syncManager.dismissSuggestion(envId, threadId, suggestion.id)
-                            }
-                        },
-                    )
+                    // A sent draft shows in the outbox or the conversation before the server clears this.
+                    if (suggestion != null && suggestion.drafts.indices.map(suggestion::messageId).none { id ->
+                            id in timeline.userMessageIds || outbox.any { it.messageId == id }
+                        }
+                    ) {
+                        ThreadSuggestionCard(
+                            suggestion = suggestion,
+                            enabled = canSendHere && !actions.isResponding(key, suggestion.id),
+                            // A message sent past the thread's own request would leave it unanswered.
+                            // A secret or link card is not one: it has its own answer, and the server lets a message by.
+                            waitsFor = when (thread?.pendingRequestKind.takeIf { thread?.hasPendingRequest == true }) {
+                                null, "auth_refresh", "user_only" -> null
+                                "user_input" -> R.string.suggestion_answer_question
+                                else -> R.string.suggestion_answer_approval
+                            },
+                            hasDraft = composerValue.text.isNotBlank(),
+                            onSend = { index ->
+                                val mode = if (isLive) activeDispatchMode else "start_immediately"
+                                val target = steerTargetRunId
+                                actions.respond(key, suggestion.id, sendFailure) {
+                                    syncManager.sendMessage(
+                                        envId = envId,
+                                        threadId = threadId,
+                                        text = suggestion.drafts[index].text,
+                                        dispatchMode = mode,
+                                        targetRunId = target.takeIf { mode == "steer_active" },
+                                        messageId = suggestion.messageId(index),
+                                    )
+                                }
+                            },
+                            onEdit = { text -> actions.edit(key, TextFieldValue(text, TextRange(text.length))) },
+                            onDismiss = {
+                                actions.respond(key, suggestion.id, dismissFailure) {
+                                    syncManager.dismissSuggestion(envId, threadId, suggestion.id)
+                                }
+                            },
+                        )
+                    }
                 }
-                NextNeedsYou(home.sidebar, key, onOpenThread)
                 ThreadComposerBar(
                     thread = thread,
                     isLive = isLive,

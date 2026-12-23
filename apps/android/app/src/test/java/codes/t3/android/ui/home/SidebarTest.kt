@@ -167,6 +167,8 @@ class SidebarTest {
         val first = sidebar.listed.first()
         assertEquals("suggestion:s1:0", first.suggestion!!.messageId(0))
         assertEquals("second", sidebar.needsYou(open = first.thread.key).next!!.key.threadId)
+        assertEquals("a snoozed thread keeps its suggestion out of sight", null,
+            sidebar.needsYou(open = row.copy(threadId = "snoozed").key).need)
         assertEquals(NeedsYou(NeedsYou.Need.Suggestion, next = null),
             arrange(row.copy(sidebar = suggested(1))).needsYou(open = row.key))
     }

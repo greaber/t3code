@@ -3191,6 +3191,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               hasProjects={projectGroups.length > 0}
               coordinator={
                 <CoordinatorDialog
+                  needsYou={needsYouThreads}
                   pinned={pinnedThreads}
                   active={activeThreads}
                   working={workingThreads}

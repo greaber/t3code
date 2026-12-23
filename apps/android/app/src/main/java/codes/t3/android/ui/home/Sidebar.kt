@@ -38,7 +38,7 @@ internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean 
         (sidebar.childRunLive ?: (runtime in ThreadRuntime.activeStatuses))
 }
 
-internal val questionKinds = setOf("user_input", "user_only")
+private val questionKinds = setOf("user_input", "user_only")
 
 private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
     val until = sidebar.snoozedUntil ?: return false

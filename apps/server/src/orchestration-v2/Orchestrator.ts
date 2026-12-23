@@ -4638,27 +4638,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* releaseGuestAttachments(command, thread.guestShare, decided.success.guestShare, effects);
   });
 
-  /** Runs before a command's own events, so a later one that carries the whole thread agrees. */
-  const clearThreadSuggestion = Effect.fnUntraced(function* (
-    command: OrchestrationV2Command,
-    thread: OrchestrationV2AppThread,
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-  ) {
-    if (thread.suggestion == null) return thread;
-    const cleared = { ...thread, suggestion: null };
-    yield* emit(
-      events,
-      command,
-    )({
-      type: "thread.metadata-updated",
-      threadId: thread.id,
-      providerInstanceId: thread.providerInstanceId,
-      occurredAt: yield* DateTime.now,
-      payload: cleared,
-    });
-    return cleared;
-  });
-
   // Emitted before the message so the send and the status change commit together, and so
   // `dispatchMessage`, which reads pending events, keeps the updated share.
   const emitGuestMessageSent = Effect.fn("orchestrationV2.dispatch.guestMessageSent")(function* (
@@ -4834,20 +4813,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
-    }
-    if (
-      (command.type === "thread.settle" ||
-        command.type === "thread.snooze" ||
-        command.type === "thread.archive") &&
-      command.seenSuggestionId !== undefined &&
-      thread.suggestion != null &&
-      thread.suggestion.id !== command.seenSuggestionId
-    ) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: "This thread has a new suggestion. Look at it first.",
-      });
     }
     if (command.type === "thread.suggestion.set" && command.suggestion !== null) {
       yield* refuseMovedThread(command, thread.handoff);
@@ -5503,7 +5468,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             limitRecovery?.snooze === true &&
             Date.parse(limitRecovery.resetAt) > DateTime.toEpochMillis(now)
               ? {
-                  suggestion: null,
                   snoozedUntil: DateTime.makeUnsafe(limitRecovery.resetAt),
                   // Recovery updates acknowledge the same stopped run; their timestamps must not trigger fresh failure wakes.
                   snoozedAt: now,
@@ -17000,21 +16964,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .getMessagesById(command.threadId, [command.messageId])
             .pipe(mapDispatchError(command));
           if (known.size === 0) {
-            const { suggestion } = thread;
-            if (
-              sendsSuggestion &&
-              !suggestion?.drafts.some(
+            if (sendsSuggestion) {
+              const { suggestion } = thread;
+              const refuse = (cause: string) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                });
+              const current = suggestion?.drafts.some(
                 (_, index) => threadSuggestionMessageId(suggestion.id, index) === command.messageId,
-              )
-            ) {
+              );
               // It waited on a device while the thread moved on. Nobody chose it for the thread as it is.
-              return yield* new OrchestratorDispatchError({
-                commandId: command.commandId,
-                commandType: command.type,
-                cause: "This suggestion is no longer current. Check the thread before sending.",
-              });
+              if (current !== true) {
+                return yield* refuse(
+                  "This suggestion is no longer current. Check the thread before sending.",
+                );
+              }
+              const { runtimeRequests } = yield* projectionStore
+                .getThreadRecords(command.threadId, ["runtimeRequests"], {
+                  runtimeRequestStatuses: ["pending"],
+                })
+                .pipe(mapDispatchError(command));
+              // A new turn would leave these unanswered. Clients ask the user for no other kind.
+              if (
+                runtimeRequests.some(
+                  ({ kind }) => kind !== "auth_refresh" && kind !== "dynamic_tool_call",
+                )
+              ) {
+                return yield* refuse("Answer the open question or approval first.");
+              }
             }
-            thread = yield* clearThreadSuggestion(command, thread, events);
+            thread = { ...thread, suggestion: null };
+            // Before the message's own events, so a later one that carries the whole thread agrees.
+            yield* emit(
+              events,
+              command,
+            )({
+              type: "thread.metadata-updated",
+              threadId: thread.id,
+              providerInstanceId: thread.providerInstanceId,
+              occurredAt: yield* DateTime.now,
+              payload: thread,
+            });
           } else if (sendsSuggestion && !EffectOutbox.isResentSteerCommandId(command.commandId)) {
             // Another press or device already sent this draft; the unchanged row is the receipt.
             yield* emit(
@@ -17060,14 +17052,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "prepared-run.retry":
         yield* dispatchPreparedRunRetry(command, events);
         break;
-      case "runtime-request.respond": {
-        const thread = yield* projectionStore
-          .getThread(command.threadId)
-          .pipe(mapDispatchError(command));
-        yield* clearThreadSuggestion(command, thread, events);
+      case "runtime-request.respond":
         yield* dispatchRuntimeRequestRespond(command, events, effects);
         break;
-      }
       case "thread.user-input.dismiss":
         yield* dispatchThreadUserInputDismiss(command, events, effects);
         break;

@@ -261,7 +261,7 @@ it.effect.each([
   },
   {
     rule: "an answer to a question",
-    clears: true,
+    clears: false,
     act: ({ ask }) =>
       Effect.map(ask("user_input"), (requestId) => ({
         type: "runtime-request.respond",
@@ -273,7 +273,7 @@ it.effect.each([
   },
   {
     rule: "an answer to an approval",
-    clears: true,
+    clears: false,
     act: ({ ask }) =>
       Effect.map(ask("command"), (requestId) => ({
         type: "runtime-request.respond",
@@ -449,33 +449,52 @@ it.effect.each<{
   ),
 );
 
-it.effect.each(["thread.settle", "thread.snooze", "thread.archive"] as const)(
-  "%s from a phone that did not show the suggestion leaves it",
-  (type) =>
-    withThread(({ current, dispatch, set }) =>
-      Effect.gen(function* () {
-        const send = (commandId: string, seenSuggestionId: string | null) =>
-          dispatch({
-            type,
-            commandId: CommandId.make(commandId),
-            threadId,
-            seenSuggestionId,
-            snoozedUntil: "2099-01-01T00:00:00.000Z",
-          });
-        yield* set();
-        const { id } = (yield* current)!;
-        for (const [commandId, seen] of [
-          ["saw-none", null],
-          ["saw-older", "an-older-one"],
-        ] as const) {
-          const refused = yield* send(commandId, seen).pipe(Effect.flip);
-          assert.include(String(refused.cause), "This thread has a new suggestion.");
-          assert.equal((yield* current)?.id, id);
-        }
-        yield* send("saw-it", id);
-        assert.isNull(yield* current);
-      }),
-    ),
+it.effect.each([
+  { kind: "user_input", mode: "start_immediately" },
+  { kind: "user_input", mode: "queue_after_active" },
+  { kind: "command", mode: "start_immediately" },
+] as const)("a draft waits for an open $kind ($mode)", ({ kind, mode }) =>
+  withThread(({ ask, current, dispatch, drain, runsOf, set }) =>
+    Effect.gen(function* () {
+      yield* set();
+      const { id } = (yield* current)!;
+      const messageId = threadSuggestionMessageId(id, 0);
+      const send = (device: string) =>
+        dispatch(message(device, { messageId, dispatchMode: { type: mode } }));
+      const requestId = yield* ask(kind);
+      const refused = yield* send("early").pipe(Effect.flip);
+      yield* drain;
+      assert.include(String(refused.cause), "Answer the open question or approval first.");
+      assert.equal(yield* runsOf(messageId), 0);
+      assert.equal((yield* current)?.id, id);
+
+      yield* dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("respond"),
+        threadId,
+        requestId,
+        ...(kind === "user_input" ? { answers: { color: "Blue" } } : { decision: "decline" }),
+      });
+      yield* drain;
+      yield* send("after");
+      yield* drain;
+      assert.equal(yield* runsOf(messageId), 1);
+      assert.isNull(yield* current);
+    }),
+  ),
+);
+
+it.effect("a sign-in refresh does not hold a draft back", () =>
+  withThread(({ ask, current, dispatch, drain, runsOf, set }) =>
+    Effect.gen(function* () {
+      yield* set();
+      const messageId = threadSuggestionMessageId((yield* current)!.id, 0);
+      yield* ask("auth_refresh");
+      yield* dispatch(message("phone", { messageId }));
+      yield* drain;
+      assert.equal(yield* runsOf(messageId), 1);
+    }),
+  ),
 );
 
 it.effect("a move to another environment clears it once the thread has left", () =>
