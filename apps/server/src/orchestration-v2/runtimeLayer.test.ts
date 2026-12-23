@@ -90,6 +90,7 @@ import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import type { HandoffTurn } from "./ProviderHandoff.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -13255,6 +13256,194 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         { ...textContinuation, queueHeld: false },
       );
     }),
+  );
+
+  it.effect.each(
+    (["running", "completed", "none"] as const).flatMap((before) =>
+      (["crash", "failed rejoin"] as const).map((loss) => ({ before, loss })),
+    ),
+  )(
+    "sends a finished job's report once to the resumed agent (run before it: $before, $loss)",
+    ({ before, loss }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const events = yield* EventSink.EventSinkV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = ThreadId.make(`lost-report-${before}-${loss}`);
+        const id = (key: string) => `${threadId}:${key}`;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(id("create")),
+          threadId,
+          projectId: ProjectId.make(id("project")),
+          title: "Lost report",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const send = (key: string, report?: "background_task" | "monitor") =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: report ? "agent" : "user",
+            creationSource: report ? "provider" : "web",
+            commandId: CommandId.make(id(key)),
+            threadId,
+            messageId: MessageId.make(id(key)),
+            text: `${key} ended`,
+            ...(report
+              ? {
+                  notification: {
+                    source: { kind: report },
+                    outcome: "completed" as const,
+                    summary: key,
+                    workIds: [key],
+                  },
+                }
+              : {}),
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+          });
+        if (before !== "none") yield* send("work");
+        yield* send("build", "background_task");
+        if (before === "running") yield* send("ticks", "monitor");
+        const { runs, providerThreads } = yield* orchestrator.getThreadProjection(threadId);
+        const [run] = runs;
+        const now = yield* DateTime.now;
+        const session = {
+          id: ProviderSessionId.make(id("session")),
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: modelSelection.instanceId,
+          status: "running" as const,
+          cwd: process.cwd(),
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        };
+        const providerThread = {
+          ...providerThreads[0]!,
+          providerSessionId: session.id,
+          status: before === "running" ? ("active" as const) : ("idle" as const),
+          nativeThreadRef: {
+            driver: session.driver,
+            nativeId: id("native"),
+            strength: "strong" as const,
+          },
+          // The report was not shown yet, so its job still looks open.
+          pendingBackgroundTasks: ["build", "bench"].map((taskId) => ({
+            taskId,
+            kind: "background_task" as const,
+            description: taskId,
+          })),
+        };
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(id("session")),
+              type: "provider-session.attached",
+              threadId,
+              occurredAt: now,
+              payload: session,
+            },
+            {
+              id: EventId.make(id("thread")),
+              type: "provider-thread.updated",
+              threadId,
+              driver: session.driver,
+              providerInstanceId: session.providerInstanceId,
+              occurredAt: now,
+              payload: providerThread,
+            },
+            ...(before === "none"
+              ? []
+              : [
+                  {
+                    id: EventId.make(id("run")),
+                    type: "run.updated" as const,
+                    threadId,
+                    runId: run!.id,
+                    occurredAt: now,
+                    payload: {
+                      ...run!,
+                      status: before,
+                      providerThreadId: providerThread.id,
+                      startedAt: now,
+                      completedAt: before === "completed" ? now : null,
+                    },
+                  },
+                  {
+                    id: EventId.make(id("turn")),
+                    type: "provider-turn.updated" as const,
+                    threadId,
+                    runId: run!.id,
+                    occurredAt: now,
+                    payload: {
+                      id: ProviderTurnId.make(id("turn")),
+                      providerThreadId: providerThread.id,
+                      nodeId: run!.rootNodeId!,
+                      runAttemptId: run!.activeAttemptId,
+                      nativeTurnRef: null,
+                      ordinal: 1,
+                      status: before,
+                      startedAt: now,
+                      completedAt: before === "completed" ? now : null,
+                    },
+                  },
+                ]),
+          ],
+        });
+
+        // What activating a handoff calls for the sessions that could not be taken over.
+        const reconcile = recovery.reconcile as (
+          trigger: "startup",
+          failed?: ReadonlyArray<HandoffTurn>,
+        ) => ReturnType<typeof recovery.reconcile>;
+        if (loss === "crash") yield* reconcile("startup");
+        else
+          yield* reconcile("startup", [
+            {
+              threadId,
+              sessionId: session.id,
+              session,
+              requests: [],
+            } as unknown as HandoffTurn,
+          ]);
+        yield* worker.drain();
+        const texts = () =>
+          Effect.map(orchestrator.getThreadProjection(threadId), ({ messages, runs }) =>
+            runs
+              .toSorted((a, b) => a.ordinal - b.ordinal)
+              .flatMap(({ status, userMessageId }) =>
+                status === "cancelled" || status === "completed"
+                  ? []
+                  : messages.flatMap(({ id, text }) => (id === userMessageId ? [text] : [])),
+              ),
+          );
+        const report = "build ended";
+        const [first, ...later] = yield* texts();
+        if (before === "none") assert.deepEqual([first, ...later], [report]);
+        else {
+          // The cut or finished turn continues first. What had ended is not called cancelled.
+          assert.include(first, "- task: bench (id bench)");
+          assert.notInclude(first, "- task: build");
+          assert.deepEqual(later, [report]);
+        }
+        // Another crash before the agent took it neither loses nor repeats it.
+        yield* TestClock.adjust("1 second");
+        yield* recovery.reconcile("startup");
+        yield* worker.drain();
+        assert.lengthOf(
+          (yield* texts()).filter((text) => text === report),
+          1,
+        );
+      }),
   );
 
   it.effect("starts a provider wake queued behind a run that fails, holding the rest", () =>

@@ -778,13 +778,14 @@ describe("withMessageSenderNote", () => {
 });
 
 describe("formatAsyncAnswer", () => {
-  const late = (question: string, value: string) => {
+  const late = (question: string, value: string | string[], multiSelect = false) => {
     const answer = formatAsyncAnswer(
       [
         {
           id: "q",
           header: "Q",
           question,
+          multiSelect,
           options: [4, 6, 8].map((count, index) => ({
             label: `${count}`,
             description: "Workers",
@@ -806,5 +807,10 @@ describe("formatAsyncAnswer", () => {
     [`${"long ".repeat(40)}?`, "1", `${"long ".repeat(24).trimEnd()}… 4 (option 1)`],
   ])("tells an agent that was cut what %j was answered with", (question, value, text) => {
     expect(late(question, value)).toBe(text);
+  });
+
+  it("keeps a typed number apart from a choice where several are allowed", () => {
+    expect(late("Which?", ["3", "1"], true)).toBe("Which? 8 (option 3), 4 (option 1)");
+    expect(late("Which?", "3", true)).toBe("Which? 3");
   });
 });

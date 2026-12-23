@@ -17,11 +17,9 @@ import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   pendingStoppedDelegatedTasks,
-  restartCancelledBackgroundWorkNote,
   restartContinuationNote,
   stoppedDelegatedTasksNote,
   mergeRestartCancelledBackgroundWork,
-  unshownReportWork,
 } from "./RestartBackgroundNote.ts";
 
 const claudeThread = ProviderThreadId.make("provider-thread:claude");
@@ -171,32 +169,6 @@ it("names a lost subagent by the id the agent resumes it with", () => {
       nativeItemRef: { driver: "claudeAgent", nativeId: null, strength: "strong" },
     } as never)?.label,
     "Lost",
-  );
-});
-
-it("tells apart cancelled work and work whose report was lost", () => {
-  const report = unshownReportWork({
-    id: MessageId.make("report"),
-    text: 'Background command "build" completed (exit code 0)',
-    notification: { source: { kind: "background_task" }, outcome: "completed", summary: "build" },
-  });
-  assert.isTrue(isAwaitedWork(report));
-  const finished =
-    'Note: the T3 server restarted before you could act on these reports. The background work had already ended, so check its result before you start it again:\n- task: Background command "build" completed (exit code 0)';
-  assert.equal(restartCancelledBackgroundWorkNote([report]), finished);
-  const note = restartCancelledBackgroundWorkNote([report, { kind: "shell", label: "bench" }]);
-  assert.match(note, /cancelled before it finished.*:\n- shell: bench\nNote: /);
-  assert.isTrue(note.endsWith(finished));
-  // Progress alone wakes nobody.
-  const progress = {
-    source: { kind: "monitor" as const },
-    outcome: "updated" as const,
-    summary: "",
-  };
-  assert.isFalse(
-    isAwaitedWork(
-      unshownReportWork({ id: MessageId.make("m"), text: "tick", notification: progress }),
-    ),
   );
 });
 

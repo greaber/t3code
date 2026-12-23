@@ -17,6 +17,10 @@ import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { handoffTurn, idleHandoffRun } from "./ProviderHandoff.ts";
+import {
+  ProviderContinuationRequests,
+  type ProviderContinuationRequest,
+} from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Recovery from "./ProviderRuntimeRecoveryService.ts";
 import { makeRestartAdmission } from "./RestartAdmission.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
@@ -559,6 +563,7 @@ describe("a restart the server decides itself", () => {
   ) {
     const admission = makeRestartAdmission();
     const calls: string[] = [];
+    const open = new Set<ProviderContinuationRequest>();
     const reservation = (id: string) => ({
       check: () => Effect.succeed(options.check?.(id)),
       holdTools: (waitMs: number) =>
@@ -592,11 +597,12 @@ describe("a restart the server decides itself", () => {
             getRecoveryThreadIds: () =>
               Effect.succeed(Object.keys(projections).map((id) => ThreadId.make(id))),
             getRuntimeRecoveryProjection: (id) => Effect.succeed(projections[id]!),
-            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>() =>
+            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>(id: ThreadId) =>
               Effect.succeed({
                 turnItems: [],
                 attempts: [],
                 providerTurns: [],
+                subagents: projections[id]?.subagents ?? [],
               } as unknown as ProjectionStore.ProjectionRecords<K>),
             getHostedSessionIds: () =>
               Effect.succeed(
@@ -613,6 +619,11 @@ describe("a restart the server decides itself", () => {
                   .filter(([id]) => !skip.has(id))
                   .map(([threadId, count]) => ({ agent: "acp", threadId, programs: named(count) }));
               }),
+          }),
+          Layer.succeed(ProviderContinuationRequests, {
+            offer: () => Effect.void,
+            take: Effect.never,
+            open,
           }),
           Layer.mock(EventSink.EventSinkV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
@@ -639,7 +650,7 @@ describe("a restart the server decides itself", () => {
     const question = { otherWork: Effect.succeed([]), nextAdopts: Effect.succeed(() => true) };
     /** The server takes new work again. */
     const accepts = admission.track(Effect.succeed(true), Effect.succeed(false));
-    return { layer, calls, question, accepts, projections, admission };
+    return { layer, calls, question, accepts, projections, open };
   }
 
   const answerFor = (
@@ -755,9 +766,9 @@ describe("a restart the server decides itself", () => {
   it.effect.each([
     ["nothing else", asked, true],
     [
-      "an older question from before a restart",
+      "an older question that a restart kept",
       beside("runtimeRequests", other("user_input", "message")),
-      true,
+      false,
     ],
     [
       "another agent",
@@ -798,6 +809,26 @@ describe("a restart the server decides itself", () => {
       "a T3 subagent, whose report starts a turn",
       { ...asked, subagents: [{ origin: "app_owned", status: "running" }] },
       false,
+    ],
+    [
+      "a T3 subagent's result that was not delivered",
+      {
+        ...asked,
+        subagents: [
+          { origin: "app_owned", status: "completed", completionDelivery: { state: "pending" } },
+        ],
+      },
+      false,
+    ],
+    [
+      "a T3 subagent's result that was delivered",
+      {
+        ...asked,
+        subagents: [
+          { origin: "app_owned", status: "completed", completionDelivery: { state: "delivered" } },
+        ],
+      },
+      true,
     ],
     [
       "a parent that waits for it",
@@ -1024,21 +1055,38 @@ describe("a restart the server decides itself", () => {
     }).pipe(Effect.provide(test.layer));
   });
 
-  it.effect("doesn't restart before an idle agent's last job has reported", () => {
-    const test = setup({ a: thread("a", "claudeAgent") });
+  it.effect("restarts only once every finished job's report is stored or saved", () => {
+    const test = setup({
+      a: thread("a", "claudeAgent"),
+      b: thread("b", "codex"),
+      g: thread("g", "antigravity"),
+    });
+    const offered = (threadId: string, driver: string, extra: object = {}) =>
+      ({ threadId, driver, detail: null, ...extra }) as unknown as ProviderContinuationRequest;
     return Effect.gen(function* () {
       const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
       const { hold } = yield* recovery.reserveUpdate!(test.question);
-      // This session moves, and its report with it.
-      yield* Effect.forkChild(test.admission.whenOpenForReport(ThreadId.make("a")));
-      yield* Effect.yieldNow;
+      for (const [request, ready] of [
+        // It moves with its session.
+        [offered("a", "claudeAgent"), true],
+        // Stored with its task.
+        [offered("idle", "codex", { delegatedCompletion: {} }), true],
+        [offered("idle", "claudeAgent"), false],
+        [offered("b", "codex"), false],
+        [offered("g", "antigravity"), false],
+        // An older session's, which the thread has since left for Codex.
+        [offered("b", "claudeAgent"), false],
+      ] as const) {
+        test.open.add(request);
+        assert.equal(yield* hold!.confirm, ready, JSON.stringify(request));
+        test.open.delete(request);
+      }
       assert.isTrue(yield* hold!.confirm);
-      const idle = yield* Effect.forkChild(test.admission.whenOpenForReport(ThreadId.make("idle")));
-      yield* Effect.yieldNow;
-      assert.isFalse(yield* hold!.confirm);
       yield* hold!.cancel;
-      yield* Fiber.join(idle);
-      assert.isTrue((yield* recovery.reserveUpdate!(test.question)).answer.allowed);
+      test.open.add(offered("idle", "claudeAgent"));
+      assert.deepEqual((yield* recovery.answerRestart!(test.question)).waits, {
+        "a finished job's report is on its way": 1,
+      });
     }).pipe(Effect.provide(test.layer));
   });
 

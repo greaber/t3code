@@ -246,10 +246,13 @@ export const layer = Layer.effectDiscard(
             threadId: request.threadId,
             messageId,
             text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
-            notification: request.notification ?? {
-              source: { kind: "background_task" },
-              outcome: "updated",
-              summary: "Background activity updated",
+            notification: {
+              ...(request.notification ?? {
+                source: { kind: "background_task" as const },
+                outcome: "updated" as const,
+                summary: "Background activity updated",
+              }),
+              ...(request.workIds?.length ? { workIds: request.workIds } : {}),
             },
             attachments: [],
             dispatchMode: { type: "queue_after_active" },
@@ -298,7 +301,7 @@ export const layer = Layer.effectDiscard(
           Effect.repeat({
             while: (outcome) =>
               outcome === "refused" && admission !== undefined
-                ? Effect.as(admission.whenOpenForReport(request.threadId), true)
+                ? Effect.as(admission.whenOpen, true)
                 : false,
           }),
           Effect.catchCause((cause) =>
@@ -344,6 +347,7 @@ export const layer = Layer.effectDiscard(
               }
             }),
           ),
+          Effect.ensuring(requests.settle?.(request) ?? Effect.void),
           // A dispatch can wait on its parent's lock, so only its own thread's later requests queue behind it.
           (handled) => continuations.run(request.threadId, handled),
         ),

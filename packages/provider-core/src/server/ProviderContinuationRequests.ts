@@ -18,6 +18,8 @@ export interface ProviderContinuationRequest {
   readonly driver: ProviderDriverKind;
   readonly detail: string | null;
   readonly notification?: OrchestrationV2Notification;
+  /** The provider's ids of the ended work, so that a restart doesn't call it cancelled. */
+  readonly workIds?: ReadonlyArray<string>;
   readonly delegatedCompletion?: {
     readonly parentRunId: RunId;
     readonly generation: number;
@@ -38,6 +40,9 @@ export interface ProviderContinuationRequest {
 export class ProviderContinuationRequests extends Context.Reference<{
   readonly offer: (request: ProviderContinuationRequest) => Effect.Effect<void>;
   readonly take: Effect.Effect<ProviderContinuationRequest>;
+  /** What was offered and is neither dispatched nor dropped yet. Only memory knows of it. */
+  readonly open?: ReadonlySet<ProviderContinuationRequest>;
+  readonly settle?: (request: ProviderContinuationRequest) => Effect.Effect<void>;
 }>("@t3tools/provider-core/server/ProviderContinuationRequests", {
   defaultValue: () => ({ offer: () => Effect.void, take: Effect.never }),
 }) {}
@@ -46,10 +51,15 @@ export const layer = Layer.effect(
   ProviderContinuationRequests,
   Effect.gen(function* () {
     const queue = yield* Queue.unbounded<ProviderContinuationRequest>();
+    const open = new Set<ProviderContinuationRequest>();
     return {
+      open,
+      settle: (request: ProviderContinuationRequest) =>
+        Effect.sync(() => void open.delete(request)),
       offer: Effect.fn("ProviderContinuationRequests.offer")(function (
         request: ProviderContinuationRequest,
       ) {
+        open.add(request);
         return Queue.offer(queue, request).pipe(Effect.asVoid);
       }),
       take: Queue.take(queue),

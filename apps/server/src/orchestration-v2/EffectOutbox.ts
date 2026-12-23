@@ -122,6 +122,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     feedback: Schema.optional(Schema.String),
     answers: Schema.optional(ProviderUserInputAnswers),
   }),
+  /** A report whose session ended before its run started. */
+  Schema.Struct({ type: Schema.Literal("background-report.send"), messageId: MessageId }),
   Schema.Struct({
     type: Schema.Literal("provider-thread.rollback"),
     restoreFiles: Schema.optional(Schema.Boolean),
@@ -179,6 +181,7 @@ export const BACKGROUND_EFFECT_TYPES = [
 
 export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "provider-runtime.continue",
+  "background-report.send",
   "provider-session.detach",
   "provider-thread.rollback",
   "checkpoint.capture",

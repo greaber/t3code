@@ -6747,7 +6747,7 @@ interface ForkedSkillProgress {
 
 type WakeOffer = Pick<
   ProviderContinuationRequests.ProviderContinuationRequest,
-  "threadId" | "providerThreadId" | "driver" | "detail" | "notification"
+  "threadId" | "providerThreadId" | "driver" | "detail" | "notification" | "workIds"
 > & { readonly messageId: MessageId };
 
 interface SavedClaudeSession {
@@ -12013,6 +12013,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             messageId,
             detail: buffered?.detail ?? null,
             ...(notification === null ? {} : { notification }),
+            workIds: (buffered?.messages ?? []).flatMap((entry) =>
+              entry.type === "system" && entry.subtype === "task_notification"
+                ? [entry.task_id, ...(entry.tool_use_id === undefined ? [] : [entry.tool_use_id])]
+                : [],
+            ),
           };
           yield* Ref.update(requestedContinuations, (current) => {
             const latch = current.get(nativeThreadId);

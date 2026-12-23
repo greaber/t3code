@@ -869,8 +869,6 @@ export const OrchestrationV2RestartCancelledBackgroundWork = Schema.Struct({
   id: Schema.optional(TrimmedNonEmptyString),
   /** The agent was waiting on this work, so its restart note wakes the agent even for a shell. */
   awaited: Schema.optional(Schema.Literal(true)),
-  /** The work had already ended. Only its report was lost. */
-  finished: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RestartCancelledBackgroundWork =
   typeof OrchestrationV2RestartCancelledBackgroundWork.Type;
@@ -1625,6 +1623,8 @@ export const OrchestrationV2Notification = Schema.Struct({
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
   detail: Schema.optional(Schema.String),
+  /** The provider's ids of the ended work it reports. */
+  workIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Type;
 
@@ -1745,15 +1745,13 @@ export function formatAsyncAnswer(
     } else if (isMessageQuestionAnswer(value)) {
       const values = typeof value === "string" ? [value] : value;
       text = values.join(", ").trim();
-      named = values
-        .map((entry) => {
-          const at = question.options.findIndex(
-            (option) => (option.value ?? option.label) === entry,
-          );
-          return at < 0 ? entry : `${question.options[at]?.label} (option ${at + 1})`;
-        })
-        .join(", ")
-        .trim();
+      const choice = (entry: string) => {
+        const at = question.options.findIndex((option) => (option.value ?? option.label) === entry);
+        return at < 0 ? entry : `${question.options[at]?.label} (option ${at + 1})`;
+      };
+      // Several choices come as a list, so a plain string was typed.
+      const typed = question.multiSelect && typeof value === "string";
+      named = typed ? text : values.map(choice).join(", ").trim();
     } else if (attachments[question.id]?.length) {
       text = "";
     } else if (question.required === false) {
