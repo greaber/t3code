@@ -129,7 +129,8 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
     await first.line("before");
     expect(await first.claude.detach(1)).toBe(true);
     const seen = first.lines.length;
-    first.say({
+    // Whatever makes Claude speak now, it isn't the first server.
+    const speak = {
       type: "user",
       print: [
         { type: "kept", text: 'a quoted "control_response"' },
@@ -137,7 +138,8 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
         { type: "control_request", request_id: "2", request: { subtype: "can_use_tool" } },
         { type: "control_request", request_id: "3", request: { subtype: "elicitation" } },
       ],
-    });
+    };
+    test.bridge.child.stdin?.write(JSON.stringify(speak) + "\n");
     expect(await first.claude.park({ setup: first.claude.setup })).toBe(true);
     // The old server's own shutdown must not reach the surviving process.
     const exited = NodeEvents.EventEmitter.once(first.claude, "exit");
@@ -177,24 +179,52 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
     expect(await claude.detach(3)).toBe(false);
   });
 
-  it("keeps a slow server's backlog in Claude's pipe instead of memory", async () => {
+  it("holds what a server writes while it hands Claude over", async () => {
+    await using test = await fixture();
+    const first = test.connect();
+    const says = (type: string) => ({ type: "user", print: [{ type }] });
+    first.say(says("ready"));
+    await first.line("ready");
+    expect(await first.claude.detach(1)).toBe(true);
+    // The saved session knows neither, so Claude has to stay for the first.
+    first.say(says("late"));
+    expect(await first.claude.park({})).toBe(false);
+    first.claude.reattach();
+    await first.line("late");
+    expect(await first.claude.detach(2)).toBe(true);
+    // Claude asks the next server again.
+    first.say({
+      type: "control_response",
+      response: { request_id: "ask" },
+      print: [{ type: "answered" }],
+    });
+    expect(await first.claude.park({ setup: {} })).toBe(true);
+    const second = test.adopt();
+    second.say(says("next"));
+    await second.line("next");
+    expect(second.lines).toEqual([{ type: "next" }]);
+  });
+
+  it.each(["stdout", "stderr"])("keeps a slow server's backlog of %s in its pipe", async (name) => {
     // Far more than a socket and a pipe hold.
     const flood = `const line = "x".repeat(1024);
-      for (let i = 0; i < 20_000; i++) process.stdout.write(line + "\\n");
+      for (let i = 0; i < 20_000; i++) process.${name}.write(line + "\\n");
       process.stdin.resume().on("end", () => process.exit(0));`;
     await using test = await fixture(undefined, flood);
-    const { stdout } = test.bridge.child;
+    const { stdout, stderr } = test.bridge.child;
     await vi.waitFor(() => expect(stdout?.readableFlowing).toBe(true));
     const slow = NodeNet.createConnection(test.socketPath);
     slow.pause().write("a\n");
-    await vi.waitFor(() => expect(stdout?.isPaused()).toBe(true));
+    await vi.waitFor(() => expect([stdout?.isPaused(), stderr?.isPaused()]).toEqual([true, true]));
     // Attaching again must not start the flood either.
     slow.write("a\n");
     slow.write("l{}\n");
     await vi.waitFor(() => expect(test.bridge.child.stdin?.writableLength).toBe(0));
-    expect(stdout?.isPaused()).toBe(true);
+    expect([stdout?.isPaused(), stderr?.isPaused()]).toEqual([true, true]);
     slow.resume();
-    await vi.waitFor(() => expect(stdout?.isPaused()).toBe(false));
+    await vi.waitFor(() =>
+      expect([stdout?.isPaused(), stderr?.isPaused()]).toEqual([false, false]),
+    );
     slow.destroy();
   });
 
@@ -241,6 +271,21 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
     const error = test.errors.join("");
     expect(error.endsWith("cannot start")).toBe(true);
     expect(error.length).toBeLessThan(20_000);
+  });
+
+  it("waits for the rest of an error that arrives after the exit", async () => {
+    const fails = `process.stdin.once("data", () => {
+      require("node:child_process").spawn("sh", ["-c", "sleep 0.2; echo too late >&2"], {
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      process.exit(7);
+    });`;
+    await using test = await fixture(undefined, fails);
+    const { claude, say } = test.connect();
+    const exited = NodeEvents.EventEmitter.once(claude, "exit");
+    say({ type: "user" });
+    expect(await exited).toEqual([7, null]);
+    expect(test.errors.join("")).toBe("too late\n");
   });
 });
 
@@ -359,6 +404,22 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     expect(await exited).toEqual([3, null]);
     expect(() => process.kill(pid, 0)).toThrow("ESRCH");
     expect(claude.leftJobs).toBe(false);
+  });
+
+  it("outlives a force stop of Claude's group, to report it and free the session", async () => {
+    await using test = await hostFixture(true);
+    const host = await (await prepareCodexHost(test.input)).start(test.stdio);
+    const claude = new HostedClaude(Promise.resolve(host), { onStderr: () => {} });
+    const job = Promise.withResolvers<number>();
+    readLines(claude.stdout, (line) => job.resolve((JSON.parse(line) as { pid: number }).pid));
+    claude.stdin.write(JSON.stringify({ type: "user", job: true }) + "\n");
+    const group = (await NodeFSP.readFile(`/proc/${await job.promise}/cgroup`, "utf8")).trim();
+    expect(group).toMatch(/\.scope\/claude$/);
+    const exited = NodeEvents.EventEmitter.once(claude, "exit");
+    await NodeFSP.writeFile(`/sys/fs/cgroup${group.slice(3)}/cgroup.kill`, "1");
+    expect(await exited).toEqual([null, "SIGKILL"]);
+    expect(claude.leftJobs).toBe(false);
+    expect(await hostedSessions(test.input.stateDir, ["session"])).toEqual([]);
   });
 
   it("refuses another launch setting and stops Claude before it answers", async () => {

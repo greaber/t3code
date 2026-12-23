@@ -157,8 +157,12 @@ export function startClaudeBridge(
   let keptStderr = "";
   const attached = Promise.withResolvers<void>();
 
+  const setFlow = (flow: "pause" | "resume") => {
+    child.stdout[flow]();
+    child.stderr[flow]();
+  };
   const send = (frame: string) => {
-    if (reader && !reader.write(frame + "\n")) child.stdout.pause();
+    if (reader && !reader.write(frame + "\n")) setFlow("pause");
   };
   readLines(child.stdout, (line) => {
     if (live) return send(BRIDGE.line + line);
@@ -178,12 +182,13 @@ export function startClaudeBridge(
   const server = NodeNet.createServer((socket) => {
     socket.on("error", () => socket.destroy());
     socket.on("drain", () => {
-      if (reader === socket) child.stdout.resume();
+      if (reader === socket) setFlow("resume");
     });
     socket.on("close", () => {
       if (reader !== socket) return;
       reader = undefined;
       live = false;
+      child.stderr.resume();
       if (keptSize <= KEPT_LIMIT) child.stdout.resume();
     });
     readLines(socket, (frame) => {
@@ -198,7 +203,7 @@ export function startClaudeBridge(
         for (const line of kept.splice(0)) send(line);
         keptSize = 0;
         // Otherwise its own "drain" resumes Claude, once this server has read what was kept.
-        if (!socket.writableNeedDrain) child.stdout.resume();
+        if (!socket.writableNeedDrain) setFlow("resume");
         return;
       }
       if (tag === BRIDGE.line) return void child.stdin.write(frame.slice(1) + "\n");
@@ -215,11 +220,11 @@ export function startClaudeBridge(
   // Claude is confirmed gone here. Its jobs, detached ones too, go with it.
   async function cleanUp(code: number | null, signal: NodeJS.Signals | null) {
     const emptied = await emptyGroup(group, jobsWaitMs).catch(() => false);
-    if (!child.stdout.readableEnded) {
-      // A job that outlasts the wait can hold the pipe open.
-      const ended = NodeEvents.EventEmitter.once(child.stdout, "end").catch(() => {});
-      await Promise.race([ended, pause(500)]);
-    }
+    // A job that outlasts the wait can hold the pipes open.
+    const ended = [child.stdout, child.stderr].map((stream) =>
+      stream.readableEnded ? undefined : NodeEvents.EventEmitter.once(stream, "end"),
+    );
+    await Promise.race([Promise.allSettled(ended), pause(500)]);
     // Claude can fail before its first server attaches, and its error says why.
     await Promise.race([attached.promise, pause(2_000)]);
     send(BRIDGE.exit + JSON.stringify({ code, signal, jobsLeft: !emptied }));

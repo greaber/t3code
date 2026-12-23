@@ -50,6 +50,7 @@ import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeLatestUpdates } from "./Adapters/ClaudeHandoff.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -2262,6 +2263,23 @@ it.effect.each([
       "turn_item:completed",
       "subagent:completed",
     ]);
+  }),
+);
+
+it.effect("stores an ended subagent's last work before an ended run stops listening", () =>
+  Effect.gen(function* () {
+    const observed = yield* runBackgroundItemScenario(
+      "bg-rejoin-ended-subagent",
+      (ids) => {
+        // Claude's adapter reports the end first and its result after. None of it was saved yet.
+        const updates = makeLatestUpdates();
+        updates.record(subagentEvent(ids, "completed"), 0);
+        updates.record(childBackgroundTurnItemEvent(ids, "completed", 2), 0);
+        return updates.list(0, () => true, undefined);
+      },
+      { rejoinSettled: true },
+    );
+    assert.deepEqual(observed, ["turn_item:completed", "subagent:completed"]);
   }),
 );
 

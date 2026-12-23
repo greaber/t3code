@@ -348,6 +348,19 @@ describe("AgentScope service", () => {
             expect(NodeFS.existsSync(NodePath.join(cgroupRoot, unitOf(codex), "cgroup.kill"))).toBe(
               false,
             );
+            // A hosted Claude's group is killed alone, so its host keeps the session until it is gone.
+            NodeFS.mkdirSync(NodePath.join(cgroupRoot, survivor, "claude"));
+            NodeFS.rmSync(NodePath.join(cgroupRoot, survivor, "cgroup.kill"));
+            expect(yield* scope.kill("c")).toBe(true);
+            expect(
+              NodeFS.readFileSync(
+                NodePath.join(cgroupRoot, survivor, "claude", "cgroup.kill"),
+                "utf8",
+              ),
+            ).toBe("1");
+            expect(NodeFS.existsSync(NodePath.join(cgroupRoot, survivor, "cgroup.kill"))).toBe(
+              false,
+            );
             expect(calls.filter(([, verb]) => verb === "kill")).toEqual([]);
           }),
         { oomPolicy },

@@ -4,8 +4,9 @@ import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 
 /**
- * Bump when the adapter's saved state changes shape. A session saved in another format isn't
- * restored: its turn is interrupted and continued instead.
+ * Bump when the adapter's saved state changes shape, nested values included: the test pins only
+ * the top-level fields. A session saved in another format isn't restored: its turn is interrupted
+ * and continued instead.
  */
 export const CLAUDE_HANDOFF_FORMAT = 1;
 
@@ -205,14 +206,28 @@ export function makeLatestUpdates() {
       prune(now);
       pruneAt = Math.max(256, latest.size * 2);
     },
-    /** An answer closes a request without an update from the adapter, so it names the ones left. */
-    list(now: number, isWaiting: (requestId: string) => boolean): ReadonlyArray<Update> {
+    /**
+     * An answer closes a request without an update from the adapter, so it names the ones left.
+     * `activeRunId` is the run whose turn is still going, if any.
+     */
+    list(
+      now: number,
+      isWaiting: (requestId: string) => boolean,
+      activeRunId: string | undefined,
+    ): ReadonlyArray<Update> {
       prune(now);
       for (const [key, { event, open }] of latest) {
         const request = open ? requestOf(event) : undefined;
         if (request !== undefined && !isWaiting(request)) latest.delete(key);
       }
-      return Array.from(latest.values(), ({ event }) => event);
+      // An ended run stops listening once its last subagent ends, so that update comes last. The
+      // active run needs its own first, to accept what else happened in that subagent's thread.
+      const comesLast = ({ event, open }: { readonly event: Update; readonly open: boolean }) =>
+        event.type === "subagent.updated" && !open && event.subagent.runId !== activeRunId;
+      const entries = [...latest.values()];
+      return [...entries.filter((entry) => !comesLast(entry)), ...entries.filter(comesLast)].map(
+        ({ event }) => event,
+      );
     },
   };
 }

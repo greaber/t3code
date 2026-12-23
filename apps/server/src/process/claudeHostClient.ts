@@ -50,6 +50,8 @@ export class HostedClaude extends NodeEvents.EventEmitter {
   private exited = false;
   private released = false;
   private detached = false;
+  /** Input written since the detach. The saved session doesn't know what Claude would do with it. */
+  private readonly held: string[] = [];
   /** Detach requests sent, and markers for their answers that the reader has passed. */
   private readonly detaches = { sent: 0, read: 0 };
   /** Claude is gone, but something it started could not be killed. */
@@ -123,6 +125,7 @@ export class HostedClaude extends NodeEvents.EventEmitter {
   }
 
   private sendInput(line: string) {
+    if (this.detached) return void this.held.push(line);
     const frame = controlFrame(line);
     if (frame?.type === "control_response") this.open.delete(frame.response?.request_id ?? "");
     else if (frame?.type === "control_request") {
@@ -189,10 +192,15 @@ export class HostedClaude extends NodeEvents.EventEmitter {
   reattach() {
     this.detached = false;
     this.send(BRIDGE.attach);
+    for (const line of this.held.splice(0)) this.sendInput(line);
   }
 
-  /** Hands Claude to the next server. Nothing this server does afterwards reaches it. */
+  /**
+   * Hands Claude to the next server. Nothing this server does afterwards reaches it. False if a
+   * message or request is held, which would be lost. Claude asks for a held answer again.
+   */
   async park(metadata: unknown): Promise<boolean> {
+    if (this.held.some((line) => controlFrame(line)?.type !== "control_response")) return false;
     if (!(await (await this.host).park(metadata))) return false;
     this.released = true;
     this.socket?.end();

@@ -96,7 +96,6 @@ export function handoffTurn(
   if (
     thread.deletedAt !== null ||
     thread.archivedAt !== null ||
-    thread.snoozedUntil != null ||
     thread.settledAt != null ||
     isProviderNativeSubagentThread(thread) ||
     projection.runtimeRequests.some(
@@ -130,6 +129,9 @@ export function handoffTurn(
   const session = projection.providerSessions.find(
     (candidate) => candidate.id === providerThread?.providerSessionId,
   );
+  const preserved = session !== undefined && preserving.has(session.id);
+  // Recovery never continues a snoozed thread, so its turn moves wherever the session allows it.
+  if (!preserved && thread.snoozedUntil != null) return;
   if (
     !attempt ||
     attempt.status !== "running" ||
@@ -139,14 +141,14 @@ export function handoffTurn(
     providerThread.providerInstanceId !== run.providerInstanceId ||
     !providerThread.nativeThreadRef?.nativeId ||
     providerThread.nativeThreadRef.driver !== providerThread.driver ||
-    attempt.nativeThreadId !== providerThread.nativeThreadRef.nativeId ||
+    // Claude can report a new session for a turn that is already running, as after a /clear.
+    (!preserved && attempt.nativeThreadId !== providerThread.nativeThreadRef.nativeId) ||
     !session ||
     session.providerInstanceId !== run.providerInstanceId ||
     session.driver !== providerThread.driver ||
     !isLiveSession(session)
   )
     return;
-  const preserved = preserving.has(session.id);
   if (
     preserved
       ? // Recovery leaves the whole thread alone, so another session's lost work would stay open.

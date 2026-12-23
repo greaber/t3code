@@ -86,7 +86,7 @@ describe("saved Claude state", () => {
     latest.record(item("open", "running"), 1);
     latest.record({ type: "background_work.lost" } as unknown as Update, 90_000);
     latest.record(item("recent", "completed"), 90_000);
-    const list = () => latest.list(100_000, (id) => id === "asked");
+    const list = () => latest.list(100_000, (id) => id === "asked", "active");
     assert.deepEqual(list(), [item("open", "running"), item("recent", "completed")]);
 
     // An answer closes its card without another update. Repeating it would ask again.
@@ -98,6 +98,17 @@ describe("saved Claude state", () => {
     latest.record(card("asked"), 99_000);
     latest.record(card("answered"), 99_000);
     assert.deepEqual(list().slice(2), [card("asked")]);
+  });
+
+  it("names an ended run's subagent last, and the active run's before its work", () => {
+    const update = (id: string, runId: string) =>
+      ({ type: "subagent.updated", subagent: { id, runId, status: "completed" } }) as Update;
+    const work = { type: "message.updated", message: { id: "work", streaming: false } } as Update;
+    const latest = makeLatestUpdates();
+    for (const event of [update("old", "ended"), update("new", "active"), work])
+      latest.record(event, 0);
+    const listed = latest.list(0, () => true, "active");
+    assert.deepEqual(listed, [update("new", "active"), work, update("old", "ended")]);
   });
 });
 
@@ -145,12 +156,27 @@ const result = (text: string) =>
 const background = (subtype: string, extra: object) =>
   frame({ type: "system", subtype, task_id: "build", tool_use_id: "build-call", ...extra });
 
-const setup = Effect.fnUntraced(function* () {
+const agent = (subtype: string, id: string, extra: object) =>
+  frame({
+    type: "system",
+    subtype,
+    task_id: id,
+    tool_use_id: `${id}-call`,
+    task_type: "local_agent",
+    subagent_type: "general-purpose",
+    description: id,
+    prompt: id,
+    ...extra,
+  });
+const agentEnded = (id: string) =>
+  agent("task_notification", id, { status: "completed", summary: `${id} done`, output_file: "" });
+
+const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) {
   const woken = yield* Deferred.make<void>();
   const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
     instanceId,
     settings: defaultSettings,
-    environment: {},
+    environment,
     attachmentsDir: "/attachments",
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
@@ -188,7 +214,7 @@ const setup = Effect.fnUntraced(function* () {
                 );
               }),
             setModel: () => Effect.void,
-            applyFlagSettings: () => Effect.void,
+            applyFlagSettings: () => applyFlags,
             setPermissionMode: () => Effect.void,
             renameSession: () => Effect.void,
             backgroundTasks: () => Effect.succeed(false),
@@ -216,6 +242,7 @@ const setup = Effect.fnUntraced(function* () {
   let parked: unknown;
   let detached = 0;
   let drain = Effect.succeed(true);
+  let applyFlags = Effect.void;
   let rejoining = false;
   let whileAdopting = (_: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions) => Effect.void;
 
@@ -260,11 +287,19 @@ const setup = Effect.fnUntraced(function* () {
     get parked() {
       return parked as { format: number; session: Parameters<typeof loadGraph>[0] };
     },
+    emit: (message: SDKMessage) => Queue.offer(process!.messages, message).pipe(Effect.asVoid),
+    /** The model check answers again once every session was taken over. */
+    finishHandoffs: () => {
+      rejoining = false;
+    },
     get detached() {
       return detached;
     },
     drainWith: (next: typeof drain) => {
       drain = next;
+    },
+    applyFlagsWith: (next: typeof applyFlags) => {
+      applyFlags = next;
     },
     /** Claude repeats its open requests here, while it answers the new server's first one. */
     whileAdopting: (run: typeof whileAdopting) => {
@@ -357,8 +392,8 @@ const layerTest = Layer.mergeAll(
 ).pipe(Layer.provideMerge(NodeCrypto.layer));
 
 describe("a Claude session that changes servers", () => {
-  const begin = Effect.fnUntraced(function* () {
-    const lab = yield* setup();
+  const begin = Effect.fnUntraced(function* (environment?: NodeJS.ProcessEnv) {
+    const lab = yield* setup(environment);
     const first = yield* lab.open(false);
     const providerThread = yield* first.runtime.ensureThread({
       threadId,
@@ -558,6 +593,236 @@ describe("a Claude session that changes servers", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  // The file reads are real, so time has to move while they run.
+  const whileTimePasses = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.raceFirst(
+      effect,
+      TestClock.adjust("100 millis").pipe(
+        Effect.andThen(TestClock.withLive(Effect.sleep("5 millis"))),
+        Effect.forever,
+      ),
+    );
+  const isEnded = (event: Update) => event.type === "turn.terminal";
+
+  it.effect.each(
+    (["rate limit notice", "nested subagent", "nested subagent's end"] as const).flatMap((held) =>
+      (["idle", "running"] as const).map((state) => ({ held, state })),
+    ),
+  )("moves a session that got a $held while idle, with its thread $state", ({ held, state }) =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      yield* first.emit(agent("task_started", "outer", { spawn_depth: 1, is_backgrounded: true }));
+      const nested = agent("task_started", "nested", { spawn_depth: 2, is_backgrounded: false });
+      if (held === "nested subagent's end") yield* first.emit(nested);
+      yield* first.emit(result("Auditing"));
+      yield* first.until(isEnded);
+      // None of these asks for a wake, so they wait in the adapter for the next one.
+      yield* first.emit(
+        held === "nested subagent"
+          ? nested
+          : held === "nested subagent's end"
+            ? agentEnded("nested")
+            : frame({
+                type: "rate_limit_event",
+                rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour" },
+              }),
+      );
+      const isText = (text: string) => (event: Update) =>
+        event.type === "message.updated" && event.message.text === text;
+      const says = (parent: string, text: string) =>
+        frame({
+          type: "assistant",
+          parent_tool_use_id: `${parent}-call`,
+          message: { id: `msg_${text}`, role: "assistant", content: [{ type: "text", text }] },
+        });
+      yield* first.emit(says("outer", "working"));
+      yield* first.until(isText("working"));
+
+      const turn = (id: string, ordinal: number, createdBy: "user" | "agent") => ({
+        ...input,
+        runId: RunId.make(id),
+        attemptId: RunAttemptId.make(id),
+        providerTurnOrdinal: ordinal,
+        message: {
+          ...input.message,
+          messageId: MessageId.make(id),
+          createdBy,
+          creationSource: createdBy === "agent" ? ("provider" as const) : ("web" as const),
+        },
+      });
+      let moved = { input, target: { ...target, settled: true as true | undefined } };
+      if (state === "running") {
+        const next = turn("later", 2, "user");
+        yield* first.runtime.startTurn(next);
+        const [started] = (yield* first.until(
+          (event) => event.type === "provider_turn.updated",
+        )).flatMap((event) => (event.type === "provider_turn.updated" ? [event.providerTurn] : []));
+        moved = {
+          input: next,
+          target: { ...target, runId: next.runId, providerTurn: started!, settled: undefined },
+        };
+      }
+      const { settled, ...rest } = moved.target;
+      const handed = settled ? { ...rest, settled } : rest;
+      assert.isTrue(yield* first.park([handed]));
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!(moved.input, handed);
+      lab.finishHandoffs();
+      const after: Update[] = [];
+      if (state === "running") {
+        yield* second.emit(result("Still on it"));
+        const ended = second.until(
+          (event) =>
+            event.type === "turn.terminal" && event.providerTurnId === handed.providerTurn.id,
+        );
+        after.push(...(yield* ended));
+      }
+      if (held === "nested subagent") {
+        yield* second.emit(says("nested", "checked"));
+        yield* second.emit(agentEnded("nested"));
+      }
+      yield* second.emit(agentEnded("outer"));
+      yield* Deferred.await(lab.woken);
+      yield* second.emit(result("The audit finished"));
+      yield* second.runtime.startTurn(turn("wake", 3, "agent"));
+      after.push(...(yield* second.until(isEnded)));
+      const statuses = (id: string) =>
+        after.flatMap((event) =>
+          event.type === "subagent.updated" && event.subagent.nativeTaskRef?.nativeId === id
+            ? [event.subagent.status]
+            : [],
+        );
+      assert.equal(statuses("outer").at(-1), "completed");
+      if (held === "nested subagent") {
+        assert.equal(statuses("nested").at(-1), "completed");
+        assert.isTrue(after.some(isText("checked")));
+      }
+      // Its card already showed this, so only the restart repeats it.
+      if (held === "nested subagent's end") assert.deepEqual(statuses("nested"), ["completed"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("shows a forked skill's report when it ends after the restart", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const configDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-fork-" });
+      const directory = `${configDir}/projects/-workspace/${NATIVE}/subagents`;
+      yield* fileSystem.makeDirectory(directory, { recursive: true });
+      const says = (id: string, content: object, stop_reason: string) =>
+        frame({
+          type: "assistant",
+          parent_tool_use_id: "forked-command-fork-probe",
+          message: { id, type: "message", role: "assistant", content: [content], stop_reason },
+        });
+      const input = { command: "cat hello.txt" };
+      const command = says(
+        "msg_command",
+        { type: "tool_use", id: "fork-call", name: "Bash", input },
+        "tool_use",
+      );
+      const report = says("msg_report", { type: "text", text: "FORK-REPORT" }, "end_turn");
+      const write = (...lines: readonly SDKMessage[]) =>
+        fileSystem.writeFileString(
+          `${directory}/agent-fork.jsonl`,
+          lines.map((line) => JSON.stringify(line) + "\n").join(""),
+        );
+      yield* write(command);
+      const { lab, first, input: turn, target } = yield* begin({ CLAUDE_CONFIG_DIR: configDir });
+      const fork = { tool_use_id: undefined, description: "/fork-probe" };
+      yield* first.emit(agent("task_started", "fork", fork));
+      const before = yield* whileTimePasses(first.until(isItem("running", "command_execution")));
+      assert.isTrue(yield* first.park([target]));
+
+      // Claude writes the report only here, just before it says the skill has ended.
+      yield* write(command, report);
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!(turn, target);
+      yield* second.emit(
+        agent("task_notification", "fork", {
+          ...fork,
+          status: "completed",
+          summary: "/fork-probe",
+          output_file: "",
+        }),
+      );
+      // The stream repeats what the transcript already showed.
+      yield* second.emit(command);
+      yield* second.emit(result("Done"));
+      const after = yield* whileTimePasses(second.until(isEnded));
+      assert.deepEqual(
+        itemIds([...before, ...after], "command_execution"),
+        itemIds(before, "command_execution"),
+      );
+      const skill = after.findLast((event) => event.type === "subagent.updated")?.subagent;
+      assert.deepEqual([skill?.status, skill?.result], ["completed", "FORK-REPORT"]);
+      const reports = after.flatMap((event) =>
+        event.type === "message.updated" && event.message.text === "FORK-REPORT"
+          ? [event.message.id]
+          : [],
+      );
+      assert.equal(new Set(reports).size, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("ends a command's live output when it finishes while its session is taken over", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-tail-" });
+      const directory = `${root}/claude-${process.getuid?.()}/-workspace/${NATIVE}/tasks`;
+      yield* fileSystem.makeDirectory(directory, { recursive: true });
+      const write = (text: string) => fileSystem.writeFileString(`${directory}/make.output`, text);
+      yield* write("early\n");
+      const { lab, first, input, target } = yield* begin({ TMPDIR: root });
+      yield* first.emit(toolUse("command", "Bash", { command: "make" }));
+      yield* first.emit(
+        background("task_started", {
+          task_id: "make",
+          tool_use_id: "command",
+          task_type: "local_bash",
+          description: "make",
+        }),
+      );
+      yield* whileTimePasses(first.until((event) => event.type === "command_output.delta"));
+      assert.isTrue(yield* first.park([target]));
+      const message = {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "command", content: "early" }],
+      };
+      lab.whileAdopting(() => lab.emit(frame({ type: "user", message })));
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!(input, target);
+      yield* whileTimePasses(second.until(isItem("completed", "command_execution")));
+      yield* write("early\nsomeone else's\n");
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.withLive(Effect.sleep("50 millis"));
+      yield* second.emit(result("Built"));
+      const after = yield* second.until(isEnded);
+      assert.isFalse(after.some((event) => event.type === "command_output.delta"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("waits for a model change before it hands Claude over", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      const applied = yield* Deferred.make<void>();
+      lab.applyFlagsWith(Deferred.await(applied));
+      const change = yield* Effect.forkChild(
+        first.runtime.applyModelSelection!({
+          providerThread: target.providerThread,
+          modelSelection: { ...modelSelection, options: [{ id: "effort", value: "low" }] },
+        }),
+      );
+      yield* Effect.yieldNow;
+      const parking = yield* Effect.forkChild(first.park([target]));
+      yield* TestClock.adjust("1 second");
+      assert.isFalse(yield* Fiber.join(parking));
+      const next = yield* Effect.forkChild(first.park([target]));
+      yield* Deferred.succeed(applied, undefined);
+      yield* Fiber.join(change);
+      assert.isTrue(yield* Fiber.join(next));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("refuses another format, and the saved fields match this one", () =>
     Effect.gen(function* () {
       const { lab, first, target } = yield* begin();
@@ -576,9 +841,9 @@ describe("a Claude session that changes servers", () => {
         },
         {
           format: 1,
-          refs: "absorbedWakes assistantText awaitedBackgroundTasksByNativeThread backgroundedSubagentTaskIds claudeMonitors lastKnownOpaqueTasks lastProviderThreadByNativeThread lastTurnRouteByNativeThread latestPlanByKind mcpElicitationSessionGrants nestedSubagentTaskIds opaqueBackgroundTaskReplayTombstonesByNativeThread openedNativeThreads pendingBackgroundTasksByNativeThread providerRetries reasoningText requestedContinuations sessionSubagentTaskIdsByToolUseId sessionSubagentsByTaskId steeredTurns taskListsByNativeThread toolUseIdsByTaskId wakeEligibleBackgroundTasksByNativeThread wakeReportsByNativeThread workflowMemberStates",
+          refs: "absorbedWakes assistantText awaitedBackgroundTasksByNativeThread backgroundedSubagentTaskIds claudeMonitors lastKnownOpaqueTasks lastProviderThreadByNativeThread lastTurnRouteByNativeThread latestPlanByKind mcpElicitationSessionGrants nestedSubagentTaskIds opaqueBackgroundTaskReplayTombstonesByNativeThread openedNativeThreads pendingBackgroundTasksByNativeThread providerRetries reasoningText requestedContinuations sessionSubagentTaskIdsByToolUseId sessionSubagentsByTaskId steeredTurns taskListsByNativeThread toolUseIdsByTaskId wakeBuffers wakeEligibleBackgroundTasksByNativeThread wakeReportsByNativeThread workflowMemberStates",
           collections:
-            "appliedSessionTitles clearedNativeSessions deliveredAppContext forkedSkillToolUseIdsByTaskId goalCheckedTurns goalsByNativeThread heldForkedSkillNotifications heldProposedPlansByToolUseId heldTurnNotificationsByNativeThread missingNativeThreads pendingSubagentFrames pendingSubagentLaunchesByToolUseId possibleEarlyWakeNativeThreads scheduleWakeupCalls scheduledWakeupsByNativeThread settledTurnByNativeThread subagentToolCalls tailedTasks workflowStopRequestedAt",
+            "appliedSessionTitles clearedNativeSessions deliveredAppContext forkedSkillToolUseIdsByTaskId forkedSkillTranscripts goalCheckedTurns goalsByNativeThread heldForkedSkillNotifications heldProposedPlansByToolUseId heldTurnNotificationsByNativeThread missingNativeThreads pendingSubagentFrames pendingSubagentLaunchesByToolUseId possibleEarlyWakeNativeThreads scheduleWakeupCalls scheduledWakeupsByNativeThread settledTurnByNativeThread subagentToolCalls tailedTasks workflowStopRequestedAt",
           turn: "announcedUsageLimits assistant authenticationFailureMessage autoCompactWindow compaction compactionFailure compactionTokens executedModel gatedFramesBeforeEcho heldResult heldRootFrames ignoredTaskIds input itemOrdinals latestAssistantRateLimit nativeMessageCursor nativeSessionTitle nativeThreadId nativeTurnId nativeWakeStarted pendingSteers planIds promptEcho promptStarted promptUuid providerTurnId providerTurnOrdinal queryPolicy rateLimitResetTimes reasoning rejectedRateLimitTypes rootModels startedAt steerUuids steeredLedgerUsage steeredSegmentUsage steersClosed streamUsage subagentsByTaskId subagentsByToolUseId toolCalls",
           live: "capabilities checkMcpSignIns claudeCodeVersion emittedMessageUuids exitCause handedOffSubagents lastTurn launchArgSettings modelLedger nativeThreadId openedPermissionMode pendingSelection permissionMode program promptCacheTtl promptEchoMode queryPolicy queryPolicyKey receivedInit requestedPermissionMode selection settingsCwd startedWithApiModelId stopping subagentsFromEarlierProcesses taskOutputRoot transcriptPath",
         },

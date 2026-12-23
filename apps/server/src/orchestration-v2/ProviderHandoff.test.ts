@@ -254,6 +254,21 @@ describe("sessions that keep their own work", () => {
     assert.isUndefined(handoffTurn(running("a", split), new Set([session])));
   });
 
+  it.each([
+    // Recovery never continues a snoozed thread. Its turn has to move or it is lost.
+    { name: "a snoozed thread", change: { thread: { snoozedUntil: "later" } } },
+    // Claude reports the session a /clear started, or a start-up retry's, during the next turn.
+    { name: "a turn whose session id changed", change: { attempts: { nativeThreadId: "old" } } },
+  ])("moves $name only for a session that keeps its work", ({ change }) => {
+    const a = running("a");
+    const changed = running("a", {
+      thread: { ...a.thread, ...change.thread },
+      attempts: [{ ...a.attempts[0], ...change.attempts }],
+    });
+    assert.isUndefined(handoffTurn(changed));
+    assert.equal(handoffTurn(changed, new Set([session]))?.runId, "run-a");
+  });
+
   it("finds an idle session by its last run, and only while exactly one has work", () => {
     const a = idle();
     assert.equal(idleHandoffRun(a)?.id, "run-a");

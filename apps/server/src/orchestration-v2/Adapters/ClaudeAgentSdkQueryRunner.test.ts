@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the fake CLI and its leftover child are real processes.
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
-import type { HostConnection } from "../../process/codexHostClient.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
@@ -10,7 +9,7 @@ import * as NodeStream from "node:stream";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -29,6 +28,7 @@ import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEven
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import * as CodexHost from "../../process/codexHostClient.ts";
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import {
   ClaudeAgentSdkQueryRunner,
@@ -39,6 +39,7 @@ import {
 } from "./ClaudeAdapterV2.ts";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
+vi.mock("../../process/codexHostClient.ts", { spy: true });
 
 const FORK_SESSION_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -655,7 +656,7 @@ it.effect.each([
         if (!routes) throw new Error("no relay");
         return { endpoint: "http://127.0.0.1:1/mcp", authorizationHeader: "Bearer stable" };
       },
-    } as unknown as HostConnection;
+    } as unknown as CodexHost.HostConnection;
     const runner = yield* ClaudeAgentSdkQueryRunner;
     const { mcpServers, ...options } = resumedMcpQueryInput.options;
     const opened = yield* runner
@@ -670,6 +671,60 @@ it.effect.each([
     if (opened._tag === "Failure") yield* Effect.promise(() => closed.promise);
     else yield* opened.success.close;
   }).pipe(Effect.scoped, Effect.provide(realQueryRunner)),
+);
+
+it.effect.each([{ routes: true }, { routes: false }])(
+  "routes T3's tools again only for a CLI that uses the host's address ($routes)",
+  ({ routes }) =>
+    Effect.gen(function* () {
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
+        const { signal } = new AbortController();
+        options?.spawnClaudeCodeProcess?.({ command: "claude", args: [], env: {}, signal });
+        return {
+          initializationResult: async () => {},
+          setMcpServers: async () => ({ errors: {} }),
+          close: vi.fn(),
+          [Symbol.asyncDispose]: async () => {},
+        } as unknown as ClaudeSdk.Query;
+      });
+      const closed = Promise.withResolvers<void>();
+      let fails = !routes;
+      const hostSpy = vi.mocked(CodexHost.prepareCodexHost).mockResolvedValue({
+        scope: "t3code-claude-0123abcd.scope",
+        start: async () =>
+          ({
+            socketPath: "/nonexistent",
+            closed: closed.promise,
+            close: async () => closed.resolve(),
+            register: async () => {
+              if (fails) throw new Error("no relay");
+              return { endpoint: "http://127.0.0.1:1/mcp", authorizationHeader: "Bearer stable" };
+            },
+          }) as unknown as CodexHost.HostConnection,
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          querySpy.mockRestore();
+          hostSpy.mockRestore();
+        }),
+      );
+      const { hosted, close } = yield* (yield* ClaudeAgentSdkQueryRunner).open({
+        ...resumedMcpQueryInput,
+        host: {
+          stateDir: "/state",
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          binaryPath: "claude",
+          settings: "{}",
+          environment: {},
+        },
+      });
+      assert.equal(hosted?.movable(), routes);
+      // The next turn registers again. Claude still calls the address it got at first.
+      fails = false;
+      yield* hosted!.routeTools(resumedMcpQueryInput.options.mcpServers);
+      assert.equal(hosted?.movable(), routes);
+      yield* close;
+    }).pipe(Effect.scoped, Effect.provide(realQueryRunner)),
 );
 
 function fakeClaudeCli(script: string): string {
