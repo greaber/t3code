@@ -39,6 +39,10 @@ if (
     runtimeMain: import.meta.main,
   })
 ) {
+  // T3 and the Claude SDK read the C library's version from this report. Its list of network
+  // interfaces waits for a lock of the whole machine, and the server with it.
+  if (process.report) Object.assign(process.report, { excludeNetwork: true });
+
   // Logs go to stdout and stderr, which may be a closed desktop launcher pipe or a log file on
   // a full disk. Node emits a failed write as an unhandled stream error that crashes the process
   // and skips shutdown, so drop the line instead.
