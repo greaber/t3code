@@ -215,6 +215,7 @@ describe.runIf(linux)("Claude's stdio bridge", () => {
       if (reader === "the same server") {
         // Claude would not ask a server it already knows again, and waits for the answers.
         claude.reattach();
+        expect(await claude.park({ setup: {} })).toBe(false);
         await first.line("later");
         expect(first.lines).toEqual([{ type: "ready" }, ...requests, { type: "later" }]);
 
@@ -506,9 +507,13 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     const host = await (await prepareCodexHost(test.input)).start(test.stdio);
     const claude = new HostedClaude(Promise.resolve(host), { onStderr: () => {} });
     const job = Promise.withResolvers<number>();
-    readLines(claude.stdout, (line) => job.resolve((JSON.parse(line) as { pid: number }).pid));
+    readLines(claude.stdout, (line) => {
+      const message = JSON.parse(line) as { type: string; pid: number };
+      if (!claude.readsDetachMarker(message)) job.resolve(message.pid);
+    });
     claude.stdin.write(JSON.stringify({ type: "user", job: true }) + "\n");
     const pid = await job.promise;
+    expect(await claude.detach(1)).toBe(true);
     expect(await claude.park({})).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow("ESRCH"), 10_000);
     await vi.waitFor(

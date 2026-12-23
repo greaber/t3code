@@ -88,7 +88,7 @@ export function findPrograms(
     let at = pid;
     for (
       let process = find(at);
-      process && linkOf(process) && !agents.has(at);
+      process && linkOf(process) === "passed on" && !agents.has(at);
       process = find(at)
     ) {
       chain.push(at);

@@ -503,10 +503,7 @@ export const make = Effect.gen(function* () {
     const files = yield* fileSystem.readDirectory(directory, { recursive: true });
     const lists = yield* Effect.forEach(
       files.filter((file) => path.basename(file) === "cgroup.procs"),
-      (file) =>
-        fileSystem
-          .readFileString(path.join(directory, file))
-          .pipe(Effect.catchIf(isGone, () => Effect.succeed(""))),
+      (file) => fileSystem.readFileString(path.join(directory, file)),
     );
     return new Set(lists.flatMap((pids) => pids.split("\n").filter(Boolean)));
   });

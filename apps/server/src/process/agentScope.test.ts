@@ -533,7 +533,8 @@ describe("AgentScope service", () => {
 
         // A group inside it can end during the search. It is no reason to forget the rest.
         const inner = NodePath.join(directory(slow), "command", "cgroup.procs");
-        NodeFS.mkdirSync(inner, { recursive: true });
+        NodeFS.mkdirSync(NodePath.dirname(inner));
+        NodeFS.symlinkSync("ended", inner);
         expect(yield* threads).toEqual([["slow", "unknown"]]);
         NodeFS.rmSync(NodePath.dirname(inner), { recursive: true });
         expect(yield* threads).toEqual([["slow"]]);

@@ -229,10 +229,10 @@ export class HostedClaude extends NodeEvents.EventEmitter {
 
   /**
    * Hands Claude to the next server. Nothing this server does afterwards reaches it. False if a
-   * message or request is held, which would be lost.
+   * message or request is held, which would be lost, or if this server reads Claude again.
    */
   async park(metadata: unknown): Promise<boolean> {
-    if (this.holdsRequest()) return false;
+    if (!this.paused || this.holdsRequest()) return false;
     if (!(await (await this.host).park(metadata))) return false;
     this.released = true;
     this.socket?.end();

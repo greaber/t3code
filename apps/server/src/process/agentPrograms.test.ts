@@ -123,6 +123,17 @@ it.runIf(HostProcess.Platform.defaultValue() === "linux").each([
     ],
     programs: ["tool", "codex"],
   },
+  {
+    name: "a Codex that an MCP server runs for an agent on Node",
+    rows: [
+      T3Server,
+      [10, 1, "/usr/bin/node", "pipe:[1]", "pipe:[2]", "/lib/agent.js"],
+      [11, 10, "/usr/bin/node", "pipe:[3]", "pipe:[4]", "/lib/server.js"],
+      [12, 11, "/lib/codex", "pipe:[5]", "pipe:[6]"],
+      [13, 12, "/work/bench", none, "pipe:[7]"],
+    ],
+    programs: ["codex", "bench"],
+  },
   ...["/usr/bin/node", "/usr/bin/bun", "/usr/bin/dash", "/opt/volta/bin/volta-shim"].map(
     (launcher) => ({
       name: `an idle hosted Codex behind ${NodePath.basename(launcher)}`,

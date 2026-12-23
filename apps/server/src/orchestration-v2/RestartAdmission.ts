@@ -11,7 +11,8 @@ export const RestartAdmission = Context.Reference<
 // A restart loses to any operation already admitted.
 export function makeRestartAdmission() {
   const accepting = Latch.makeUnsafe(true);
-  let cancelling = false;
+  // Closed while a reservation is being given up.
+  const settled = Latch.makeUnsafe(true);
   let shuttingDown = false;
   let active = 0;
   const enter = Effect.sync(() => {
@@ -31,27 +32,39 @@ export function makeRestartAdmission() {
         leave,
       );
     },
-    pause: Effect.sync(() => !cancelling && active === 0 && accepting.closeUnsafe()),
+    pause: Effect.sync(
+      () => !shuttingDown && settled.isOpen() && active === 0 && accepting.closeUnsafe(),
+    ),
     whenOpen: accepting.await,
     /**
-     * From now on nothing gives a reservation up. Sessions are parked from it, or closed. Reading
-     * them again or releasing their tool calls would come after T3's tool endpoint has closed.
+     * From now on nothing is reserved or given up. Sessions are parked as they are, or closed.
+     * Reading them again or releasing their tool calls would come after T3's tool endpoint has
+     * closed. A cancel already under way ends first, unless a host doesn't answer it.
      */
     shutDown: Effect.sync(() => {
       shuttingDown = true;
-    }),
-    isShuttingDown: () => shuttingDown,
-    // A held MCP mutation can arrive as soon as the first helper resumes.
+    }).pipe(Effect.andThen(settled.await), Effect.timeoutOption("1 second"), Effect.asVoid),
+    /** False once the server shuts down. A held MCP mutation can arrive as soon as a helper resumes. */
     beginCancellation: Effect.sync(() => {
-      cancelling = true;
+      if (shuttingDown) return false;
+      settled.closeUnsafe();
       accepting.openUnsafe();
+      return true;
     }),
     resume: Effect.sync(() => {
-      cancelling = false;
+      settled.openUnsafe();
       accepting.openUnsafe();
     }),
   };
 }
+
+/** A client can hang up while the server prepares to stop, so its reservation is settled before. */
+export const prepareShutdown = Effect.fnUntraced(function* <R>(
+  prepare: Effect.Effect<void, never, R>,
+) {
+  const admission = yield* RestartAdmission;
+  yield* Effect.addFinalizer(() => Effect.andThen(admission?.shutDown ?? Effect.void, prepare));
+});
 
 /**
  * Makes work wait for the end of a reservation, and a reservation fail while the work is under way.
@@ -83,19 +96,17 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
 ) {
   if (!(yield* admission.pause)) return;
   const attempted: RestartParticipant[] = [];
-  const giveUp = admission.beginCancellation.pipe(
-    Effect.andThen(
-      Effect.suspend(() =>
-        Effect.forEach(attempted, (item) => item.cancel.pipe(Effect.ignoreCause({ log: true })), {
-          concurrency: "unbounded",
-          discard: true,
-        }),
-      ),
+  const cancel = admission.beginCancellation.pipe(
+    Effect.flatMap((begun) =>
+      begun
+        ? Effect.forEach(attempted, (item) => item.cancel.pipe(Effect.ignoreCause({ log: true })), {
+            concurrency: "unbounded",
+            discard: true,
+          }).pipe(Effect.ensuring(admission.resume))
+        : Effect.void,
     ),
-    Effect.ensuring(admission.resume),
     Effect.uninterruptible,
   );
-  const cancel = Effect.suspend(() => (admission.isShuttingDown() ? Effect.void : giveUp));
   let held = false;
   return yield* Effect.gen(function* () {
     if (inspect !== "idle") {
