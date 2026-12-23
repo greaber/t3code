@@ -23,8 +23,8 @@ vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
 // The real session atom boots the connection runtime, whose endless discovery poll
 // would keep vi.runAllTimersAsync from ever draining once its timers are faked.
 const sessionAtom = await vi.hoisted(async () => {
-  const { Atom, AsyncResult } = await import("effect/reactivity");
-  return Atom.make(AsyncResult.initial<AuthSessionState>());
+  const { Atom, AsyncResult: Result } = await import("effect/reactivity");
+  return Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(Result.initial());
 });
 vi.mock(import("~/state/session"), async (original) => {
   const actual = await original();
