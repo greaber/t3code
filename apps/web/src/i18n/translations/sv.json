@@ -4470,6 +4470,7 @@
     }
   ],
   "159ddd0d146a0f22": "Bevakar: agenten vaknar när kontrollerna är klara, någon kommenterar eller grenen får konflikter. Klicka för att sluta.",
+  "d778851f10675e22": "Bevakar: agenten vaknar när arbetsflödeskörningarna är klara. Klicka för att sluta.",
   "1cbc8b5db51b4c77": "Merga",
   "f55c5e2d516fc269": "Inte påbörjad",
   "7342bfc328008926": "Pågår",
@@ -7573,6 +7574,7 @@
   "ff700a2d719110d8": "Trådens miljö är inte tillgänglig.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} öppen} other {{openCount} öppna}} · {linkCount, plural, one {{linkCount} länkad} other {{linkCount} länkade}}",
   "106c1bf3308a8c33": "Bevakar: agenten vaknar när kontrollerna är klara, någon kommenterar eller grenen får konflikter",
+  "7d0c9fd89b3f07f7": "Bevakar: agenten vaknar när arbetsflödeskörningarna är klara",
   "15a560968264b0ed": "Öppna",
   "a4e0e1e0bad3dcd8": "Inga länkade pull requests",
   "973b668999e33451": "Pull requests som agenten öppnar från den här tråden hamnar här. Länka en själv från en URL eller ett nummer.",

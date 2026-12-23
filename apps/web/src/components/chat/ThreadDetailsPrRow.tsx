@@ -462,8 +462,8 @@ export function ThreadDetailsPrRow({
               }
             : null;
 
-  const watching =
-    onStopWatching !== undefined && (detail?.state ?? pr?.state ?? "open") === "open";
+  const watching = onStopWatching !== undefined;
+  const watchingOpen = (detail?.state ?? pr?.state ?? "open") === "open";
   const watchControl = (part: "secondary" | "icon") =>
     watching ? (
       <SharedTooltipTrigger
@@ -479,12 +479,14 @@ export function ThreadDetailsPrRow({
           />
         }
         label={
-          <>
+          watchingOpen ? (
             <T>
               Watching: the agent wakes when checks finish, someone comments, or the branch
               conflicts. Click to stop.
             </T>
-          </>
+          ) : (
+            <T>Watching: the agent wakes when its workflow runs finish. Click to stop.</T>
+          )
         }
       >
         <EyeIcon

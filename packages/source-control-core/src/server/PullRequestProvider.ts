@@ -588,6 +588,11 @@ export interface PullRequestProviderApi {
     },
   ) => Effect.Effect<ProviderChangeRequestSummary | void, PullRequestProviderError>;
 
+  /** Runs started by hand on a commit, for a pull request whose detail no longer lists them. */
+  readonly listDispatchedRuns?: (
+    input: ProviderRepositoryRef & { readonly headSha: string },
+  ) => Effect.Effect<ReadonlyArray<PullRequestDispatchedRun>, PullRequestProviderError>;
+
   /** One workflow run by its URL. Only hosts that report `dispatchedRuns` need it. */
   readonly getDispatchedRun?: (
     input: ProviderRepositoryRef & { readonly url: string },

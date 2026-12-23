@@ -50,7 +50,9 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { isTerminalRunStatus } from "./ThreadManagementService.ts";
 import {
   combinePullRequestWatchWakes,
+  evaluateEndedPullRequestWatch,
   evaluatePullRequestWatch,
+  type FollowedRuns,
   owedRunsLeftOut,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
   pullRequestWatchEndMessage,
@@ -127,6 +129,7 @@ interface Wake {
   readonly text: string;
   readonly notification: OrchestrationV2Notification;
   readonly includesRemarks?: boolean;
+  readonly includesRuns?: boolean;
 }
 
 /** A wake a pass holds back so each thread gets one for everything the pass found. */
@@ -255,6 +258,8 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
     dispatchedRunsKey(left) === dispatchedRunsKey(right) &&
+    left.endedAt === right.endedAt &&
+    left.runsUnlisted === right.runsUnlisted &&
     left.until === right.until
   );
 }
@@ -403,31 +408,32 @@ export const make = Effect.gen(function* () {
       },
     }).pipe(Effect.tap(() => woke(target)));
 
+  /** Ends a watch nobody stopped, so the run results it already queued still arrive. */
+  const giveUp = (target: WatchTarget, wake: Wake) =>
+    record(target, null, wake, target.watch).pipe(
+      Effect.tap(() => woke(target)),
+      Effect.tap(() => ended(target, "not-found")),
+    );
+
   const giveUpUnavailable = (target: WatchTarget, unusable: string) =>
-    record(target, null, {
+    giveUp(target, {
       text: `T3 Code stopped watching pull request #${target.link.number} (${target.link.url}) because the T3 Code server cannot use the host: ${unusable} Fix that on the server, then call watch_pull_request only if it is still open.`,
       notification: {
         source: { kind: "monitor" },
         outcome: "failed",
         summary: `#${target.link.number}: stopped watching, host not set up on the server`,
       },
-    }).pipe(
-      Effect.tap(() => woke(target)),
-      Effect.tap(() => ended(target, "not-found")),
-    );
+    });
 
   const endNotFound = (target: WatchTarget) =>
-    record(target, null, {
+    giveUp(target, {
       text: `T3 Code stopped watching pull request #${target.link.number} (${target.link.url}) because the host has reported it as not found for 7 days. Check it yourself, and call watch_pull_request to watch it again.`,
       notification: {
         source: { kind: "monitor" },
         outcome: "failed",
         summary: `#${target.link.number}: stopped watching, not found`,
       },
-    }).pipe(
-      Effect.tap(() => woke(target)),
-      Effect.tap(() => ended(target, "not-found")),
-    );
+    });
 
   const recordFailedRead = Effect.fn("PullRequestWatchReactor.recordFailedRead")(function* (
     target: WatchTarget,
@@ -602,10 +608,12 @@ export const make = Effect.gen(function* () {
         ...checksPendingBeforeOf(item.target),
         ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),
         ...(item.wake.includesRemarks === true ? { includesRemarks: true } : {}),
+        ...(item.wake.includesRuns === true ? { includesRuns: true } : {}),
       })),
       wake: {
         ...combinePullRequestWatchWakes([first.wake, ...rest.map((item) => item.wake)]),
         ...(first.wake.includesRemarks === true ? { includesRemarks: true } : {}),
+        ...(first.wake.includesRuns === true ? { includesRuns: true } : {}),
         sections: items.map(({ wake }) => ({
           text: wake.text,
           outcome: wake.notification.outcome,
@@ -647,26 +655,68 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const finished = (
-    groupKey: string,
-    target: WatchTarget,
-    detail: Pick<PullRequestDetail, "state" | "baseBranch" | "mergeCommitSha" | "mergedBy">,
-  ) => {
-    const reason = detail.state === "merged" ? "merged" : "closed";
-    return endedByAgent(target)
-      ? record(target, null).pipe(Effect.tap(() => ended(target, reason)))
-      : hold({
-          groupKey,
-          target,
-          next: null,
-          wake: pullRequestWatchEndMessage({
-            number: target.link.number,
-            url: target.link.url,
-            detail,
-          }),
-          reason,
+  type Ending = Pick<PullRequestDetail, "state" | "baseBranch" | "mergeCommitSha" | "mergedBy">;
+
+  /** Tells how the pull request ended and keeps its watch on for the runs still owed. */
+  const finished = Effect.fnUntraced(function* (
+    group: WatchGroup,
+    ending: (Ending & Partial<Pick<PullRequestDetail, "headSha">>) | null,
+  ) {
+    const headShaOf = ({ watch }: WatchTarget) => ending?.headSha ?? watch.headSha;
+    // The last open read can predate a run started just before the merge.
+    const lists = new Map<string, ReadonlyArray<PullRequestDispatchedRun> | null>();
+    const isDue = ({ watch }: WatchTarget) =>
+      watch.endedAt === undefined || watch.runsUnlisted === true;
+    for (const target of group.targets) {
+      const headSha = headShaOf(target);
+      if (!isDue(target) || headSha === null || lists.has(headSha)) continue;
+      lists.set(headSha, yield* listEndedRuns(group, headSha));
+    }
+    const listedFor = (target: WatchTarget) => {
+      const headSha = headShaOf(target);
+      if (headSha === null) return [];
+      return isDue(target) ? lists.get(headSha) : undefined;
+    };
+    const leftOut = (target: WatchTarget) =>
+      owedRunsLeftOut(target.watch, { dispatchedRuns: listedFor(target) ?? null });
+    const followed = yield* readRuns(group, new Set(group.targets.flatMap(leftOut)));
+    return yield* eachTarget(
+      group,
+      Effect.fnUntraced(function* (target) {
+        const now = yield* Clock.currentTimeMillis;
+        const report = evaluateEndedPullRequestWatch(
+          target.watch,
+          {
+            headSha: headShaOf(target),
+            listed: listedFor(target),
+            followed: ofRuns(followed, leftOut(target)),
+          },
+          now,
+        );
+        const next = report.done ? null : report.next;
+        const wake = pullRequestWatchEndMessage({
+          number: target.link.number,
+          url: target.link.url,
+          ending: endedByAgent(target) ? null : ending,
+          report,
         });
-  };
+        const reason = (ending ?? target.link.snapshot)?.state === "closed" ? "closed" : "merged";
+        if (wake === null) {
+          if (next !== null && watchesEqual(next, target.watch)) return;
+          yield* record(target, next, undefined, next === null ? report.next : undefined);
+          if (next === null) yield* ended(target, reason);
+          return;
+        }
+        yield* hold({
+          groupKey: group.key,
+          target,
+          next,
+          ...(next === null ? { endedWatch: report.next, reason } : {}),
+          wake: { ...wake, includesRuns: report.change !== null },
+        });
+      }),
+    );
+  });
 
   // A merged snapshot still gets one read, so the wake can name the merge commit.
   const endsWithoutRead = ({ thread }: WatchTarget): WatchEndReason | undefined =>
@@ -696,8 +746,10 @@ export const make = Effect.gen(function* () {
   // A merged PR's watch holds its thread from settling, so it must not wait out the host.
   const endMergedSnapshots = (group: WatchGroup) => {
     const merged = group.targets.filter((target) => target.link.snapshot?.state === "merged");
-    return eachTarget({ ...group, targets: merged }, (target) =>
-      target.link.snapshot ? finished(group.key, target, target.link.snapshot) : Effect.void,
+    return Effect.forEach(
+      merged,
+      (target) => finished({ ...group, targets: [target] }, target.link.snapshot),
+      { discard: true },
     ).pipe(
       Effect.as({ ...group, targets: group.targets.filter((target) => !merged.includes(target)) }),
     );
@@ -723,14 +775,24 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  /** An owed run leaves the head's list on a push, and a read can miss one. */
-  const readLeftOutRuns = Effect.fn("PullRequestWatchReactor.readLeftOutRuns")(function* (
+  const listEndedRuns = (group: WatchGroup, headSha: string) =>
+    pullRequests
+      .dispatchedRuns({ ...referenceOf(group), headSha })
+      .pipe(
+        Effect.catchCause((cause) =>
+          (providerFailureReason(cause) === "rate-limited"
+            ? Effect.void
+            : logFailure("pull request watch run list failed", { pullRequest: group.key })(cause)
+          ).pipe(Effect.as(null)),
+        ),
+      );
+
+  const readRuns = Effect.fn("PullRequestWatchReactor.readRuns")(function* (
     group: WatchGroup,
-    detail: PullRequestDetail,
+    urls: ReadonlySet<string>,
   ) {
     const runs: Array<PullRequestDispatchedRun> = [];
     const gone: Array<string> = [];
-    const urls = new Set(group.targets.flatMap(({ watch }) => owedRunsLeftOut(watch, detail)));
     yield* Effect.forEach(
       urls,
       (url) =>
@@ -752,6 +814,12 @@ export const make = Effect.gen(function* () {
       { concurrency: GROUP_READS, discard: true },
     );
     return { runs, gone };
+  });
+
+  /** Threads can owe different runs of one pull request. */
+  const ofRuns = ({ runs, gone }: FollowedRuns, urls: ReadonlyArray<string>): FollowedRuns => ({
+    runs: runs.filter((run) => urls.includes(run.url)),
+    gone: gone.filter((url) => urls.includes(url)),
   });
 
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
@@ -850,7 +918,7 @@ export const make = Effect.gen(function* () {
     }
     if (detail.state !== "open") {
       lastReads.delete(group.key);
-      return yield* eachTarget(group, (target) => finished(group.key, target, detail));
+      return yield* finished(group, detail);
     }
 
     // A failed comments read leaves remarks incomplete, so the next pass reads them again;
@@ -877,16 +945,19 @@ export const make = Effect.gen(function* () {
           fingerprint === null ? QUIET_REREAD_MS : FINGERPRINT_REREAD_MS,
         )
       : null;
-    const followed = yield* readLeftOutRuns(group, detail);
+    // An owed run leaves the head's list on a push, and a read can miss one.
+    const leftOut = (target: WatchTarget) => owedRunsLeftOut(target.watch, detail);
+    const followed = yield* readRuns(group, new Set(group.targets.flatMap(leftOut)));
     const reports = new Map(
       group.targets.map((target) => [
         target,
-        evaluatePullRequestWatch(target.watch, detail, remarks, now, {
-          runs: followed.runs.filter((run) =>
-            owedRunsLeftOut(target.watch, detail).includes(run.url),
-          ),
-          gone: followed.gone.filter((url) => owedRunsLeftOut(target.watch, detail).includes(url)),
-        }),
+        evaluatePullRequestWatch(
+          target.watch,
+          detail,
+          remarks,
+          now,
+          ofRuns(followed, leftOut(target)),
+        ),
       ]),
     );
     lastReads.set(group.key, {
@@ -918,10 +989,8 @@ export const make = Effect.gen(function* () {
             headSha: report.next.headSha,
             report,
           }),
-          // A run's result outlives a newer head too.
-          includesRemarks: report.changes.some(
-            (change) => change.kind === "remarks" || change.kind === "runs-finished",
-          ),
+          includesRemarks: report.changes.some((change) => change.kind === "remarks"),
+          includesRuns: report.changes.some((change) => change.kind === "runs-finished"),
         };
         // An ending watch keeps what this pass saw, so watching again starts from it.
         return hold(
@@ -964,6 +1033,7 @@ export const make = Effect.gen(function* () {
     }
     for (const target of targets) lifeOf(target);
     const byPullRequest = new Map<string, Array<WatchTarget>>();
+    const endedPullRequests = new Map<string, Array<WatchTarget>>();
     const ending: Array<readonly [WatchTarget, WatchEndReason]> = [];
     for (const target of targets) {
       const reason = endsWithoutRead(target);
@@ -975,7 +1045,8 @@ export const make = Effect.gen(function* () {
       if (target.thread.handoff?.state === "departing") continue;
       // Group by project because checkout access differs; one failure must not end another project's watches.
       const key = `${target.thread.projectId} ${threadPullRequestKeyOf(target.link)}`;
-      byPullRequest.set(key, [...(byPullRequest.get(key) ?? []), target]);
+      const members = target.watch.endedAt === undefined ? byPullRequest : endedPullRequests;
+      members.set(key, [...(members.get(key) ?? []), target]);
     }
     const now = yield* Clock.currentTimeMillis;
     const groups = [...byPullRequest].map(([key, members]): WatchGroup => ({
@@ -1006,7 +1077,12 @@ export const make = Effect.gen(function* () {
     // Every fingerprint is asked for at once so the host can batch them, and each group reads
     // as soon as its own answer lands rather than waiting on the slowest host.
     const reads = yield* Semaphore.make(GROUP_READS);
-    yield* Effect.forEach(
+    const readEnded = Effect.forEach(
+      endedPullRequests,
+      ([key, members]) => finished({ key, targets: members, fingerprint: "" }, null),
+      { concurrency: GROUP_READS, discard: true },
+    );
+    const readOpen = Effect.forEach(
       changed === undefined
         ? groups.filter((group) => (readFailures.get(group.key)?.retryAt ?? 0) <= now)
         : groups,
@@ -1043,6 +1119,7 @@ export const make = Effect.gen(function* () {
         ),
       { concurrency: "unbounded", discard: true },
     );
+    yield* Effect.all([readOpen, readEnded], { concurrency: 2, discard: true });
     yield* sendHeld;
   }, passes.withPermit);
 

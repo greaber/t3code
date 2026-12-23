@@ -9,6 +9,8 @@ import {
   type OrchestrationProjectShell,
   type ThreadPullRequestLink,
   SourceControlProviderKind,
+  type PullRequestDetail,
+  type PullRequestDispatchedRun,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -113,6 +115,8 @@ interface HarnessOptions {
   readonly readFailure?: PullRequestService.PullRequestError;
   readonly readState?: PullRequestSummary["state"];
   readonly readChecksState?: PullRequestSummary["checksState"];
+  readonly runs?: ReadonlyArray<PullRequestDispatchedRun>;
+  readonly runsFailure?: PullRequestService.PullRequestError;
 }
 
 const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
@@ -121,6 +125,7 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
   const thread = options.thread === undefined ? makeThread([]) : options.thread;
   const project = options.project === undefined ? makeProject() : options.project;
+  let invalidated = false;
   const dependencies = Layer.mergeAll(
     Layer.mock(Orchestrator.OrchestratorV2)({
       getThreadShell: (id) =>
@@ -132,6 +137,19 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
     }),
     Layer.mock(PullRequestService.PullRequestService)({
       addressedProject: () => Effect.succeed(project ?? undefined),
+      // The cache still holds the detail from before the last push and the merge.
+      detail: () =>
+        Effect.sync(
+          () =>
+            (invalidated
+              ? { state: "merged", headSha: "abc123" }
+              : { state: "open", headSha: "older" }) as PullRequestDetail,
+        ),
+      invalidate: () => Effect.sync(() => void (invalidated = true)),
+      dispatchedRuns: ({ headSha }) =>
+        options.runsFailure !== undefined
+          ? Effect.fail(options.runsFailure)
+          : Effect.succeed((options.runs ?? []).filter((run) => run.headSha === headSha)),
       summary: (input) =>
         options.readFailure !== undefined
           ? Effect.fail(options.readFailure)
@@ -292,6 +310,99 @@ describe("PullRequestWatchService", () => {
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         { type: "thread.pull-request.watch", number: 1, watching: true },
       ]);
+    }),
+  );
+
+  it.effect("says a watch stays on for the runs it owes after its pull request ended", () =>
+    Effect.gen(function* () {
+      const closed = makeLink(1, { headBranch: "closed" });
+      const thread = makeThread([
+        {
+          ...closed,
+          snapshot: closed.snapshot && { ...closed.snapshot, state: "closed" },
+          watch: {
+            startedAt: "2026-08-20T00:00:00.000Z",
+            endedAt: "2026-08-20T01:00:00.000Z",
+            headSha: null,
+            failedChecks: [],
+            passed: false,
+            passedChecks: [],
+            remarksThrough: "2026-08-20T00:00:00.000Z",
+            remarkIds: [],
+            conflicting: false,
+            wakes: 0,
+            dispatchedRuns: [
+              { url: "https://github.com/t3tools/t3code/actions/runs/1", attempt: 1, owed: true },
+            ],
+          },
+        },
+      ]);
+      const target = { repository: "t3tools/t3code", number: 1 };
+      const ended = yield* makeHarness({ readState: "closed", thread });
+      expect(yield* ended.setWatching(true, target)).toMatchObject({
+        watching: true,
+        state: "closed",
+      });
+      expect(yield* Ref.get(ended.commands)).toEqual([]);
+
+      const unread = yield* makeHarness({
+        thread,
+        readFailure: new PullRequestOperationError({ operation: "summary", detail: "Down." }),
+      });
+      expect(yield* unread.setWatching(true, target)).toMatchObject({ watching: true });
+      expect(yield* Ref.get(unread.commands)).toEqual([]);
+
+      const reopened = yield* makeHarness({ readState: "open", thread });
+      yield* reopened.setWatching(true, target);
+      expect(yield* Ref.get(reopened.commands)).toMatchObject([
+        { type: "thread.pull-request.watch", watching: true },
+      ]);
+    }),
+  );
+
+  it.effect("watches a merged pull request for its unfinished runs only", () =>
+    Effect.gen(function* () {
+      const run = (id: number, status: PullRequestDispatchedRun["status"], attempt = 1) => ({
+        name: "ci",
+        status,
+        url: `https://github.com/t3tools/t3code/actions/runs/${id}`,
+        attempt,
+        headSha: "abc123",
+      });
+      const harness = yield* makeHarness({
+        readState: "merged",
+        runs: [run(1, "success"), run(2, "pending", 2)],
+      });
+      expect(
+        yield* harness.setWatching(true, { repository: "t3tools/t3code", number: 1 }),
+      ).toMatchObject({ watching: true, wasWatching: false, state: "merged" });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        {
+          type: "thread.pull-request.watch",
+          watching: true,
+          endedRuns: {
+            headSha: "abc123",
+            runs: [{ url: run(2, "pending").url, attempt: 2 }],
+          },
+        },
+      ]);
+
+      // An unread list is not the same as an empty one.
+      const none = yield* makeHarness({ readState: "merged" });
+      const target = { repository: "t3tools/t3code", number: 1 };
+      expect(yield* none.setWatching(true, target)).not.toHaveProperty("runsUnread");
+      const unread = yield* makeHarness({
+        readState: "merged",
+        runsFailure: new PullRequestOperationError({
+          operation: "dispatchedRuns",
+          detail: "Down.",
+        }),
+      });
+      expect(yield* unread.setWatching(true, target)).toMatchObject({
+        watching: false,
+        state: "merged",
+        runsUnread: true,
+      });
     }),
   );
 

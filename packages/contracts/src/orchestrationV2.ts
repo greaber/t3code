@@ -1569,6 +1569,8 @@ const MonitorPullRequestStamp = Schema.Struct({
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   watchEnded: Schema.optional(Schema.Boolean),
+  /** Set on news that still counts once the pull request has ended, until someone stops the watch. */
+  outlives: Schema.optional(Schema.Literals(["runs", "ending"])),
   /** Set on a wake covering several pull requests. */
   section: Schema.optional(PullRequestWakeSection),
 });
@@ -3771,6 +3773,13 @@ export const OrchestrationV2Command = Schema.Union([
     until: Schema.optional(PullRequestWatchUntil),
     /** Whether CI was pending with no failure yet when the watch started, so any failure is news. */
     checksPending: Schema.optional(Schema.Boolean),
+    /** On a merged or closed PR, the unfinished runs to follow; the watch follows nothing else. */
+    endedRuns: Schema.optional(
+      Schema.Struct({
+        headSha: TrimmedNonEmptyString,
+        runs: Schema.Array(Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt })),
+      }),
+    ),
     link: Schema.optional(
       Schema.Struct({
         url: TrimmedNonEmptyString,
@@ -4149,6 +4158,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
           checksPendingBefore: Schema.optional(Schema.Boolean),
           endedWatch: Schema.optional(ThreadPullRequestWatch),
           includesRemarks: Schema.optional(Schema.Boolean),
+          includesRuns: Schema.optional(Schema.Boolean),
         }),
       ),
     ),
@@ -4159,6 +4169,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
         notification: OrchestrationV2Notification,
         /** Comments stay worth reading after a push, so the wake outlives a newer head. */
         includesRemarks: Schema.optional(Schema.Boolean),
+        /** Results of runs started by hand stay news after a push, a merge or a close. */
+        includesRuns: Schema.optional(Schema.Boolean),
         /** With `others`, each pull request's own part, in the same order. */
         sections: Schema.optional(Schema.Array(PullRequestWakeSection)),
       }),

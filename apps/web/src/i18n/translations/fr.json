@@ -4470,6 +4470,7 @@
     }
   ],
   "159ddd0d146a0f22": "Surveillance : l’agent se réveille quand les checks se terminent, que quelqu’un commente ou que la branche entre en conflit. Cliquez pour arrêter.",
+  "d778851f10675e22": "Surveillance : l’agent se réveille quand les exécutions de workflow se terminent. Cliquez pour arrêter.",
   "1cbc8b5db51b4c77": "Fusionner",
   "f55c5e2d516fc269": "Non commencé",
   "7342bfc328008926": "En cours",
@@ -7568,6 +7569,7 @@
   "ff700a2d719110d8": "L’environnement du fil n’est pas disponible.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} ouverte} other {{openCount} ouvertes}} · {linkCount, plural, one {{linkCount} associée} other {{linkCount} associées}}",
   "106c1bf3308a8c33": "Surveillance : l’agent se réveille quand les checks se terminent, que quelqu’un commente ou que la branche entre en conflit",
+  "7d0c9fd89b3f07f7": "Surveillance : l’agent se réveille quand les exécutions de workflow se terminent",
   "15a560968264b0ed": "Ouvrir",
   "a4e0e1e0bad3dcd8": "Aucune pull request associée",
   "973b668999e33451": "Les pull requests que l’agent ouvre depuis ce fil arrivent ici. Associez-en une vous-même à partir d’une URL ou d’un numéro.",

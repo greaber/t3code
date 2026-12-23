@@ -949,6 +949,11 @@ function hasLiveRun(projection: Pick<OrchestrationV2ThreadProjection, "runs">): 
   return projection.runs.some(isLiveRun);
 }
 
+type PullRequestWatchCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "thread.pull-request.watch" }
+>;
+
 function withPullRequestWatch(
   link: ThreadPullRequestLink,
   watch: ThreadPullRequestWatch | undefined,
@@ -956,7 +961,42 @@ function withPullRequestWatch(
   const { watch: previous, endedWatch, ...rest } = link;
   if (watch !== undefined) return { ...rest, watch };
   const ended = previous ?? endedWatch;
-  return ended === undefined ? rest : { ...rest, endedWatch: ended };
+  if (ended === undefined) return rest;
+  const { runsUnlisted: _, ...stopped } = ended;
+  return { ...rest, endedWatch: { ...stopped, stopped: true } };
+}
+
+function withFinalPullRequestWatch(
+  { watch: _, ...link }: ThreadPullRequestLink,
+  endedWatch: ThreadPullRequestWatch,
+): ThreadPullRequestLink {
+  return { ...link, endedWatch };
+}
+
+function followingEndedRuns(
+  watch: ThreadPullRequestWatch,
+  { headSha, runs }: NonNullable<PullRequestWatchCommand["endedRuns"]>,
+  now: string,
+): ThreadPullRequestWatch {
+  return {
+    ...watch,
+    // A read already in flight does not know these runs, so its answer must not land.
+    startedAt: now,
+    resultsSince: watch.resultsSince ?? watch.startedAt,
+    ...(headSha !== watch.headSha && {
+      headSha,
+      failedChecks: [],
+      passed: false,
+      passedChecks: [],
+      conflicting: false,
+    }),
+    endedAt: watch.endedAt ?? now,
+    checksPending: false,
+    dispatchedRuns: [
+      ...(watch.dispatchedRuns ?? []).filter((known) => !runs.some((run) => run.url === known.url)),
+      ...runs.map((run) => ({ ...run, owed: true })),
+    ],
+  };
 }
 
 function syncedPullRequestWatch(
@@ -1230,31 +1270,37 @@ function isStalePullRequestWatchStamp(
       candidate.source !== "stack-dismissed" && threadPullRequestKeysEqual(candidate, stamp),
   );
   if (link === undefined) return true;
-  if (stamp.watchEnded === true) {
-    // The final notice outlives its watch, but a replacement watch supersedes it.
-    const latestWatch = link.watch ?? link.endedWatch;
-    return latestWatch?.startedAt !== stamp.watchStartedAt;
-  }
-  if (link.watch === undefined) {
-    // A watch the server ended with a final notice still owes the wakes it queued before it.
-    const endedWithNotice = projection.messages.some((message) =>
+  const latestWatch = link.watch ?? link.endedWatch;
+  // The server ended the watch with a final notice of its own, such as a comment limit.
+  const endedWithNotice =
+    link.watch === undefined &&
+    projection.messages.some((message) =>
       monitorPullRequestStamps(message.notification?.source).some(
         (ending) =>
           ending.watchEnded === true &&
+          (stamp.outlives === undefined || ending.outlives === undefined) &&
           ending.watchStartedAt === stamp.watchStartedAt &&
           threadPullRequestKeysEqual(ending, stamp),
       ),
     );
-    return (
-      !endedWithNotice ||
-      link.endedWatch?.startedAt !== stamp.watchStartedAt ||
-      pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
-    );
+  if (latestWatch === undefined) return true;
+  const stopped = link.watch === undefined && latestWatch.stopped === true;
+  // A later watch does not report these again, unless someone stopped the one that queued them.
+  if (stamp.outlives === "runs") {
+    const since = latestWatch.resultsSince ?? latestWatch.startedAt;
+    return stopped || Date.parse(stamp.watchStartedAt) < Date.parse(since);
   }
+  const replaced = latestWatch.startedAt !== stamp.watchStartedAt;
+  if (stamp.outlives === "ending") return replaced || stopped;
+  // The final notice outlives its watch, but a replacement watch supersedes it.
+  if (stamp.watchEnded === true) return replaced;
   return (
-    link.watch.startedAt !== stamp.watchStartedAt ||
-    (stamp.headSha !== null && link.watch.headSha !== stamp.headSha) ||
-    pullRequestSnapshotEndsWatch(link.snapshot, link.watch.startedAt)
+    replaced ||
+    // A watch the server ended with a final notice still owes the wakes it queued before it.
+    (link.watch === undefined && !endedWithNotice) ||
+    (link.watch !== undefined && stamp.headSha !== null && link.watch.headSha !== stamp.headSha) ||
+    latestWatch.endedAt !== undefined ||
+    pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
   );
 }
 
@@ -4491,7 +4537,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       const { others = [], wake, ...primary } = command;
       const entries = [
-        { ...primary, includesRemarks: wake?.includesRemarks },
+        {
+          ...primary,
+          includesRemarks: wake?.includesRemarks,
+          includesRuns: wake?.includesRuns,
+        },
         ...others.map((other) => ({
           type: primary.type,
           commandId: primary.commandId,
@@ -4504,7 +4554,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (candidate) =>
             candidate.source !== "stack-dismissed" && threadPullRequestKeysEqual(candidate, key),
         );
-        return { entry, key, link };
+        // How the pull request ended, and what its runs found, is news however it stands now.
+        const outlives =
+          entry.includesRuns === true
+            ? ("runs" as const)
+            : (entry.watch ?? entry.endedWatch)?.endedAt === undefined
+              ? undefined
+              : ("ending" as const);
+        return { entry, key, link, outlives };
       });
       const inactive =
         thread.archivedAt !== null ||
@@ -4513,9 +4570,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         isProviderNativeSubagentThread(thread);
       // An idle thread dispatches immediately, bypassing queued-wake validation.
       const outdated = entries.map(
-        ({ entry, link }) =>
+        ({ entry, link, outlives }) =>
           wake?.notification.source.kind === "monitor" &&
           entry.watch !== null &&
+          outlives === undefined &&
           pullRequestSnapshotEndsWatch(link?.snapshot ?? null, entry.startedAt),
       );
       if (
@@ -4531,16 +4589,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       for (const { entry } of entries) {
-        const { includesRemarks: _, ...mutation } = entry;
+        const { includesRemarks: _remarks, includesRuns: _runs, ...mutation } = entry;
         yield* dispatchThreadMutation(mutation, events, effects);
       }
       if (wake === undefined || outdated[0]) return;
       const { sections, ...wakeMessage } = wake;
-      const stamps = entries.map(({ entry, key }, index) => ({
+      const stamps = entries.map(({ entry, key, outlives }, index) => ({
         ...key,
         watchStartedAt: entry.startedAt,
-        headSha: entry.includesRemarks === true ? null : (entry.watch?.headSha ?? null),
+        headSha:
+          entry.includesRemarks === true || outlives !== undefined
+            ? null
+            : (entry.watch?.headSha ?? null),
         ...(entry.watch === null ? { watchEnded: true } : {}),
+        ...(outlives === undefined ? {} : { outlives }),
         ...(entries.length > 1 && sections?.[index] !== undefined
           ? { section: sections[index] }
           : {}),
@@ -5705,9 +5767,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   },
                 ]
               : linked;
-          const existing = links.find(visible);
-          if (existing === undefined) return thread;
-          const watch =
+          const found = links.find(visible);
+          if (found === undefined) return thread;
+          const endedRuns =
+            command.type === "thread.pull-request.watch" && command.watching
+              ? command.endedRuns
+              : undefined;
+          // Watching again after the pull request reopened starts over.
+          const existing =
+            command.type === "thread.pull-request.watch" &&
+            endedRuns === undefined &&
+            found.watch?.endedAt !== undefined
+              ? withFinalPullRequestWatch(found, found.watch)
+              : found;
+          const previous = existing.endedWatch?.stopped === true ? undefined : existing.endedWatch;
+          const started =
             command.type === "thread.pull-request-watch.sync"
               ? existing.watch?.startedAt === command.startedAt
                 ? syncedPullRequestWatch(existing.watch, command)
@@ -5757,22 +5831,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ...(existing.endedWatch?.checksAwaitedSince !== undefined && {
                         checksAwaitedSince: existing.endedWatch.checksAwaitedSince,
                       }),
+                      ...(previous && {
+                        resultsSince: previous.resultsSince ?? previous.startedAt,
+                      }),
                       remarksThrough: startedAt,
                       remarkIds: [],
                       wakes: 0,
                     },
                     command.until,
                   );
-          if (watch === existing.watch && links === linked) return thread;
+          const watch =
+            endedRuns === undefined || started === undefined
+              ? started
+              : followingEndedRuns(started, endedRuns, startedAt);
           const final =
             command.type === "thread.pull-request-watch.sync" && watch === undefined
               ? command.endedWatch
               : undefined;
+          const cancelsQueued =
+            command.type === "thread.pull-request.watch" &&
+            !command.watching &&
+            found.endedWatch !== undefined &&
+            found.endedWatch.stopped !== true;
+          if (watch === found.watch && links === linked && !cancelsQueued) return thread;
           return {
             ...thread,
             pullRequests: links.map((link) =>
-              link === existing
-                ? withPullRequestWatch(final ? { ...link, watch: final } : link, watch)
+              link === found
+                ? final === undefined
+                  ? withPullRequestWatch(existing, watch)
+                  : withFinalPullRequestWatch(existing, final)
                 : link,
             ),
             updatedAt: command.type === "thread.pull-request.watch" ? now : thread.updatedAt,
@@ -14339,7 +14427,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const pullRequests = thread.pullRequests ?? [];
-    if (pullRequests.some((link) => link.watch !== undefined)) {
+    const queuesResults = (link: ThreadPullRequestLink) =>
+      link.watch !== undefined ||
+      (link.endedWatch !== undefined && link.endedWatch.stopped !== true);
+    if (pullRequests.some(queuesResults)) {
       yield* emitEvent({
         type: "thread.pull-request-synced",
         threadId: thread.id,

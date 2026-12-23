@@ -4469,6 +4469,7 @@
     }
   ],
   "159ddd0d146a0f22": "Siguiendo: el agente se activa cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos. Haz clic para dejar de seguir.",
+  "d778851f10675e22": "Siguiendo: el agente se activa cuando terminan las ejecuciones del workflow. Haz clic para dejar de seguir.",
   "1cbc8b5db51b4c77": "Fusionar",
   "f55c5e2d516fc269": "Sin empezar",
   "7342bfc328008926": "En curso",
@@ -7567,6 +7568,7 @@
   "ff700a2d719110d8": "El entorno del hilo no está disponible.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} abierta} other {{openCount} abiertas}} · {linkCount, plural, one {{linkCount} vinculada} other {{linkCount} vinculadas}}",
   "106c1bf3308a8c33": "Siguiendo: el agente se activa cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos",
+  "7d0c9fd89b3f07f7": "Siguiendo: el agente se activa cuando terminan las ejecuciones del workflow",
   "15a560968264b0ed": "Abrir",
   "a4e0e1e0bad3dcd8": "No hay pull requests vinculadas",
   "973b668999e33451": "Aquí llegan las pull requests que el agente abre desde este hilo. Vincula una tú mismo desde una URL o un número.",

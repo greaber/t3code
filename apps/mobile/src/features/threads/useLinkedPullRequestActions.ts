@@ -152,7 +152,7 @@ export function useLinkedPullRequestActions(input: {
     return [
       { id: "copy", title: gt("Copy link"), image: "link" },
       { id: "browser", title: gt("Open in browser"), image: "safari" },
-      ...((watching ? canWatch : canStartWatch) && open
+      ...((watching ? canWatch : canStartWatch && open)
         ? [
             {
               id: "watch",

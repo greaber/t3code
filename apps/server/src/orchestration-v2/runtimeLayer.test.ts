@@ -5505,8 +5505,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           orchestrator.getThreadShell(threadId),
           (thread) => thread?.pullRequests?.[0]?.watch,
         );
+        // Nobody stopped the watch, so run results it had queued are still wanted.
+        const endedUnstopped = Effect.map(orchestrator.getThreadShell(threadId), (thread) => {
+          const link = thread?.pullRequests?.[0];
+          return link?.watch === undefined && link?.endedWatch?.stopped === undefined;
+        });
         if (reason === "cli-unauthenticated") {
           assert.isUndefined(yield* watchOf);
+          assert.isTrue(yield* endedUnstopped);
           const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
           const stopped = messages.filter((message) => message.notification !== undefined);
           assert.deepEqual(
@@ -5532,6 +5538,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* TestClock.adjust("7 days");
           yield* sweep;
           assert.isUndefined(yield* watchOf);
+          assert.isTrue(yield* endedUnstopped);
           assert.deepEqual(
             yield* summaries,
             [...unreadable, "#8: stopped watching, not found"].toSorted(),
@@ -5608,6 +5615,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             NodeServices.layer,
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              dispatchedRuns: () => Effect.succeed([]),
               detail: () =>
                 Effect.succeed({
                   ...watchedPullRequestDetail({
@@ -5645,6 +5653,421 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ["#15: merged, stopped watching"],
       );
       assert.include(wakes[0]!.text, "merged into main by juliusmarminge as 3b2f958");
+    }),
+  );
+
+  it.effect.each([
+    ["an idle", false],
+    ["a busy", true],
+  ] as const)("tells %s thread how runs ended after one of its pull requests merged", ([, busy]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`runtime-pull-request-watch-past-merge-${busy}`);
+      const projectId = ProjectId.make(`pr-watch-past-merge-project-${busy}`);
+      const id = (name: string) => CommandId.make(`pr-watch-past-merge-${busy}-${name}`);
+      yield* seedProject({
+        projectId,
+        title: "Watch past a merge",
+        workspaceRoot: "/workspace/watch-past-merge",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("create"),
+        threadId,
+        projectId,
+        title: "Watch past a merge",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const keyOf = (number: number) => ({
+        host: "github.com",
+        repository: "pingdotgg/t3code",
+        number,
+      });
+      const watch = (number: number, watching: boolean) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: id(`watch-${number}-${watching}`),
+          threadId,
+          ...keyOf(number),
+          watching,
+          ...(watching && {
+            link: {
+              url: `https://github.com/pingdotgg/t3code/pull/${number}`,
+              source: "agent" as const,
+            },
+          }),
+        });
+      for (const number of [31, 32, 33]) yield* watch(number, true);
+      if (busy) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: id("busy"),
+          threadId,
+          messageId: MessageId.make("pr-watch-past-merge-busy"),
+          text: "Keep this run active.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+      }
+
+      const merged = new Set<number>();
+      const results = new Map<number, "success" | "failure">();
+      const suite = (number: number) => ({
+        name: `suite of ${number}`,
+        url: `https://github.com/pingdotgg/t3code/actions/runs/${number}`,
+        attempt: 1,
+        headSha: `head${number}`,
+        status: results.get(number) ?? ("pending" as const),
+      });
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(PullRequestService.PullRequestService)({
+          detail: ({ number }) =>
+            Effect.sync(() => ({
+              ...watchedPullRequestDetail({
+                projectId,
+                number,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: `head${number}`,
+              checks: [],
+              ...(merged.has(number)
+                ? { state: "merged" as const, mergedAt: "2026-10-02T12:00:00.000Z" }
+                : { dispatchedRuns: [suite(number)] }),
+            })),
+          dispatchedRuns: () => Effect.succeed([]),
+          dispatchedRun: ({ number }) => Effect.sync(() => suite(number)),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+        }),
+      );
+      const summaries = Effect.map(
+        orchestrator.getThreadRecords(threadId, ["messages"]),
+        ({ messages }) => messages.flatMap((message) => message.notification?.summary ?? []),
+      );
+      const watching = Effect.map(orchestrator.getThreadShell(threadId), (thread) =>
+        (thread?.pullRequests ?? [])
+          .filter((link) => link.watch !== undefined)
+          .map((link) => link.number)
+          .toSorted(),
+      );
+      const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+      const sweep = TestClock.adjust("2 minutes").pipe(Effect.andThen(reactor.sweep));
+      yield* reactor.sweep;
+      assert.deepEqual(yield* summaries, []);
+
+      for (const number of [31, 33]) {
+        merged.add(number);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: id(`merged-${number}`),
+          threadId,
+          ...keyOf(number),
+          snapshot: {
+            state: "merged",
+            title: "Watched pull request",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: null,
+            syncedAt: "2026-10-02T12:30:00.000Z",
+            mergedAt: "2026-10-02T12:30:00.000Z",
+          },
+          stack: null,
+        });
+      }
+      yield* sweep;
+      assert.deepEqual(yield* summaries, ["#31: merged; #33: merged"]);
+      assert.deepEqual(yield* watching, [31, 32, 33]);
+
+      // The agent no longer wants one of them; the other two still wake it.
+      yield* watch(33, false);
+      for (const number of [31, 32, 33]) results.set(number, "failure");
+      yield* sweep;
+      yield* sweep;
+      const told = (yield* summaries).slice(1).join("; ");
+      assert.include(told, "#31: workflow runs finished, stopped watching");
+      assert.include(told, "#32: workflow runs finished");
+      assert.notInclude(told, "#33");
+      assert.deepEqual(yield* watching, [32]);
+      yield* watch(32, false);
+      if (!busy) return;
+
+      // Wakes that waited for the busy turn are still news, although the pull request merged.
+      let projection = yield* orchestrator.getThreadProjection(threadId);
+      const wakes = projection.messages.filter((message) => message.notification !== undefined);
+      let active = projection.runs[0]!;
+      for (const wake of wakes.slice(0, 2)) {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: id(`interrupt-${active.id}`),
+          threadId,
+          runId: active.id,
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        projection = yield* orchestrator.getThreadProjection(threadId);
+        active = projection.runs.find((candidate) => candidate.userMessageId === wake.id)!;
+        assert.notInclude(["queued", "cancelled"], active.status);
+      }
+      const texts = projection.messages
+        .filter((message) => message.notification !== undefined)
+        .map((message) => message.text);
+      assert.notInclude(texts[0]!, "#33");
+      assert.include(texts[1]!, "#31");
+    }),
+  );
+
+  it.effect.each([
+    { label: "delivers", stop: "none", delivers: true },
+    { label: "delivers, also when watched again,", stop: "rewatch", delivers: true },
+    { label: "drops, once unwatched,", stop: "unwatch", delivers: false },
+    { label: "drops, once unwatched and watched again,", stop: "unwatch-rewatch", delivers: false },
+    { label: "drops, once the thread was stopped,", stop: "hold", delivers: false },
+  ])("$label a result that queued before the agent merged without a word", ({ stop, delivers }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`runtime-pull-request-watch-queued-${stop}`);
+      const projectId = ProjectId.make(`pr-watch-queued-project-${stop}`);
+      const id = (step: string) => CommandId.make(`pr-watch-queued-${stop}-${step}`);
+      yield* seedProject({
+        projectId,
+        title: "Watch queued",
+        workspaceRoot: "/workspace/watch-queued",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("create"),
+        threadId,
+        projectId,
+        title: "Watch queued",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 41 };
+      const url = "https://github.com/pingdotgg/t3code/pull/41";
+      const watch = (
+        watching: boolean,
+        endedRuns?: {
+          readonly headSha: string;
+          readonly runs: ReadonlyArray<{ readonly url: string; readonly attempt: number }>;
+        },
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: id(`watch-${watching}-${endedRuns !== undefined}`),
+          threadId,
+          ...key,
+          watching,
+          ...(endedRuns && { endedRuns }),
+          ...(watching && { link: { url, source: "agent" as const } }),
+        });
+      yield* watch(true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("busy"),
+        threadId,
+        messageId: MessageId.make(`pr-watch-queued-${stop}-busy`),
+        text: "Keep this run active.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const watched = (yield* orchestrator.getThreadShell(threadId))!.pullRequests![0]!.watch!;
+      const sync = {
+        type: "thread.pull-request-watch.sync" as const,
+        threadId,
+        ...key,
+        startedAt: watched.startedAt,
+      };
+      const messageId = MessageId.make(`pr-watch-queued-${stop}-result`);
+      yield* orchestrator.dispatch({
+        ...sync,
+        commandId: id("result"),
+        watch: { ...watched, dispatchedRuns: [] },
+        wake: {
+          messageId,
+          text: "suite: failure",
+          includesRuns: true,
+          notification: {
+            source: { kind: "monitor" },
+            outcome: "failed",
+            summary: "#41: workflow runs finished",
+          },
+        },
+      });
+      yield* orchestrator.dispatch({
+        ...sync,
+        commandId: id("merged"),
+        watch: null,
+        endedWatch: { ...watched, endedAt: "2026-10-02T12:00:00.000Z" },
+      });
+      if (stop.startsWith("unwatch")) yield* watch(false);
+      if (stop.endsWith("rewatch")) {
+        yield* TestClock.adjust("1 second");
+        yield* watch(true, { headSha: "head41", runs: [{ url: `${url}/run`, attempt: 1 }] });
+      }
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: id("interrupt"),
+        threadId,
+        runId: before.runs[0]!.id,
+        ...(stop === "hold" && { holdQueue: true }),
+      });
+      if (stop === "hold") {
+        yield* orchestrator.dispatch({ type: "queue.resume", commandId: id("resume"), threadId });
+      }
+      yield* orchestrator.resumeQueuedRuns;
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      const status = runs.find((run) => run.userMessageId === messageId)!.status;
+      if (delivers) assert.notInclude(["queued", "cancelled"], status);
+      else assert.equal(status, "cancelled");
+    }),
+  );
+
+  it.effect("follows runs of a pull request that merged before its watch could list any", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-pull-request-watch-unlisted");
+      const projectId = ProjectId.make("pr-watch-unlisted-project");
+      const id = (step: string) => CommandId.make(`pr-watch-unlisted-${step}`);
+      yield* seedProject({
+        projectId,
+        title: "Watch unlisted",
+        workspaceRoot: "/workspace/watch-unlisted",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("create"),
+        threadId,
+        projectId,
+        title: "Watch unlisted",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 42 };
+      const watch = {
+        type: "thread.pull-request.watch" as const,
+        threadId,
+        ...key,
+        watching: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/42", source: "agent" as const },
+      };
+      yield* orchestrator.dispatch({ ...watch, commandId: id("watch") });
+      let listFails = true;
+      const suite = (run: number) => ({
+        name: `suite ${run}`,
+        url: `https://github.com/pingdotgg/t3code/actions/runs/${run}`,
+        attempt: 1,
+        headSha: "head42",
+        status: "pending" as const,
+      });
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(PullRequestService.PullRequestService)({
+          detail: () =>
+            Effect.sync(() => ({
+              ...watchedPullRequestDetail({
+                projectId,
+                number: 42,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: "head42",
+              state: "merged" as const,
+              mergedAt: "2026-10-02T12:00:00.000Z",
+            })),
+          dispatchedRuns: () =>
+            Effect.suspend(() => (listFails ? Effect.die("down") : Effect.succeed([suite(1)]))),
+          dispatchedRun: () => Effect.succeed(suite(1)),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+        }),
+      );
+      const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+      const current = Effect.map(
+        orchestrator.getThreadShell(threadId),
+        (thread) => thread!.pullRequests![0]!.watch,
+      );
+      yield* reactor.sweep;
+      const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+      assert.deepEqual(
+        messages.flatMap((message) => message.notification?.summary ?? []),
+        ["#42: merged"],
+      );
+      assert.notInclude(messages.at(-1)!.text, "stopped watching");
+      listFails = false;
+      yield* TestClock.adjust("2 minutes");
+      yield* reactor.sweep;
+      const followed = (yield* current)!;
+      assert.deepEqual(followed.dispatchedRuns, [{ url: suite(1).url, attempt: 1, owed: true }]);
+
+      // The agent starts another while a read that knows only the first is in flight.
+      yield* TestClock.adjust("1 second");
+      yield* orchestrator.dispatch({
+        ...watch,
+        commandId: id("another"),
+        endedRuns: { headSha: "head43", runs: [{ url: suite(2).url, attempt: 1 }] },
+      });
+      const late = yield* orchestrator
+        .dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: id("late"),
+          threadId,
+          ...key,
+          startedAt: followed.startedAt,
+          watch: null,
+          endedWatch: followed,
+        })
+        .pipe(Effect.flip);
+      assert.equal(late._tag, "OrchestratorDispatchError");
+      const both = (yield* current)!;
+      assert.equal(both.headSha, "head43");
+      assert.deepEqual(
+        both.dispatchedRuns?.map((run) => run.url),
+        [suite(1).url, suite(2).url],
+      );
+      yield* orchestrator.dispatch({ ...watch, commandId: id("done"), watching: false });
     }),
   );
 
@@ -5825,6 +6248,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
+            dispatchedRuns: () => Effect.succeed([]),
             detail: (input) =>
               Effect.sync(() => states.get(input.number)!).pipe(
                 Effect.tap(() => Queue.offer(detailReads, input.number)),
@@ -5972,6 +6396,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.mock(PullRequestService.PullRequestService)({
+          dispatchedRuns: () => Effect.succeed([]),
           detail: () =>
             Effect.sync(() => ({
               ...watchedPullRequestDetail({
@@ -6198,6 +6623,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             NodeServices.layer,
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              dispatchedRuns: () => Effect.succeed([]),
               watchFingerprint: () => Effect.succeed(null),
               detail: () =>
                 Effect.succeed({
@@ -7543,9 +7969,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             watchFingerprint: () =>
               Effect.succeed(fingerprinted ? { status: "quiet", remarks: "none" } : null),
             invalidate: () => Effect.void,
-            detail: () =>
+            detail: (input) =>
               Effect.sync(() => {
-                reads++;
+                // Watches left by earlier cases in this layer are swept too.
+                if (input.projectId === projectId) reads++;
                 return {
                   ...watchedPullRequestDetail({
                     projectId,

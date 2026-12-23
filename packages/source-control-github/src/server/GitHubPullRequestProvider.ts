@@ -774,6 +774,16 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("runAction"))),
 
+    listDispatchedRuns: (input) =>
+      cli.listHeadWorkflowRuns(input).pipe(
+        Effect.map((runs) => runs.dispatched),
+        Effect.mapError(fail("listDispatchedRuns")),
+        // Without access to Actions there is nothing to follow.
+        Effect.catchIf(
+          (error) => error.reason === "forbidden" || error.reason === "not-found",
+          () => Effect.succeed([]),
+        ),
+      ),
     getDispatchedRun: (input) =>
       cli.getWorkflowRun(input).pipe(Effect.mapError(fail("getDispatchedRun"))),
     getCheckLogs: (input) => cli.readCheckLogs(input).pipe(Effect.mapError(fail("getCheckLogs"))),

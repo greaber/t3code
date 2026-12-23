@@ -1,5 +1,6 @@
 import {
   CommandId,
+  type OrchestrationV2Command,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type PullRequestChecksState,
@@ -67,6 +68,8 @@ export class PullRequestWatchService extends Context.Service<
         readonly wasWatching: boolean;
         /** Set when the PR already ended, so no watch was registered. */
         readonly state?: "merged" | "closed";
+        /** The ended PR's runs could not be read, so one may still be running unwatched. */
+        readonly runsUnread?: boolean;
         /** CI as the start read saw it. Checks that already passed never wake the watch. */
         readonly checksState?: PullRequestChecksState;
       },
@@ -118,19 +121,71 @@ const make = Effect.gen(function* () {
     }
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;
-    // A watch on an ended PR could only report that it ended, so report it now instead.
-    const alreadyEnded = (state: "merged" | "closed") => ({
-      ...target,
-      watching: false,
-      wasWatching,
-      state,
+    const setWatch = (
+      extra: Partial<Extract<OrchestrationV2Command, { type: "thread.pull-request.watch" }>>,
+    ) =>
+      random.uuidV4().pipe(
+        Effect.orDie,
+        Effect.flatMap((uuid) =>
+          engine.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
+            threadId: thread.id,
+            host: target.host,
+            repository: target.repository,
+            number: target.number,
+            watching,
+            ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
+            ...extra,
+          }),
+        ),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause as Cause.Cause<never>)
+            : Effect.fail(new PullRequestWatchFailedError({ cause })),
+        ),
+      );
+    // A watch on an ended PR has only its unfinished runs left to report.
+    const alreadyEnded = Effect.fnUntraced(function* (state: "merged" | "closed") {
+      const reference = { projectId: thread.projectId, ...target };
+      const read = pullRequests.detail({ ...reference, allowStale: false });
+      const ended = yield* read.pipe(
+        // A detail cached before the PR ended can miss its last push.
+        Effect.filterOrElse(
+          (detail) => detail.state !== "open",
+          () => pullRequests.invalidate({ reference }).pipe(Effect.andThen(read)),
+        ),
+        Effect.flatMap(({ headSha }) =>
+          headSha == null
+            ? Effect.succeed(null)
+            : pullRequests.dispatchedRuns({ ...reference, headSha }).pipe(
+                Effect.map((runs) => ({
+                  headSha,
+                  runs: runs
+                    .filter((run) => run.status === "pending")
+                    .map(({ url, attempt }) => ({ url, attempt })),
+                })),
+              ),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const follows = ended != null && ended.runs.length > 0;
+      if (follows) yield* setWatch({ endedRuns: ended });
+      return {
+        ...target,
+        watching: wasWatching || follows,
+        wasWatching,
+        state,
+        ...(ended === undefined && { runsUnread: true }),
+      };
     });
     // A closed snapshot still gets a read below, since the PR may have reopened.
-    if (watching && before?.snapshot?.state === "merged") return alreadyEnded("merged");
+    if (watching && before?.snapshot?.state === "merged") return yield* alreadyEnded("merged");
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
-    if (watching && !wasWatching) {
+    // A watch that outlived its PR says nothing about whether the PR reopened.
+    if (watching && (!wasWatching || before.watch?.endedAt !== undefined)) {
       const read = yield* pullRequests
         .summary(
           {
@@ -149,33 +204,21 @@ const make = Effect.gen(function* () {
             PullRequestOperationError: () => Effect.undefined,
           }),
         );
-      if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
+      if (read?.state === "merged" || read?.state === "closed") {
+        return yield* alreadyEnded(read.state);
+      }
+      if (read === undefined && before?.watch?.endedAt !== undefined) {
+        return { ...target, watching: true, wasWatching };
+      }
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
     }
-    const uuid = yield* random.uuidV4().pipe(Effect.orDie);
-    yield* engine
-      .dispatch({
-        type: "thread.pull-request.watch",
-        commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
-        threadId: thread.id,
-        host: target.host,
-        repository: target.repository,
-        number: target.number,
-        watching,
-        ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
-        ...(watching && input.until !== undefined && { until: input.until }),
-        ...(watching && checksPendingAtStart !== undefined
-          ? { checksPending: checksPendingAtStart }
-          : {}),
-      })
-      .pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.failCause(cause as Cause.Cause<never>)
-            : Effect.fail(new PullRequestWatchFailedError({ cause })),
-        ),
-      );
+    yield* setWatch({
+      ...(watching && input.until !== undefined && { until: input.until }),
+      ...(watching && checksPendingAtStart !== undefined
+        ? { checksPending: checksPendingAtStart }
+        : {}),
+    });
     const after = yield* requireThread(thread.id);
     return {
       ...target,

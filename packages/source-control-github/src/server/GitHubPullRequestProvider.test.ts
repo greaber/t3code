@@ -596,6 +596,38 @@ it.effect.each([
   ),
 );
 
+it.effect.each([
+  { status: 200, runs: [finishedSuite] },
+  { status: 403, runs: [] },
+  { status: 502, runs: undefined },
+])("lists a commit's runs started by hand ($status)", ({ status, runs }) =>
+  Effect.gen(function* () {
+    const provider = yield* make;
+    const read = yield* provider.listDispatchedRuns!({
+      cwd: "/w",
+      repository: "acme/web",
+      host: "github.com",
+      headSha: "abc123",
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    expect(read).toEqual(runs);
+  }).pipe(
+    Effect.provide(
+      Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+        listHeadWorkflowRuns: () =>
+          status === 200
+            ? Effect.succeed({ unfinished: [], dispatched: [finishedSuite] })
+            : Effect.fail(
+                new GitHubRequestPolicy.GitHubApiResponseError({
+                  host: "github.com",
+                  operation: "listHeadWorkflowRuns",
+                  status,
+                }),
+              ),
+      }),
+    ),
+  ),
+);
+
 it.effect("discovers workflow approval for a same-repository bot pull request", () =>
   Effect.gen(function* () {
     const provider = yield* make;
