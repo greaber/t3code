@@ -381,6 +381,12 @@ it("tracks desktop-hidden and server-hidden overrides separately", async () => {
     claudeAgent: ["server-restricted"],
   });
 
+  // Unhiding a model on a server that does not hide it preserves an existing desktop override.
+  await updateDesktopModelVisibility("claudeAgent", ["server-restricted"], [], []);
+  expect(getClientSettings().desktopShownModels).toEqual({
+    claudeAgent: ["server-restricted"],
+  });
+
   // Hiding it again removes the desktop override.
   await updateDesktopModelVisibility(
     "claudeAgent",

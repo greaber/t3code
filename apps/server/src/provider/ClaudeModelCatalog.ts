@@ -303,15 +303,23 @@ export function resolveClaudeReportedModelSlug(
 ): string {
   const withoutWindow = stripClaudeContextWindowSuffix(reported);
   const undecorated = stripClaudeBackendDecoration(withoutWindow);
+  const undated = undecorated.replace(/-\d{8}$/, "");
   return (
     (
+      catalog.models.find(
+        (entry) => entry.apiModel === reported || entry.apiModel === withoutWindow,
+      ) ??
+      catalog.models.find(
+        (entry) =>
+          entry.model.slug === reported ||
+          entry.model.slug === withoutWindow ||
+          entry.model.slug === undecorated ||
+          entry.model.slug === undated,
+      ) ??
       resolveClaudeCatalogModel(catalog, reported) ??
       resolveClaudeCatalogModel(catalog, withoutWindow) ??
       resolveClaudeCatalogModel(catalog, undecorated) ??
-      resolveClaudeCatalogModel(catalog, undecorated.replace(/-\d{8}$/, "")) ??
-      catalog.models.find(
-        (entry) => entry.apiModel === reported || entry.apiModel === withoutWindow,
-      )
+      resolveClaudeCatalogModel(catalog, undated)
     )?.model.slug ?? reported
   );
 }

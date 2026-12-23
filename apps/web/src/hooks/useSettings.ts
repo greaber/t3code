@@ -410,8 +410,6 @@ export async function updateDesktopModelVisibility(
           hidden.delete(slug);
           if (serverHiddenSet.has(slug)) {
             shown.add(slug);
-          } else {
-            shown.delete(slug);
           }
         }
       }

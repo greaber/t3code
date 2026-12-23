@@ -615,6 +615,7 @@ describe("Claude model catalog", () => {
   it("normalizes 1M-suffixed, cloud-decorated, and routed reported model IDs to catalog slugs", () => {
     const routed = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, [
       { value: "opus", resolvedModel: "us.anthropic.claude-opus-5-5-v1:0" },
+      { value: "haiku", resolvedModel: "us.anthropic.claude-haiku-4-5-20251001-v1:0" },
     ]);
     assert.strictEqual(
       resolveClaudeReportedModelSlug(routed, "claude-opus-5-5[1m]"),
@@ -629,5 +630,11 @@ describe("Claude model catalog", () => {
       "claude-opus-5-5",
     );
     assert.strictEqual(resolveClaudeReportedModelSlug(routed, "opus[1m]"), "claude-opus-5-5");
+    // Routed family aliases take precedence over generic catalog aliases.
+    assert.strictEqual(resolveClaudeReportedModelSlug(routed, "haiku"), "claude-haiku-4-5");
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+      "claude-haiku-4-5",
+    );
   });
 });

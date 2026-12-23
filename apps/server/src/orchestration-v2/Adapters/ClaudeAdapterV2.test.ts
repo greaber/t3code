@@ -20809,11 +20809,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             type: "system",
             subtype: "informational",
             content:
-              'Model "claude-fable-5-2" is restricted by your organization\'s settings. Using claude-sonnet-5-5[1m] instead.',
+              'Model "claude-fable-5-2" is restricted by your organization\'s settings. Using claude-sonnet-5-5 instead.',
             level: "info",
             model_restriction: {
               requested_model: "claude-fable-5-2",
-              effective_model: "claude-sonnet-5-5[1m]",
+              effective_model: "claude-sonnet-5-5",
               at: "start",
             },
             uuid: "00000000-0000-4000-8000-000000000b10",
@@ -20905,6 +20905,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           [
             { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
             { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+            { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
           ],
         );
 
@@ -20924,7 +20925,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           'Claude Code could not switch to model "claude-fable-5-2": it is restricted by your organization\'s settings (allowed fallback: "global.anthropic.claude-opus-5-6-v1:0"). Choose an allowed model and send the message again.',
         );
 
-        // Hook-blocked setModel preserves the CLI's reason and refusedBeforePrompt.
+        // Hook-blocked setModel surfaces a curated code-based message without leaking raw diagnostics.
         nextSetModelError = Object.assign(new Error("Blocked by PreModelSwitch policy"), {
           errorClass: "control_request_failed",
           errorCode: "blocked_by_hook",
@@ -20938,7 +20939,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.isTrue(rejectedHook.refusedBeforePrompt);
         assert.equal(
           makeProviderFailure({ cause: rejectedHook }).message,
-          'Claude Code could not switch to model "claude-opus-5-6": Blocked by PreModelSwitch policy. Choose another model and send the message again.',
+          'Claude Code could not switch to model "claude-opus-5-6": a hook blocked the model change. Choose another model and send the message again.',
         );
 
         // Non-model control_request_failed errors (e.g. auth_failed) are NOT misclassified as model-choice refusals.
