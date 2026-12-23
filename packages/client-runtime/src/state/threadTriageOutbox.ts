@@ -55,6 +55,8 @@ function seenState(thread: OrchestrationV2ThreadShell) {
       thread.snoozedAt,
       thread.pinnedAt,
     ].map((time) => (time == null ? null : DateTime.toEpochMillis(time))),
+    // Left out when there is none, so a change queued before suggestions existed still matches.
+    ...(thread.suggestion == null ? [] : [thread.suggestion.id]),
   ]);
 }
 

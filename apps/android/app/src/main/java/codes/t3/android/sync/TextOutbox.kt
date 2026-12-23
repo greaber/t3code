@@ -7,6 +7,7 @@ import codes.t3.android.data.T3Database
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.ThreadSuggestion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -204,7 +205,10 @@ internal fun OutboxEntity.retry(runningRunId: String?, asFollowUp: Boolean): Out
         status = "pending",
         error = null,
         commandId = if (status == "rejected") T3Commands.newCommandId() else commandId,
-        messageId = if (status == "rejected") T3Commands.newMessageId() else messageId,
+        // A suggested draft keeps its id: another device may have sent it since.
+        messageId = if (status == "rejected" && !messageId.startsWith(ThreadSuggestion.MESSAGE_ID_PREFIX)) {
+            T3Commands.newMessageId()
+        } else messageId,
         dispatchMode = if (asFollowUp) "queue_after_active" else dispatchMode,
         targetRunId = if (asFollowUp) null else targetRunId,
         createdAt = System.currentTimeMillis(),

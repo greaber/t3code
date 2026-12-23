@@ -55,7 +55,7 @@ class SidebarTest {
         val request = delegated.copy(hasPendingRequest = true, pendingRequestKind = "user_only")
         val waiting = arrange(row, request)
         assertTrue(waiting.listed.single().childRequest)
-        assertEquals(Shelf.Active, waiting.listed.single().shelf)
+        assertEquals(Shelf.NeedsYou, waiting.listed.single().shelf)
         assertEquals(request, waiting.attention.single().thread)
         val done = request.copy(status = "completed", sidebar = request.sidebar.copy(childRunLive = false))
         assertTrue(arrange(row, done).attention.isEmpty())
@@ -78,8 +78,8 @@ class SidebarTest {
             sidebar = SidebarInfo(snoozedAt = 20, snoozedUntil = 2_000, questionAt = 20))
         assertEquals(Shelf.Snoozed, arrange(question).listed.single().shelf)
         val fresh = question.copy(sidebar = question.sidebar.copy(questionAt = 21))
-        assertEquals(Shelf.Active, arrange(fresh).listed.single().shelf)
-        assertEquals(Shelf.Active, arrange(question, now = 2_000).listed.single().shelf)
+        assertEquals(Shelf.NeedsYou, arrange(fresh).listed.single().shelf)
+        assertEquals(Shelf.NeedsYou, arrange(question, now = 2_000).listed.single().shelf)
     }
 
     @Test fun onlyAnIdlePlanInPlanModeNeedsAttentionAndRunlessRowsRemainActive() {
@@ -143,5 +143,33 @@ class SidebarTest {
         assertTrue("run started", can(steered.copy(sidebar = steered.sidebar.copy(activityAt = now - 500))))
         assertTrue("grace passed", can(steered.copy(sidebar = SidebarInfo(
             requestedAt = now - 900_000, sentAt = now - 121_000, activityAt = now - 121_000))))
+    }
+
+    @Test fun needsYouListsSuggestionsByOrderThenTheLongestWaitAndTakesThreadsFromEveryOtherShelf() {
+        fun suggested(order: Int) = SidebarInfo(suggestionJson = T3ProtocolParser.parseThreadShell(Json.parseToJsonElement("""
+            {"id":"root","suggestion":{"id":"s$order","headline":"Merge it?","reason":"Checks passed.","order":$order,
+            "drafts":[{"label":"Merge","text":"Merge it."}],"createdAt":"2026-01-01T00:00:00.000Z","later":"field"}}
+        """).jsonObject)!!.sidebar.suggestionJson)
+        fun asks(id: String, at: Long) = row.copy(threadId = id, hasPendingRequest = true,
+            pendingRequestKind = "user_input", sidebar = SidebarInfo(questionAt = at))
+        val sidebar = arrange(
+            row.copy(threadId = "quiet"),
+            asks("lately", 500),
+            row.copy(threadId = "second", sidebar = suggested(2), hasPendingRequest = true, pendingRequestKind = "command_approval"),
+            asks("long-ago", 100),
+            row.copy(threadId = "pinned-first", pinnedAt = 5, sidebar = suggested(1)),
+            row.copy(threadId = "settled", settledOverride = "settled", sidebar = suggested(3)),
+            row.copy(threadId = "snoozed", sidebar = suggested(4).copy(snoozedAt = 900, snoozedUntil = 2_000)),
+        )
+        val needsYou = sidebar.listed.filter { it.shelf == Shelf.NeedsYou }.map { it.thread.threadId }
+        assertEquals(listOf("pinned-first", "second", "long-ago", "lately"), needsYou)
+        assertEquals("needs you comes first", needsYou, sidebar.listed.take(4).map { it.thread.threadId })
+        val first = sidebar.listed.first()
+        assertEquals("suggestion:s1:0", first.suggestion!!.messageId(0))
+        assertEquals("second", sidebar.needsYou(open = first.thread.key).next!!.key.threadId)
+        assertEquals("a snoozed thread keeps its suggestion out of sight", null,
+            sidebar.needsYou(open = row.copy(threadId = "snoozed").key).need)
+        assertEquals(NeedsYou(NeedsYou.Need.Suggestion, next = null),
+            arrange(row.copy(sidebar = suggested(1))).needsYou(open = row.key))
     }
 }

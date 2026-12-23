@@ -523,6 +523,32 @@ describe("sidebar thread click", () => {
   });
 });
 
+describe("sidebar coordinator", () => {
+  it("lists a waiting thread, which Needs you takes out of every other section", async () => {
+    using stack = new DisposableStack();
+    const web = project("web");
+    vi.mocked(useProjects).mockReturnValue([web]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      { ...threadShell(web.id, 0), hasPendingApprovals: true },
+    ]);
+    stack.defer(() => {
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+    });
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/" },
+    );
+    await screen.getByRole("button", { name: "Coordinator" }).click();
+    const row = page
+      .getByRole("dialog")
+      .getByRole("button", { name: /^Thread 0.*Approval required$/ });
+    await expect.element(row).toBeVisible();
+  });
+});
+
 describe("sidebar settle and advance", () => {
   it("advances from the parent row when settling an open linked delegated task", async () => {
     using stack = new DisposableStack();

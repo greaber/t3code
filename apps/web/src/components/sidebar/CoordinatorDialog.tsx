@@ -33,6 +33,7 @@ import { coordinatorReport, coordinatorSection, coordinatorStatus } from "./coor
 import { SidebarHeaderIconButton } from "./SidebarThreadHeader";
 
 interface CoordinatorProps {
+  needsYou: readonly EnvironmentThreadShell[];
   pinned: readonly EnvironmentThreadShell[];
   active: readonly EnvironmentThreadShell[];
   working: readonly EnvironmentThreadShell[];
@@ -135,6 +136,7 @@ function Report({
 }
 
 function CoordinatorList({
+  needsYou,
   pinned,
   active,
   working,
@@ -182,7 +184,7 @@ function CoordinatorList({
       rows: [] as Row[],
     },
   };
-  for (const list of [pinned, working, active]) {
+  for (const list of [needsYou, pinned, working, active]) {
     for (const thread of list) {
       const status = coordinatorStatus(thread);
       if (!status) continue;

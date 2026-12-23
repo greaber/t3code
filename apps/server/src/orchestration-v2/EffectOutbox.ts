@@ -34,6 +34,22 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { RestartAdmission, type makeRestartAdmission } from "./RestartAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
 
+const STEER_FOLLOW_UP_PREFIX = "command:steer-follow-up:";
+const UNREAD_STEER_PREFIX = "command:unread-steer:";
+
+export const steerFollowUpCommandId = (effectId: string): CommandId =>
+  CommandId.make(`${STEER_FOLLOW_UP_PREFIX}${effectId}`);
+
+export const unreadSteerCommandId = (runId: RunId, messageId: MessageId): CommandId =>
+  CommandId.make(`${UNREAD_STEER_PREFIX}${runId}:${messageId}`);
+
+/**
+ * The server sends again a steer the turn did not take, under the message's own id. Not every
+ * such command carries `steerFollowUpOfRunId`, so its command id is what tells it apart.
+ */
+export const isResentSteerCommandId = (commandId: CommandId): boolean =>
+  commandId.startsWith(STEER_FOLLOW_UP_PREFIX) || commandId.startsWith(UNREAD_STEER_PREFIX);
+
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-runtime.continue"),

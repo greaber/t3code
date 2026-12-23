@@ -2,6 +2,7 @@ package codes.t3.android.ui.home
 
 import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.ThreadRuntime
+import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.MirrorRoutes
 import codes.t3.android.sync.T3SyncManager
 import codes.t3.android.ui.thread.ThreadKey
@@ -17,7 +18,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlin.math.abs
 
-internal enum class Shelf { Pinned, Active, Working, Snoozed, Settled, Archived, Offline }
+internal enum class Shelf { NeedsYou, Pinned, Active, Working, Snoozed, Settled, Archived, Offline }
 
 internal val ThreadListRow.key get() = ThreadKey(environmentId, threadId)
 internal val ThreadListRow.runtime get() = sidebar.sidebarStatus ?: if (status == "idle") "ready" else status
@@ -58,6 +59,7 @@ internal data class SidebarRow(
     val nested: Boolean,
     val childRequest: Boolean,
     val moved: Boolean = false,
+    val suggestion: ThreadSuggestion? = null,
 ) {
     val needsAttention get() = thread.needsAttention(nested)
 
@@ -86,6 +88,20 @@ internal data class Sidebar(
     val attention = searchable.filter { it.needsAttention }
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
+
+    fun needsYou(open: ThreadKey) = NeedsYou(
+        need = row(open)?.takeIf { it.shelf == Shelf.NeedsYou }?.let {
+            if (it.suggestion != null) NeedsYou.Need.Suggestion else NeedsYou.Need.Answer
+        },
+        next = rows.find { it.shelf == Shelf.NeedsYou && it.thread.key != open }?.thread
+            ?.let { NeedsYou.Next(it.key, it.title) },
+    )
+}
+
+/** What the open thread wants from the user, and the first other thread that wants something. */
+internal data class NeedsYou(val need: Need?, val next: Next?) {
+    enum class Need { Suggestion, Answer }
+    data class Next(val key: ThreadKey, val title: String)
 }
 
 private data class InboxState(
@@ -174,8 +190,15 @@ internal class SidebarOrder {
             if (held) wake = minOf(wake, deadline)
             val returnedAt = if (prev?.working == true && !working && !held) now else prev?.returnedAt
             states[key] = InboxState(working || held, deadline, returnedAt, info.completedAt, placement)
-            val shelf = if (placement == Shelf.Active && (working || held)) Shelf.Working else placement
+            val suggestion = ThreadSuggestion.parse(info.suggestionJson)
+            val shelf = when {
+                (placement == Shelf.Active || placement == Shelf.Pinned) && !moved && key !in nested &&
+                    (suggestion != null || waitingForInput) -> Shelf.NeedsYou
+                placement == Shelf.Active && (working || held) -> Shelf.Working
+                else -> placement
+            }
             val time = when (shelf) {
+                Shelf.NeedsYou -> if (suggestion != null) 0L else info.questionAt ?: t.updatedAt
                 Shelf.Pinned -> t.createdAt
                 Shelf.Active -> maxOf(t.createdAt, info.unsettledAt ?: 0L, info.requestedAt ?: 0L,
                     info.completedAt ?: 0L, returnedAt ?: 0L)
@@ -187,13 +210,15 @@ internal class SidebarOrder {
             val related = children[key].orEmpty().sortedWith(
                 compareByDescending<ThreadListRow> { it.needsAttention() }.thenByDescending { it.createdAt },
             )
-            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved)
+            SidebarRow(t, shelf, time, related, remoteWorking, moved || key in nested, childRequest, moved, suggestion)
         }
         val ordered = rows.sortedWith(compareBy<SidebarRow> { it.shelf }
             .thenBy(nullsLast()) { if (it.shelf == Shelf.Pinned) it.thread.sidebar.pinOrderKey else null }
+            // Suggestions by their order, then the threads that only wait for an answer.
+            .thenBy { if (it.shelf == Shelf.NeedsYou) it.suggestion?.order ?: Long.MAX_VALUE else 0L }
             .thenByDescending {
                 when {
-                    it.shelf == Shelf.Snoozed -> -it.timestamp
+                    it.shelf == Shelf.Snoozed || it.shelf == Shelf.NeedsYou -> -it.timestamp
                     it.shelf == Shelf.Pinned && it.thread.sidebar.pinOrderKey != null -> 0L
                     else -> it.timestamp
                 }

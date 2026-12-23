@@ -119,6 +119,8 @@ data class SidebarInfo(
     val blockedOnThreadWait: Boolean? = null,
     val hasError: Boolean? = null,
     val quietStop: Boolean? = null,
+    /** The thread's suggestion as the server sent it; see ThreadSuggestion. */
+    val suggestionJson: String? = null,
 ) {
     // A delegate's link may still be answerable after it has returned its result.
     fun finishedDelegateCard(kind: String?) =

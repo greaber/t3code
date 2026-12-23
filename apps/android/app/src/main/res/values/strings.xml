@@ -31,4 +31,22 @@
     <string name="audio_send_failed">Couldn’t confirm delivery. Your recording is here. Tap Send to retry.</string>
     <string name="audio_model_changed">Switch back to the original audio model or discard the recording.</string>
     <string name="audio_start_thread">Start Thread with Audio</string>
+    <string name="home_needs_you">Needs you</string>
+    <string name="suggestion_recommended">Recommended:</string>
+    <string name="suggestion_open">Show message</string>
+    <string name="suggestion_close">Hide message</string>
+    <string name="suggestion_send">Send</string>
+    <string name="suggestion_send_labelled">Send: %1$s</string>
+    <string name="suggestion_answer_question">Answer the question first, then send</string>
+    <string name="suggestion_answer_approval">Answer the approval first, then send</string>
+    <string name="suggestion_edit">Edit</string>
+    <string name="suggestion_dismiss">Dismiss suggestion</string>
+    <string name="suggestion_send_failed">Could not send the suggestion.</string>
+    <string name="suggestion_dismiss_failed">Could not dismiss the suggestion.</string>
+    <string name="suggestion_replace_draft">Replace your unsent draft with this suggestion?</string>
+    <string name="suggestion_replace">Replace</string>
+    <string name="suggestion_keep_draft">Keep draft</string>
+    <string name="suggestion_next">Next: %1$s</string>
+    <string name="suggestion_nothing_else">Nothing else needs you</string>
+    <string name="suggestion_hide_next">Hide</string>
 </resources>

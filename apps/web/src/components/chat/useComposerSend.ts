@@ -25,6 +25,7 @@ import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
 import {
   AuthOrchestrationOperateScope,
   CommandId,
+  type MessageId,
   type ComposerContextRecord,
   DEFAULT_MODEL,
   type EnvironmentId,
@@ -459,9 +460,13 @@ export function useComposerSend(input: ComposerSendInput) {
     detachedOverride?: {
       readonly prompt: string;
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
+      /** Set for a suggested draft. It goes out beside the composer's own draft, which stays. */
+      readonly suggestedMessageId?: MessageId;
     },
   ) => {
     e?.preventDefault();
+    const suggestedMessageId = detachedOverride?.suggestedMessageId;
+    const keepsDraft = suggestedMessageId !== undefined;
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
@@ -574,14 +579,15 @@ export function useComposerSend(input: ComposerSendInput) {
         sendCtx !== undefined &&
         sendCtx.multipleModelSelections === null &&
         !directAnnotation &&
-        !queuedRunEdit.isEditing &&
+        (keepsDraft || !queuedRunEdit.isEditing) &&
         sideChatCommand === null &&
         outboxText.length > 0 &&
         !isClearComposerCommand(outboxText) &&
         parseCodexFeedbackCommand(outboxText) === null &&
         sendCtx.shownPendingApprovalIds.length === 0 &&
-        !(freshSessionAvailable && readFreshSessionArm(routeThreadKey) !== undefined) &&
-        !draftHasNonPromptContent(composerDraftTarget),
+        (keepsDraft ||
+          !(freshSessionAvailable && readFreshSessionArm(routeThreadKey) !== undefined)) &&
+        (keepsDraft || !draftHasNonPromptContent(composerDraftTarget)),
       providerAvailable: sendCtx?.providerAvailable === true,
       providerCatalogPending: sendCtx?.providerCatalogPending === true,
     });
@@ -599,7 +605,7 @@ export function useComposerSend(input: ComposerSendInput) {
       threadOutboxStore.getState().enqueue({
         environmentId: activeThread.environmentId,
         threadId: activeThread.id,
-        messageId: newMessageId(),
+        messageId: suggestedMessageId ?? newMessageId(),
         commandId: CommandId.make(randomUUID()),
         // Before the environment sends its providers, the composer has no model to offer.
         text,
@@ -612,6 +618,7 @@ export function useComposerSend(input: ComposerSendInput) {
         createdAt: new Date().toISOString(),
         failure: null,
       });
+      if (keepsDraft) return;
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
@@ -648,7 +655,8 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
-    const heldForImages = directAnnotation ? null : holdComposerSend(composerDraftTarget);
+    const heldForImages =
+      directAnnotation || keepsDraft ? null : holdComposerSend(composerDraftTarget);
     if (heldForImages) {
       if ((await heldForImages).status === "cancelled") return;
       const draftAfterHold = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
@@ -849,6 +857,18 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     if (!sendCtx?.providerAvailable) {
       notifyDirectAnnotationAttached();
+      // The composer gives its reason in its own field, which a suggested draft does not use.
+      if (keepsDraft) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Message not sent")),
+            description:
+              sendCtx?.providerSendBlockReason ??
+              m(msg("Enable a provider in Settings to send a message")),
+          }),
+        );
+      }
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
@@ -915,11 +935,12 @@ export function useComposerSend(input: ComposerSendInput) {
           previewAnnotationContextReference(directAnnotation.annotation),
         ])
       : promptAtSend;
-    const replyTo =
-      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
+    const replyTo = keepsDraft
+      ? null
+      : (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null);
     const promptForSend = withReplyReference(draftPrompt, replyTo);
     if (warnStrandedThreadContext(promptForSend, composerThreadContexts)) return;
-    if (queuedRunEdit.isEditing) {
+    if (queuedRunEdit.isEditing && !keepsDraft) {
       // A queued message stays in its thread, so saving `/side` would send it to main.
       if (!directAnnotation && parseSideChatCommand(promptAtSend)) {
         toastManager.add(
@@ -1051,7 +1072,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     // Read once: an arm made while this send is in flight belongs to the next message.
-    const freshArm = freshSessionAvailable ? readFreshSessionArm(routeThreadKey) : undefined;
+    const freshArm =
+      freshSessionAvailable && !keepsDraft ? readFreshSessionArm(routeThreadKey) : undefined;
     if (!hasSendableContent) {
       if (expiredTerminalContextCount > 0) {
         const toastCopy = buildExpiredTerminalContextToastCopy(
@@ -1229,7 +1251,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const outgoingMessageContext = buildOutgoingMessageContext(
       composerAttachmentsSnapshot.map((attachment) => attachment.id),
     );
-    const messageIdForSend = newMessageId();
+    const messageIdForSend = suggestedMessageId ?? newMessageId();
     const messageCreatedAt = new Date().toISOString();
     const outgoingMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
@@ -1275,6 +1297,7 @@ export function useComposerSend(input: ComposerSendInput) {
       .getState()
       .getComposerDraft(composerDraftTarget);
     const draftChangedDuringPreparation = () => {
+      if (keepsDraft) return false;
       if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
         return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
@@ -1602,9 +1625,9 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
-    clearComposerDraftContent(composerDraftTarget);
+    if (!keepsDraft) clearComposerDraftContent(composerDraftTarget);
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
-    if (currentRouteThreadKeyRef.current === routeThreadKey) {
+    if (!keepsDraft && currentRouteThreadKeyRef.current === routeThreadKey) {
       promptRef.current = "";
       composerRef.current?.resetCursorState();
     }
@@ -1841,7 +1864,9 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       // A restored draft clones its images, so the sent copies are no longer used.
       optimisticBlobPreviews.release(optimisticMessage);
-      if (
+      if (keepsDraft) {
+        // Nothing left the composer to put back.
+      } else if (
         composerDraftHasUserContent(
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
         )
@@ -2056,8 +2081,34 @@ export function useComposerSend(input: ComposerSendInput) {
     if (result === false || result === "moved" || !draftReady || !sameRoute) return;
     return sendWithEnvironmentRefreshLatest(...args);
   };
+  /** Sends a suggested draft as the composer would send it, without touching the composer's draft. */
+  const sendSuggestedDraft = async (
+    text: string,
+    messageId: MessageId,
+    dispatchMode: ComposerDispatchMode,
+  ) => {
+    const sendContext = composerRef.current?.getSendContext();
+    if (sendContext === undefined) return;
+    await onSend(undefined, dispatchMode, "foreground", undefined, {
+      prompt: text,
+      suggestedMessageId: messageId,
+      sendContext: {
+        ...sendContext,
+        answeringPendingUserInput: false,
+        shownPendingApprovalIds: [],
+        prompt: text,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        threadContexts: [],
+        environmentContexts: [],
+      },
+    });
+  };
   // No load-balancing refresh: it bails once the draft is no longer displayed, which is the
   // only time a detached send runs, so the draft keeps the environment it was dictated for.
   const captureDetachedSend = useStableCallback(() => onSend);
-  return { onSend: onSendWithRouting, captureDetachedSend };
+  return { onSend: onSendWithRouting, captureDetachedSend, sendSuggestedDraft };
 }

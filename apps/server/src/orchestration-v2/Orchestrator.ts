@@ -31,7 +31,10 @@ import {
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
+  isListedThreadLineage,
   isProviderNativeSubagentThread,
+  isThreadSuggestionMessageId,
+  threadSuggestionMessageId,
   MessageId,
   type NodeId,
   type ModelSelection,
@@ -701,6 +704,8 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.unsettle":
     case "thread.snooze":
     case "thread.unsnooze":
+    case "thread.suggestion.set":
+    case "thread.suggestion.dismiss":
     case "thread.auto-settle.set":
     case "thread.pin":
     case "thread.unpin":
@@ -3863,7 +3868,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const { run, message, steer, afterRunOrdinal } of placed) {
       yield* dispatchWithReceiptEffect({
         type: "message.dispatch",
-        commandId: CommandId.make(`command:unread-steer:${run.id}:${message.id}`),
+        commandId: EffectOutbox.unreadSteerCommandId(run.id, message.id),
         threadId,
         messageId: message.id,
         steerFollowUpOfRunId: run.id,
@@ -4674,6 +4679,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.unsettle"
           | "thread.snooze"
           | "thread.unsnooze"
+          | "thread.suggestion.set"
+          | "thread.suggestion.dismiss"
           | "thread.auto-settle.set"
           | "thread.pin"
           | "thread.unpin"
@@ -4806,6 +4813,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
+    }
+    if (command.type === "thread.suggestion.set" && command.suggestion !== null) {
+      yield* refuseMovedThread(command, thread.handoff);
+      const problem =
+        thread.archivedAt !== null
+          ? "is archived"
+          : thread.settledOverride === "settled"
+            ? "is settled"
+            : thread.snoozedUntil != null &&
+                DateTime.isGreaterThan(thread.snoozedUntil, yield* DateTime.now)
+              ? "is snoozed"
+              : thread.delegatedFrom != null
+                ? "was delegated from another environment"
+                : isListedThreadLineage(thread.lineage)
+                  ? null
+                  : "is shown under its parent, not in the thread list";
+      if (problem !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} ${problem}, so it cannot hold a suggestion.`,
+        });
+      }
     }
     if (command.type === "thread.archive" && thread.archivedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -5264,6 +5294,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             archivedAt: now,
+            suggestion: null,
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -5285,6 +5316,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             activeOrderKey: null,
             snoozedUntil: null,
             snoozedAt: null,
+            suggestion: null,
             updatedAt:
               alreadySettled && thread.snoozedUntil == null && thread.snoozedAt == null
                 ? thread.updatedAt
@@ -5312,9 +5344,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             snoozedUntil,
             limitRecovery: thread.limitRecovery ? { ...thread.limitRecovery, snooze: false } : null,
             snoozedAt: now,
+            suggestion: null,
             updatedAt: now,
           };
         }
+        // A suggestion is not activity, so neither case moves updatedAt.
+        case "thread.suggestion.set":
+          return { ...thread, suggestion: command.suggestion };
+        case "thread.suggestion.dismiss":
+          return thread.suggestion?.id === command.suggestionId
+            ? { ...thread, suggestion: null }
+            : thread;
         case "thread.unsnooze": {
           const alreadyAwake = thread.snoozedUntil == null;
           return {
@@ -5869,6 +5909,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.marked-unread" as const;
         case "thread.metadata.update":
         case "thread.title.regeneration.complete":
+        // Older clients cannot decode a new event type, and this one carries the whole thread.
+        case "thread.suggestion.set":
+        case "thread.suggestion.dismiss":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
         case "thread.pull-request.unlink":
@@ -11012,6 +11055,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
+          // The thread continues elsewhere, so nothing can be sent from here.
+          ...(next === "departed" ? { suggestion: null } : {}),
           updatedAt: now,
         },
       });
@@ -12516,7 +12561,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId: command.threadId,
             providerInstanceId: thread.providerInstanceId,
             occurredAt: now,
-            payload: { ...thread, snoozedUntil: null, snoozedAt: null, updatedAt: now },
+            payload: {
+              ...thread,
+              snoozedUntil: null,
+              snoozedAt: null,
+              updatedAt: now,
+            },
           });
         }
       }
@@ -16720,6 +16770,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
         if (
           thread.settledOverride !== null ||
+          thread.suggestion != null ||
           DateTime.toEpochMillis(thread.updatedAt) > DateTime.toEpochMillis(command.snapshotAt)
         ) {
           return yield* new OrchestratorDispatchError({
@@ -16841,6 +16892,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.unsettle":
       case "thread.snooze":
       case "thread.unsnooze":
+      case "thread.suggestion.set":
+      case "thread.suggestion.dismiss":
       case "thread.auto-settle.set":
       case "thread.pin":
       case "thread.unpin":
@@ -16896,8 +16949,77 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
       case "message.dispatch": {
-        const thread = yield* refuseNativeSubagentMessage(command);
+        let thread = yield* refuseNativeSubagentMessage(command);
         yield* refuseMovedThread(command, thread.handoff);
+        const sendsSuggestion = isThreadSuggestionMessageId(command.messageId);
+        if (
+          sendsSuggestion ||
+          (thread.suggestion != null &&
+            command.createdBy === "user" &&
+            command.scheduledTaskId === undefined &&
+            command.idleCompaction === undefined)
+        ) {
+          const known = yield* projectionStore
+            .getMessagesById(command.threadId, [command.messageId])
+            .pipe(mapDispatchError(command));
+          if (known.size === 0) {
+            if (sendsSuggestion) {
+              const { suggestion } = thread;
+              const refuse = (cause: string) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                });
+              const current = suggestion?.drafts.some(
+                (_, index) => threadSuggestionMessageId(suggestion.id, index) === command.messageId,
+              );
+              // It waited on a device while the thread moved on. Nobody chose it for the thread as it is.
+              if (current !== true) {
+                return yield* refuse(
+                  "This suggestion is no longer current. Check the thread before sending.",
+                );
+              }
+              const { runtimeRequests } = yield* projectionStore
+                .getThreadRecords(command.threadId, ["runtimeRequests"], {
+                  runtimeRequestStatuses: ["pending"],
+                })
+                .pipe(mapDispatchError(command));
+              // A new turn would leave these unanswered. Clients ask the user for no other kind.
+              if (
+                runtimeRequests.some(
+                  ({ kind }) => kind !== "auth_refresh" && kind !== "dynamic_tool_call",
+                )
+              ) {
+                return yield* refuse("Answer the open question or approval first.");
+              }
+            }
+            thread = { ...thread, suggestion: null };
+            // Before the message's own events, so a later one that carries the whole thread agrees.
+            yield* emit(
+              events,
+              command,
+            )({
+              type: "thread.metadata-updated",
+              threadId: thread.id,
+              providerInstanceId: thread.providerInstanceId,
+              occurredAt: yield* DateTime.now,
+              payload: thread,
+            });
+          } else if (sendsSuggestion && !EffectOutbox.isResentSteerCommandId(command.commandId)) {
+            // Another press or device already sent this draft; the unchanged row is the receipt.
+            yield* emit(
+              events,
+              command,
+            )({
+              type: "thread.metadata-updated",
+              threadId: command.threadId,
+              occurredAt: yield* DateTime.now,
+              payload: thread,
+            });
+            break;
+          }
+        }
         const guestSend =
           command.guestMessageId === undefined
             ? undefined

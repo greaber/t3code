@@ -244,6 +244,7 @@ export type ProjectionSettlementCandidate = Pick<
   | "settledOverride"
   | "pinnedAt"
   | "autoSettleDisabledAt"
+  | "suggestion"
   | "snoozedUntil"
   | "snoozedAt"
   | "latestRunId"
@@ -2167,6 +2168,7 @@ export function threadShellFromProjection(
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
+    ...(projection.thread.suggestion == null ? {} : { suggestion: projection.thread.suggestion }),
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -2478,6 +2480,7 @@ function shellFromState(input: {
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
+    ...(input.state.thread.suggestion == null ? {} : { suggestion: input.state.thread.suggestion }),
     deletedAt: input.state.thread.deletedAt,
   };
 }

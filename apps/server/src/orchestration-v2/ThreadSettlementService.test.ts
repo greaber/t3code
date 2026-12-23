@@ -181,6 +181,20 @@ describe("isAutoSettlementCandidate", () => {
     expect(ThreadSettlementService.isSnoozed(snoozed, NOW_MS)).toBe(false);
   });
 
+  it("never settles a thread whose suggestion the user has not answered", () => {
+    const suggestion = {
+      id: "suggestion-1",
+      headline: "Merge it?",
+      reason: "Checks passed.",
+      drafts: [{ label: "Merge", text: "Merge it." }],
+      order: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    expect(ThreadSettlementService.isAutoSettlementCandidate(shell({ suggestion }), NOW_MS)).toBe(
+      false,
+    );
+  });
+
   it("keeps snoozed threads parked until a fresh failure or timer wake", () => {
     const snoozed = shell({
       snoozedUntil: at(60 * 60 * 1_000),

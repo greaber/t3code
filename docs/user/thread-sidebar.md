@@ -21,6 +21,16 @@ Threads don't require a project. Pick **No project** (or press `mod+alt+n` on we
 - **Background start** (web/desktop): Press `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows/Linux) in a new thread to submit it and immediately open another draft with the same workspace mode and base branch.
 - **Same prompt, multiple models** (web/desktop, Git projects): `Shift`-click models in a new thread's model picker to select several. Sending starts a separate thread and worktree for each model.
 
+## Needs you
+
+On web, desktop and native Android, threads that want something from you gather in **Needs you** at the top of the list: threads with a suggested message first, then threads waiting for an answer or approval, longest wait first. They go back to their usual section once you deal with them. Settled, snoozed and archived threads stay out.
+
+A suggestion is a message that a [script on the server](./outside-agents.md#suggest-a-message) thinks you may want to send, often a decision with a recommendation. Open the thread to read it above the message box. When two messages are long, the one that is not recommended is closed; open it to read and send it. **Send** sends it as written, **Edit** puts it in the message box first, and **Dismiss** removes it. If the agent is waiting for an answer or approval, give that first, then send. You can also ignore it and write something else. The suggestion goes away when you send any message there, or settle, snooze or archive the thread. Opening the thread or answering a question or approval keeps it.
+
+A suggestion you send while offline waits like any other message. If it was replaced or removed by the time you reconnect, it isn't sent, and its text stays in the thread for you to copy.
+
+When a thread no longer needs you, **Next** offers the one at the top of the list. A thread with a suggestion doesn't settle on its own.
+
 ## Sidebar layout and organization
 
 - **Resize or hide** (web/desktop): Drag the sidebar's right edge past its minimum width to hide it; hover the left window edge and click or drag the handle to bring it back.
