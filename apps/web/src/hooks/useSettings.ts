@@ -390,6 +390,7 @@ export async function updateDesktopModelVisibility(
   driver: string,
   affected: readonly string[],
   next: readonly string[],
+  serverHidden: readonly string[] = [],
 ) {
   try {
     await persistClientSettingsUpdate((client) => {
@@ -398,12 +399,31 @@ export async function updateDesktopModelVisibility(
         throw new Error("Local settings not ready");
       const all = client.desktopHiddenModels ?? desktopVisibilitySeed(client, primary!.settings);
       const hidden = new Set(all[driver]);
+      const shown = new Set(client.desktopShownModels?.[driver]);
       const requested = new Set(next);
+      const serverHiddenSet = new Set(serverHidden);
       for (const slug of affected) {
-        if (requested.has(slug)) hidden.add(slug);
-        else hidden.delete(slug);
+        if (requested.has(slug)) {
+          hidden.add(slug);
+          shown.delete(slug);
+        } else {
+          hidden.delete(slug);
+          if (serverHiddenSet.has(slug)) {
+            shown.add(slug);
+          }
+        }
       }
-      return { ...client, desktopHiddenModels: { ...all, [driver]: [...hidden] } };
+      const nextDesktopShownModels =
+        shown.size === 0 && client.desktopShownModels?.[driver] === undefined
+          ? client.desktopShownModels
+          : { ...client.desktopShownModels, [driver]: [...shown] };
+      return {
+        ...client,
+        desktopHiddenModels: { ...all, [driver]: [...hidden] },
+        ...(nextDesktopShownModels === undefined
+          ? {}
+          : { desktopShownModels: nextDesktopShownModels }),
+      };
     });
   } catch {
     toastManager.add({

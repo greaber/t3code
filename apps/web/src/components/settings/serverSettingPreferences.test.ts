@@ -252,7 +252,15 @@ describe("deciding when to write preferences", () => {
         },
       ],
     };
-    const desktop = { ...DEFAULT_CLIENT_SETTINGS, desktopHiddenModels: { codex: [] } };
+    const desktop = {
+      ...DEFAULT_CLIENT_SETTINGS,
+      desktopHiddenModels: { codex: [] },
+      desktopShownModels: { codex: ["example"] },
+    };
+    const desktopInheritingServerHidden = {
+      ...DEFAULT_CLIENT_SETTINGS,
+      desktopHiddenModels: { codex: [] },
+    };
     const hidden = settings({
       providerModelPreferences: { [instanceId]: { hiddenModels: ["example"], modelOrder: [] } },
     });
@@ -267,11 +275,12 @@ describe("deciding when to write preferences", () => {
         client,
       ).map((write) => write.patch);
     expect(reconnect(DEFAULT_CLIENT_SETTINGS)).toEqual([]);
+    expect(reconnect(desktopInheritingServerHidden)).toEqual([]);
     expect.soft(reconnect(desktop)).toEqual([modelPatch]);
     expect
       .soft(
         planServerSettingPreferencesPatch(modelPreference, settings(), undefined, [provider], {
-          ...desktop,
+          ...DEFAULT_CLIENT_SETTINGS,
           desktopHiddenModels: { codex: ["example"] },
         }),
       )

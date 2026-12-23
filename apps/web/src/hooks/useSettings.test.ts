@@ -20,6 +20,7 @@ import {
   persistClientSettingsPatch,
   persistClientSettingsUpdate,
   prepareModelPreferencesPatch,
+  updateDesktopModelVisibility,
 } from "./useSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
@@ -357,4 +358,44 @@ it("uses the environment's model preferences after migration, including empty li
   );
   expect(merged.favorites).toEqual([]);
   expect(merged.providerModelPreferences).toEqual({});
+});
+
+it("tracks desktop-hidden and server-hidden overrides separately", async () => {
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    desktopHiddenModels: { claudeAgent: ["model-a"] },
+  });
+  // Unhiding a Desktop-only hidden model clears desktopHiddenModels without populating desktopShownModels.
+  await updateDesktopModelVisibility("claudeAgent", ["model-a", "model-b"], ["model-b"], []);
+  expect(getClientSettings().desktopHiddenModels).toEqual({ claudeAgent: ["model-b"] });
+  expect(getClientSettings().desktopShownModels).toBeUndefined();
+
+  // Unhiding a model that is currently hidden on the server records an explicit desktop override.
+  await updateDesktopModelVisibility(
+    "claudeAgent",
+    ["server-restricted"],
+    [],
+    ["server-restricted"],
+  );
+  expect(getClientSettings().desktopShownModels).toEqual({
+    claudeAgent: ["server-restricted"],
+  });
+
+  // Unhiding a model on a server that does not hide it preserves an existing desktop override.
+  await updateDesktopModelVisibility("claudeAgent", ["server-restricted"], [], []);
+  expect(getClientSettings().desktopShownModels).toEqual({
+    claudeAgent: ["server-restricted"],
+  });
+
+  // Hiding it again removes the desktop override.
+  await updateDesktopModelVisibility(
+    "claudeAgent",
+    ["server-restricted"],
+    ["server-restricted"],
+    ["server-restricted"],
+  );
+  expect(getClientSettings().desktopHiddenModels).toEqual({
+    claudeAgent: ["model-b", "server-restricted"],
+  });
+  expect(getClientSettings().desktopShownModels).toEqual({ claudeAgent: [] });
 });

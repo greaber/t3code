@@ -567,6 +567,7 @@ export const ClientSettingsSchema = Schema.Struct({
   desktopHiddenModels: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.Array(Schema.String)),
   ),
+  desktopShownModels: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   favorites: ModelFavorites.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   providerModelPreferences: ProviderModelPreferences.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),

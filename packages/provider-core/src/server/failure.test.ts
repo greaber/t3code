@@ -132,6 +132,26 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
     });
     assert.equal(makeProviderFailure({ cause: Cause.fail(cause) }).message, error.message);
   }
+  const claudeModelRestricted = {
+    _tag: "ClaudeModelSelectionError",
+    message:
+      'Claude Code could not switch to model "restricted-model": it is restricted by your organization\'s settings. Choose an allowed model and send the message again.',
+  };
+  assert.equal(
+    makeProviderFailure({
+      cause: Cause.fail(
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver: ProviderDriverKind.make("claudeAgent"),
+          threadId: ThreadId.make("thread:handoff-error"),
+          providerThreadId: ProviderThreadId.make("provider-thread:handoff-error"),
+          runId: RunId.make("run:handoff-error"),
+          cause: claudeModelRestricted,
+          refusedBeforePrompt: true,
+        }),
+      ),
+    }).message,
+    claudeModelRestricted.message,
+  );
   const unanswered = {
     _tag: "CodexAppServerUnresponsiveError",
     message: "Codex app-server did not answer turn/start within 2 minutes.",

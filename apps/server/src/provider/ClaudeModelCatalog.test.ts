@@ -16,6 +16,7 @@ import {
   resolveClaudeModelCatalog,
   resolveClaudeModelsForVersion,
   resolveClaudeModelSlug,
+  resolveClaudeReportedModelSlug,
   resolveClaudeUpdateRequiredModels,
   scopeClaudeModelCatalog,
   scopeClaudeUpgradeMessageToChannel,
@@ -608,6 +609,52 @@ describe("Claude model catalog", () => {
     assert.strictEqual(
       maxLabel([{ maxEffortLevel: "medium" }, perModel({ opus: "high" })]),
       "Max (capped to Medium)",
+    );
+  });
+
+  it("normalizes 1M-suffixed, cloud-decorated, and routed reported model IDs to catalog slugs", () => {
+    const routed = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, [
+      { value: "opus", resolvedModel: "us.anthropic.claude-opus-5-5-v1:0" },
+      { value: "haiku", resolvedModel: "us.anthropic.claude-haiku-4-5-20251001-v1:0" },
+    ]);
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "claude-opus-5-5[1m]"),
+      "claude-opus-5-5",
+    );
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "us.anthropic.claude-opus-5-5-v1:0"),
+      "claude-opus-5-5",
+    );
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "claude-opus-5-5@20260205"),
+      "claude-opus-5-5",
+    );
+    assert.strictEqual(resolveClaudeReportedModelSlug(routed, "opus[1m]"), "claude-opus-5-5");
+    // Routed family aliases take precedence over generic catalog aliases.
+    assert.strictEqual(resolveClaudeReportedModelSlug(routed, "haiku"), "claude-haiku-4-5");
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(routed, "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+      "claude-haiku-4-5",
+    );
+    // Exact custom model slugs win over stripped built-in slugs.
+    const { apiModel: _ignoredApiModel, model: baseModel, ...baseRest } = routed.models[0]!;
+    const { aliases: _ignoredAliases, ...baseModelRest } = baseModel;
+    const withCustomPinned: ClaudeModelCatalog = {
+      models: [
+        ...routed.models,
+        {
+          ...baseRest,
+          model: {
+            ...baseModelRest,
+            slug: "claude-opus-5-5-20260101",
+            name: "Pinned Opus",
+          },
+        },
+      ],
+    };
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(withCustomPinned, "claude-opus-5-5-20260101"),
+      "claude-opus-5-5-20260101",
     );
   });
 });
