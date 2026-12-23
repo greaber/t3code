@@ -4141,7 +4141,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly setModel?: (
       model: string,
       offerAndWait: (message: SDKMessage) => Effect.Effect<void>,
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly renameSession?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["renameSession"];
     readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
     readonly stopTask?: (
@@ -20763,6 +20763,271 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "surfaces model-selection setModel failures with refusedBeforePrompt and reconciles start-time model_restriction fallbacks",
+    () =>
+      Effect.gen(function* () {
+        let nextSetModelError: Error | undefined;
+        const harness = yield* makeWakeHarnessWithOptions({
+          setModel: () =>
+            nextSetModelError === undefined
+              ? Effect.void
+              : Effect.fail(
+                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                    method: "setModel",
+                    cause: nextSetModelError,
+                  }),
+                ),
+        });
+        const now = yield* DateTime.now;
+        const turn = (
+          ordinal: number,
+          model: string,
+          options?: ReadonlyArray<{ readonly id: string; readonly value: string }>,
+        ) =>
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(`attempt-claude-model-restriction:${ordinal}`),
+            text: `Request ${ordinal}`,
+            attachments: [],
+            providerTurnOrdinal: ordinal,
+            modelSelection: {
+              instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              model,
+              ...(options === undefined ? {} : { options }),
+            },
+          });
+
+        // Pre-queue a startup model_restriction before startTurn attaches, plus an unrelated notice.
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "informational",
+            content:
+              'Model "claude-fable-5-2" is restricted by your organization\'s settings. Using claude-sonnet-5-5 instead.',
+            level: "info",
+            model_restriction: {
+              requested_model: "claude-fable-5-2",
+              effective_model: "claude-sonnet-5-5",
+              at: "start",
+            },
+            uuid: "00000000-0000-4000-8000-000000000b10",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+
+        // Turn 1 opens on claude-fable-5-2 with medium effort; startup restriction arrives before attach.
+        yield* harness.runtime.startTurn(
+          turn(1, "claude-fable-5-2", [{ id: "effort", value: "medium" }]),
+        );
+        // An unrelated notice naming a different requested_model must be ignored.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "informational",
+            content: 'Model "other-restricted-model" is restricted. Using claude-opus-5-6 instead.',
+            level: "warning",
+            model_restriction: {
+              requested_model: "other-restricted-model",
+              effective_model: "claude-opus-5-6",
+              at: "start",
+            },
+            uuid: "00000000-0000-4000-8000-000000000b11",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "thread_model_selection.updated"
+              ? [{ instanceId: event.instanceId, modelChange: event.modelChange }]
+              : [],
+          ),
+          [
+            {
+              instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              modelChange: { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+            },
+          ],
+        );
+
+        // Turn 2 still naming the restricted model (e.g. queued before sync) reuses the fallback process without setModel.
+        nextSetModelError = Object.assign(
+          new Error(
+            'Model "claude-fable-5-2" is restricted by your organization\'s settings. Using claude-sonnet-5-5 instead.',
+          ),
+          { errorClass: "control_request_failed", errorCode: "restricted_by_org" },
+        );
+        yield* harness.runtime.startTurn(
+          turn(2, "claude-fable-5-2", [{ id: "effort", value: "medium" }]),
+        );
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(harness.liveSelectionChanges, []);
+
+        // A background wake after the user switched to Haiku (which cannot hot-clear effort) must NOT overwrite Haiku back to Sonnet.
+        const wakeInput = turn(3, "claude-haiku-4-5");
+        yield* harness.runtime.startTurn({
+          ...wakeInput,
+          message: {
+            ...wakeInput.message,
+            createdBy: "agent",
+            creationSource: "provider",
+          },
+        });
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "thread_model_selection.updated" ? [event.modelChange] : [],
+          ),
+          [
+            { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+            { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+          ],
+        );
+
+        // Turn 4 on the synced fallback model skips redundant setModel, yet still applies Sonnet's differing effort.
+        yield* harness.runtime.startTurn(
+          turn(4, "claude-sonnet-5-5", [{ id: "effort", value: "high" }]),
+        );
+        // An at:"switch" restriction emits from requested_model without mutating the running selection.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "informational",
+            content:
+              'Model "claude-fable-5-2" is restricted by your organization\'s settings. Using claude-sonnet-5-5 instead.',
+            level: "warning",
+            model_restriction: {
+              requested_model: "claude-fable-5-2",
+              effective_model: "claude-sonnet-5-5",
+              at: "switch",
+            },
+            uuid: "00000000-0000-4000-8000-000000000b12",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(harness.liveSelectionChanges, [
+          { effortLevel: "high", fastMode: null, ultracode: null },
+        ]);
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "thread_model_selection.updated" ? [event.modelChange] : [],
+          ),
+          [
+            { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+            { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+            { from: "claude-fable-5-2", to: "claude-sonnet-5-5" },
+          ],
+        );
+
+        // Turn 5 switching back to a restricted model (including a dotted fallback ID with no errorCode) fails clearly before prompting.
+        nextSetModelError = new Error(
+          'Model "claude-fable-5-2" is restricted by your organization\'s settings. Using global.anthropic.claude-opus-5-6-v1:0 instead.',
+        );
+        const rejectedOrg = yield* Effect.flip(
+          harness.runtime.startTurn(turn(5, "claude-fable-5-2", [{ id: "effort", value: "high" }])),
+        );
+        if (rejectedOrg._tag !== "ProviderAdapterTurnStartError") {
+          assert.fail(`Expected ProviderAdapterTurnStartError, got ${rejectedOrg._tag}`);
+        }
+        assert.isTrue(rejectedOrg.refusedBeforePrompt);
+        assert.equal(
+          makeProviderFailure({ cause: rejectedOrg }).message,
+          'Claude Code could not switch to model "claude-fable-5-2": it is restricted by your organization\'s settings (allowed fallback: "global.anthropic.claude-opus-5-6-v1:0"). Choose an allowed model and send the message again.',
+        );
+
+        // Hook-blocked setModel surfaces a curated code-based message without leaking raw diagnostics.
+        nextSetModelError = Object.assign(new Error("Blocked by PreModelSwitch policy"), {
+          errorClass: "control_request_failed",
+          errorCode: "blocked_by_hook",
+        });
+        const rejectedHook = yield* Effect.flip(
+          harness.runtime.startTurn(turn(6, "claude-opus-5-6", [{ id: "effort", value: "high" }])),
+        );
+        if (rejectedHook._tag !== "ProviderAdapterTurnStartError") {
+          assert.fail(`Expected ProviderAdapterTurnStartError, got ${rejectedHook._tag}`);
+        }
+        assert.isTrue(rejectedHook.refusedBeforePrompt);
+        assert.equal(
+          makeProviderFailure({ cause: rejectedHook }).message,
+          'Claude Code could not switch to model "claude-opus-5-6": a hook blocked the model change. Choose another model and send the message again.',
+        );
+
+        // Non-model control_request_failed errors (e.g. auth_failed) are NOT misclassified as model-choice refusals.
+        nextSetModelError = Object.assign(new Error("Authentication expired"), {
+          errorClass: "control_request_failed",
+          errorCode: "auth_failed",
+        });
+        const rejectedAuth = yield* Effect.flip(
+          harness.runtime.startTurn(turn(7, "claude-opus-5-6", [{ id: "effort", value: "high" }])),
+        );
+        if (rejectedAuth._tag !== "ProviderAdapterTurnStartError") {
+          assert.fail(`Expected ProviderAdapterTurnStartError, got ${rejectedAuth._tag}`);
+        }
+        assert.isUndefined(rejectedAuth.refusedBeforePrompt);
+        assert.notInclude(
+          makeProviderFailure({ cause: rejectedAuth }).message,
+          "Choose another model",
+        );
+
+        // A startup fallback reporting bare 200K opus-4-6 still calls setModel when a follow-up compiles to [1m].
+        const windowHarness = yield* makeWakeHarness;
+        const windowTurn = (ordinal: number, model: string) =>
+          makeClaudeTestTurnInput({
+            threadId: windowHarness.threadId,
+            providerThread: windowHarness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(`attempt-claude-window-mismatch:${ordinal}`),
+            text: `Window ${ordinal}`,
+            attachments: [],
+            providerTurnOrdinal: ordinal,
+            modelSelection: { instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID, model },
+          });
+        yield* windowHarness.runtime.startTurn(windowTurn(1, "claude-fable-5-2"));
+        yield* windowHarness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "informational",
+            content: 'Model "claude-fable-5-2" is restricted. Using claude-opus-4-6 instead.',
+            level: "warning",
+            model_restriction: {
+              requested_model: "claude-fable-5-2",
+              effective_model: "claude-opus-4-6",
+              at: "start",
+            },
+            uuid: "00000000-0000-4000-8000-000000000b13",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* windowHarness.offerAndWait(turnOneResult);
+        yield* Queue.take(windowHarness.terminalReceipts);
+        yield* windowHarness.runtime.startTurn(windowTurn(2, "claude-opus-4-6"));
+        yield* windowHarness.offerAndWait(turnOneResult);
+        yield* Queue.take(windowHarness.terminalReceipts);
+        assert.deepEqual(windowHarness.liveSelectionChanges[0], {
+          model: "claude-opus-4-6[1m]",
+        });
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect(

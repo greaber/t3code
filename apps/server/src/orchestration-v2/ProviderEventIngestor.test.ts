@@ -2460,6 +2460,43 @@ layer("ProviderEventIngestorV2", (it) => {
       });
       assert.deepEqual(yield* ingest(modelSelection.instanceId, "plan"), []);
       assert.deepEqual(yield* ingest(ProviderInstanceId.make("other-instance"), "default"), []);
+
+      const ingestModel = (instanceId: ProviderInstanceId, from: string, to: string) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: rootEvent.threadId,
+          event: {
+            type: "thread_model_selection.updated",
+            driver: CODEX_DRIVER,
+            threadId: rootEvent.threadId,
+            instanceId,
+            changes: [],
+            modelChange: { from, to },
+          },
+        });
+      assert.deepEqual(
+        (yield* ingestModel(modelSelection.instanceId, saved.model, "claude-opus-5-6")).map(
+          (stored) => stored.event.type,
+        ),
+        ["thread.model-selection-updated"],
+      );
+      assert.equal(
+        (yield* projectionStore.getThread(rootEvent.threadId)).modelSelection.model,
+        "claude-opus-5-6",
+      );
+      assert.deepEqual(
+        yield* ingestModel(modelSelection.instanceId, saved.model, "claude-sonnet-4-6"),
+        [],
+      );
+      assert.deepEqual(
+        yield* ingestModel(
+          ProviderInstanceId.make("other-instance"),
+          "claude-opus-5-6",
+          "claude-sonnet-4-6",
+        ),
+        [],
+      );
     }),
   );
 

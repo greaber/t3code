@@ -113,16 +113,28 @@ function toAppModelOption(
 }
 
 export function readInstanceModelPreferences(
-  settings: Pick<UnifiedSettings, "desktopHiddenModels" | "providerModelPreferences">,
+  settings: Pick<
+    UnifiedSettings,
+    "desktopHiddenModels" | "desktopShownModels" | "providerModelPreferences"
+  >,
   instanceId: ProviderInstanceId,
   driver: ProviderDriverKind,
 ): { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> } {
   const preferences = settings.providerModelPreferences?.[instanceId];
+  const serverHidden = preferences?.hiddenModels ?? [];
+  const hiddenModels =
+    settings.desktopHiddenModels === undefined
+      ? serverHidden
+      : (() => {
+          const desktopHidden = settings.desktopHiddenModels[driver] ?? [];
+          const desktopShown = new Set(settings.desktopShownModels?.[driver] ?? []);
+          const inheritedServerHidden = serverHidden.filter((slug) => !desktopShown.has(slug));
+          return inheritedServerHidden.length === 0
+            ? desktopHidden
+            : [...new Set([...desktopHidden, ...inheritedServerHidden])];
+        })();
   return {
-    hiddenModels:
-      settings.desktopHiddenModels === undefined
-        ? (preferences?.hiddenModels ?? [])
-        : (settings.desktopHiddenModels[driver] ?? []),
+    hiddenModels,
     modelOrder: preferences?.modelOrder ?? [],
   };
 }
