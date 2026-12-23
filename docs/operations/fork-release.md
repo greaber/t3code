@@ -221,10 +221,9 @@ check fails, correct the ID and try again. After verification the watcher
 queues a fixed status message through `t3 thread send`.
 If the server is back but the original turns cannot be confirmed, the notice
 warns the coordinator to check recovery before resuming work. Cancelling or
-replacing the staging invalidates the registration. If Linux cannot confirm
-that the original marker was removed without replacement, the watcher suppresses
-the notice. Check the journal for suppression or delivery failures. An ambiguous
-send is never retried automatically.
+replacing the staging invalidates the registration. If the same version is staged again during
+the restart, the notice can be missing or come twice. Check the journal for delivery failures. An
+ambiguous send is never retried automatically.
 
 To exercise live transfer in isolation, set `T3_HANDOFF_CLI` to an unpacked
 Linux `t3` executable from `0.1.13-grant.32` or later and `T3_HANDOFF_CODEX`

@@ -8,7 +8,6 @@ just reports what it would do.
 import argparse
 from collections import Counter
 import contextlib
-import ctypes
 import fcntl
 import json
 import os
@@ -458,49 +457,6 @@ def record(key, action, thread=None):
         write("last", f"{key}\n{action}\n")
 
 
-@contextlib.contextmanager
-def staging_events():
-    # The launcher unlinks the marker. Observe the directory before the final
-    # generation check so a replacement that is also consumed cannot go unseen.
-    libc = ctypes.CDLL(None)
-    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    try:
-        # IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM/TO | IN_CREATE | IN_DELETE | IN_MOVE_SELF
-        mask = 0x002 | 0x004 | 0x040 | 0x080 | 0x100 | 0x200 | 0x800
-        if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(MARKER.parent), mask) < 0:
-            yield None
-        else:
-            yield fd
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
-def original_consumed(fd):
-    if fd is None:
-        return False
-    header = struct.Struct("iIII")
-    deleted = False
-    # Bound verification and fail closed on overflow or loss of the watch.
-    for _ in range(4):
-        try:
-            events = os.read(fd, 65536)
-        except BlockingIOError:
-            return deleted
-        offset = 0
-        while offset < len(events):
-            _, mask, _, size = header.unpack_from(events, offset)
-            offset += header.size
-            if not size:
-                return False
-            if events[offset:offset + size].rstrip(b"\0") == os.fsencode(MARKER.name):
-                if deleted or mask != 0x200:  # IN_DELETE
-                    return False
-                deleted = True
-            offset += size
-    return False
-
-
 def held_runs(runs):
     """The runs, where the server's records end now, and which of the runs are active."""
     with database() as db:
@@ -531,7 +487,7 @@ def check_moved(runs, last, active):
     return cut, unknown
 
 
-def report_activation(key, target, pid, moved, events, pause):
+def report_activation(key, target, pid, moved, pause):
     outcome = "activated successfully."
     if moved and moved[0]:
         # The new server opens this once it has taken over or given up every session.
@@ -539,7 +495,7 @@ def report_activation(key, target, pid, moved, events, pause):
             if guard_socket(pid):
                 break
             pause(2)
-        found = [f"{what} in {', '.join(sorted(threads))}"
+        found = [f"{what} in {', '.join(f'thread {thread}' for thread in sorted(threads))}"
                  for what, threads in zip(("cut", "not confirmed"), check_moved(*moved)) if threads]
         if found:
             tell(f"Not every moved turn went on: {'; '.join(found)}. Check these threads.")
@@ -547,13 +503,9 @@ def report_activation(key, target, pid, moved, events, pause):
         else:
             tell(f"Every moved turn went on ({len(moved[0])}).")
 
-    # A claim is attempted at most once, even when delivery times out. Never
-    # resume work for a different staging, including a re-install of this version.
+    # Only once, even when delivery times out, and never for another staging.
     thread = notification(key)
     if thread and not MARKER.exists() and disposition(key) == "attempted":
-        if not original_consumed(events):
-            tell("Cannot confirm the original staging. Activation notice suppressed.")
-            return
         message = f"[T3 Code automated update. No additional approval.] T3 {target} {outcome}"
         subprocess.run([RT / "versions" / target / "t3", "thread", "send", "--base-dir", BASE,
                         "--json", thread, message], check=True, timeout=30, stdin=subprocess.DEVNULL,
@@ -578,27 +530,26 @@ def close(identity, group, key, installed):
 def activate(identity, group, key, installed, decided, pause):
     """Restarts into the staged version, with the server's reservation if it decided that."""
     moved = None
-    with staging_events() as events:
-        try:
-            if decided:
-                moved = reserve(identity, group, key, installed)
-            else:
-                close(identity, group, key, installed)
-            pid = verify_restart(identity, pause)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            if disposition(key) != "attempted":
-                raise
-            tell(f"Restart or verification failed ({type(exc).__name__}). Check the service. No retry for this update.")
-            return
-        if pid is None:
-            # The launcher refused, or the server gave up on the request.
-            record(key, "declined")
-            write("tries", f"{key}\n{tries(key)[0] + 1}\n{time.time()}\n")
-            raise Cancel("The same server still runs, so nothing was restarted.")
-        try:
-            report_activation(key, identity[3], pid, moved, events, pause)
-        except UNREADABLE as exc:
-            tell(f"Activated, but follow-up failed ({type(exc).__name__}). Check manually.")
+    try:
+        if decided:
+            moved = reserve(identity, group, key, installed)
+        else:
+            close(identity, group, key, installed)
+        pid = verify_restart(identity, pause)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        if disposition(key) != "attempted":
+            raise
+        tell(f"Restart or verification failed ({type(exc).__name__}). Check the service. No retry for this update.")
+        return
+    if pid is None:
+        # The launcher refused, or the server gave up on the request.
+        record(key, "declined")
+        write("tries", f"{key}\n{tries(key)[0] + 1}\n{time.time()}\n")
+        raise Cancel("The same server still runs, so nothing was restarted.")
+    try:
+        report_activation(key, identity[3], pid, moved, pause)
+    except UNREADABLE as exc:
+        tell(f"Activated, but follow-up failed ({type(exc).__name__}). Check manually.")
 
 
 def acts(environment=os.environ):
@@ -700,6 +651,16 @@ def permission():
     return "on" if acts(dict(item.split("=", 1) for item in environment if "=" in item)) else REPORTS
 
 
+def with_titles(line):
+    """The journal names threads by id only. A reader knows them by title."""
+    def title(match):
+        with contextlib.suppress(OSError, sqlite3.Error), database() as db:
+            for title, in db.execute("SELECT json_extract(payload_json,'$.title') FROM orchestration_v2_projection_threads WHERE thread_id=?", match.groups()):
+                return f"“{title}”" if title else match[0]
+        return match[0]
+    return re.sub(r"\bthread ([a-zA-Z0-9][a-zA-Z0-9%._:-]*[a-zA-Z0-9])", title, line)
+
+
 def staged_status(key):
     identity, group = snapshot()
     yield f"Running {identity[2]}. {identity[3]} was staged {lasted(staged_for())} ago."
@@ -763,7 +724,7 @@ def main():
         say("Skipped this update." if args.cancel else "Automatic restart enabled for this update.")
     else:
         for line in status():
-            say(line)
+            say(with_titles(line))
 
 
 if __name__ == "__main__":

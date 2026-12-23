@@ -274,9 +274,10 @@ class WatcherTest(unittest.TestCase):
         time.tzset()
         self.addCleanup(time.tzset)
         self.stack.callback(os.environ.pop, "TZ", None)
-        server.answer = refusal("a turn is starting")
+        server.answer = refusal("a turn is starting", left=[dict(agent="claude", threadId=thread, programs=["bench"]) for thread in ("thread:a%3Ab", "gone")])
+        self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('thread:a%3Ab','{\"title\":\"Tune the parser\"}',NULL,NULL)")
         waits = ("Automatic restart: on\nRunning 0.1.13-grant.37. 0.1.13-grant.38 was staged 3 h 2 min ago.\n"
-                 "It waits for:\n- a turn is starting\n")
+                 "It waits for:\n- a turn is starting\n- an idle Claude left bench running in “Tune the parser”\n- an idle Claude left bench running in thread gone\n")
         watcher.RESTARTING.touch(mode=0o600)
         os.utime(watcher.RESTARTING, (0, 0))
         self.assertEqual(self.cli(), waits.replace("- a turn", "- the marker of a restart that never happened is in the way\n- a turn"))
@@ -355,7 +356,7 @@ class WatcherTest(unittest.TestCase):
         self.verify.side_effect = lost
         with patch.object(watcher.time, "sleep"):
             said = self.follow(120)
-        self.assertIn("Not every moved turn went on: cut in t1; not confirmed in t2. Check these threads.", said)
+        self.assertIn("Not every moved turn went on: cut in thread t1; not confirmed in thread t2. Check these threads.", said)
 
     def test_a_refused_reservation_is_tried_again_after_thirty_seconds(self):
         server = self.listen()
@@ -734,38 +735,6 @@ class WatcherTest(unittest.TestCase):
             self.assertEqual([self.command, "thread", "send", "--base-dir", self.base, "--json", thread], args[:-1])
             self.assertIn(NEW, args[-1])
             self.assertIn("No additional approval", args[-1])
-
-    def test_same_version_replaced_and_consumed_during_restart_suppresses_notice(self):
-        self.listen()
-        for replace in (True, False):
-            with self.subTest(replace=replace):
-                self.marker.write_text(NEW)
-                key = watcher.generation()
-                watcher.record(key, "notify", "previous")
-
-                def restage(*_):
-                    new = self.marker.with_suffix(".new") if replace else self.marker
-                    new.write_text(NEW)
-                    if replace:
-                        new.replace(self.marker)
-                    return self.serve()
-
-                self.verify.side_effect = restage
-                with patch("subprocess.run") as send:
-                    self.follow()
-                    send.assert_not_called()
-                self.assertEqual(watcher.disposition(key), "attempted")
-        self.assertEqual(len(self.restarts), 2)
-
-    def test_unavailable_staging_watch_suppresses_only_the_notice(self):
-        self.listen()
-        watcher.record(self.key, "notify", "waiting")
-        with patch("ctypes.CDLL") as libc, patch("subprocess.run") as send:
-            libc.return_value.inotify_init1.return_value = -1
-            self.assertIn("notice suppressed", self.follow())
-            self.assertEqual(self.restarts, [0])
-            self.assertEqual(watcher.disposition(self.key), "attempted")
-            send.assert_not_called()
 
     def test_ordinary_activation_with_unrelated_runtime_writes_delivers_notice(self):
         self.ordinary().side_effect = lambda _: (self.base / "runtime/other").write_text("active")
