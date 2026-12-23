@@ -201,7 +201,7 @@ update waits for right now and what the watcher itself said last. It changes not
   `T3CODE_RESTART_READINESS` or `T3CODE_DURABLE_CODEX` switched off can't tell what a restart would
   interrupt. The watcher then waits until no agent, terminal, device tool or other work was open for
   five minutes, and restarts the service. An agent stays open for 30 minutes after its last turn.
-- **Going below `0.1.13-grant.38`** needs a normal stop with no agent at work. Older servers accept a
+- **Going below `0.1.13-grant.39`** needs a normal stop with no agent at work. Older servers accept a
   session that a newer one hands over, but can lose a finished job's report that was still waiting.
 - **Preview pages never hold an update back.** An open page, a download or a recording in a preview can
   be lost. Waiting for every open one could hold updates for half an hour at a time.
