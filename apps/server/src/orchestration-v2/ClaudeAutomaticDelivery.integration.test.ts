@@ -13,6 +13,7 @@ import {
   type RunId,
   ScheduledTaskUpsertInput,
   ThreadId,
+  threadSuggestionMessageId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -1100,7 +1101,9 @@ it.effect.each([
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const threadId = ThreadId.make("thread:unread-steer");
-      const steerId = MessageId.make("steer");
+      // A suggested message: the server accepts it once, but must still take its own resend.
+      const suggestionId = "suggestion";
+      const steerId = threadSuggestionMessageId(suggestionId, 0);
       const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
         orchestrator.streamDomainEvents.pipe(
           Stream.filter(predicate),
@@ -1183,7 +1186,7 @@ it.effect.each([
           type: "message.dispatch",
           commandId: CommandId.make(id),
           threadId,
-          messageId: MessageId.make(id),
+          messageId: id === "steer" ? steerId : MessageId.make(id),
           text: `Message ${id}`,
           attachments: [],
           ...(model === undefined ? {} : { modelSelection: { ...modelSelection, model } }),
@@ -1197,6 +1200,19 @@ it.effect.each([
       const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
       yield* send("before", { type: "queue_after_active" });
       const unread = yield* pending();
+      yield* orchestrator.dispatch({
+        type: "thread.suggestion.set",
+        commandId: CommandId.make("suggest"),
+        threadId,
+        suggestion: {
+          id: suggestionId,
+          headline: "Change course?",
+          reason: "The plan changed.",
+          drafts: [{ label: "Send", text: "Message steer" }],
+          order: 0,
+          createdAt: DateTime.formatIso(yield* DateTime.now),
+        },
+      });
       yield* send("steer", { type: "steer_active", targetRunId: parent.id });
       yield* worker.drain();
       yield* Fiber.join(unread);

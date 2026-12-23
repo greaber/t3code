@@ -102,11 +102,12 @@ class SnoozePresetsTest {
     }
 
     @Test fun commandsMatchTheServersSnoozeContract() {
-        fun fields(until: Long?) = T3Commands.snoozeThread("thread", until).mapValues { it.value.jsonPrimitive.content }
+        fun fields(until: Long?) = T3Commands.snoozeThread("thread", until, "s1").mapValues { it.value.jsonPrimitive.content }
         val snooze = fields(Instant.parse("2026-12-23T16:00:00Z").toEpochMilli())
         assertTrue(snooze.getValue("commandId").startsWith("cmd:"))
         assertEquals(
-            mapOf("type" to "thread.snooze", "threadId" to "thread", "snoozedUntil" to "2026-12-23T16:00:00Z"),
+            mapOf("type" to "thread.snooze", "threadId" to "thread", "snoozedUntil" to "2026-12-23T16:00:00Z",
+                "seenSuggestionId" to "s1"),
             snooze - "commandId",
         )
         assertEquals("9999-12-31T23:59:59Z", fields(SNOOZE_INDEFINITELY)["snoozedUntil"])

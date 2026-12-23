@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -380,6 +381,132 @@ it.effect("two devices sending the same draft deliver it once", () =>
   ),
 );
 
+it.effect.each<{
+  readonly meanwhile: string;
+  readonly draft?: number;
+  readonly commandId?: string;
+  readonly act: ReadonlyArray<(id: string) => OrchestrationV2Command> | "replace";
+}>([
+  {
+    meanwhile: "another device sent the other draft",
+    act: [(id) => message("laptop", { messageId: threadSuggestionMessageId(id, 1) })],
+  },
+  {
+    meanwhile: "it was dismissed",
+    act: [
+      (id) => ({
+        type: "thread.suggestion.dismiss",
+        commandId: CommandId.make("dismiss"),
+        threadId,
+        suggestionId: id,
+      }),
+    ],
+  },
+  { meanwhile: "a newer suggestion replaced it", act: "replace" },
+  {
+    meanwhile: "the thread was snoozed",
+    act: [
+      () => ({
+        type: "thread.snooze",
+        commandId: CommandId.make("snooze"),
+        threadId,
+        snoozedUntil: "2099-01-01T00:00:00.000Z",
+      }),
+    ],
+  },
+  {
+    meanwhile: "the thread was settled",
+    act: [() => ({ type: "thread.settle", commandId: CommandId.make("settle"), threadId })],
+  },
+  { meanwhile: "nothing, but it names a draft that does not exist", draft: 2, act: [] },
+  {
+    meanwhile: "it was replaced, and the sender poses as the server",
+    commandId: "command:unread-steer:run:message",
+    act: "replace",
+  },
+])("refuses a late draft and changes nothing when $meanwhile", ({ act, draft = 0, commandId }) =>
+  withThread(({ current, dispatch, drain, runsOf, set }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* set();
+      const { id } = (yield* current)!;
+      if (act === "replace") yield* set({ ...suggestion, headline: "Release it?" });
+      else for (const command of act) yield* dispatch(command(id));
+      yield* drain;
+      const before = yield* threads.getThreadShell(threadId);
+      const messageId = threadSuggestionMessageId(id, draft);
+      const refused = yield* dispatch(
+        message("phone", {
+          messageId,
+          ...(commandId === undefined ? {} : { commandId: CommandId.make(commandId) }),
+        }),
+      ).pipe(Effect.flip);
+      yield* drain;
+      assert.include(String(refused.cause), "This suggestion is no longer current.");
+      assert.equal(yield* runsOf(messageId), 0);
+      assert.deepEqual(yield* threads.getThreadShell(threadId), before);
+    }),
+  ),
+);
+
+it.effect.each(["thread.settle", "thread.snooze", "thread.archive"] as const)(
+  "%s from a phone that did not show the suggestion leaves it",
+  (type) =>
+    withThread(({ current, dispatch, set }) =>
+      Effect.gen(function* () {
+        const send = (commandId: string, seenSuggestionId: string | null) =>
+          dispatch({
+            type,
+            commandId: CommandId.make(commandId),
+            threadId,
+            seenSuggestionId,
+            snoozedUntil: "2099-01-01T00:00:00.000Z",
+          });
+        yield* set();
+        const { id } = (yield* current)!;
+        for (const [commandId, seen] of [
+          ["saw-none", null],
+          ["saw-older", "an-older-one"],
+        ] as const) {
+          const refused = yield* send(commandId, seen).pipe(Effect.flip);
+          assert.include(String(refused.cause), "This thread has a new suggestion.");
+          assert.equal((yield* current)?.id, id);
+        }
+        yield* send("saw-it", id);
+        assert.isNull(yield* current);
+      }),
+    ),
+);
+
+it.effect("a move to another environment clears it once the thread has left", () =>
+  withThread(({ current, dispatch, set }) =>
+    Effect.gen(function* () {
+      yield* set();
+      const destination = {
+        handoffId: "move",
+        environmentId: EnvironmentId.make("box"),
+        label: "Box",
+      };
+      const move = { type: "thread.handoff.update" as const, threadId };
+      yield* dispatch({
+        ...move,
+        commandId: CommandId.make("departing"),
+        expected: null,
+        handoff: { ...destination, state: "departing", projectId: ProjectId.make("project") },
+      });
+      // The move can still fail and leave the thread here.
+      assert.isNotNull(yield* current);
+      yield* dispatch({
+        ...move,
+        commandId: CommandId.make("departed"),
+        expected: "departing",
+        handoff: { ...destination, state: "departed", threadId: ThreadId.make("on-box") },
+      });
+      assert.isNull(yield* current);
+    }),
+  ),
+);
+
 const withDraft = (text: string) => ({ ...suggestion, drafts: [{ label: "Send", text }] });
 
 it.each([
@@ -442,6 +569,28 @@ it.effect("refuses a thread that Needs you would not show, and one that does not
       yield* dispatch({ type: "thread.archive", commandId: CommandId.make("archive"), threadId });
       assert.include(yield* refusal(threadId), "is archived");
       assert.include(yield* refusal(ThreadId.make("missing")), "was not found");
+      const delegated = ThreadId.make("delegated");
+      yield* dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-delegated"),
+        threadId: delegated,
+        projectId: ProjectId.make("project"),
+        title: "Delegated",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        linkOrigin: { sessionId: "link", label: "Box" },
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("box"),
+          threadId: ThreadId.make("parent"),
+          title: "Parent",
+        },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      assert.include(yield* refusal(delegated), "was delegated from another environment");
       // Clearing a thread that holds none is not an error, so a script can always clear.
       yield* setThreadSuggestion(threadId, null);
     }),

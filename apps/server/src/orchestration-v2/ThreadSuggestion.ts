@@ -5,7 +5,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
-import { stripHiddenCharacters } from "@t3tools/shared/promptLinks";
+import { sanitizeLinkedPrompt } from "@t3tools/shared/promptLinks";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -52,19 +52,18 @@ function checkText(
   maxLength: number,
   singleLine: boolean,
 ): Result.Result<string, ThreadSuggestionRefusedError> {
-  const { text, hiddenCharacters } = stripHiddenCharacters(raw);
-  const trimmed = text.trim();
+  const { text, hiddenCharacters } = sanitizeLinkedPrompt(raw);
   const problem =
     hiddenCharacters > 0
       ? "has hidden characters"
-      : trimmed === ""
+      : text === ""
         ? "is empty"
-        : trimmed.length > maxLength
+        : text.length > maxLength
           ? `is longer than ${maxLength} characters`
-          : singleLine && trimmed.includes("\n")
+          : singleLine && text.includes("\n")
             ? "has a line break"
             : null;
-  return problem === null ? Result.succeed(trimmed) : refused(field, problem);
+  return problem === null ? Result.succeed(text) : refused(field, problem);
 }
 
 /** The composer would run these or attach something to them, so the card would not show what goes. */

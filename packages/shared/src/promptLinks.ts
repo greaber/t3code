@@ -46,8 +46,7 @@ const isEmojiPart = (codePoint: number | undefined) =>
     (codePoint >= 0x2190 && codePoint <= 0x2bff) ||
     codePoint === 0xfe0f);
 
-/** Removes what a reader cannot see and keeps the rest as written, outer spacing included. */
-export function stripHiddenCharacters(raw: string): LinkedPrompt {
+export function sanitizeLinkedPrompt(raw: string): LinkedPrompt {
   let hiddenCharacters = 0;
   const visible = Array.from(
     raw.replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(HIDDEN_CHARACTERS, () => {
@@ -65,11 +64,6 @@ export function stripHiddenCharacters(raw: string): LinkedPrompt {
       return kept;
     })
     .join("");
-  return { text, hiddenCharacters };
-}
-
-export function sanitizeLinkedPrompt(raw: string): LinkedPrompt {
-  const { text, hiddenCharacters } = stripHiddenCharacters(raw);
   return { text: text.trim(), hiddenCharacters };
 }
 

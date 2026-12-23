@@ -15266,6 +15266,21 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       const autoResume = scenario !== "wake";
       const arm = limitRecoveryCommand(shell, autoResume, DateTime.toEpochMillis(now), snooze);
       assert(arm?.type === "thread.metadata.update" && arm.limitRecovery != null);
+      if (snooze) {
+        yield* orchestrator.dispatch({
+          type: "thread.suggestion.set",
+          commandId: CommandId.make(`recovery:suggest:${scenario}`),
+          threadId,
+          suggestion: {
+            id: "suggestion",
+            headline: "Try another model?",
+            reason: "The limit resets later.",
+            drafts: [{ label: "Send", text: "Go on." }],
+            order: 0,
+            createdAt: DateTime.formatIso(now),
+          },
+        });
+      }
       const automaticArm = {
         commandId: arm.commandId,
         threadId,
@@ -15337,8 +15352,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         snooze,
         requestId: armCommand.commandId,
       });
-      if (snooze)
+      if (snooze) {
         assert.equal(DateTime.toEpochMillis(armedShell.snoozedUntil!), Date.parse(resetAt));
+        assert.isNull(armedShell.suggestion ?? null);
+      }
       if (scenario === "cancel-resume-keep-snooze") {
         yield* TestClock.adjust("10 seconds");
         yield* orchestrator.dispatch({

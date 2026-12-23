@@ -38,7 +38,7 @@ internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean 
         (sidebar.childRunLive ?: (runtime in ThreadRuntime.activeStatuses))
 }
 
-private val questionKinds = setOf("user_input", "user_only")
+internal val questionKinds = setOf("user_input", "user_only")
 
 private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
     val until = sidebar.snoozedUntil ?: return false
@@ -89,7 +89,19 @@ internal data class Sidebar(
 
     fun row(key: ThreadKey) = rows.find { it.thread.key == key }
 
-    fun nextNeedingUser(after: ThreadKey) = rows.find { it.shelf == Shelf.NeedsYou && it.thread.key != after }
+    fun needsYou(open: ThreadKey) = NeedsYou(
+        need = row(open)?.takeIf { it.shelf == Shelf.NeedsYou }?.let {
+            if (it.suggestion != null) NeedsYou.Need.Suggestion else NeedsYou.Need.Answer
+        },
+        next = rows.find { it.shelf == Shelf.NeedsYou && it.thread.key != open }?.thread
+            ?.let { NeedsYou.Next(it.key, it.title) },
+    )
+}
+
+/** What the open thread wants from the user, and the first other thread that wants something. */
+internal data class NeedsYou(val need: Need?, val next: Next?) {
+    enum class Need { Suggestion, Answer }
+    data class Next(val key: ThreadKey, val title: String)
 }
 
 private data class InboxState(

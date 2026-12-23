@@ -1,5 +1,6 @@
 package codes.t3.android.ui.thread
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,12 +52,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.R
 import codes.t3.android.protocol.ThreadSuggestion
+import codes.t3.android.ui.home.NeedsYou
+import codes.t3.android.ui.home.Sidebar
 import codes.t3.android.ui.theme.T3Colors
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private const val DRAFT_LINE_LENGTH = 44
 private const val TALL_DRAFT_LINES = 10
@@ -65,12 +73,13 @@ private const val TALL_DRAFT_LINES = 10
 private val List<ThreadSuggestion.Draft>.areTall
     get() = flatMap { it.text.lines() }.sumOf { 1 + it.length / DRAFT_LINE_LENGTH } > TALL_DRAFT_LINES
 
-/** `hasDraft` is whether Edit would replace something the user wrote. */
+/** `waitsFor` says what must come before Send. `hasDraft` is whether Edit would replace something the user wrote. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ThreadSuggestionCard(
     suggestion: ThreadSuggestion,
     enabled: Boolean,
+    @StringRes waitsFor: Int?,
     hasDraft: Boolean,
     onSend: (draft: Int) -> Unit,
     onEdit: (text: String) -> Unit,
@@ -178,15 +187,23 @@ internal fun ThreadSuggestionCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        val sendable = enabled && waitsFor == null
                         if (preferred || suggestion.drafts.size == 1) {
-                            Button(onClick = { onSend(index) }, enabled = enabled, content = label)
+                            Button(onClick = { onSend(index) }, enabled = sendable, content = label)
                         } else {
-                            OutlinedButton(onClick = { onSend(index) }, enabled = enabled, content = label)
+                            OutlinedButton(onClick = { onSend(index) }, enabled = sendable, content = label)
                         }
                     }
                 }
             }
         }
+        if (waitsFor != null) Text(
+            stringResource(waitsFor),
+            style = MaterialTheme.typography.bodySmall,
+            color = T3Colors.Muted,
+            textAlign = TextAlign.End,
+            modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+        )
     }
     replacing?.let { text ->
         AlertDialog(
@@ -206,16 +223,29 @@ internal fun ThreadSuggestionCard(
     }
 }
 
-/** Offers the next thread once `needsUser` turns false while this thread is open. It never opens one itself. */
+/** Keeps the few values it shows, so another thread's update does not redraw the open one. */
 @Composable
-internal fun NextNeedsYou(needsUser: Boolean, nextTitle: String?, onOpenNext: () -> Unit) {
-    var needed by rememberSaveable { mutableStateOf(needsUser) }
-    var offered by rememberSaveable { mutableStateOf(false) }
-    if (needed != needsUser) {
-        needed = needsUser
-        offered = !needsUser
+internal fun NextNeedsYou(
+    sidebar: StateFlow<Sidebar>,
+    open: ThreadKey,
+    onOpenThread: (envId: String, threadId: String) -> Unit,
+) {
+    val needsYou by remember(sidebar, open) { sidebar.map { it.needsYou(open) }.distinctUntilChanged() }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val (need, next) = needsYou ?: return
+    NextNeedsYou(need, next?.title) { if (next != null) onOpenThread(next.key.environmentId, next.key.threadId) }
+}
+
+/** Offers the next thread once this one stops needing the user while it is open. It never opens one itself. */
+@Composable
+internal fun NextNeedsYou(need: NeedsYou.Need?, nextTitle: String?, onOpenNext: () -> Unit) {
+    var last by rememberSaveable { mutableStateOf(need) }
+    var ended by rememberSaveable { mutableStateOf<NeedsYou.Need?>(null) }
+    if (last != need) {
+        ended = if (need == null) last else null
+        last = need
     }
-    if (!offered) return
+    if (ended == null || nextTitle == null && ended != NeedsYou.Need.Suggestion) return
     Column(Modifier.fillMaxWidth().background(T3Colors.Surface)) {
         HorizontalDivider(color = T3Colors.Border)
         Row(
@@ -235,7 +265,7 @@ internal fun NextNeedsYou(needsUser: Boolean, nextTitle: String?, onOpenNext: ()
                     .clickable(enabled = nextTitle != null, onClick = onOpenNext)
                     .padding(vertical = 14.dp),
             )
-            IconButton(onClick = { offered = false }) {
+            IconButton(onClick = { ended = null }) {
                 Icon(
                     Icons.Outlined.Close,
                     stringResource(R.string.suggestion_hide_next),

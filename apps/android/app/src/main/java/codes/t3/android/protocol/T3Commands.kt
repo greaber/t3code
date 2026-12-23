@@ -196,27 +196,32 @@ object T3Commands {
         put("threadId", threadId)
     }
 
-    fun archiveThread(threadId: String, archive: Boolean): JsonObject = buildJsonObject {
+    /** `seenSuggestionId`, here and below: see the server's contract. Null says the thread showed none. */
+    fun archiveThread(threadId: String, archive: Boolean, seenSuggestionId: String?): JsonObject = buildJsonObject {
         put("type", if (archive) "thread.archive" else "thread.unarchive")
         put("commandId", newCommandId())
         put("threadId", threadId)
+        if (archive) put("seenSuggestionId", seenSuggestionId)
     }
 
-    fun settleThread(threadId: String, settle: Boolean): JsonObject = buildJsonObject {
+    fun settleThread(threadId: String, settle: Boolean, seenSuggestionId: String?): JsonObject = buildJsonObject {
         put("type", if (settle) "thread.settle" else "thread.unsettle")
         put("commandId", newCommandId())
         put("threadId", threadId)
-        if (!settle) {
+        if (settle) {
+            put("seenSuggestionId", seenSuggestionId)
+        } else {
             put("reason", "user")
         }
     }
 
-    fun snoozeThread(threadId: String, until: Long?): JsonObject = buildJsonObject {
+    fun snoozeThread(threadId: String, until: Long?, seenSuggestionId: String?): JsonObject = buildJsonObject {
         put("type", if (until != null) "thread.snooze" else "thread.unsnooze")
         put("commandId", newCommandId())
         put("threadId", threadId)
         if (until != null) {
             put("snoozedUntil", Instant.ofEpochMilli(until).toString())
+            put("seenSuggestionId", seenSuggestionId)
         } else {
             put("reason", "user")
         }

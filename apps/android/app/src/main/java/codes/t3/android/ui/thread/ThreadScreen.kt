@@ -135,9 +135,9 @@ import codes.t3.android.ui.components.MarkdownText
 import codes.t3.android.ui.components.RecordAudioButton
 import codes.t3.android.ui.components.copyToClipboard
 import codes.t3.android.ui.components.BindComposerAudio
-import codes.t3.android.ui.home.Shelf
 import codes.t3.android.ui.home.SnoozeMenuItem
 import codes.t3.android.ui.home.SnoozeTimesMenu
+import codes.t3.android.ui.home.questionKinds
 import codes.t3.android.ui.review.PullRequestSheet
 import codes.t3.android.ui.theme.T3Colors
 import java.net.URLDecoder
@@ -196,7 +196,8 @@ internal fun ThreadScreen(
     val thread by remember(db, envId, threadId) { db.threads().observeById(envId, threadId) }
         .collectAsStateWithLifecycle(initialValue = null)
     val home = (context.applicationContext as T3Application).home
-    val sidebar by home.sidebar.collectAsStateWithLifecycle()
+    // Starts the list when this screen is restored without Home, so the menu opens with its row.
+    LaunchedEffect(home) { home.sidebar.collect {} }
     val sendFailure = stringResource(R.string.suggestion_send_failed)
     val dismissFailure = stringResource(R.string.suggestion_dismiss_failed)
     fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
@@ -582,22 +583,23 @@ internal fun ThreadScreen(
                 val suggestion = remember(thread?.sidebar?.suggestionJson) {
                     ThreadSuggestion.parse(thread?.sidebar?.suggestionJson)
                 }
-                // Its draft waits in the outbox, which shows it, until the server has it and clears this.
-                if (suggestion != null && outbox.none { queued ->
-                        suggestion.drafts.indices.any { suggestion.messageId(it) == queued.messageId }
+                // A sent draft shows in the outbox or the conversation before the server clears this.
+                if (suggestion != null && suggestion.drafts.indices.map(suggestion::messageId).none { id ->
+                        id in timeline.userMessageIds || outbox.any { it.messageId == id }
                     }
                 ) {
                     ThreadSuggestionCard(
                         suggestion = suggestion,
                         enabled = canSendHere && !actions.isResponding(key, suggestion.id),
+                        // A message sent past the thread's own request would leave it unanswered.
+                        waitsFor = when {
+                            thread?.hasPendingRequest != true || thread?.pendingRequestKind == "auth_refresh" -> null
+                            thread?.pendingRequestKind in questionKinds -> R.string.suggestion_answer_question
+                            else -> R.string.suggestion_answer_approval
+                        },
                         hasDraft = composerValue.text.isNotBlank(),
                         onSend = { index ->
-                            // The card answers no open request, so its message waits behind one.
-                            val mode = when {
-                                !isLive -> "start_immediately"
-                                thread?.hasPendingRequest == true -> "queue_after_active"
-                                else -> activeDispatchMode
-                            }
+                            val mode = if (isLive) activeDispatchMode else "start_immediately"
                             val target = steerTargetRunId
                             actions.respond(key, suggestion.id, sendFailure) {
                                 syncManager.sendMessage(
@@ -618,12 +620,7 @@ internal fun ThreadScreen(
                         },
                     )
                 }
-                val next = sidebar.nextNeedingUser(after = key)?.thread
-                NextNeedsYou(
-                    needsUser = sidebar.row(key)?.shelf == Shelf.NeedsYou,
-                    nextTitle = next?.title,
-                    onOpenNext = { if (next != null) onOpenThread(next.environmentId, next.threadId) },
-                )
+                NextNeedsYou(home.sidebar, key, onOpenThread)
                 ThreadComposerBar(
                     thread = thread,
                     isLive = isLive,
@@ -1586,7 +1583,7 @@ internal fun PendingRequestCard(
 }
 
 @Composable
-private fun OutboxMessageCard(
+internal fun OutboxMessageCard(
     entry: OutboxEntity,
     runningRunId: String?,
     onRetry: (asFollowUp: Boolean) -> Unit,
@@ -1619,19 +1616,22 @@ private fun OutboxMessageCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                SelectionContainer(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = when (entry.status) {
-                            "sending" -> "Waiting for delivery confirmation…"
-                            "queued" -> "Queued offline. Waiting for the server to confirm delivery."
-                            "confirming" -> "Delivery unconfirmed. Retrying automatically."
-                            "failed" -> "Delivery unconfirmed. ${entry.error.orEmpty()}"
-                            "rejected", "refused" -> entry.error ?: "The server rejected this message."
-                            else -> "Waiting to send"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (canRetry) T3Colors.Destructive else T3Colors.Muted,
-                    )
+                // The container drops a weight given to it, and a long reason would push the buttons out.
+                Box(Modifier.weight(1f)) {
+                    SelectionContainer {
+                        Text(
+                            text = when (entry.status) {
+                                "sending" -> "Waiting for delivery confirmation…"
+                                "queued" -> "Queued offline. Waiting for the server to confirm delivery."
+                                "confirming" -> "Delivery unconfirmed. Retrying automatically."
+                                "failed" -> "Delivery unconfirmed. ${entry.error.orEmpty()}"
+                                "rejected", "refused" -> entry.error ?: "The server rejected this message."
+                                else -> "Waiting to send"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (canRetry) T3Colors.Destructive else T3Colors.Muted,
+                        )
+                    }
                 }
                 if (entry.text.isNotBlank()) {
                     IconButton(

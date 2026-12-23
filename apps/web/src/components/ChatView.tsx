@@ -3383,15 +3383,12 @@ export default function ChatView(props: ChatViewProps) {
     sendSuggestedDraft(
       text,
       messageId,
-      // The card answers no open request, so its message waits behind one instead of steering.
-      pendingApprovals.length > 0 || pendingUserInputs.length > 0
-        ? "queue"
-        : resolveComposerDispatchMode({
-            running: phase === "running" || phase === "connecting",
-            alternateModifier: false,
-            activeTurnDefault: settings.followUpBehavior,
-            canSteer,
-          }),
+      resolveComposerDispatchMode({
+        running: phase === "running" || phase === "connecting",
+        alternateModifier: false,
+        activeTurnDefault: settings.followUpBehavior,
+        canSteer,
+      }),
     );
   const sendSuggestionStable = useStableCallback(sendSuggestion);
   const editSuggestion = async (text: string) => {
@@ -3990,6 +3987,14 @@ export default function ChatView(props: ChatViewProps) {
                         key={activeThreadKey}
                         threadRef={activeThreadRef}
                         offersNext={!embedded}
+                        waitsFor={
+                          pendingApprovals.length > 0
+                            ? "approval"
+                            : pendingUserInputs.length > 0
+                              ? "question"
+                              : null
+                        }
+                        canDismiss={canOperateThread}
                         onSend={
                           canOperateThread && !threadDetailLoading && !isSendBusy
                             ? sendSuggestionStable

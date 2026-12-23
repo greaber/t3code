@@ -12,6 +12,7 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -905,21 +906,38 @@ describe("settle and snooze while the environment is offline", () => {
     }),
   );
 
-  it.effect("drops a queued settle when the thread changed on the server meanwhile", () =>
+  const suggestion = (id: string) => ({
+    id,
+    headline: "Merge it?",
+    reason: "Checks passed.",
+    drafts: [{ label: "Merge", text: "Merge it." }],
+    order: 0,
+    createdAt: DateTime.formatIso(NOW),
+  });
+  const ran = { latestRunId: RunId.make("run-2"), itemCount: 3 };
+  it.effect.each<
+    [string, Partial<OrchestrationV2ThreadShell>, Partial<OrchestrationV2ThreadShell>]
+  >([
+    ["the thread changed on the server", {}, ran],
+    ["the thread got a suggestion", {}, { suggestion: suggestion("new") }],
+    [
+      "its suggestion was replaced",
+      { suggestion: suggestion("old") },
+      { suggestion: suggestion("new") },
+    ],
+  ])("drops a queued settle when %s meanwhile", ([, shown, change]) =>
     Effect.gen(function* () {
       const h = yield* makeHarness({ connected: false });
+      h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
+        ...SNAPSHOT,
+        threads: [{ ...SNAPSHOT.threads[0]!, ...shown }],
+      });
       yield* Effect.exit(h.commands.settle.run(h.registry, target));
       yield* h.reconnect("synchronizing");
       const changed = {
         ...SNAPSHOT,
         snapshotSequence: 5,
-        threads: [
-          {
-            ...SNAPSHOT.threads[0]!,
-            latestRunId: RunId.make("run-2"),
-            itemCount: 3,
-          },
-        ],
+        threads: [{ ...SNAPSHOT.threads[0]!, ...change }],
       };
       h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), changed);
       h.registry.set(h.statusAtom(ENVIRONMENT_ID), "live");

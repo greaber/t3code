@@ -33,6 +33,9 @@ interface SuggestionActions {
   readonly onSend: ((text: string, messageId: MessageId) => Promise<void>) | null;
   /** Null while the message box holds something else, such as an answer. */
   readonly onEdit: ((text: string) => void) | null;
+  /** The thread's own open request. A message sent past it would leave it unanswered. */
+  readonly waitsFor: "approval" | "question" | null;
+  readonly canDismiss: boolean;
 }
 
 type SuggestionDraft = OrchestrationV2ThreadSuggestion["drafts"][number];
@@ -117,6 +120,8 @@ function SuggestionCard({
   suggestion,
   onSend,
   onEdit,
+  waitsFor,
+  canDismiss,
 }: SuggestionActions & {
   readonly threadRef: ScopedThreadRef;
   readonly suggestion: OrchestrationV2ThreadSuggestion;
@@ -166,7 +171,7 @@ function SuggestionCard({
         <ComposerBanner.Actions>
           <ComposerBanner.Dismiss
             aria-label={gt("Dismiss suggestion")}
-            disabled={busy}
+            disabled={busy || !canDismiss}
             onClick={() => void dismiss()}
           />
         </ComposerBanner.Actions>
@@ -203,7 +208,7 @@ function SuggestionCard({
                 sendVariant={recommended || suggestion.drafts.length === 1 ? "default" : "outline"}
                 onEdit={busy || onEdit === null ? null : () => onEdit(draft.text)}
                 onSend={
-                  busy || onSend === null
+                  busy || onSend === null || waitsFor !== null
                     ? null
                     : () => {
                         setBusy(true);
@@ -215,15 +220,24 @@ function SuggestionCard({
           })}
         </ComposerBanner.Body>
       </ComposerBanner.Scroll>
+      {waitsFor === null ? null : (
+        <p className="px-2 py-1 text-end text-muted-foreground">
+          {waitsFor === "approval"
+            ? gt("Answer the approval first, then send")
+            : gt("Answer the question first, then send")}
+        </p>
+      )}
     </ComposerBanner.Root>
   );
 }
 
 function NextNeedsYou({
   threadRef,
+  saysNothingElse,
   onDismiss,
 }: {
   readonly threadRef: ScopedThreadRef;
+  readonly saysNothingElse: boolean;
   readonly onDismiss: () => void;
 }) {
   const gt = useGT();
@@ -238,24 +252,30 @@ function NextNeedsYou({
   ).find(
     (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !== currentKey,
   );
+  if (next === undefined && !saysNothingElse) return null;
   return (
     <ComposerBanner.Root detached density="comfortable" role="status">
       <ComposerBanner.Row>
         <ComposerBanner.Icon>{next ? <ArrowRightIcon /> : <CheckIcon />}</ComposerBanner.Icon>
         <ComposerBanner.Content>
           {next ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() =>
-                void navigate({
-                  to: "/$environmentId/$threadId",
-                  params: buildThreadRouteParams(scopeThreadRef(next.environmentId, next.id)),
-                })
-              }
-            >
-              <span className="min-w-0 truncate">{gt("Next: {title}", { title: next.title })}</span>
-            </Button>
+            // The button does not shrink on its own; this track caps it so a long title truncates.
+            <span className="grid min-w-0 grid-cols-[minmax(0,max-content)]">
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() =>
+                  void navigate({
+                    to: "/$environmentId/$threadId",
+                    params: buildThreadRouteParams(scopeThreadRef(next.environmentId, next.id)),
+                  })
+                }
+              >
+                <span dir="auto" className="min-w-0 truncate">
+                  {gt("Next: {title}", { title: next.title })}
+                </span>
+              </Button>
+            </span>
           ) : (
             <span className="text-muted-foreground">
               <T>Nothing else needs you</T>
@@ -278,8 +298,7 @@ function NextNeedsYou({
 export function ThreadSuggestionCard({
   threadRef,
   offersNext,
-  onSend,
-  onEdit,
+  ...actions
 }: SuggestionActions & {
   readonly threadRef: ScopedThreadRef;
   readonly offersNext: boolean;
@@ -287,23 +306,27 @@ export function ThreadSuggestionCard({
   const now = useNowMinute();
   const thread = useQuietThreadShell(threadRef);
   const need = thread === null ? null : threadNeed(thread, { now });
-  const needsUser = need !== null;
-  const [seen, setSeen] = useState({ needsUser, showNext: false });
-  if (seen.needsUser !== needsUser) setSeen({ needsUser, showNext: !needsUser });
+  const kind = need?.kind ?? null;
+  const [seen, setSeen] = useState<{
+    readonly kind: typeof kind;
+    /** The need that ended while the thread was open. */
+    readonly ended: typeof kind;
+  }>({ kind, ended: null });
+  if (seen.kind !== kind) setSeen({ kind, ended: kind === null ? seen.kind : null });
   const content =
     need?.kind === "suggestion" ? (
       <SuggestionCard
         key={need.suggestion.id}
         threadRef={threadRef}
         suggestion={need.suggestion}
-        onSend={onSend}
-        onEdit={onEdit}
+        {...actions}
       />
-    ) : offersNext && seen.showNext && !needsUser ? (
+    ) : offersNext && seen.ended !== null && kind === null ? (
       <NextNeedsYou
         threadRef={threadRef}
-        onDismiss={() => setSeen({ needsUser, showNext: false })}
+        saysNothingElse={seen.ended === "suggestion"}
+        onDismiss={() => setSeen({ kind, ended: null })}
       />
     ) : null;
-  return content === null ? null : <div className="mb-2">{content}</div>;
+  return content === null ? null : <div className="mb-2 empty:hidden">{content}</div>;
 }

@@ -565,6 +565,12 @@ export const OrchestrationV2ThreadSuggestion = Schema.Struct({
 });
 export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSuggestion.Type;
 
+/**
+ * The suggestion the thread showed when the user acted, null for none. Sent by a client whose
+ * commands can wait for a sleeping server, so they never remove a suggestion set meanwhile.
+ */
+const SeenSuggestionId = Schema.optional(Schema.NullOr(TrimmedNonEmptyString));
+
 const SUGGESTION_MESSAGE_ID_PREFIX = "suggestion:";
 
 /** Every device sends a draft under this id, and the server accepts it once. */
@@ -3579,6 +3585,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    seenSuggestionId: SeenSuggestionId,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.close"),
@@ -3607,6 +3614,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.settle"),
     commandId: CommandId,
     threadId: ThreadId,
+    seenSuggestionId: SeenSuggestionId,
     expectedLatestRunId: Schema.optional(RunId),
     settledAt: Schema.optional(Schema.DateTimeUtc),
   }),
@@ -3630,6 +3638,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.snooze"),
     commandId: CommandId,
     threadId: ThreadId,
+    seenSuggestionId: SeenSuggestionId,
     snoozedUntil: IsoDateTime,
   }),
   Schema.Struct({

@@ -27,6 +27,7 @@ import codes.t3.android.protocol.ThreadLaunchAttempt
 import codes.t3.android.protocol.ThreadLaunchDraft
 import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.ThreadSteering
+import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.tailnet.TsnetManager
 import codes.t3.android.update.AppUpdater
@@ -601,17 +602,20 @@ class T3SyncManager(private val appContext: Context) {
     }
 
     suspend fun toggleArchive(envId: String, threadId: String, archive: Boolean) {
-        dispatchCommand(envId, T3Commands.archiveThread(threadId, archive))
+        dispatchCommand(envId, T3Commands.archiveThread(threadId, archive, shownSuggestionId(envId, threadId)))
     }
 
     suspend fun toggleSettle(envId: String, threadId: String, settle: Boolean) {
-        dispatchCommand(envId, T3Commands.settleThread(threadId, settle))
+        dispatchCommand(envId, T3Commands.settleThread(threadId, settle, shownSuggestionId(envId, threadId)))
     }
 
     /** Wakes the thread when [until] is null. */
     suspend fun setSnooze(envId: String, threadId: String, until: Long?) {
-        dispatchCommand(envId, T3Commands.snoozeThread(threadId, until))
+        dispatchCommand(envId, T3Commands.snoozeThread(threadId, until, shownSuggestionId(envId, threadId)))
     }
+
+    private suspend fun shownSuggestionId(envId: String, threadId: String) =
+        ThreadSuggestion.parse(db.threads().getById(envId, threadId)?.sidebar?.suggestionJson)?.id
 
     internal suspend fun dismissSuggestion(envId: String, threadId: String, suggestionId: String) {
         dispatchCommand(envId, T3Commands.dismissSuggestion(threadId, suggestionId))

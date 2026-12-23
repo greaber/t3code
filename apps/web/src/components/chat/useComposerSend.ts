@@ -585,7 +585,8 @@ export function useComposerSend(input: ComposerSendInput) {
         !isClearComposerCommand(outboxText) &&
         parseCodexFeedbackCommand(outboxText) === null &&
         sendCtx.shownPendingApprovalIds.length === 0 &&
-        !(freshSessionAvailable && readFreshSessionArm(routeThreadKey) !== undefined) &&
+        (keepsDraft ||
+          !(freshSessionAvailable && readFreshSessionArm(routeThreadKey) !== undefined)) &&
         (keepsDraft || !draftHasNonPromptContent(composerDraftTarget)),
       providerAvailable: sendCtx?.providerAvailable === true,
       providerCatalogPending: sendCtx?.providerCatalogPending === true,
@@ -856,6 +857,18 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     if (!sendCtx?.providerAvailable) {
       notifyDirectAnnotationAttached();
+      // The composer gives its reason in its own field, which a suggested draft does not use.
+      if (keepsDraft) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Message not sent")),
+            description:
+              sendCtx?.providerSendBlockReason ??
+              m(msg("Enable a provider in Settings to send a message")),
+          }),
+        );
+      }
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
@@ -1059,7 +1072,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     // Read once: an arm made while this send is in flight belongs to the next message.
-    const freshArm = freshSessionAvailable ? readFreshSessionArm(routeThreadKey) : undefined;
+    const freshArm =
+      freshSessionAvailable && !keepsDraft ? readFreshSessionArm(routeThreadKey) : undefined;
     if (!hasSendableContent) {
       if (expiredTerminalContextCount > 0) {
         const toastCopy = buildExpiredTerminalContextToastCopy(
@@ -1851,7 +1865,7 @@ export function useComposerSend(input: ComposerSendInput) {
       // A restored draft clones its images, so the sent copies are no longer used.
       optimisticBlobPreviews.release(optimisticMessage);
       if (keepsDraft) {
-        // Nothing left the composer, and the suggestion still offers the text.
+        // Nothing left the composer to put back.
       } else if (
         composerDraftHasUserContent(
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),

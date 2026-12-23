@@ -34,6 +34,7 @@ import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   isThreadSuggestionMessageId,
+  threadSuggestionMessageId,
   MessageId,
   type NodeId,
   type ModelSelection,
@@ -3867,7 +3868,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const { run, message, steer, afterRunOrdinal } of placed) {
       yield* dispatchWithReceiptEffect({
         type: "message.dispatch",
-        commandId: CommandId.make(`command:unread-steer:${run.id}:${message.id}`),
+        commandId: EffectOutbox.unreadSteerCommandId(run.id, message.id),
         threadId,
         messageId: message.id,
         steerFollowUpOfRunId: run.id,
@@ -4637,8 +4638,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* releaseGuestAttachments(command, thread.guestShare, decided.success.guestShare, effects);
   });
 
-  // Emitted before the message so the send and the status change commit together, and so
-  // `dispatchMessage`, which reads pending events, keeps the updated share.
   /** Runs before a command's own events, so a later one that carries the whole thread agrees. */
   const clearThreadSuggestion = Effect.fnUntraced(function* (
     command: OrchestrationV2Command,
@@ -4660,6 +4659,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return cleared;
   });
 
+  // Emitted before the message so the send and the status change commit together, and so
+  // `dispatchMessage`, which reads pending events, keeps the updated share.
   const emitGuestMessageSent = Effect.fn("orchestrationV2.dispatch.guestMessageSent")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     guestMessageId: GuestMessageId,
@@ -4834,6 +4835,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
     }
+    if (
+      (command.type === "thread.settle" ||
+        command.type === "thread.snooze" ||
+        command.type === "thread.archive") &&
+      command.seenSuggestionId !== undefined &&
+      thread.suggestion != null &&
+      thread.suggestion.id !== command.seenSuggestionId
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This thread has a new suggestion. Look at it first.",
+      });
+    }
     if (command.type === "thread.suggestion.set" && command.suggestion !== null) {
       yield* refuseMovedThread(command, thread.handoff);
       const problem =
@@ -4844,9 +4859,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : thread.snoozedUntil != null &&
                 DateTime.isGreaterThan(thread.snoozedUntil, yield* DateTime.now)
               ? "is snoozed"
-              : isListedThreadLineage(thread.lineage)
-                ? null
-                : "is shown under its parent, not in the thread list";
+              : thread.delegatedFrom != null
+                ? "was delegated from another environment"
+                : isListedThreadLineage(thread.lineage)
+                  ? null
+                  : "is shown under its parent, not in the thread list";
       if (problem !== null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -5486,6 +5503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             limitRecovery?.snooze === true &&
             Date.parse(limitRecovery.resetAt) > DateTime.toEpochMillis(now)
               ? {
+                  suggestion: null,
                   snoozedUntil: DateTime.makeUnsafe(limitRecovery.resetAt),
                   // Recovery updates acknowledge the same stopped run; their timestamps must not trigger fresh failure wakes.
                   snoozedAt: now,
@@ -11073,6 +11091,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
+          // The thread continues elsewhere, so nothing can be sent from here.
+          ...(next === "departed" ? { suggestion: null } : {}),
           updatedAt: now,
         },
       });
@@ -16968,21 +16988,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "message.dispatch": {
         let thread = yield* refuseNativeSubagentMessage(command);
         yield* refuseMovedThread(command, thread.handoff);
+        const sendsSuggestion = isThreadSuggestionMessageId(command.messageId);
         if (
-          command.createdBy === "user" &&
-          command.scheduledTaskId === undefined &&
-          command.idleCompaction === undefined &&
-          (thread.suggestion != null || isThreadSuggestionMessageId(command.messageId))
+          sendsSuggestion ||
+          (thread.suggestion != null &&
+            command.createdBy === "user" &&
+            command.scheduledTaskId === undefined &&
+            command.idleCompaction === undefined)
         ) {
           const known = yield* projectionStore
             .getMessagesById(command.threadId, [command.messageId])
             .pipe(mapDispatchError(command));
           if (known.size === 0) {
+            const { suggestion } = thread;
+            if (
+              sendsSuggestion &&
+              !suggestion?.drafts.some(
+                (_, index) => threadSuggestionMessageId(suggestion.id, index) === command.messageId,
+              )
+            ) {
+              // It waited on a device while the thread moved on. Nobody chose it for the thread as it is.
+              return yield* new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: "This suggestion is no longer current. Check the thread before sending.",
+              });
+            }
             thread = yield* clearThreadSuggestion(command, thread, events);
-          } else if (
-            isThreadSuggestionMessageId(command.messageId) &&
-            !EffectOutbox.isSteerFollowUpCommandId(command.commandId)
-          ) {
+          } else if (sendsSuggestion && !EffectOutbox.isResentSteerCommandId(command.commandId)) {
             // Another press or device already sent this draft; the unchanged row is the receipt.
             yield* emit(
               events,

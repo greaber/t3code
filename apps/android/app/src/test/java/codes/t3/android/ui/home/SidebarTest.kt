@@ -166,7 +166,8 @@ class SidebarTest {
         assertEquals("needs you comes first", needsYou, sidebar.listed.take(4).map { it.thread.threadId })
         val first = sidebar.listed.first()
         assertEquals("suggestion:s1:0", first.suggestion!!.messageId(0))
-        assertEquals("second", sidebar.nextNeedingUser(after = first.thread.key)!!.thread.threadId)
-        assertEquals(null, arrange(row.copy(sidebar = suggested(1))).nextNeedingUser(after = row.key))
+        assertEquals("second", sidebar.needsYou(open = first.thread.key).next!!.key.threadId)
+        assertEquals(NeedsYou(NeedsYou.Need.Suggestion, next = null),
+            arrange(row.copy(sidebar = suggested(1))).needsYou(open = row.key))
     }
 }
