@@ -20,6 +20,7 @@ import {
   persistClientSettingsPatch,
   persistClientSettingsUpdate,
   prepareModelPreferencesPatch,
+  updateDesktopModelVisibility,
 } from "./useSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
@@ -357,4 +358,20 @@ it("uses the environment's model preferences after migration, including empty li
   );
   expect(merged.favorites).toEqual([]);
   expect(merged.providerModelPreferences).toEqual({});
+});
+
+it("tracks desktop-hidden and explicitly shown models separately", async () => {
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    desktopHiddenModels: { claudeAgent: ["model-a"] },
+  });
+  await updateDesktopModelVisibility("claudeAgent", ["model-a", "model-b"], ["model-b"]);
+  expect(getClientSettings().desktopHiddenModels).toEqual({ claudeAgent: ["model-b"] });
+  expect(getClientSettings().desktopShownModels).toEqual({ claudeAgent: ["model-a"] });
+
+  await updateDesktopModelVisibility("claudeAgent", ["model-a"], ["model-a"]);
+  expect(getClientSettings().desktopHiddenModels).toEqual({
+    claudeAgent: ["model-b", "model-a"],
+  });
+  expect(getClientSettings().desktopShownModels).toEqual({ claudeAgent: [] });
 });

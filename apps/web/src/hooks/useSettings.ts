@@ -398,12 +398,22 @@ export async function updateDesktopModelVisibility(
         throw new Error("Local settings not ready");
       const all = client.desktopHiddenModels ?? desktopVisibilitySeed(client, primary!.settings);
       const hidden = new Set(all[driver]);
+      const shown = new Set(client.desktopShownModels?.[driver]);
       const requested = new Set(next);
       for (const slug of affected) {
-        if (requested.has(slug)) hidden.add(slug);
-        else hidden.delete(slug);
+        if (requested.has(slug)) {
+          hidden.add(slug);
+          shown.delete(slug);
+        } else {
+          hidden.delete(slug);
+          shown.add(slug);
+        }
       }
-      return { ...client, desktopHiddenModels: { ...all, [driver]: [...hidden] } };
+      return {
+        ...client,
+        desktopHiddenModels: { ...all, [driver]: [...hidden] },
+        desktopShownModels: { ...client.desktopShownModels, [driver]: [...shown] },
+      };
     });
   } catch {
     toastManager.add({

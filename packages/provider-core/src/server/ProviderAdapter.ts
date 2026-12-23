@@ -120,7 +120,7 @@ export const ProviderAdapterV2Event = Schema.Union([
     sessionScoped: Schema.optional(Schema.Boolean),
     retainedNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
   }),
-  /** The agent changed selected options itself, such as leaving plan mode once its plan ran. */
+  /** The agent changed selected options or fell back to another model itself. */
   Schema.Struct({
     type: Schema.Literal("thread_model_selection.updated"),
     driver: ProviderDriverKind,
@@ -130,6 +130,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     changes: Schema.Array(
       Schema.Struct({ id: Schema.String, from: Schema.String, to: Schema.String }),
     ),
+    /** Applies only when the thread still holds `from`, so newer user picks win. */
+    modelChange: Schema.optional(Schema.Struct({ from: Schema.String, to: Schema.String })),
   }),
   Schema.Struct({
     type: Schema.Literal("provider_turn.updated"),

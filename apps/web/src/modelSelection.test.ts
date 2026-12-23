@@ -372,7 +372,7 @@ describe("instance-scoped model selection", () => {
     ).toBe("claude-sonnet-4-6");
   });
 
-  it("uses desktop visibility for the same provider across environments, including an empty list", () => {
+  it("merges desktop visibility with server-hidden models unless explicitly shown on desktop", () => {
     const entry = deriveProviderInstanceEntries([
       provider({
         instanceId: "remote-work",
@@ -386,11 +386,17 @@ describe("instance-scoped model selection", () => {
         [entry.instanceId]: { hiddenModels: ["sonnet"], modelOrder: ["sonnet", "opus"] },
       },
     };
-    for (const [hidden, expected] of [
-      [["opus"], ["sonnet"]],
-      [[], ["sonnet", "opus"]],
+    for (const [hidden, shown, expected] of [
+      [["opus"], [], []],
+      [[], [], ["opus"]],
+      [["opus"], ["sonnet"], ["sonnet"]],
+      [[], ["sonnet"], ["sonnet", "opus"]],
     ] as const) {
-      const desktop = { ...settings, desktopHiddenModels: { claudeAgent: hidden } };
+      const desktop = {
+        ...settings,
+        desktopHiddenModels: { claudeAgent: hidden },
+        desktopShownModels: { claudeAgent: shown },
+      };
       expect(getAppModelOptionsForInstance(desktop, entry).map((model) => model.slug)).toEqual(
         expected,
       );

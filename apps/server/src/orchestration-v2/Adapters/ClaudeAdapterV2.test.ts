@@ -4141,7 +4141,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly setModel?: (
       model: string,
       offerAndWait: (message: SDKMessage) => Effect.Effect<void>,
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly renameSession?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["renameSession"];
     readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
     readonly stopTask?: (
@@ -20763,6 +20763,105 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "surfaces org-restricted setModel failures with refusedBeforePrompt and syncs start-time model_restriction fallbacks",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          setModel: (model) =>
+            Effect.fail(
+              new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                method: "setModel",
+                cause: Object.assign(
+                  new Error(
+                    `Model "${model}" is restricted by your organization's settings. Using claude-opus-5-6 instead.`,
+                  ),
+                  {
+                    errorClass: "control_request_failed",
+                    errorCode: "restricted_by_org",
+                  },
+                ),
+              }),
+            ),
+        });
+        const now = yield* DateTime.now;
+        const turn = (ordinal: number, model: string) =>
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(`attempt-claude-model-restriction:${ordinal}`),
+            text: `Request ${ordinal}`,
+            attachments: [],
+            providerTurnOrdinal: ordinal,
+            modelSelection: { instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID, model },
+          });
+
+        // Turn 1 opens on a restricted model; Claude warns with model_restriction and falls back.
+        yield* harness.runtime.startTurn(turn(1, "claude-restricted-test"));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "informational",
+            content:
+              'Model "claude-restricted-test" is restricted by your organization\'s settings. Using claude-opus-5-6 instead.',
+            level: "warning",
+            model_restriction: {
+              requested_model: "claude-restricted-test",
+              effective_model: "claude-opus-5-6",
+              at: "start",
+            },
+            uuid: "00000000-0000-4000-8000-000000000b10",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "thread_model_selection.updated"
+              ? [{ instanceId: event.instanceId, modelChange: event.modelChange }]
+              : [],
+          ),
+          [
+            {
+              instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              modelChange: { from: "claude-restricted-test", to: "claude-opus-5-6" },
+            },
+          ],
+        );
+
+        // Turn 2 on the effective fallback model does not call setModel again.
+        yield* harness.runtime.startTurn(turn(2, "claude-opus-5-6"));
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        assert.lengthOf(harness.liveSelectionChanges, 0);
+
+        // Turn 3 attempting a live switch to a restricted model fails clearly before prompting.
+        const rejected = yield* Effect.flip(
+          harness.runtime.startTurn(turn(3, "claude-restricted-test")),
+        );
+        if (rejected._tag !== "ProviderAdapterTurnStartError") {
+          assert.fail(`Expected ProviderAdapterTurnStartError, got ${rejected._tag}`);
+        }
+        assert.isTrue(rejected.refusedBeforePrompt);
+        assert.equal(
+          makeProviderFailure({ cause: rejected }).message,
+          'Claude Code could not switch to model "claude-restricted-test": it is restricted by your organization\'s settings (allowed fallback: "claude-opus-5-6"). Choose an allowed model and send the message again.',
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect(
