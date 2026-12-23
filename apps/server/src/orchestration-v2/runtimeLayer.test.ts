@@ -13259,34 +13259,43 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each(
-    (["running", "completed", "none"] as const).flatMap((before) =>
-      (["crash", "failed rejoin"] as const).map((loss) => ({ before, loss })),
+    (["crash", "failed rejoin"] as const).flatMap((loss) =>
+      (
+        [
+          "one job",
+          "two jobs",
+          "a finished turn",
+          "a message the user queued",
+          "a stop",
+          "a delegated thread",
+        ] as const
+      ).map((beside) => ({ loss, beside })),
     ),
   )(
-    "sends a finished job's report once to the resumed agent (run before it: $before, $loss)",
-    ({ before, loss }) =>
+    "a $loss drops a queued report, starts nothing for it and says the work may have finished ($beside)",
+    ({ loss, beside }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const events = yield* EventSink.EventSinkV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const threadId = ThreadId.make(`lost-report-${before}-${loss}`);
-        const id = (key: string) => `${threadId}:${key}`;
+        const parentThreadId = ThreadId.make(`dropped-report-${loss}-${beside}`);
+        const id = (key: string) => `${parentThreadId}:${key}`;
         yield* orchestrator.dispatch({
           type: "thread.create",
           createdBy: "user",
           creationSource: "web",
           commandId: CommandId.make(id("create")),
-          threadId,
+          threadId: parentThreadId,
           projectId: ProjectId.make(id("project")),
-          title: "Lost report",
+          title: "Dropped report",
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
           worktreePath: process.cwd(),
         });
-        const send = (key: string, report?: "background_task" | "monitor") =>
+        const send = (threadId: ThreadId, key: string, report = false) =>
           orchestrator.dispatch({
             type: "message.dispatch",
             createdBy: report ? "agent" : "user",
@@ -13294,14 +13303,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             commandId: CommandId.make(id(key)),
             threadId,
             messageId: MessageId.make(id(key)),
-            text: `${key} ended`,
+            text: key,
             ...(report
               ? {
                   notification: {
-                    source: { kind: report },
+                    source: { kind: "background_task" as const },
                     outcome: "completed" as const,
                     summary: key,
-                    workIds: [key],
                   },
                 }
               : {}),
@@ -13309,12 +13317,36 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             modelSelection,
             dispatchMode: { type: "queue_after_active" },
           });
-        if (before !== "none") yield* send("work");
-        yield* send("build", "background_task");
-        if (before === "running") yield* send("ticks", "monitor");
+        yield* send(parentThreadId, "work");
+        const delegated = beside === "a delegated thread";
+        if (delegated) {
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(id("delegate")),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "work",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+        }
+        const threadId = delegated
+          ? (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!.childThreadId!
+          : parentThreadId;
+        yield* send(threadId, "report", true);
+        if (beside === "a message the user queued") yield* send(threadId, "next");
         const { runs, providerThreads } = yield* orchestrator.getThreadProjection(threadId);
-        const [run] = runs;
+        const run = runs[0]!;
         const now = yield* DateTime.now;
+        const status = beside === "a finished turn" ? ("completed" as const) : ("running" as const);
+        const completedAt = status === "completed" ? now : null;
+        const jobs = beside === "one job" ? ["build"] : ["build", "bench"];
         const session = {
           id: ProviderSessionId.make(id("session")),
           driver: ProviderDriverKind.make("codex"),
@@ -13330,14 +13362,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const providerThread = {
           ...providerThreads[0]!,
           providerSessionId: session.id,
-          status: before === "running" ? ("active" as const) : ("idle" as const),
+          status: status === "running" ? ("active" as const) : ("idle" as const),
           nativeThreadRef: {
             driver: session.driver,
             nativeId: id("native"),
             strength: "strong" as const,
           },
-          // The report was not shown yet, so its job still looks open.
-          pendingBackgroundTasks: ["build", "bench"].map((taskId) => ({
+          // Until its report is shown, a finished job still looks open.
+          pendingBackgroundTasks: jobs.map((taskId) => ({
             taskId,
             kind: "background_task" as const,
             description: taskId,
@@ -13361,42 +13393,67 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               occurredAt: now,
               payload: providerThread,
             },
-            ...(before === "none"
-              ? []
-              : [
+            {
+              id: EventId.make(id("run")),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status,
+                providerThreadId: providerThread.id,
+                startedAt: now,
+                completedAt,
+              },
+            },
+            {
+              id: EventId.make(id("turn")),
+              type: "provider-turn.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                id: ProviderTurnId.make(id("turn")),
+                providerThreadId: providerThread.id,
+                nodeId: run.rootNodeId!,
+                runAttemptId: run.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status,
+                startedAt: now,
+                completedAt,
+              },
+            },
+            ...(beside === "a stop"
+              ? [
                   {
-                    id: EventId.make(id("run")),
-                    type: "run.updated" as const,
+                    id: EventId.make(id("stop")),
+                    type: "turn-item.updated" as const,
                     threadId,
-                    runId: run!.id,
+                    runId: run.id,
                     occurredAt: now,
                     payload: {
-                      ...run!,
-                      status: before,
-                      providerThreadId: providerThread.id,
+                      id: TurnItemId.make(id("stop")),
+                      type: "run_interrupt_request" as const,
+                      threadId,
+                      runId: run.id,
+                      nodeId: run.rootNodeId,
+                      providerThreadId: null,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 90,
+                      status: "completed" as const,
+                      title: "Interrupt requested",
                       startedAt: now,
-                      completedAt: before === "completed" ? now : null,
+                      completedAt: now,
+                      updatedAt: now,
+                      message: "Stopped by user",
                     },
                   },
-                  {
-                    id: EventId.make(id("turn")),
-                    type: "provider-turn.updated" as const,
-                    threadId,
-                    runId: run!.id,
-                    occurredAt: now,
-                    payload: {
-                      id: ProviderTurnId.make(id("turn")),
-                      providerThreadId: providerThread.id,
-                      nodeId: run!.rootNodeId!,
-                      runAttemptId: run!.activeAttemptId,
-                      nativeTurnRef: null,
-                      ordinal: 1,
-                      status: before,
-                      startedAt: now,
-                      completedAt: before === "completed" ? now : null,
-                    },
-                  },
-                ]),
+                ]
+              : []),
           ],
         });
 
@@ -13405,53 +13462,47 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           trigger: "startup",
           failed?: ReadonlyArray<HandoffTurn>,
         ) => ReturnType<typeof recovery.reconcile>;
-        if (loss === "crash") yield* reconcile("startup");
-        else
-          yield* reconcile("startup", [
-            {
-              threadId,
-              sessionId: session.id,
-              session,
-              requests: [],
-            } as unknown as HandoffTurn,
-          ]);
+        yield* reconcile(
+          "startup",
+          loss === "crash"
+            ? undefined
+            : [
+                {
+                  threadId,
+                  sessionId: session.id,
+                  session,
+                  requests: [],
+                } as unknown as HandoffTurn,
+              ],
+        );
         yield* worker.drain();
-        const texts = () =>
-          Effect.map(orchestrator.getThreadProjection(threadId), ({ messages, runs }) =>
-            runs
-              .toSorted((a, b) => a.ordinal - b.ordinal)
-              .flatMap(({ status, userMessageId }) =>
-                status === "cancelled" || status === "completed"
-                  ? []
-                  : messages.flatMap(({ id, text }) => (id === userMessageId ? [text] : [])),
-              ),
+        yield* orchestrator.resumeQueuedRuns;
+        yield* orchestrator.recoverDelegatedTasks;
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const note = `Note: the T3 server restarted, and a report about this background work was lost. Each of these may have finished. None will report back on its own, so check for its result before you resume or restart it:\n${jobs.map((job) => `- task: ${job} (id ${job})`).join("\n")}`;
+        // Without the note's text, this is what happened before reports were tracked at all.
+        assert.deepEqual(
+          after.runs.map(({ userMessageId, status, queueHeld }) => [
+            after.messages
+              .find((message) => message.id === userMessageId)
+              ?.text.replace(/\n\nContinue where you left off\.[^]*/, " Continue."),
+            status,
+            queueHeld === true,
+          ]),
+          [
+            ["work", status === "completed" ? "completed" : "cancelled", false],
+            ["report", "cancelled", false],
+            ...(beside === "a message the user queued" ? [["next", "queued", true]] : []),
+            ...(beside === "a stop"
+              ? []
+              : [[status === "completed" ? note : `${note} Continue.`, "starting", false]]),
+          ],
+        );
+        if (delegated)
+          assert.deepInclude(
+            (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0],
+            { status: "running", result: null },
           );
-        const report = "build ended";
-        const [first, ...later] = yield* texts();
-        if (before === "none") assert.deepEqual([first, ...later], [report]);
-        else {
-          // The cut or finished turn continues first. What had ended is not called cancelled.
-          assert.include(first, "- task: bench (id bench)");
-          assert.notInclude(first, "- task: build");
-          assert.deepEqual(later, [report]);
-        }
-        // A crash can come between sending it and noting that.
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'pending'
-          WHERE thread_id = ${threadId} AND effect_type = 'background-report.send'`;
-        yield* worker.drain();
-        assert.lengthOf(
-          (yield* texts()).filter((text) => text === report),
-          1,
-        );
-        // Another crash before the agent took it neither loses nor repeats it.
-        yield* TestClock.adjust("1 second");
-        yield* recovery.reconcile("startup");
-        yield* worker.drain();
-        assert.lengthOf(
-          (yield* texts()).filter((text) => text === report),
-          1,
-        );
       }),
   );
 

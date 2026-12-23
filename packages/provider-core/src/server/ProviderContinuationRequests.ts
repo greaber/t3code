@@ -18,8 +18,6 @@ export interface ProviderContinuationRequest {
   readonly driver: ProviderDriverKind;
   readonly detail: string | null;
   readonly notification?: OrchestrationV2Notification;
-  /** The provider's ids of the ended work, so that a restart doesn't call it cancelled. */
-  readonly workIds?: ReadonlyArray<string>;
   readonly delegatedCompletion?: {
     readonly parentRunId: RunId;
     readonly generation: number;

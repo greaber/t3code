@@ -735,7 +735,6 @@ describe("a Claude session that changes servers", () => {
       );
       assert.strictEqual(new Set(asked).size, 1);
       assert.include(asked[0], '"messageId":"message:');
-      assert.deepEqual(lab.offered.at(-1)?.workIds, ["build", "build-call"]);
       const arrived = lab.saved.arrivals.find(({ message }) => message.type === "result")?.at;
       assert.strictEqual(arrived && DateTime.toEpochMillis(arrived), 0);
       assert.deepEqual([...lab.saved.contextWindows], [["claude-opus-5-6", 500_000]]);

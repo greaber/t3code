@@ -208,7 +208,12 @@ import {
 } from "./ws.ts";
 
 const snapshotConfig = (fields: Partial<ServerConfig>) =>
-  ({ availableEditors: [], settings: {}, ...fields }) as unknown as ServerConfig;
+  ({
+    availableEditors: [],
+    directEndpoints: [],
+    settings: {},
+    ...fields,
+  }) as unknown as ServerConfig;
 
 const settingsUpdated = (settings: object): ServerConfigStreamEvent => ({
   version: 1,
@@ -324,17 +329,27 @@ it.effect("tells clients nothing about addresses it could not list, not that the
     assert.notProperty(yield* Fiber.join(discovering), "directEndpoints");
 
     const known = [{ kind: "lan" as const, httpBaseUrl: "http://192.168.1.10:3773/" }];
-    const events = yield* withLateConfigDiscovery(
-      snapshotConfig({ directEndpoints: known }),
-      Stream.empty,
-      {
-        resolveAvailableEditors: () => Effect.succeed([]),
-        resolveFileManagerRevealKind: () => Effect.undefined,
-      },
-      { resolveTargets: () => Effect.succeed([]) },
-      { resolve: () => Effect.undefined },
-    ).pipe(Stream.runCollect);
-    assert.lengthOf(events, 0);
+    const late = (before: typeof known | undefined, found: [] | undefined) =>
+      withLateConfigDiscovery(
+        snapshotConfig({ directEndpoints: before } as Partial<ServerConfig>),
+        Stream.empty,
+        {
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        },
+        { resolveTargets: () => Effect.succeed([]) },
+        { resolve: () => Effect.succeed(found) },
+      ).pipe(
+        Stream.runCollect,
+        Effect.map((events) =>
+          Array.from(events, (event) =>
+            event.type === "snapshot" ? event.config.directEndpoints : event.type,
+          ),
+        ),
+      );
+    assert.deepEqual(yield* late(known, undefined), []);
+    // Found out later that there are none, so clients must forget the ones they know.
+    assert.deepEqual(yield* late(undefined, []), [[]]);
   }),
 );
 

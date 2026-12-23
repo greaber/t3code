@@ -421,7 +421,7 @@ export const withLateConfigDiscovery = <E, R>(
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "directEndpointsResolved": {
-            if (JSON.stringify(current.directEndpoints ?? []) === JSON.stringify(event.endpoints)) {
+            if (JSON.stringify(current.directEndpoints) === JSON.stringify(event.endpoints)) {
               return [current, []];
             }
             const next = { ...current, directEndpoints: event.endpoints };

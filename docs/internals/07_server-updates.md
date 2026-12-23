@@ -130,10 +130,13 @@ permission and hook requests only to a new server, so the host keeps them for th
 `0.1.13-grant.36` drops them, so its session can't be reserved while it has work. A planned restart
 without a reservation still moves it. A wake that a reservation refuses is not lost either. It waits
 for the end, and is then decided anew. One that is queued behind a running turn moves along. Its
-message keeps its ID, so the next server's request for the same wake finds the run that exists. If
-that server can't take the session over, Claude's buffered frames are gone and the run can't show
-them. So recovery sends the report's text again as an ordinary message. It comes after the
-continuation, because a turn that starts first would replace that.
+message keeps its ID, so the next server's request for the same wake finds the run that exists.
+
+After a crash, or if the next server can't take the session over, a queued report is lost with the
+session that held its output, and nothing starts to replace it. Sending it again would need its own
+rules for stopped threads, delegated work, queued messages and further crashes. Instead, the note
+about lost background work says that it may have finished. A report whose job isn't in that note is
+lost without a word.
 
 ### Live Claude turns on Linux
 

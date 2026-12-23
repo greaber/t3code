@@ -48,11 +48,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  isLostReport,
-  restartContinuationRun,
-  restartStopRequested,
-} from "./RestartContinuation.ts";
+import { restartContinuationRun, restartStopRequested } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -1003,7 +999,6 @@ export const make = Effect.gen(function* () {
         );
         if (work === undefined) return;
         const nativeId = item.nativeItemRef?.nativeId;
-        if (nativeId != null && cancelledBackgroundNativeIds.has(nativeId)) return;
         // The roster lists this shell too, by its own id or the item's: record it once, keeping its wait.
         const rosterTask =
           item.type === "command_execution" && nativeId != null
@@ -1057,12 +1052,9 @@ export const make = Effect.gen(function* () {
                   ),
                 )).values(),
             ];
-      const buffered = queuedMessages.filter(isBufferedProviderNotification);
-      const bufferedMessageIds = new Set(buffered.map((message) => message.id));
-      // Its buffered output is gone with the session. A Monitor's progress alone isn't worth a turn.
-      const reports = buffered.filter((message) => message.notification?.source.kind !== "monitor");
-      for (const report of reports)
-        for (const id of report.notification?.workIds ?? []) cancelledBackgroundNativeIds.add(id);
+      const bufferedMessageIds = new Set(
+        queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
+      );
       const retryableMessageIds = new Set(
         queuedMessages
           .filter(
@@ -1078,17 +1070,16 @@ export const make = Effect.gen(function* () {
       const retryableRuns = unstartedRuns.filter((run) =>
         retryableMessageIds.has(run.userMessageId),
       );
-      // Nobody reviews these prompts, so they are sent again instead.
+      // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
       const unattendedRuns = continueAfterRestart
         ? unstartedRuns.filter((run) =>
             queuedMessages.some(
               (message) =>
                 message.id === run.userMessageId &&
                 !retryableMessageIds.has(message.id) &&
-                (isLostReport(message) ||
-                  (message.notification === undefined &&
-                    message.delegatedCompletion === undefined &&
-                    (message.scheduledTaskId !== undefined || message.creationSource === "mcp"))),
+                message.notification === undefined &&
+                message.delegatedCompletion === undefined &&
+                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
             ),
           )
         : [];
@@ -1635,7 +1626,10 @@ export const make = Effect.gen(function* () {
             runId: noteRun.id,
             restartCancelledBackgroundWork: mergeRestartCancelledBackgroundWork(
               noteRun.restartCancelledBackgroundWork ?? [],
-              work,
+              // A queued report is lost with its session, and doesn't say which work it is about.
+              bufferedMessageIds.size === 0
+                ? work
+                : work.map((entry) => ({ ...entry, mayHaveFinished: true as const })),
             ),
           },
         });
@@ -1669,29 +1663,20 @@ export const make = Effect.gen(function* () {
         if (Option.isSome(previous) && previous.value.request.type === "provider-runtime.continue")
           processLossCount += previous.value.request.processLossCount ?? 0;
       }
-      const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = [
-        ...(continuationRun
-          ? [
-              {
-                id: `effect:restart-continuation:${continuationRun.id}`,
-                commandId,
-                threadId: projection.thread.id,
-                request: {
-                  type: "provider-runtime.continue" as const,
-                  sourceRunId: continuationRun.id,
-                  processLossCount,
-                },
+      const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = continuationRun
+        ? [
+            {
+              id: `effect:restart-continuation:${continuationRun.id}`,
+              commandId,
+              threadId: projection.thread.id,
+              request: {
+                type: "provider-runtime.continue",
+                sourceRunId: continuationRun.id,
+                processLossCount,
               },
-            ]
-          : []),
-        // A thread's effects run in order, and a turn before the continuation would replace it.
-        ...reports.map((report) => ({
-          id: `effect:background-report:${report.id}`,
-          commandId,
-          threadId: projection.thread.id,
-          request: { type: "background-report.send" as const, messageId: report.id },
-        })),
-      ];
+            },
+          ]
+        : [];
       const stoppedSessions = projection.providerSessions.filter(
         (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
       ).length;

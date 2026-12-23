@@ -869,6 +869,8 @@ export const OrchestrationV2RestartCancelledBackgroundWork = Schema.Struct({
   id: Schema.optional(TrimmedNonEmptyString),
   /** The agent was waiting on this work, so its restart note wakes the agent even for a shell. */
   awaited: Schema.optional(Schema.Literal(true)),
+  /** A report was lost with it, so the note can't say it was cancelled. */
+  mayHaveFinished: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RestartCancelledBackgroundWork =
   typeof OrchestrationV2RestartCancelledBackgroundWork.Type;
@@ -1623,8 +1625,6 @@ export const OrchestrationV2Notification = Schema.Struct({
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
   detail: Schema.optional(Schema.String),
-  /** The provider's ids of the ended work it reports. */
-  workIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Type;
 
