@@ -166,14 +166,18 @@ export class HostedClaude extends NodeEvents.EventEmitter {
     return true;
   }
 
+  /** False while the next server would miss an answer or a prompt. */
+  settled(offeredPrompts: number) {
+    return !!this.socket && !this.exit && this.open.size === 0 && this.prompts === offeredPrompts;
+  }
+
   /**
    * Stops reading at a line boundary and waits until every earlier message was handled. The host
    * keeps later output. False leaves this server reading.
    */
   async detach(offeredPrompts: number): Promise<boolean> {
     if (!this.socket || this.exited || this.detached) return false;
-    if (!(await within(DETACH_MS, () => this.open.size === 0 && this.prompts === offeredPrompts)))
-      return false;
+    if (!(await within(DETACH_MS, () => this.settled(offeredPrompts)))) return false;
     this.detached = true;
     this.detaches.sent++;
     this.send(BRIDGE.detach);
@@ -184,7 +188,7 @@ export class HostedClaude extends NodeEvents.EventEmitter {
         () => this.detaches.read === this.detaches.sent || this.exit !== undefined,
       )
     )
-      if (!this.exit && this.open.size === 0 && this.prompts === offeredPrompts) return true;
+      if (this.settled(offeredPrompts)) return true;
     this.reattach();
     return false;
   }

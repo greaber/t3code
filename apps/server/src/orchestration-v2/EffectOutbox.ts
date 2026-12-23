@@ -255,6 +255,8 @@ const isEffectOutboxError = Schema.is(EffectOutboxError);
 export interface EffectOutboxV2Shape {
   readonly restartAdmission?: ReturnType<typeof makeRestartAdmission>;
   readonly restartIdle?: (mode: "handoff" | "idle") => Effect.Effect<boolean, EffectOutboxError>;
+  /** What this server is doing that a restart would cut or lose, apart from running turns. */
+  readonly restartWork?: Effect.Effect<readonly string[], EffectOutboxError>;
   readonly awaitAvailable: Effect.Effect<void>;
   readonly hasPendingProviderControl?: (
     threadId: ThreadId,
@@ -487,6 +489,31 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
           ),
         ),
+      ),
+      restartWork: Effect.flatMap(
+        DateTime.now,
+        (now) => sql<{ readonly reason: string }>`
+        SELECT 'server work is queued' AS reason WHERE EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox
+          WHERE status = 'running'
+            OR (status = 'pending' AND available_at <= ${DateTime.formatIso(now)})
+        )
+        UNION ALL SELECT 'a turn is starting' WHERE EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs
+          WHERE status IN ('preparing', 'starting')
+            -- Repeated for the partial index over unfinished runs.
+            AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        )
+        UNION ALL SELECT 'a workflow step is running' WHERE EXISTS (
+          SELECT 1 FROM workflow_steps WHERE status = 'running' AND kind = 'step'
+        )
+      `,
+      ).pipe(
+        Effect.map((rows) => rows.map(({ reason }) => reason)),
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "read-pending-controls", cause }),
+        ),
+        Effect.withSpan("EffectOutbox.restartWork"),
       ),
       enqueue: Effect.fn("EffectOutbox.enqueue")(
         function* (effects) {

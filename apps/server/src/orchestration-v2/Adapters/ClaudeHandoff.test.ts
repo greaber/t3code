@@ -110,6 +110,19 @@ describe("saved Claude state", () => {
     const listed = latest.list(0, () => true, "active");
     assert.deepEqual(listed, [update("new", "active"), work, update("old", "ended")]);
   });
+
+  it("ends a failed turn only after everything its subagents did", () => {
+    const failed = { type: "turn.terminal", providerTurnId: "turn", status: "failed" } as Update;
+    const child = { id: "child", runId: "run", status: "completed" };
+    const ended = { type: "subagent.updated", subagent: child } as Update;
+    const work = { type: "message.updated", message: { id: "work", streaming: false } } as Update;
+    const latest = makeLatestUpdates();
+    for (const event of [failed, ended, work]) latest.record(event, 0);
+    assert.deepEqual(
+      latest.list(0, () => true, undefined),
+      [work, ended, failed],
+    );
+  });
 });
 
 const defaultSettings = Schema.decodeSync(ClaudeSettings)({});
@@ -196,11 +209,14 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
           return {
             hosted: {
               movable: () => true,
-              setup: () => ({ subtype: "initialize" }),
+              setup: () => ({ subtype: "initialize", ...extraSetup }),
               scope: "t3code-claude-0123abcd.scope",
               drainTools: () => drain,
+              holdTools: (waitMs) => Effect.sync(() => (holds.push(waitMs), (held = true))),
+              releaseTools: Effect.sync(() => void (held = false)),
               routeTools: (servers) => Effect.succeed(servers),
-              detach: Effect.sync(() => ++detached > 0),
+              settled: () => settled,
+              detach: Effect.sync(() => (detaches++, ++detached > 0)),
               reattach: Effect.sync(() => void --detached),
               park: (metadata) => Effect.sync(() => ((parked = metadata), true)),
             },
@@ -241,8 +257,13 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     | undefined;
   let parked: unknown;
   let detached = 0;
+  let detaches = 0;
   let drain = Effect.succeed(true);
   let applyFlags = Effect.void;
+  let held = false;
+  let settled = true;
+  let extraSetup = {};
+  const holds: Array<number | undefined> = [];
   let rejoining = false;
   let whileAdopting = (_: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions) => Effect.void;
 
@@ -292,8 +313,21 @@ const setup = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv = {}) 
     finishHandoffs: () => {
       rejoining = false;
     },
+    get detaches() {
+      return detaches;
+    },
+    holds,
+    get held() {
+      return held;
+    },
     get detached() {
       return detached;
+    },
+    settleWith: (next: boolean) => {
+      settled = next;
+    },
+    setupWith: (next: object) => {
+      extraSetup = next;
     },
     drainWith: (next: typeof drain) => {
       drain = next;
@@ -816,10 +850,96 @@ describe("a Claude session that changes servers", () => {
       const parking = yield* Effect.forkChild(first.park([target]));
       yield* TestClock.adjust("1 second");
       assert.isFalse(yield* Fiber.join(parking));
+      // It never stopped reading Claude for this.
+      assert.strictEqual(lab.detaches, 0);
       const next = yield* Effect.forkChild(first.park([target]));
       yield* Deferred.succeed(applied, undefined);
       yield* Fiber.join(change);
       assert.isTrue(yield* Fiber.join(next));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("reserves without touching Claude, and releases what it held", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      const reservation = first.runtime.restartReservation!;
+      assert.isUndefined(yield* reservation.check([target]));
+      assert.isFalse(lab.held);
+      assert.isTrue(yield* reservation.holdTools(1_500));
+      assert.isTrue(yield* reservation.reserve([target]));
+      const prepared = {
+        ...target,
+        runtimePolicy,
+        modelSelection,
+        isItemCompleted: () => Effect.succeed(true),
+      };
+      assert.isTrue(yield* reservation.confirm([prepared], 0));
+      // The next server would refuse the session if its permissions changed meanwhile.
+      const tightened = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        ...runtimePolicy,
+        runtimeMode: "approval-required",
+      });
+      assert.isFalse(yield* reservation.confirm([{ ...prepared, runtimePolicy: tightened }], 0));
+      assert.isTrue(lab.held);
+      yield* reservation.cancel;
+      assert.isFalse(lab.held);
+      assert.deepEqual(lab.holds, [1_500, undefined]);
+      assert.strictEqual(lab.detaches, 0);
+
+      const other = { ...target.providerTurn, id: "other" as typeof target.providerTurn.id };
+      assert.equal(yield* reservation.check([{ ...target, providerTurn: other }]), "another turn");
+      assert.isFalse(yield* reservation.reserve([{ ...target, providerTurn: other }]));
+      yield* first.runtime.interruptTurn({
+        providerThread: input.providerThread,
+        providerTurnId: target.providerTurn.id,
+      });
+      assert.equal(yield* reservation.check([target]), "no matching live process");
+      assert.isFalse(yield* reservation.holdTools(1_500));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("reserves nothing it could not park", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      const { check, confirm, reserve } = first.runtime.restartReservation!;
+      const prepared = {
+        ...target,
+        runtimePolicy,
+        modelSelection,
+        isItemCompleted: () => Effect.succeed(true),
+      };
+      const answers = Effect.fnUntraced(function* () {
+        const checks = Effect.all([check([target]), reserve([target]), confirm([prepared], 0)]);
+        const answering = yield* Effect.forkChild(checks);
+        yield* TestClock.adjust("5 seconds");
+        return yield* Fiber.join(answering);
+      });
+      assert.deepEqual(yield* answers(), [undefined, true, true]);
+
+      // A hook's answer or a prompt is still between Claude and this server.
+      lab.settleWith(false);
+      assert.deepEqual(yield* answers(), ["a request to Claude is unanswered", false, false]);
+      lab.settleWith(true);
+
+      const applied = yield* Deferred.make<void>();
+      lab.applyFlagsWith(Deferred.await(applied));
+      const change = yield* Effect.forkChild(
+        first.runtime.applyModelSelection!({
+          providerThread: target.providerThread,
+          modelSelection: { ...modelSelection, options: [{ id: "effort", value: "low" }] },
+        }),
+      );
+      yield* Effect.yieldNow;
+      assert.deepEqual(yield* answers(), ["a model change on its way", false, false]);
+      yield* Deferred.succeed(applied, undefined);
+      yield* Fiber.join(change);
+
+      // More than a host takes would end the session instead of moving it.
+      lab.setupWith({ prompt: "x".repeat(129 * 1024 * 1024) });
+      assert.deepEqual(yield* answers(), ["it has too much state to hand over", false, false]);
+      assert.isFalse(yield* first.park([target]));
+      lab.setupWith({});
+      assert.isTrue(yield* first.park([target]));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

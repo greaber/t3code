@@ -850,6 +850,11 @@ export interface ClaudeAgentSdkQuerySession {
     /** The systemd scope it runs in. */
     readonly scope: string | undefined;
     readonly drainTools: (timeoutMs: number) => Effect.Effect<boolean>;
+    /** Holds new T3 tool calls until `releaseTools`. A running one gets `waitMs` to finish. */
+    readonly holdTools: (waitMs?: number) => Effect.Effect<boolean>;
+    readonly releaseTools: Effect.Effect<void>;
+    /** Whether every message and request either side sent has been taken up. */
+    readonly settled: () => boolean;
     readonly routeTools: (
       servers: NonNullable<ClaudeQueryOptions["mcpServers"]>,
     ) => Effect.Effect<NonNullable<ClaudeQueryOptions["mcpServers"]>>;
@@ -2183,6 +2188,18 @@ export const layerQueryRunner: Layer.Layer<
                     Effect.map((drained) => drained === true),
                     Effect.orElseSucceed(() => false),
                   ),
+                holdTools: (waitMs) =>
+                  Effect.tryPromise({
+                    try: async () => (await hostConnection)?.reserveRestart(waitMs),
+                    catch: (cause) => queryRunnerError(cause, "holdTools"),
+                  }).pipe(
+                    Effect.map((held) => held === true),
+                    Effect.orElseSucceed(() => false),
+                  ),
+                releaseTools: Effect.promise(async () =>
+                  (await hostConnection)?.cancelRestart(),
+                ).pipe(Effect.ignoreCause({ log: true })),
+                settled: () => hostedCli.settled(offeredPrompts),
                 detach: Effect.promise(() => hostedCli.detach(offeredPrompts)),
                 reattach: Effect.sync(() => hostedCli.reattach()),
                 park: (metadata: unknown) =>
@@ -16235,12 +16252,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             (yield* Ref.get(activeTurn))?.input.runId,
           );
         });
-        const saveSession = Effect.fnUntraced(function* (
+        const whyTurnStays = Effect.fnUntraced(function* (
           target: ProviderAdapter.RunningProviderTurn,
-          live: ClaudeLiveQueryContext,
+          updates: SavedClaudeSession["updates"],
         ) {
           const turn = yield* Ref.get(activeTurn);
-          const updates = yield* updatesToRepeat;
           const ended = updates.some(
             (update) =>
               update.type === "turn.terminal" && update.providerTurnId === target.providerTurn.id,
@@ -16250,21 +16266,31 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? target.settled !== true && !ended
               : target.settled === true || turn.providerTurnId !== target.providerTurn.id
           )
-            return { unsupported: "another turn" };
+            return "another turn";
           if (
             turn !== null &&
             ((yield* Ref.get(interruptedTurns)).has(turn.providerTurnId) ||
               // A deadline settles this turn unless its wake opens.
               (turn.promptUuid === null && !turn.nativeWakeStarted))
           )
-            return { unsupported: "a turn that is starting or stopping" };
+            return "a turn that is starting or stopping";
           // Messages no wake asked for yet, such as a rate limit notice, wait for one there too.
           if (
             [...(yield* Ref.get(requestedContinuations)).values()].some(
               (wake) => wake.retired === null,
             )
           )
-            return { unsupported: "a wake on its way to the thread" };
+            return "a wake on its way to the thread";
+          return undefined;
+        });
+        const saveSession = Effect.fnUntraced(function* (
+          target: ProviderAdapter.RunningProviderTurn,
+          live: ClaudeLiveQueryContext,
+        ) {
+          const updates = yield* updatesToRepeat;
+          const reason = yield* whyTurnStays(target, updates);
+          if (reason !== undefined) return { unsupported: reason };
+          const turn = yield* Ref.get(activeTurn);
           return ClaudeHandoff.saveGraph(
             {
               refs: Object.fromEntries(
@@ -16287,18 +16313,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // Closing T3's endpoint cuts off a running tool call, though it may have taken effect. And
         // the server skips this step when the next version could not find a parked session.
         let preparedForRestart = false;
-        const parkForRestart = Effect.fn("ClaudeAdapterV2.parkForRestart")(function* (
+        /** The process and the turn it hands over, or why it can't. */
+        const findHandover = Effect.fnUntraced(function* (
           turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>,
         ) {
           const live = yield* Ref.get(queryContext);
           const hosted = live?.query.hosted;
           const [target, ...rest] = turns.filter((turn) => turn.listensOnly !== true);
           const nativeId = target?.providerThread.nativeThreadRef?.nativeId;
-          const refuse = (reason: string) =>
-            Effect.logWarning("orchestration-v2.claude-session-cannot-move", {
-              providerSessionId: input.providerSessionId,
-              reason,
-            }).pipe(Effect.as(false));
           if (
             live === null ||
             live.stopping ||
@@ -16308,9 +16330,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             (live.nativeThreadId !== nativeId &&
               clearedNativeSessions.get(live.nativeThreadId) !== nativeId)
           )
-            return yield* refuse("no matching live process");
-          if (!hosted.movable()) return yield* refuse("T3 tools bypass the host");
-          if (!preparedForRestart) return yield* refuse("a T3 tool call was still running");
+            return "no matching live process";
+          if (!hosted.movable()) return "T3 tools bypass the host";
           // Claude lists its own questions again for the next server, but not an MCP server's.
           if (
             (yield* updatesToRepeat).some(
@@ -16320,29 +16341,100 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 update.runtimeRequest.nativeRequestRef?.nativeId?.startsWith("mcp-elicitation:"),
             )
           )
-            return yield* refuse("an MCP server is waiting for an answer");
-          yield* awaitSelectionApply.pipe(Effect.timeoutOption("1 second"));
-          if (!(yield* hosted.detach)) return yield* refuse("a request to Claude is unanswered");
+            return "an MCP server is waiting for an answer";
+          return { live, hosted, target };
+        });
+        // Answered within moments, so a check gives them a little time, as parking does.
+        const MOMENTARY = {
+          model: "a model change on its way",
+          request: "a request to Claude is unanswered",
+        };
+        /** What parking saves, or why this process can't move now. Changes nothing. */
+        const prepareHandover = Effect.fnUntraced(function* (
+          turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>,
+        ) {
+          const handover = yield* findHandover(turns);
+          if (typeof handover === "string") return handover;
+          const { hosted, live, target } = handover;
           // A model change takes two requests, and Claude must not move between them.
-          const selectionApplied = yield* selectionApplyLock.withPermitsIfAvailable(1)(Effect.void);
-          const session = Option.isNone(selectionApplied)
-            ? { unsupported: "a model change on its way" }
-            : yield* sdkMessageLock.withPermits(1)(saveSession(target, live));
+          if (Option.isNone(yield* selectionApplyLock.withPermitsIfAvailable(1)(Effect.void)))
+            return MOMENTARY.model;
+          if (!hosted.settled()) return MOMENTARY.request;
+          const session = yield* sdkMessageLock.withPermits(1)(saveSession(target, live));
+          if ("unsupported" in session) return session.unsupported;
+          const parked = {
+            format: ClaudeHandoff.CLAUDE_HANDOFF_FORMAT,
+            setup: hosted.setup(),
+            scope: hosted.scope,
+            session,
+          } satisfies ParkedClaudeSession;
+          return CodexHost.canParkCodexSnapshot(parked)
+            ? { hosted, parked }
+            : "it has too much state to hand over";
+        });
+        const parkForRestart = Effect.fn("ClaudeAdapterV2.parkForRestart")(function* (
+          turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>,
+        ) {
+          const refuse = (reason: string) =>
+            Effect.logWarning("orchestration-v2.claude-session-cannot-move", {
+              providerSessionId: input.providerSessionId,
+              reason,
+            }).pipe(Effect.as(false));
+          const handover = yield* findHandover(turns);
+          if (typeof handover === "string") return yield* refuse(handover);
+          if (!preparedForRestart) return yield* refuse("a T3 tool call was still running");
+          const { hosted } = handover;
+          if (Option.isNone(yield* awaitSelectionApply.pipe(Effect.timeoutOption("1 second"))))
+            return yield* refuse(MOMENTARY.model);
+          if (!(yield* hosted.detach)) return yield* refuse(MOMENTARY.request);
+          const ready = yield* prepareHandover(turns);
           const refusal =
-            "unsupported" in session
-              ? session.unsupported
-              : (yield* hosted.park({
-                    format: ClaudeHandoff.CLAUDE_HANDOFF_FORMAT,
-                    setup: hosted.setup(),
-                    scope: hosted.scope,
-                    session,
-                  } satisfies ParkedClaudeSession))
+            typeof ready === "string"
+              ? ready
+              : (yield* hosted.park(ready.parked))
                 ? undefined
                 : "the host declined, such as for a running T3 tool call";
           if (refusal === undefined) return true;
           yield* hosted.reattach;
           return yield* refuse(refusal);
         });
+
+        const checkRestart = Effect.fn("ClaudeAdapterV2.checkRestart")(
+          (turns: ReadonlyArray<ProviderAdapter.RunningProviderTurn>) =>
+            prepareHandover(turns).pipe(
+              Effect.map((ready) => (typeof ready === "string" ? ready : undefined)),
+              Effect.repeat({
+                until: (reason) => reason !== MOMENTARY.model && reason !== MOMENTARY.request,
+                times: 5,
+                schedule: Schedule.spaced("100 millis"),
+              }),
+            ),
+        );
+        const whileHosted = <A>(
+          use: (hosted: NonNullable<ClaudeAgentSdkQuerySession["hosted"]>) => Effect.Effect<A>,
+          otherwise: A,
+        ) =>
+          Effect.flatMap(Ref.get(queryContext), (live) =>
+            live?.query.hosted === undefined ? Effect.succeed(otherwise) : use(live.query.hosted),
+          );
+        const restartReservation = {
+          check: checkRestart,
+          holdTools: (waitMs) => whileHosted((hosted) => hosted.holdTools(waitMs), false),
+          // The caller tries this again while the agent's last updates arrive.
+          reserve: (turns) =>
+            Effect.map(prepareHandover(turns), (ready) => typeof ready !== "string"),
+          confirm: Effect.fn("ClaudeAdapterV2.confirmRestart")(function* (turns) {
+            if ((yield* checkRestart(turns)) !== undefined) return false;
+            const running =
+              (yield* Ref.get(activeTurn)) ?? (yield* Ref.get(queryContext))?.lastTurn;
+            const next = turns.find((turn) => turn.listensOnly !== true);
+            return (
+              ClaudeHandoff.sameSavedValue(running?.input.runtimePolicy, next?.runtimePolicy) &&
+              (yield* whileHosted((hosted) => hosted.holdTools(), false))
+            );
+          }),
+          cancel: whileHosted((hosted) => hosted.releaseTools, undefined),
+        } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime["restartReservation"];
 
         const closeWithdrawnRequests = Effect.fnUntraced(function* (
           updates: SavedClaudeSession["updates"],
@@ -16692,6 +16784,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ? {}
             : {
                 parkForRestart,
+                restartReservation,
                 rejoinTurn: (
                   turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
                   target: ProviderAdapter.RejoiningProviderTurn,

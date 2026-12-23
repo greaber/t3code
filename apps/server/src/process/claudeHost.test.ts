@@ -304,7 +304,7 @@ it("takes only the exact scope created for this launch, never another agent's", 
     expect(ownScope(cgroup, unit)).toBeUndefined();
 });
 
-async function hostFixture(scoped: boolean) {
+async function hostFixture(scoped: boolean, parkMs?: number) {
   const stateDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-claude-host-"));
   const unit = `t3-claude-host-test-${NodeCrypto.randomBytes(4).toString("hex")}.scope`;
   const input = {
@@ -317,8 +317,17 @@ async function hostFixture(scoped: boolean) {
     claude: true as const,
     adopt: false,
     // Its own limited scope, whatever this test runs in.
-    wrap: async (command: string, args: readonly string[]) =>
-      scoped
+    wrap: async (command: string, launch: readonly string[]) => {
+      const helper = JSON.stringify(new URL("./codexHost.ts", import.meta.url).href);
+      const args =
+        parkMs === undefined
+          ? launch
+          : [
+              "--input-type=module",
+              "-e",
+              `import { runCodexHost } from ${helper}; await runCodexHost(${parkMs});`,
+            ];
+      return scoped
         ? {
             command: "systemd-run",
             args: "--user --scope --quiet --collect -p Delegate=yes -p TasksMax=64 -p MemoryMax=1G -p RuntimeMaxSec=60"
@@ -326,7 +335,8 @@ async function hostFixture(scoped: boolean) {
               .concat(`--unit=${unit}`, "--", command, args),
             unit,
           }
-        : { command, args },
+        : { command, args };
+    },
   };
   const stdio = { command: process.execPath, args: ["-e", cli], cwd: stateDir, env: process.env };
   return {
@@ -402,7 +412,8 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     const exited = NodeEvents.EventEmitter.once(claude, "exit");
     claude.stdin.write(JSON.stringify({ type: "user", exit: 3 }) + "\n");
     expect(await exited).toEqual([3, null]);
-    expect(() => process.kill(pid, 0)).toThrow("ESRCH");
+    // A dead job keeps its pid until something reaps it, which a loaded machine does late.
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow("ESRCH"), 10_000);
     expect(claude.leftJobs).toBe(false);
   });
 
@@ -420,6 +431,22 @@ describe.runIf(hasUserScopes)("a Claude host in its own scope", () => {
     expect(await exited).toEqual([null, "SIGKILL"]);
     expect(claude.leftJobs).toBe(false);
     expect(await hostedSessions(test.input.stateDir, ["session"])).toEqual([]);
+  });
+
+  it("ends a parked Claude and its jobs when no server ever comes back", async () => {
+    await using test = await hostFixture(true, 300);
+    const host = await (await prepareCodexHost(test.input)).start(test.stdio);
+    const claude = new HostedClaude(Promise.resolve(host), { onStderr: () => {} });
+    const job = Promise.withResolvers<number>();
+    readLines(claude.stdout, (line) => job.resolve((JSON.parse(line) as { pid: number }).pid));
+    claude.stdin.write(JSON.stringify({ type: "user", job: true }) + "\n");
+    const pid = await job.promise;
+    expect(await claude.park({})).toBe(true);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow("ESRCH"), 10_000);
+    await vi.waitFor(
+      async () => expect(await hostedSessions(test.input.stateDir, ["session"])).toEqual([]),
+      10_000,
+    );
   });
 
   it("refuses another launch setting and stops Claude before it answers", async () => {

@@ -4,7 +4,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { assert, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
@@ -13,12 +13,16 @@ import {
   reserveAll,
   type RestartHold,
 } from "../orchestration-v2/RestartAdmission.ts";
-import { listenForRestart } from "./restartReadiness.ts";
+import { answerRestart, type RestartAnswer } from "../orchestration-v2/RestartAnswer.ts";
+import { listenForRestart, type RestartTarget } from "./restartReadiness.ts";
 
 const version = "0.1.13-grant.17";
 const targetVersion = "0.1.13-grant.18";
 const query = { pid: process.pid, targetVersion, runIds: ["run"] };
-async function setup(reserve?: Effect.Effect<RestartHold | undefined>) {
+async function setup(
+  reserve?: Effect.Effect<RestartHold | undefined>,
+  asked: Partial<Parameters<typeof listenForRestart>[0]> = {},
+) {
   const baseDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-hold-"));
   const runtime = NodePath.join(baseDir, "runtime");
   await NodeFSP.mkdir(runtime);
@@ -55,6 +59,7 @@ async function setup(reserve?: Effect.Effect<RestartHold | undefined>) {
             }),
           };
         }),
+      ...asked,
     },
     Effect.runPromise,
     300,
@@ -264,3 +269,146 @@ for (const stage of ["inspection", "reserve", "policy", "commit"] as const) {
       }),
   );
 }
+
+describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "a watcher that lets the server decide",
+  () => {
+    const moves = answerRestart([{ driver: "claudeAgent", turns: 1, continues: true }], []);
+    const waits = answerRestart([], ["server work is queued"]);
+    const ask = (question: "answer" | "reserve") => ({
+      pid: process.pid,
+      targetVersion,
+      ask: question,
+    });
+    async function decided(answer: RestartAnswer, changes = { valid: true }) {
+      const events: string[] = [];
+      const cancelled = Promise.withResolvers<void>();
+      const update = (name: string) => (target: RestartTarget) =>
+        Effect.sync(() => {
+          events.push(`${name} ${target.version}${target.environmentChanged ? " changed" : ""}`);
+        });
+      const fixture = await setup(undefined, {
+        answer: (target) => update("answer")(target).pipe(Effect.as(answer)),
+        reserveUpdate: (target) =>
+          update("reserve")(target).pipe(
+            Effect.as({
+              answer,
+              ...(answer.allowed
+                ? {
+                    hold: {
+                      runIds: ["run"],
+                      confirm: Effect.sync(() => changes.valid),
+                      cancel: Effect.sync(() => {
+                        events.push("released");
+                        cancelled.resolve();
+                      }),
+                    },
+                  }
+                : {}),
+            }),
+          ),
+      });
+      return { fixture, events, cancelled: cancelled.promise };
+    }
+
+    it("answers without reserving anything, whatever the rule says", async () => {
+      for (const answer of [moves, waits]) {
+        const { fixture, events } = await decided(answer);
+        await using _ = fixture;
+        assert.deepEqual(JSON.parse(await fixture.connect(ask("answer")).read()), answer);
+        assert.deepEqual(events, [`answer ${targetVersion}`]);
+        assert.deepEqual(fixture.calls, []);
+      }
+    });
+
+    it("says why it refuses, and stays available", async () => {
+      const { fixture, events } = await decided(waits);
+      await using _ = fixture;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const channel = fixture.connect(ask("reserve"));
+        assert.deepEqual(JSON.parse(await channel.read()), waits);
+        // Nothing was held, so there is nothing to commit.
+        assert.isUndefined(await channel.read());
+      }
+      assert.deepEqual(events, [`reserve ${targetVersion}`, `reserve ${targetVersion}`]);
+      assert.deepEqual(fixture.calls, []);
+    });
+
+    it.each(["accept", "change", "restage", "abandon"])(
+      "names the turns it holds and checks again at the commit (%s)",
+      async (operation) => {
+        const changes = { valid: true };
+        const { fixture, events, cancelled } = await decided(moves, changes);
+        await using _ = fixture;
+        const channel = fixture.connect(ask("reserve"));
+        assert.deepEqual(JSON.parse(await channel.read()), { ...moves, ready: ["run"] });
+        if (operation === "change") changes.valid = false;
+        if (operation === "restage") await NodeFSP.writeFile(fixture.marker, "0.1.13-grant.20");
+        if (operation === "abandon") channel.socket.end();
+        else {
+          channel.socket.write("commit\n");
+          assert.equal(await channel.read(), operation === "accept" ? "requested\n" : "declined\n");
+        }
+        await cancelled;
+        assert.deepEqual(events, [`reserve ${targetVersion}`, "released"]);
+        assert.deepEqual(fixture.calls, operation === "accept" ? ["requested"] : []);
+      },
+    );
+
+    it("tells the server when the environment its agents were started with has changed", async () => {
+      const { fixture, events } = await decided(moves);
+      await using _ = fixture;
+      await NodeFSP.writeFile(
+        fixture.environment,
+        "T3CODE_DURABLE_CODEX=1\nT3CODE_RESTART_READINESS=1\nT3CODE_DURABLE_CLAUDE=1\n",
+      );
+      const channel = fixture.connect(ask("reserve"));
+      assert.deepEqual(JSON.parse(await channel.read()), { ...moves, ready: ["run"] });
+      channel.socket.write("commit\n");
+      assert.equal(await channel.read(), "requested\n");
+      assert.equal(events[0], `reserve ${targetVersion} changed`);
+    });
+
+    it.each(["T3CODE_RESTART_READINESS", "T3CODE_DURABLE_CODEX"])(
+      "asks the server nothing once %s is switched off",
+      async (flag) => {
+        const { fixture, events, cancelled } = await decided(moves);
+        await using _ = fixture;
+        const channel = fixture.connect(ask("reserve"));
+        await channel.read();
+        const flags = { T3CODE_DURABLE_CODEX: "1", T3CODE_RESTART_READINESS: "1", [flag]: "0" };
+        await NodeFSP.writeFile(
+          fixture.environment,
+          Object.entries(flags)
+            .map(([name, value]) => `${name}=${value}\n`)
+            .join(""),
+        );
+        channel.socket.write("commit\n");
+        assert.equal(await channel.read(), "declined\n");
+        await cancelled;
+        events.length = 0;
+        const answer = JSON.parse(await fixture.connect(ask("answer")).read()) as RestartAnswer;
+        assert.isFalse(answer.allowed);
+        assert.isUndefined(await fixture.connect(ask("reserve")).read());
+        assert.deepEqual(events, []);
+        assert.deepEqual(fixture.calls, []);
+      },
+    );
+
+    it("refuses a version that is not staged and a question it doesn't know", async () => {
+      const { fixture, events } = await decided(moves);
+      await using _ = fixture;
+      const other = { ...ask("answer"), targetVersion: "0.1.13-grant.19" };
+      const refused = JSON.parse(await fixture.connect(other).read()) as RestartAnswer;
+      assert.isFalse(refused.allowed);
+      for (const unknown of [
+        { ...ask("reserve"), targetVersion: "0.1.13-grant.19" },
+        { ...ask("reserve"), ask: "force" },
+        { ...ask("reserve"), pid: process.pid + 1 },
+      ])
+        assert.isUndefined(await fixture.connect(unknown).read());
+      assert.deepEqual(events, []);
+      assert.deepEqual(fixture.calls, []);
+    });
+  },
+);

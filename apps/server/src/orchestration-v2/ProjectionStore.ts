@@ -5504,6 +5504,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   SELECT thread_id FROM orchestration_v2_projection_turn_items
                   WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
                     AND status IN ('pending', 'running', 'waiting')
+                  UNION
+                  -- One launched in the background outlasts the item that launched it.
+                  SELECT thread_id FROM orchestration_v2_projection_subagents
+                  WHERE origin = 'provider_native'
+                    AND status IN ('pending', 'running', 'waiting')
                 )
                 UNION
                 SELECT thread_id FROM orchestration_v2_projection_runs

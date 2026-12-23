@@ -590,6 +590,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     requirePublishedRelease: mirror !== undefined,
     validate: (runtime) =>
       runStagedServicePreflight({
+        fs,
+        path,
         runner,
         runtime,
         targetVersion,

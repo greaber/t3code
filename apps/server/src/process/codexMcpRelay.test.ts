@@ -499,6 +499,10 @@ it("drains by holding new calls while it waits for a running one, and gives up i
   expect(calls.map(({ body }) => body)).toEqual([mutation]);
   relay.cancelRestart();
   await vi.waitFor(() => expect(calls).toHaveLength(2));
+  // A cancelled wait ends at once and holds nothing.
+  const abandoned = relay.drain(60_000);
+  relay.cancelRestart();
+  expect(await abandoned).toBe(false);
   calls[1]?.response.end();
   await held.result;
 });

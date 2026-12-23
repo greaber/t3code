@@ -2132,6 +2132,31 @@ it.effect("ProviderSessionManagerV2 resumes a thread natively again after its st
   }),
 );
 
+it.effect("ProviderSessionManagerV2 still idles out a session that something only looks at", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threadId = ThreadId.make("thread-provider-session-manager-looked-at");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const open = { threadId, providerSessionId, modelSelection, runtimePolicy };
+      const runtime = yield* manager.open(open);
+      yield* TestClock.adjust("600 millis");
+      assert.strictEqual(Option.getOrUndefined(yield* manager.peek!(providerSessionId)), runtime);
+      yield* TestClock.adjust("600 millis");
+      assert.isTrue(Option.isNone(yield* manager.peek!(providerSessionId)));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+  }),
+);
+
 it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy kept", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

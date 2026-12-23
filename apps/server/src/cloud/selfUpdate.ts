@@ -227,6 +227,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         requirePublishedRelease: mirror !== undefined,
         validate: (runtime) =>
           runStagedServicePreflight({
+            fs,
+            path,
             runner,
             runtime,
             targetVersion,

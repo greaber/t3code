@@ -26,7 +26,20 @@ import * as Schema from "effect/Schema";
 import { ServerConfig } from "../config.ts";
 import { hostedSessions, retireParkedCodexHost } from "../process/codexHostClient.ts";
 import { reserveAll, type RestartHold, type RestartParticipant } from "./RestartAdmission.ts";
-import { endedHandoff, handoffTurn, type HandoffTurn, idleHandoffRun } from "./ProviderHandoff.ts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import {
+  answerRestart,
+  canMove,
+  type RestartAnswer,
+  type RestartSession,
+} from "./RestartAnswer.ts";
+import {
+  endedHandoff,
+  handoffTurn,
+  type HandoffTurn,
+  idleHandoffRun,
+  isNativeWork,
+} from "./ProviderHandoff.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -68,6 +81,18 @@ const isProviderRuntimeRecoveryError = Schema.is(ProviderRuntimeRecoveryError);
 
 const MAX_RESENDS = 3;
 
+export interface RestartQuestion {
+  /** Work this service doesn't know about, such as terminal programs. */
+  readonly otherWork: Effect.Effect<readonly string[]>;
+  /** Which agents the next version can take over. Read again at every check. */
+  readonly nextAdopts: Effect.Effect<(driver: string) => boolean>;
+}
+
+export interface RestartReservation {
+  readonly answer: RestartAnswer;
+  readonly hold?: RestartHold & { readonly runIds: readonly string[] };
+}
+
 export interface ProviderRuntimeRecoverySummary {
   readonly terminalizedRuns: number;
   readonly stoppedSessions: number;
@@ -92,6 +117,10 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly activateHandoffs: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly reserveRestart?: (runIds: readonly string[]) => Effect.Effect<RestartHold | undefined>;
+    /** What a restart would move, wait for and cut. Pauses nothing. */
+    readonly answerRestart?: (input: RestartQuestion) => Effect.Effect<RestartAnswer>;
+    /** Reserves everything the answer moves, if the rule in effect allows the restart. */
+    readonly reserveUpdate?: (input: RestartQuestion) => Effect.Effect<RestartReservation>;
     readonly parkForUpdate?: Effect.Effect<void>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
@@ -186,6 +215,25 @@ const cancelledItem = (
 // Hosts are independent, and one that hangs must not use up what the others need.
 const REJOIN_CONCURRENCY = 6;
 
+// How long a reservation waits for running T3 tool calls. Most are shorter.
+const TOOL_CALL_WAIT_MS = 1_500;
+const isT3ToolCall = (item: OrchestrationV2ThreadProjection["turnItems"][number]) =>
+  item.type === "dynamic_tool" &&
+  /^(?:mcp__)?t3-code(?:-direct)?(?:__|\.)/.test(item.toolName ?? "");
+
+/** Work that a cut turn would lose, not only repeat. Recovery repeats no `/compact` either. */
+const hasRunningWork = (projection: ProjectionStore.ProjectionRuntimeRecoveryState) =>
+  projection.providerThreads.some(providerThreadHasPendingBackgroundTasks) ||
+  projection.subagents.some(isNativeWork) ||
+  projection.turnItems.some(
+    (item) =>
+      isNonterminalTurnItemStatus(item.status) &&
+      (item.type === "file_change" ||
+        item.type === "compaction" ||
+        isBackgroundCapableTurnItemType(item.type)) &&
+      !isAppOwnedDelegationItem(item),
+  );
+
 const handedThreadIds = (turns: readonly HandoffTurn[]) => [
   ...new Set(
     turns.flatMap((turn) => [
@@ -212,6 +260,7 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const agentScope = yield* AgentScope;
   const preserved = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
   const kept = new Set<ThreadId>();
   const closeParkedHost = (id: HandoffTurn["sessionId"]) => {
@@ -315,43 +364,49 @@ export const make = Effect.gen(function* () {
     const own = [...(children.get(turn.runId) ?? []), ...(children.get(null) ?? [])];
     return [...turns, { ...turn, children: own }];
   });
+  /** The turns a thread hands over, or why it can't. */
+  const readThreadWork = Effect.fnUntraced(function* (id: ThreadId, preserving: boolean) {
+    const projection = yield* projections.getRuntimeRecoveryProjection(id);
+    const keeps = preserving ? yield* preservingSessions(projection) : undefined;
+    const single = keeps?.size ? undefined : handoffTurn(projection);
+    const turns = keeps?.size ? yield* preservedTurns(projection, keeps) : single && [single];
+    const turn = turns?.at(-1);
+    if (!turns || !turn)
+      return {
+        projection,
+        stays:
+          nonterminalRuns(projection).length === 0
+            ? "its background work cannot be handed over"
+            : projection.providerTurns.some((candidate) => candidate.status === "running")
+              ? "its turn cannot be handed over"
+              : "a turn is starting",
+      };
+    if (
+      !resolveProjectSettings(yield* settings.getSettings, projection.thread.projectId).settings
+        .continueThreadsAfterServerUpdate
+    )
+      return { projection, stays: "continuing after an update is off" };
+    if (
+      (yield* outbox.hasPendingProviderControl?.(id) ?? Effect.succeed(true)) ||
+      (turn.settled !== true &&
+        (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run)))
+    )
+      return { projection, stays: "a stop or change is on its way" };
+    return { projection, turns, sessionId: turn.sessionId };
+  });
   /** `preserving` also finds sessions that keep their own subagents and work between turns. */
   const findCandidates = Effect.fnUntraced(function* (preserving: boolean) {
     if (!outbox.hasPendingProviderControl) return;
-    const enabled = yield* settings.getSettings;
     const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
     const blocked = new Set<HandoffTurn["sessionId"]>();
     for (const id of yield* projections.getRecoveryThreadIds("restart-continuations")) {
-      const projection = yield* projections.getRuntimeRecoveryProjection(id);
-      const keeps = preserving ? yield* preservingSessions(projection) : undefined;
-      const single = keeps?.size ? undefined : handoffTurn(projection);
-      const turns = keeps?.size ? yield* preservedTurns(projection, keeps) : single && [single];
-      const turn = turns?.at(-1);
-      if (
-        !turns ||
-        !turn ||
-        !resolveProjectSettings(enabled, projection.thread.projectId).settings
-          .continueThreadsAfterServerUpdate ||
-        (yield* outbox.hasPendingProviderControl(id)) ||
-        (turn.settled !== true &&
-          (yield* restartStopRequested(projections.getThreadRecords, projection.thread, turn.run)))
-      ) {
-        if (
-          projection.runs.some(
-            (run) =>
-              run.status === "running" ||
-              run.status === "starting" ||
-              run.status === "waiting" ||
-              run.status === "preparing",
-          )
-        ) {
+      const { projection, turns, sessionId } = yield* readThreadWork(id, preserving);
+      if (sessionId === undefined) {
+        if (nonterminalRuns(projection).length > 0)
           for (const session of projection.providerSessions) blocked.add(session.id);
-        }
         continue;
       }
-      const group = groups.get(turn.sessionId) ?? [];
-      group.push(...turns);
-      groups.set(turn.sessionId, group);
+      groups.set(sessionId, [...(groups.get(sessionId) ?? []), ...turns]);
     }
     for (const id of blocked) groups.delete(id);
     return groups;
@@ -428,6 +483,184 @@ export const make = Effect.gen(function* () {
     });
     return yield* reserveAll(restartAdmission, findParticipants, recheck);
   });
+  /**
+   * Everything a restart would move, wait for or cut. While T3 tool calls are `held`, one that
+   * looks as if it runs is only waiting for the next server.
+   */
+  const surveyRestart = Effect.fn("ProviderRuntimeRecoveryService.surveyRestart")(function* (
+    { otherWork, nextAdopts }: RestartQuestion,
+    held: boolean,
+  ) {
+    const now = yield* DateTime.now;
+    const adopts = yield* nextAdopts;
+    type Session = { driver: string; turns: number; stays: string | undefined; continues: boolean };
+    const found = new Map<string, Session>();
+    const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
+    const moving = new Set<string>();
+    const cuts = new Map<ThreadId, Session>();
+    const threads = yield* Effect.forEach(
+      yield* projections.getRecoveryThreadIds("restart-continuations"),
+      (id) => readThreadWork(id, durableClaude),
+      // Leaves readers for clients.
+      { concurrency: 2 },
+    );
+    for (const work of threads) {
+      const { projection } = work;
+      const active = nonterminalRuns(projection);
+      const running = hasRunningWork(projection);
+      const owner =
+        projection.providerThreads.find((thread) => thread.id === active[0]?.providerThreadId) ??
+        projection.providerThreads.find(providerThreadHasPendingBackgroundTasks) ??
+        projection.providerThreads[0];
+      if (
+        isProviderNativeSubagentThread(projection.thread) ||
+        (active.length === 0 && !running) ||
+        owner === undefined
+      )
+        continue;
+      const key = owner.providerSessionId ?? projection.thread.id;
+      const session: Session = found.get(key) ?? {
+        driver: owner.driver,
+        turns: 0,
+        stays: undefined,
+        continues: true,
+      };
+      found.set(key, session);
+      session.turns += Math.max(1, active.length);
+      session.stays ??=
+        work.stays ??
+        (adopts(owner.driver) ? undefined : "the next version cannot take it over") ??
+        (!held &&
+        projection.turnItems.some(
+          (item) =>
+            isT3ToolCall(item) &&
+            item.startedAt !== null &&
+            now.epochMilliseconds - item.startedAt.epochMilliseconds > TOOL_CALL_WAIT_MS,
+        )
+          ? "a T3 tool call is running"
+          : undefined);
+      session.continues &&=
+        work.turns !== undefined &&
+        !running &&
+        restartContinuationRun(projection, now) !== undefined;
+      if (canMove(owner.driver)) moving.add(projection.thread.id);
+      else cuts.set(projection.thread.id, session);
+      if (canMove(owner.driver) && work.sessionId !== undefined)
+        groups.set(work.sessionId, [...(groups.get(work.sessionId) ?? []), ...work.turns]);
+    }
+    yield* Effect.forEach(
+      groups,
+      Effect.fnUntraced(function* ([id, turns]) {
+        const session = found.get(id);
+        if (session === undefined || session.stays !== undefined) return;
+        const reservation = (yield* findRuntime(id))?.restartReservation;
+        session.stays = reservation ? yield* reservation.check(turns) : "it is not hosted";
+      }),
+      { concurrency: "unbounded", discard: true },
+    );
+    const programs = new Map(yield* agentScope.programs?.(moving) ?? Effect.succeed([]));
+    for (const [threadId, session] of cuts) {
+      // Unknown without a scope of its own.
+      session.continues &&= programs.get(threadId) === 0;
+      programs.delete(threadId);
+    }
+    let left = [...programs.values()].some((count) => count > 0);
+    for (const id of yield* projections.getHostedSessionIds()) {
+      if (left || groups.has(id)) continue;
+      const beside = (yield* findRuntime(id))?.restartReservation?.programs;
+      left = beside !== undefined && (yield* beside) !== 0;
+    }
+    return {
+      groups,
+      cuts: [...cuts.keys()].sort(),
+      answer: answerRestart([...found.values()] satisfies RestartSession[], [
+        ...(yield* outbox.restartWork ?? Effect.succeed(["server work cannot be read"])),
+        ...(yield* otherWork),
+        // Its agent ends with the server and takes the program along.
+        ...(left ? ["an idle agent left a program running"] : []),
+      ]),
+    };
+  });
+  // Looking must not keep an idle session open.
+  const findRuntime = (id: HandoffTurn["sessionId"]) =>
+    Effect.map(manager?.peek?.(id) ?? Effect.succeedNone, Option.getOrUndefined);
+  const cannotAnswer = (reason: string) => answerRestart([], [reason]);
+  const answer = (question: RestartQuestion) =>
+    surveyRestart(question, false).pipe(
+      Effect.map((survey) => survey.answer),
+      Effect.catchCause(() => Effect.succeed(cannotAnswer("its work could not be read"))),
+    );
+  const reserveUpdate = Effect.fn("ProviderRuntimeRecoveryService.reserveUpdate")(
+    function* (question: RestartQuestion) {
+      const { restartAdmission } = outbox;
+      const prepare = starter?.prepareReservation;
+      const survey = yield* surveyRestart(question, false);
+      if (!survey.answer.allowed) return { answer: survey.answer };
+      if (!restartAdmission || !prepare) return { answer: cannotAnswer("reservations are off") };
+      const { groups, cuts } = survey;
+      let last = cannotAnswer("the server is handling a request");
+      const runIdsOf = (found: ReadonlyMap<string, readonly HandoffTurn[]>) =>
+        [...found.values()].flatMap((turns) => turns.map((turn) => turn.runId)).sort();
+      const codexSessions = [...groups.values()].filter(
+        ([turn]) => turn?.providerThread.driver === "codex",
+      ).length;
+      const participants = Effect.gen(function* () {
+        last = cannotAnswer("a session refused the reservation");
+        const items: RestartParticipant[] = [];
+        for (const [id, found] of groups) {
+          const reservation = (yield* findRuntime(id))?.restartReservation;
+          if (!reservation) return;
+          const threadIds = new Set(found.map((turn) => turn.threadId));
+          let turns: readonly HandoffTurn[] = found;
+          items.push({
+            reserve: Effect.gen(function* () {
+              if (!(yield* reservation.holdTools(TOOL_CALL_WAIT_MS))) return false;
+              // What the agent did last can still be on its way into the database.
+              for (let attempt = 0; attempt < 10; attempt++) {
+                const work = yield* Effect.forEach(threadIds, (threadId) =>
+                  readThreadWork(threadId, durableClaude),
+                );
+                turns = work.flatMap((thread) => thread.turns ?? []);
+                if (work.every((thread) => thread.turns) && (yield* reservation.reserve(turns)))
+                  return true;
+                yield* Effect.sleep("50 millis");
+              }
+              return false;
+            }).pipe(Effect.catchCause(() => Effect.succeed(false))),
+            confirm: Effect.gen(function* () {
+              const prepared = [];
+              for (const turn of turns) {
+                const next = yield* prepare(turn);
+                if (!next) return false;
+                prepared.push(next);
+              }
+              return yield* reservation.confirm(prepared, codexSessions);
+            }),
+            cancel: reservation.cancel,
+          });
+        }
+        return items;
+      });
+      const recheck = Effect.gen(function* () {
+        const next = yield* surveyRestart(question, true);
+        if (!next.answer.allowed) last = next.answer;
+        return (
+          next.answer.allowed &&
+          runIdsOf(next.groups).join() === runIdsOf(groups).join() &&
+          next.cuts.join() === cuts.join()
+        );
+      });
+      const hold = yield* reserveAll(
+        restartAdmission,
+        groups.size === 0 ? "idle" : participants,
+        recheck,
+      );
+      return hold === undefined
+        ? { answer: last }
+        : { answer: survey.answer, hold: { ...hold, runIds: runIdsOf(groups) } };
+    },
+    Effect.catchCause(() => Effect.succeed({ answer: cannotAnswer("its work could not be read") })),
+  );
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {
       if (!(durable || durableClaude) || !manager?.hasParkedSession || !starter?.rejoin) return;
@@ -1645,7 +1878,9 @@ export const make = Effect.gen(function* () {
     recover,
     activateHandoffs,
     ...(durable || durableClaude ? { parkForUpdate: collectHandoffs("shutdown") } : {}),
-    ...(durable && environment.T3CODE_RESTART_READINESS === "1" ? { reserveRestart } : {}),
+    ...(durable && environment.T3CODE_RESTART_READINESS === "1"
+      ? { reserveRestart, answerRestart: answer, reserveUpdate }
+      : {}),
   });
 });
 

@@ -301,6 +301,9 @@ export class TerminalManager extends Context.Service<
 
     readonly hasActiveSubprocess: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
 
+    /** Looks at every terminal's processes now. Also true if they can't be read. */
+    readonly hasRunningProgram: Effect.Effect<boolean>;
+
     readonly subscribe: (
       listener: (event: TerminalEvent) => Effect.Effect<void>,
       registerCleanup?: (stop: () => void) => void,
@@ -4320,10 +4323,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
   });
 
+  // While a restart is reserved, a new command could start after the last look and be lost.
+  const whenOpen = restartAdmission?.whenOpen ?? Effect.void;
   const write: TerminalManager["Service"]["write"] = (input, viewerId) =>
-    performWrite(input, viewerId).pipe(Effect.asVoid);
+    Effect.andThen(whenOpen, performWrite(input, viewerId)).pipe(Effect.asVoid);
   const writeAuthorized: TerminalManager["Service"]["writeAuthorized"] = (input, canWrite) =>
-    performWrite(input, undefined, canWrite).pipe(Effect.map((written) => written === true));
+    Effect.andThen(whenOpen, performWrite(input, undefined, canWrite)).pipe(
+      Effect.map((written) => written === true),
+    );
 
   const resizeLocked = Effect.fn("terminal.resize")(function* (
     input: TerminalResizeInput,
@@ -4552,28 +4559,41 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     };
   });
 
-  const hasActiveSubprocess = Effect.fn("terminal.hasActiveSubprocess")(function* (input: {
-    readonly threadId: string;
-  }) {
-    // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
-    const running = (yield* sessionsForThread(input.threadId)).filter(
+  const anyActiveSubprocess = Effect.fn("terminal.anyActiveSubprocess")(function* (
+    sessions: ReadonlyArray<TerminalSessionState>,
+    unreadable: (session: TerminalSessionState) => boolean,
+  ) {
+    const running = sessions.filter(
       (session): session is TerminalSessionState & { pid: number } =>
-        session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
+        session.status === "running" && Number.isInteger(session.pid),
     );
     if (running.length === 0) return false;
     const { inspector } = yield* acquireSubprocessInspector(
       platform === "win32" ? CLOSE_IDLE_QUERY_TIMEOUT.win32 : CLOSE_IDLE_QUERY_TIMEOUT.posix,
     );
-    // A failed process query falls back to the last poll's answer.
     const isActive = (session: (typeof running)[number]) =>
       Result.isFailure(inspector)
-        ? Effect.succeed(session.hasRunningSubprocess)
+        ? Effect.succeed(unreadable(session))
         : inspector.success(session.pid, session.shell).pipe(
             Effect.map((result) => result.hasRunningSubprocess),
-            Effect.orElseSucceed(() => session.hasRunningSubprocess),
+            Effect.orElseSucceed(() => unreadable(session)),
           );
     return Option.isSome(yield* Effect.findFirst(running, isActive));
   });
+  const hasActiveSubprocess: TerminalManager["Service"]["hasActiveSubprocess"] = (input) =>
+    sessionsForThread(input.threadId).pipe(
+      Effect.flatMap((sessions) =>
+        anyActiveSubprocess(
+          // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
+          sessions.filter((session) => !session.stopOnSettle),
+          // A failed process query falls back to the last poll's answer.
+          (session) => session.hasRunningSubprocess,
+        ),
+      ),
+    );
+  const hasRunningProgram = readManagerState.pipe(
+    Effect.flatMap((state) => anyActiveSubprocess([...state.sessions.values()], () => true)),
+  );
 
   return TerminalManager.of({
     open,
@@ -4591,6 +4611,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     closeIdle,
     closeOnSettle,
     hasActiveSubprocess,
+    hasRunningProgram,
     subscribe,
     listMetadata,
     subscribeMetadata,

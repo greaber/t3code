@@ -57,7 +57,8 @@ function spawnCodex(config: HostBootstrap, path: string) {
 }
 
 export async function runCodexHost(
-  parkMs = 120_000,
+  // Time to repair a server that doesn't come back. One that does claims or retires every host.
+  parkMs = 600_000,
   readCgroup = (path: string) => NodeFS.readFileSync(path, "utf8"),
 ) {
   const config = JSON.parse(await NodeStreamConsumers.text(process.stdin)) as HostBootstrap;
@@ -124,7 +125,7 @@ export async function runCodexHost(
   const ownsNativeSocket = () =>
     nativeInode !== undefined && ownedSocket(paths.native)?.ino === nativeInode;
 
-  function reserveRestart(controllerPid: number) {
+  function survivesRestart(controllerPid: number) {
     if (!Number.isSafeInteger(controllerPid) || controllerPid <= 0) return false;
     try {
       const group = (pid: number | "self") =>
@@ -139,7 +140,7 @@ export async function runCodexHost(
         !/\/app-t3code-agents\.slice\/t3code-(?:codex|claude)-[0-9a-f]{8}\.scope$/.test(host)
       )
         return false;
-      return ownsNativeSocket() && relay.reserveRestart();
+      return ownsNativeSocket();
     } catch {
       return false;
     }
@@ -170,8 +171,10 @@ export async function runCodexHost(
   const waiting: Array<() => void> = [];
   let draining = false;
   function receive(socket: NodeNet.Socket, command: HostRequest) {
-    if (draining) waiting.push(() => receive(socket, command));
-    else handle(socket, command);
+    if (!draining) return handle(socket, command);
+    // Ends the wait, so the reply it owes comes at once.
+    if (command.type === "cancelRestart") relay.cancelRestart();
+    waiting.push(() => receive(socket, command));
   }
   async function drainTools(socket: NodeNet.Socket, timeoutMs: number) {
     draining = true;
@@ -232,8 +235,11 @@ export async function runCodexHost(
     }
     if (parked) return socket.write("false\n");
     switch (command.type) {
-      case "reserveRestart":
-        return socket.write(JSON.stringify(reserveRestart(command.controllerPid)) + "\n");
+      case "reserveRestart": {
+        const survives = survivesRestart(command.controllerPid);
+        if (survives && command.waitMs) return void drainTools(socket, command.waitMs);
+        return socket.write(JSON.stringify(survives && relay.reserveRestart()) + "\n");
+      }
       case "register":
         try {
           return socket.write(JSON.stringify(relay.register(command.input)) + "\n");

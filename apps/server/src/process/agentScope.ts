@@ -15,9 +15,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+import { countPrograms } from "./agentPrograms.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 
@@ -33,6 +35,17 @@ export function ownedAgentSlice(stateDir: string): string {
   const hash = NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 12);
   return `app-t3code-agents-${hash}.slice`;
 }
+
+/** This server's executable, or that of an older one whose host is still running. */
+const isT3Executable = (executable: string) =>
+  executable === process.execPath ||
+  /\/runtime\/versions\/[^/]+\/t3(?: \(deleted\))?$/.test(executable);
+
+/** A process or control group that ended. Anything else that can't be read is still there. */
+const isGone = (error: PlatformError.PlatformError) => {
+  const code = (error.reason.cause as NodeJS.ErrnoException | undefined)?.code ?? "";
+  return error.reason._tag === "NotFound" || code === "ESRCH" || code === "ENODEV";
+};
 
 const GiB = 1024 ** 3;
 
@@ -268,7 +281,10 @@ export const make = Effect.gen(function* () {
   yield* systemd;
 
   // `shared` scopes serve other threads too: tracked only for OOM diagnosis on old systemd.
-  const scopeByThread = new Map<string, { unit: string; oomKilled: boolean; shared: boolean }>();
+  const scopeByThread = new Map<
+    string,
+    { unit: string; oomKilled: boolean; shared: boolean; survivesRestart: boolean }
+  >();
 
   const readScope = Effect.fn("agentScope.readScope")(function* (systemctl: string, unit: string) {
     const shown = yield* run(systemctl, [
@@ -330,11 +346,12 @@ export const make = Effect.gen(function* () {
     systemctl: string,
     threadId: string,
     unit: string | undefined,
-    shared = false,
+    { shared = false, survivesRestart = false } = {},
   ) {
     const previous = scopeByThread.get(threadId);
     scopeByThread.delete(threadId);
-    if (unit !== undefined) scopeByThread.set(threadId, { unit, oomKilled: false, shared });
+    if (unit !== undefined)
+      scopeByThread.set(threadId, { unit, oomKilled: false, shared, survivesRestart });
     if (previous !== undefined) yield* forget(systemctl, previous.unit);
     if (scopeByThread.size > MAX_TRACKED_THREADS) yield* evictOldest(systemctl);
   });
@@ -410,16 +427,24 @@ export const make = Effect.gen(function* () {
     if (values.get("ActiveState") !== "active") return false;
     const controlGroup = values.get("ControlGroup") ?? "";
     // cgroup.kill (Linux 5.14+) kills the whole tree at once; systemd's kill is the fallback.
-    const killGroup = (...child: ReadonlyArray<string>) =>
-      fileSystem
-        .writeFileString(path.join("/sys/fs/cgroup", controlGroup, ...child, "cgroup.kill"), "1")
+    const killGroup = (group: string) =>
+      fileSystem.writeFileString(path.join("/sys/fs/cgroup", group, "cgroup.kill"), "1").pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+    if (controlGroup.length > 0) {
+      // A hosted Claude has a group of its own. Its host keeps the session until that is empty, and
+      // a host still there afterwards hangs.
+      const claude = path.join(controlGroup, "claude");
+      const populated = yield* fileSystem
+        .readFileString(path.join("/sys/fs/cgroup", claude, "cgroup.events"))
         .pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
+          Effect.map((events) => parseCgroupCounter(events, "populated") !== 0),
+          Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
         );
-    // A hosted Claude has a group of its own. Its host stays to keep the session until it is gone.
-    if (controlGroup.length > 0 && ((yield* killGroup("claude")) || (yield* killGroup())))
-      return true;
+      if (populated) return yield* killGroup(claude);
+      if (yield* killGroup(controlGroup)) return true;
+    }
     const killed = yield* run(scope.systemctl, [
       "--user",
       "kill",
@@ -430,7 +455,7 @@ export const make = Effect.gen(function* () {
   });
 
   let sliceControlGroup: string | undefined;
-  const controlGroups: AgentScopeShape["controlGroups"] = Effect.gen(function* () {
+  const readSliceControlGroup = Effect.gen(function* () {
     const scope = yield* systemd;
     if (scope === undefined) return undefined;
     if (sliceControlGroup === undefined) {
@@ -446,6 +471,11 @@ export const make = Effect.gen(function* () {
       if (controlGroup === undefined || controlGroup.length === 0) return undefined;
       sliceControlGroup = controlGroup;
     }
+    return sliceControlGroup;
+  });
+  const controlGroups: AgentScopeShape["controlGroups"] = Effect.gen(function* () {
+    const sliceControlGroup = yield* readSliceControlGroup;
+    if (sliceControlGroup === undefined) return undefined;
     const ownedControlGroup = path.join(sliceControlGroup, ownedSlice);
     const entries = yield* fileSystem
       .readDirectory(path.join("/sys/fs/cgroup", ownedControlGroup))
@@ -464,6 +494,59 @@ export const make = Effect.gen(function* () {
           : [{ path: path.join(ownedControlGroup, unit), threadId: threadByUnit.get(unit), agent }];
       }),
     } satisfies AgentControlGroups;
+  });
+
+  const scopeProcesses = Effect.fnUntraced(function* (directory: string) {
+    const files = yield* fileSystem.readDirectory(directory, { recursive: true });
+    const lists = yield* Effect.forEach(
+      files.filter((file) => path.basename(file) === "cgroup.procs"),
+      (file) =>
+        fileSystem
+          .readFileString(path.join(directory, file))
+          .pipe(Effect.catchIf(isGone, () => Effect.succeed(""))),
+    );
+    return new Set(lists.flatMap((pids) => pids.split("\n").filter(Boolean)));
+  });
+  /** Undefined if the scope is gone. One that can't be read counts as a running program. */
+  const programsIn = (directory: string) =>
+    scopeProcesses(directory).pipe(
+      Effect.map((pids) => countPrograms(pids, isT3Executable)),
+      Effect.catch((error) => Effect.succeed(isGone(error) ? undefined : 1)),
+    );
+  const programs: NonNullable<AgentScopeShape["programs"]> = Effect.fn("AgentScope.programs")(
+    function* (skip) {
+      const counts = new Map<string, number>();
+      const slice = yield* readSliceControlGroup;
+      if (slice === undefined) return counts;
+      for (const [threadId, { unit, shared, survivesRestart }] of scopeByThread) {
+        if (shared || skip.has(threadId)) continue;
+        const parent = survivesRestart ? slice : path.join(slice, ownedSlice);
+        const count = yield* programsIn(path.join("/sys/fs/cgroup", parent, unit));
+        if (count !== undefined) counts.set(threadId, count);
+      }
+      return counts;
+    },
+  );
+  // Several threads share it and a later server adopts it, so no thread's scope leads here.
+  const codexPrograms: NonNullable<AgentScopeShape["codexPrograms"]> = Effect.fn(
+    "AgentScope.codexPrograms",
+  )(function* (socketPath) {
+    const slice = yield* readSliceControlGroup;
+    if (slice === undefined) return undefined;
+    const root = path.join("/sys/fs/cgroup", slice);
+    const none = () => Effect.succeed<ReadonlyArray<string>>([]);
+    for (const unit of yield* fileSystem.readDirectory(root).pipe(Effect.catch(none))) {
+      if (!unit.startsWith("t3code-codex-")) continue;
+      const pids = yield* scopeProcesses(path.join(root, unit)).pipe(Effect.catch(none));
+      for (const pid of pids) {
+        const command = yield* fileSystem
+          .readFileString(`/proc/${pid}/cmdline`)
+          .pipe(Effect.orElseSucceed(() => ""));
+        if (command.split("\0").includes(`unix://${socketPath}`))
+          return yield* programsIn(path.join(root, unit));
+      }
+    }
+    return undefined;
   });
 
   const clear: AgentScopeShape["clear"] = Effect.fn("agentScope.clear")(function* (threadId) {
@@ -493,7 +576,10 @@ export const make = Effect.gen(function* () {
       const continuing = shared === true && scope.supportsOomPolicy;
       const owned = threadId !== undefined && !continuing;
       if (threadId !== undefined)
-        yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
+        yield* track(scope.systemctl, threadId, owned ? unit : undefined, {
+          shared: shared === true,
+          survivesRestart: survivesRestart === true,
+        });
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
@@ -521,8 +607,11 @@ export const make = Effect.gen(function* () {
     clear,
     adopt: Effect.fn("AgentScope.adopt")(function* (threadId, unit) {
       const scope = yield* systemd;
-      if (scope !== undefined) yield* track(scope.systemctl, threadId, unit);
+      if (scope !== undefined)
+        yield* track(scope.systemctl, threadId, unit, { survivesRestart: true });
     }),
+    programs,
+    codexPrograms,
   } satisfies AgentScopeShape;
 });
 

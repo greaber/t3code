@@ -39,6 +39,13 @@ export interface AgentScopeShape {
    * it, even when the next session runs without one (Cursor, OpenCode).
    */
   readonly clear: (threadId: string) => Effect.Effect<void>;
+  /**
+   * How many programs run in threads' own scopes besides the agent and its helpers. A thread
+   * without a scope of its own is missing. `skip` leaves out threads nobody asks about.
+   */
+  readonly programs?: (skip: ReadonlySet<string>) => Effect.Effect<ReadonlyMap<string, number>>;
+  /** The same for a hosted Codex, found by the socket it listens on. Undefined without a scope. */
+  readonly codexPrograms?: (socketPath: string) => Effect.Effect<number | undefined>;
   /** Attributes a scope an earlier server started, so `kill` and `oomKilled` still find it. */
   readonly adopt?: (threadId: string, unit: string) => Effect.Effect<void>;
 }

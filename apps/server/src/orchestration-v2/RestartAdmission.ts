@@ -76,17 +76,18 @@ export const reserveAll = Effect.fn("RestartAdmission.reserveAll")(function* <E,
     if (inspect !== "idle") {
       const candidates = yield* Effect.interruptible(inspect);
       if (!candidates?.length) return;
-      for (const item of candidates) {
-        attempted.push(item);
-        if (!(yield* Effect.interruptible(item.reserve))) return;
-      }
+      attempted.push(...candidates);
+      const reserved = yield* Effect.interruptible(
+        Effect.forEach(candidates, (item) => item.reserve, { concurrency: "unbounded" }),
+      );
+      if (reserved.includes(false)) return;
     }
     const confirm = Effect.gen(function* () {
       if (!(yield* recheck)) return false;
-      for (const item of attempted) {
-        if (!(yield* item.confirm)) return false;
-      }
-      return true;
+      const confirmed = yield* Effect.forEach(attempted, (item) => item.confirm, {
+        concurrency: "unbounded",
+      });
+      return !confirmed.includes(false);
     }).pipe(Effect.catchCause(() => Effect.succeed(false)));
     if (!(yield* Effect.interruptible(confirm))) return;
     held = true;

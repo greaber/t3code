@@ -1,6 +1,9 @@
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { cliInstallScriptCommand } from "@t3tools/shared/cliRelease";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -8,6 +11,7 @@ import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databas
 import { skippedV2Migrations } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
 import type * as ProcessRunner from "../processRunner.ts";
+import { HANDOFF_FORMATS_FILE } from "./handoffFormats.ts";
 import {
   pinnedRuntimeCommand,
   PinnedRuntimeInstallError,
@@ -23,6 +27,7 @@ import {
 // A staged runtime's cold start can take over a minute on a loaded, swapping host.
 const PREFLIGHT_TIMEOUT = Duration.minutes(3);
 const decodePreflightJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 export type ServicePreflightResult =
   | {
@@ -121,6 +126,8 @@ function decodeServicePreflightResult(
 /** Asks a staged runtime whether it can run on this database under this launcher protocol. */
 export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_staged")(
   function* (input: {
+    readonly fs: FileSystem.FileSystem;
+    readonly path: Path.Path;
     readonly runner: ProcessRunner.ProcessRunner["Service"];
     readonly runtime: PinnedRuntimePaths;
     readonly targetVersion: string;
@@ -169,5 +176,15 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         reason: preflight.reason,
       });
     }
+    // Without it nothing is parked for this version, so failing to save it is safe.
+    const { codexHandoff, claudeHandoff } = parsed as Record<string, unknown>;
+    yield* writeFileStringAtomically({
+      filePath: input.path.join(input.runtime.versionDir, HANDOFF_FORMATS_FILE),
+      contents: yield* encodeJson({ codexHandoff, claudeHandoff }).pipe(Effect.orDie),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, input.fs),
+      Effect.provideService(Path.Path, input.path),
+      Effect.ignore({ log: true }),
+    );
   },
 );

@@ -2,12 +2,14 @@ import { assert, describe, it, vi } from "@effect/vitest";
 import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 
 import { ServerConfig } from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -16,6 +18,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { handoffTurn, idleHandoffRun } from "./ProviderHandoff.ts";
 import * as Recovery from "./ProviderRuntimeRecoveryService.ts";
+import { makeRestartAdmission } from "./RestartAdmission.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderTurnStartServiceV2 } from "./ProviderTurnStartService.ts";
 
@@ -254,17 +257,17 @@ describe("sessions that keep their own work", () => {
     assert.isUndefined(handoffTurn(running("a", split), new Set([session])));
   });
 
-  it.each([
-    // Recovery never continues a snoozed thread. Its turn has to move or it is lost.
-    { name: "a snoozed thread", change: { thread: { snoozedUntil: "later" } } },
-    // Claude reports the session a /clear started, or a start-up retry's, during the next turn.
-    { name: "a turn whose session id changed", change: { attempts: { nativeThreadId: "old" } } },
-  ])("moves $name only for a session that keeps its work", ({ change }) => {
+  it("moves a snoozed thread, which recovery would never continue", () => {
     const a = running("a");
-    const changed = running("a", {
-      thread: { ...a.thread, ...change.thread },
-      attempts: [{ ...a.attempts[0], ...change.attempts }],
-    });
+    const snoozed = running("a", { thread: { ...a.thread, snoozedUntil: "later" } });
+    assert.equal(handoffTurn(snoozed)?.runId, "run-a");
+    assert.equal(handoffTurn(snoozed, new Set([session]))?.runId, "run-a");
+  });
+
+  it("moves a turn whose session id changed only for a session that keeps its work", () => {
+    const a = running("a");
+    // Claude reports the session a /clear started, or a start-up retry's, during the next turn.
+    const changed = running("a", { attempts: [{ ...a.attempts[0], nativeThreadId: "old" }] });
     assert.isUndefined(handoffTurn(changed));
     assert.equal(handoffTurn(changed, new Set([session]))?.runId, "run-a");
   });
@@ -497,4 +500,430 @@ describe("sessions that keep their own work", () => {
       assert.deepEqual(steps, ["close", "confirm stopped", "reconcile", "reconcile"]);
     }).pipe(Effect.provide(layer));
   });
+});
+
+describe("a restart the server decides itself", () => {
+  type Overrides = Record<string, unknown>;
+  const now = DateTime.makeUnsafe("2026-12-23T00:00:00.000Z");
+  /** A thread on its own process, or on the Codex process all Codex threads share. */
+  function thread(name: string, driver: string, overrides: Overrides = {}) {
+    const base = running(name, { runtimeRequests: [] });
+    const sessionId = driver === "codex" ? "codex-session" : `session-${name}`;
+    const ref = { ...base.providerThreads[0]!.nativeThreadRef, driver, strength: "strong" };
+    return {
+      ...base,
+      runs: [{ ...base.runs[0], ordinal: 1, startedAt: now, providerInstanceId: driver }],
+      providerThreads: [
+        {
+          ...base.providerThreads[0],
+          driver,
+          status: "active",
+          ownerNodeId: null,
+          providerInstanceId: driver,
+          providerSessionId: sessionId,
+          nativeThreadRef: ref,
+        },
+      ],
+      providerSessions: [
+        { ...base.providerSessions[0], driver, providerInstanceId: driver, id: sessionId },
+      ],
+      providerTurns: [
+        { ...base.providerTurns[0], nativeTurnRef: { driver, nativeId: `native-${name}` } },
+      ],
+      thread: { ...base.thread, providerInstanceId: driver, deletedAt: null, snoozedUntil: null },
+      ...overrides,
+    } as unknown as ProjectionStore.ProjectionRuntimeRecoveryState;
+  }
+  const item = (type: string, extra: Overrides = {}) => ({
+    type,
+    status: "running",
+    runId: "run-g",
+    threadId: "g",
+    startedAt: now,
+    ...extra,
+  });
+
+  function setup(
+    projections: Record<string, ProjectionStore.ProjectionRuntimeRecoveryState>,
+    options: {
+      readonly holds?: (session: string) => boolean;
+      readonly check?: (session: string) => string | undefined;
+      readonly work?: () => readonly string[];
+      /** What runs in each thread's scope. Agents alone in theirs if not given. */
+      readonly programs?: ReadonlyMap<string, number>;
+      /** What runs beside the shared Codex process. No Codex is open if not given. */
+      readonly codexPrograms?: () => number | undefined;
+    } = {},
+  ) {
+    const admission = makeRestartAdmission();
+    const calls: string[] = [];
+    const reservation = (id: string) => ({
+      check: () => Effect.succeed(options.check?.(id)),
+      holdTools: (waitMs: number) =>
+        Effect.sync(() => (calls.push(`hold ${id} ${waitMs}`), options.holds?.(id) ?? true)),
+      reserve: (turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
+        Effect.sync(() => (calls.push(`reserve ${id} ${turns.length}`), true)),
+      confirm: (_turns: readonly unknown[], sessions: number) =>
+        Effect.sync(() => (calls.push(`confirm ${id} ${sessions}`), true)),
+      cancel: Effect.sync(() => void calls.push(`cancel ${id}`)),
+      ...(id === "codex-session" ? { programs: Effect.sync(() => options.codexPrograms?.()) } : {}),
+    });
+    const layer = Recovery.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ServerSettings.layerTest(),
+          IdAllocator.layer,
+          Layer.succeed(HostProcess.Platform, "linux"),
+          Layer.succeed(HostProcess.Environment, {
+            T3CODE_DURABLE_CODEX: "1",
+            T3CODE_DURABLE_CLAUDE: "1",
+            T3CODE_RESTART_READINESS: "1",
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () =>
+              Effect.succeed(Object.keys(projections).map((id) => ThreadId.make(id))),
+            getRuntimeRecoveryProjection: (id) => Effect.succeed(projections[id]!),
+            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>() =>
+              Effect.succeed({
+                turnItems: [],
+                attempts: [],
+                providerTurns: [],
+              } as unknown as ProjectionStore.ProjectionRecords<K>),
+            getHostedSessionIds: () =>
+              Effect.succeed(
+                options.codexPrograms ? [ProviderSessionId.make("codex-session")] : [],
+              ),
+          }),
+          Layer.succeed(AgentScope, {
+            ...AgentScope.defaultValue(),
+            programs: (skip) =>
+              Effect.sync(() => {
+                const all =
+                  options.programs ?? new Map(Object.keys(projections).map((id) => [id, 0]));
+                return new Map([...all].filter(([id]) => !skip.has(id)));
+              }),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            restartAdmission: admission,
+            restartWork: Effect.sync(() => options.work?.() ?? []),
+            hasPendingProviderControl: () => Effect.succeed(false),
+          }),
+          Layer.mock(ProviderSessionManagerV2)({
+            // `get` would keep idle sessions open, so nothing here may call it.
+            peek: (id) =>
+              Effect.succeedSome({
+                restartReservation: reservation(id),
+              } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+            preservesSession: (instanceId) => Effect.succeed(instanceId === "claudeAgent"),
+          }),
+          Layer.mock(ProviderTurnStartServiceV2)({
+            rejoin: () => Effect.succeed(true),
+            prepareReservation: (turn) =>
+              Effect.succeed(turn as ProviderAdapter.ReservableProviderTurn),
+          }),
+        ),
+      ),
+    );
+    const question = { otherWork: Effect.succeed([]), nextAdopts: Effect.succeed(() => true) };
+    /** The server takes new work again. */
+    const accepts = admission.track(Effect.succeed(true), Effect.succeed(false));
+    return { layer, calls, question, accepts, projections };
+  }
+
+  const answerFor = (
+    projections: Record<string, ProjectionStore.ProjectionRuntimeRecoveryState>,
+    change: Partial<Recovery.RestartQuestion> = {},
+    options = {},
+  ) => {
+    const { layer, question, calls } = setup(projections, options);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds + 5_000);
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const answer = yield* recovery.answerRestart!({ ...question, ...change });
+      // A question holds nothing.
+      assert.deepEqual(calls, []);
+      return answer;
+    }).pipe(Effect.provide(layer));
+  };
+
+  it.effect("tells what moves, what it waits for and what it would cut", () =>
+    Effect.gen(function* () {
+      const answer = yield* answerFor({
+        a: thread("a", "claudeAgent"),
+        b: thread("b", "codex"),
+        c: thread("c", "codex"),
+        g: thread("g", "antigravity"),
+      });
+      assert.deepEqual(answer, {
+        allowed: true,
+        moves: { claudeAgent: 1, codex: 2 },
+        waits: {},
+        cuts: { antigravity: { running: 0, continued: 1 } },
+      });
+    }),
+  );
+
+  it.effect.each([
+    ["a command", { turnItems: [item("command_execution")] }],
+    ["a T3 tool call", { turnItems: [item("dynamic_tool", { toolName: "mcp__t3-code__x" })] }],
+    ["a subagent", { turnItems: [item("subagent")] }],
+    ["a compaction", { turnItems: [item("compaction")] }],
+    // It outlasts the item that launched it.
+    [
+      "a subagent in the background",
+      { subagents: [{ origin: "provider_native", status: "running" }] },
+    ],
+    // Recovery never continues it.
+    [
+      "a snooze",
+      {
+        thread: {
+          ...thread("g", "antigravity").thread,
+          snoozedUntil: DateTime.add(now, { days: 1 }),
+        },
+      },
+    ],
+  ] as const)("counts an Antigravity turn with %s as running work", ([, change]) =>
+    Effect.gen(function* () {
+      const answer = yield* answerFor({ g: thread("g", "antigravity", change) });
+      assert.deepEqual(answer.cuts, { antigravity: { running: 1, continued: 0 } });
+      assert.isFalse(answer.allowed);
+    }),
+  );
+
+  it.effect("cuts a turn that an update just before had cut too", () =>
+    Effect.gen(function* () {
+      const [run] = thread("g", "antigravity").runs;
+      const runs = [{ ...run, requestedAt: now, restartContinuationOfRunId: "run-old" }];
+      assert.isTrue((yield* answerFor({ g: thread("g", "antigravity", { runs }) })).allowed);
+    }),
+  );
+
+  it.effect.each([
+    ["a program T3 was not told about", new Map([["g", 1]])],
+    ["no scope of its own to look into", new Map<string, number>()],
+  ] as const)("counts an Antigravity turn with %s as running work", ([, programs]) =>
+    Effect.gen(function* () {
+      const answer = yield* answerFor({ g: thread("g", "antigravity") }, {}, { programs });
+      assert.deepEqual(answer.cuts, { antigravity: { running: 1, continued: 0 } });
+      assert.isFalse(answer.allowed);
+    }),
+  );
+
+  it.effect("waits for a program an idle agent left behind, not for one that moves along", () =>
+    Effect.gen(function* () {
+      const programs = new Map([["a", 3]]);
+      const threads = { a: thread("a", "claudeAgent") };
+      assert.isTrue((yield* answerFor(threads, {}, { programs })).allowed);
+      const idle = yield* answerFor({}, {}, { programs });
+      assert.deepEqual(idle.waits, { "an idle agent left a program running": 1 });
+      assert.isFalse(idle.allowed);
+    }),
+  );
+
+  it.effect("waits for a program beside a Codex that has no turn to move", () =>
+    Effect.gen(function* () {
+      const beside = (count: number | undefined) => ({ codexPrograms: () => count });
+      const left = { "an idle agent left a program running": 1 };
+      assert.deepEqual((yield* answerFor({}, {}, beside(1))).waits, left);
+      // One that can't be looked at could be running anything.
+      assert.deepEqual((yield* answerFor({}, {}, beside(undefined))).waits, left);
+      assert.isTrue((yield* answerFor({}, {}, beside(0))).allowed);
+      assert.isTrue((yield* answerFor({ b: thread("b", "codex") }, {}, beside(1))).allowed);
+    }),
+  );
+
+  it.effect("counts an idle thread whose only work is a subagent", () =>
+    Effect.gen(function* () {
+      const base = thread("a", "claudeAgent");
+      const idle = thread("a", "claudeAgent", {
+        runs: [{ ...base.runs[0], status: "completed" }],
+        providerTurns: [],
+        subagents: [{ origin: "provider_native", status: "running", runId: base.runs[0]!.id }],
+      });
+      const answer = yield* answerFor({ a: idle });
+      // This fixture keeps no record of the ended turn, so it can't move. It isn't missed.
+      assert.deepEqual(answer.waits, {
+        "claudeAgent: its background work cannot be handed over": 1,
+      });
+    }),
+  );
+
+  it.effect.each([
+    [
+      "a T3 tool call that outlasts the wait",
+      {
+        turnItems: [
+          item("dynamic_tool", { runId: "run-a", threadId: "a", toolName: "mcp__t3-code__x" }),
+        ],
+      },
+      "claudeAgent: a T3 tool call is running",
+    ],
+    [
+      "one Codex makes outside Code Mode",
+      {
+        turnItems: [
+          item("dynamic_tool", {
+            runId: "run-a",
+            threadId: "a",
+            toolName: "t3-code-direct.delegate_task",
+          }),
+        ],
+      },
+      "claudeAgent: a T3 tool call is running",
+    ],
+    ["a turn that is starting", { providerTurns: [] }, "claudeAgent: a turn is starting"],
+  ] as const)("waits for %s", ([, change, reason]) =>
+    Effect.gen(function* () {
+      const answer = yield* answerFor({ a: thread("a", "claudeAgent", change) });
+      assert.deepEqual(answer.waits, { [reason]: 1 });
+    }),
+  );
+
+  it.effect("waits for its own work, a busy adapter and a version that cannot take over", () =>
+    Effect.gen(function* () {
+      const threads = { a: thread("a", "claudeAgent"), b: thread("b", "codex") };
+      const other = { otherWork: Effect.succeed(["a terminal program is running"]) };
+      const busy = yield* answerFor(threads, other, {
+        check: (id: string) => (id === "codex-session" ? "a web search is running" : undefined),
+        work: () => ["server work is queued"],
+      });
+      assert.deepEqual(busy.waits, {
+        "a terminal program is running": 1,
+        "server work is queued": 1,
+        "codex: a web search is running": 1,
+      });
+      const old = yield* answerFor(threads, {
+        nextAdopts: Effect.succeed((driver) => driver === "codex"),
+      });
+      assert.deepEqual(old.waits, { "claudeAgent: the next version cannot take it over": 1 });
+      assert.isFalse(old.allowed);
+    }),
+  );
+
+  it.effect(
+    "reserves every process, once per process, and counts only Codex ones for Codex",
+    () => {
+      const test = setup({
+        a: thread("a", "claudeAgent"),
+        b: thread("b", "codex"),
+        c: thread("c", "codex", { thread: { ...thread("c", "codex").thread, snoozedUntil: now } }),
+        d: thread("d", "claudeAgent"),
+      });
+      return Effect.gen(function* () {
+        const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+        const { hold, answer } = yield* recovery.reserveUpdate!(test.question);
+        assert.isTrue(answer.allowed);
+        assert.deepEqual(hold?.runIds as unknown[], ["run-a", "run-b", "run-c", "run-d"]);
+        assert.sameMembers(test.calls.splice(0), [
+          ...["session-a", "codex-session", "session-d"].map((id) => `hold ${id} 1500`),
+          "reserve session-a 1",
+          "reserve codex-session 2",
+          "reserve session-d 1",
+          ...["session-a", "codex-session", "session-d"].map((id) => `confirm ${id} 1`),
+        ]);
+        assert.isFalse(yield* test.accepts);
+        yield* hold!.cancel;
+        assert.lengthOf(test.calls, 3);
+        assert.isTrue(yield* test.accepts);
+      }).pipe(Effect.provide(test.layer));
+    },
+  );
+
+  it.effect("releases every session and admission when one refuses", () => {
+    const test = setup(
+      { a: thread("a", "claudeAgent"), b: thread("b", "claudeAgent") },
+      { holds: (id) => id !== "session-b" },
+    );
+    return Effect.gen(function* () {
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const { hold, answer } = yield* recovery.reserveUpdate!(test.question);
+      assert.isUndefined(hold);
+      assert.deepEqual(answer.waits, { "a session refused the reservation": 1 });
+      assert.includeMembers(test.calls, ["cancel session-a", "cancel session-b"]);
+      assert.isTrue(yield* test.accepts);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("refuses the commit when the second check finds a change", () => {
+    const work: string[] = [];
+    const test = setup({ a: thread("a", "claudeAgent") }, { work: () => work });
+    return Effect.gen(function* () {
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const { hold } = yield* recovery.reserveUpdate!(test.question);
+      assert.isTrue(yield* hold!.confirm);
+      work.push("server work is queued");
+      assert.isFalse(yield* hold!.confirm);
+      work.pop();
+      test.projections.b = thread("b", "claudeAgent");
+      assert.isFalse(yield* hold!.confirm);
+      delete test.projections.b;
+      // The answer the watcher got did not name this turn.
+      test.projections.g = thread("g", "antigravity");
+      assert.isFalse(yield* hold!.confirm);
+      yield* hold!.cancel;
+      assert.isTrue(yield* test.accepts);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("cuts an Antigravity turn only if it is still idle at the commit", () => {
+    const programs = new Map([
+      ["g", 0],
+      ["h", 0],
+    ]);
+    const numbers = { current: true };
+    const g = thread("g", "antigravity");
+    const h = thread("h", "antigravity");
+    const test = setup({ a: thread("a", "claudeAgent"), g, h }, { programs });
+    return Effect.gen(function* () {
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const { hold, answer } = yield* recovery.reserveUpdate!({
+        ...test.question,
+        nextAdopts: Effect.sync(() => () => numbers.current),
+      });
+      assert.deepEqual(answer.cuts, { antigravity: { running: 0, continued: 2 } });
+      // Only turns that move are handed to the next server.
+      assert.deepEqual(hold?.runIds as unknown[], ["run-a"]);
+      // Threads come in the order they last changed, which means nothing here.
+      delete test.projections.g;
+      test.projections.g = g;
+      assert.isTrue(yield* hold!.confirm);
+      programs.set("g", 1);
+      assert.isFalse(yield* hold!.confirm);
+      programs.set("g", 0);
+      test.projections.g = thread("g", "antigravity", { turnItems: [item("subagent")] });
+      assert.isFalse(yield* hold!.confirm);
+      test.projections.g = g;
+      // Staged again meanwhile, with other numbers.
+      numbers.current = false;
+      assert.isFalse(yield* hold!.confirm);
+      numbers.current = true;
+      assert.isTrue(yield* hold!.confirm);
+      yield* hold!.cancel;
+      assert.isTrue(yield* test.accepts);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect(
+    "reserves nothing while an Antigravity turn runs a command, and an idle server at once",
+    () =>
+      Effect.gen(function* () {
+        const busy = thread("g", "antigravity", { turnItems: [item("command_execution")] });
+        for (const [projections, allowed] of [
+          [{ a: thread("a", "claudeAgent"), g: busy }, false],
+          [{}, true],
+        ] as const) {
+          const test = setup({ ...projections });
+          yield* Effect.gen(function* () {
+            const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+            const { hold } = yield* recovery.reserveUpdate!(test.question);
+            assert.equal(hold !== undefined, allowed);
+            assert.deepEqual(test.calls, []);
+            if (hold) yield* hold.cancel;
+            assert.isTrue(yield* test.accepts);
+          }).pipe(Effect.provide(test.layer));
+        }
+      }),
+  );
 });

@@ -17,7 +17,7 @@ const isActiveRun = ({ status }: { readonly status: string }) =>
 const isLiveSession = (session: { readonly status: string }) =>
   session.status !== "stopped" && session.status !== "error";
 
-const isNativeWork = (task: ProjectionRuntimeRecoveryState["subagents"][number]) =>
+export const isNativeWork = (task: ProjectionRuntimeRecoveryState["subagents"][number]) =>
   task.origin === "provider_native" && isOrchestrationV2WorkActive(task.status);
 
 /**
@@ -130,8 +130,6 @@ export function handoffTurn(
     (candidate) => candidate.id === providerThread?.providerSessionId,
   );
   const preserved = session !== undefined && preserving.has(session.id);
-  // Recovery never continues a snoozed thread, so its turn moves wherever the session allows it.
-  if (!preserved && thread.snoozedUntil != null) return;
   if (
     !attempt ||
     attempt.status !== "running" ||

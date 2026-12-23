@@ -8,6 +8,8 @@ import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { RestartHold } from "../orchestration-v2/RestartAdmission.ts";
+import { answerRestart, type RestartAnswer } from "../orchestration-v2/RestartAnswer.ts";
+import type { RestartReservation } from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import {
   SERVICE_ENV_FILE,
   SERVICE_RESTART_PENDING_FILE,
@@ -25,6 +27,16 @@ interface Options {
   readonly version: string;
   readonly restart: (targetVersion: string, expiresAtMs: number) => void;
   readonly reserve: (runIds: readonly string[]) => Effect.Effect<RestartHold | undefined>;
+  /** What a restart into this version would move, wait for and cut. Pauses nothing. */
+  readonly answer?: (update: RestartTarget) => Effect.Effect<RestartAnswer>;
+  /** Reserves what the server itself finds, instead of the runs a watcher names. */
+  readonly reserveUpdate?: (update: RestartTarget) => Effect.Effect<RestartReservation>;
+}
+
+export interface RestartTarget {
+  readonly version: string;
+  /** service.env changed since this server started, so no running agent can be taken over. */
+  readonly environmentChanged: boolean;
 }
 
 function decode(line: string, version: string) {
@@ -33,21 +45,27 @@ function decode(line: string, version: string) {
     targetVersion?: unknown;
     runIds?: unknown;
     idle?: unknown;
+    ask?: unknown;
   };
-  const { targetVersion, runIds, idle } = request;
+  const { targetVersion, runIds, idle, ask } = request;
   if (
     request.pid !== process.pid ||
     typeof targetVersion !== "string" ||
     !isExactServiceVersion(targetVersion) ||
     !isExactServiceVersion(version) ||
-    compareExactServiceVersions(targetVersion, version) <= 0 ||
+    compareExactServiceVersions(targetVersion, version) <= 0
+  )
+    return;
+  if (ask === "answer" || ask === "reserve") return { targetVersion, ask, runIds: [] };
+  if (
+    ask !== undefined ||
     !Array.isArray(runIds) ||
     (runIds.length === 0 ? idle !== true : idle !== undefined) ||
     !runIds.every((id: unknown) => typeof id === "string" && id.length > 0) ||
     new Set(runIds).size !== runIds.length
   )
     return;
-  return { targetVersion, runIds: runIds as string[] };
+  return { targetVersion, ask: undefined, runIds: runIds as string[] };
 }
 
 export async function listenForRestart(
@@ -91,26 +109,24 @@ export async function listenForRestart(
   const statePath = NodePath.join(runtime, SERVICE_STATE_FILE);
   const restartMarker = NodePath.join(runtime, DESKTOP_UPDATE_RESTART_MARKER_FILE);
   const server = NodeNet.createServer();
-  const selected = async (version: string, idle: boolean, now: number) => {
+  const inspect = async (version: string, now: number) => {
     const state = parseServiceState(await NodeFSP.readFile(statePath, "utf8"));
-    if (state?.activeVersion !== version || state.update) return false;
+    if (state?.activeVersion !== version || state.update) return "refused";
     const pending = await NodeFSP.readFile(
       NodePath.join(runtime, SERVICE_RESTART_PENDING_FILE),
       "utf8",
     );
-    if (pending.trim() !== version) return false;
+    if (pending.trim() !== version) return "refused";
 
     const config = await readEnvironment();
     const changed = config.identity !== initial.identity || config.contents !== initial.contents;
+    let off = false;
     if (changed) {
       const { T3CODE_RESTART_READINESS: readiness, T3CODE_DURABLE_CODEX: durable } =
         NodeUtil.parseEnv(config.contents);
-      if (
-        readiness !== "0" &&
-        durable !== "0" &&
-        !(durable === "1" && (readiness === undefined || readiness === "1"))
-      )
-        return false;
+      off = readiness === "0" || durable === "0";
+      if (!off && !(durable === "1" && (readiness === undefined || readiness === "1")))
+        return "refused";
     }
     // The launcher needs exclusive creation. Never overwrite another restart's intent.
     const marker = await NodeFSP.lstat(restartMarker).catch((error: NodeJS.ErrnoException) => {
@@ -125,9 +141,12 @@ export async function listenForRestart(
         marker.mode & 0o022 ||
         isFreshRestartMarker(marker.mtimeMs, now))
     )
-      return false;
-    if (!changed && !marker) return true;
-
+      return "refused";
+    return marker ? "stale marker" : off ? "switched off" : changed ? "changed" : "selected";
+  };
+  const selected = async (version: string, idle: boolean, now: number) => {
+    const state = await inspect(version, now);
+    if (state === "selected" || state === "refused") return state === "selected";
     // Only an idle probe can retire an obsolete guard. Never turn a live
     // handoff, an in-progress reservation or a work refusal into a fallback.
     if (idle) server.close();
@@ -145,8 +164,20 @@ export async function listenForRestart(
         ),
         { signal },
       );
+    const readTarget = async (version: string): Promise<RestartTarget | undefined> => {
+      const state = await run(
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          Effect.promise(() => inspect(version, now)),
+        ),
+        { signal },
+      );
+      return state === "selected" || state === "changed"
+        ? { version, environmentChanged: state === "changed" }
+        : undefined;
+    };
     let release: (() => void) | undefined;
     let hold: RestartHold | undefined;
+    let stillSelected = (version: string) => checkSelection(version);
     try {
       socket.setEncoding("utf8");
       let text = "";
@@ -160,11 +191,38 @@ export async function listenForRestart(
           const request = decode(text, options.version);
           if (!request) return;
           target = request.targetVersion;
+          if (request.ask === "answer") {
+            const update = options.answer && (await readTarget(target));
+            const answer = update
+              ? await run(options.answer(update), { signal })
+              : answerRestart([], ["the staged update is not ready"]);
+            socket.end(JSON.stringify(answer) + "\n");
+            return;
+          }
           release = await acquireServiceSelectionLock(statePath, {
             waitForRetry: async () => {
               throw new Error("Installation in progress");
             },
           });
+          if (request.ask === "reserve") {
+            const update = options.reserveUpdate && (await readTarget(target));
+            if (!update || closing || socket.destroyed || signal.aborted) return;
+            const found = await run(options.reserveUpdate(update), {
+              signal,
+              uninterruptible: true,
+            });
+            hold = found.hold;
+            if (closing || socket.destroyed || signal.aborted) return;
+            text = "";
+            if (!found.hold) {
+              socket.end(JSON.stringify(found.answer) + "\n");
+              return;
+            }
+            stillSelected = async () =>
+              (await readTarget(update.version))?.environmentChanged === update.environmentChanged;
+            socket.write(JSON.stringify({ ...found.answer, ready: found.hold.runIds }) + "\n");
+            continue;
+          }
           if (
             closing ||
             socket.destroyed ||
@@ -185,7 +243,7 @@ export async function listenForRestart(
         // attempted its outcome may be unknown, so keep it outside this catch.
         let confirmed = false;
         try {
-          confirmed = (await run(hold.confirm, { signal })) && (await checkSelection(target));
+          confirmed = (await run(hold.confirm, { signal })) && (await stillSelected(target));
         } catch {
           confirmed = false;
         }
