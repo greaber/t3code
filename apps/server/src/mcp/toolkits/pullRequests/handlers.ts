@@ -72,6 +72,7 @@ import {
   type ThreadPullRequestEntry,
   alreadyEndedWatchNext,
   endedWatchFollowsRunsNext,
+  endedWatchRunsUnreadNext,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
   CHILD_PULL_REQUEST_REPORT_NEXT,
   NO_PULL_REQUEST_FORGE,
@@ -425,13 +426,16 @@ const make = Effect.gen(function* () {
     return yield* watches
       .setWatching({ threadId, target: input, watching, until: input.until })
       .pipe(
-        Effect.map((result) =>
+        Effect.map(({ runsUnread, ...result }) =>
           result.state !== undefined
             ? {
                 ...result,
-                next: result.watching
-                  ? endedWatchFollowsRunsNext(result.state)
-                  : alreadyEndedWatchNext(result.state),
+                next:
+                  runsUnread === true
+                    ? endedWatchRunsUnreadNext(result.state)
+                    : result.watching
+                      ? endedWatchFollowsRunsNext(result.state)
+                      : alreadyEndedWatchNext(result.state),
               }
             : result.checksState === "passing"
               ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }

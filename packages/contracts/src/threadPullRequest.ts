@@ -139,11 +139,12 @@ export const ThreadPullRequestWatch = Schema.Struct({
       Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt, owed: Schema.Boolean }),
     ),
   ),
-  /**
-   * When the PR merged or closed. The watch stays on after that only for the runs it owes. Kept on
-   * an `endedWatch` until someone stops it, since results it queued are still wanted.
-   */
+  /** When the PR merged or closed. The watch stays on after that only for the runs it owes. */
   endedAt: Schema.optional(IsoDateTime),
+  /** On an `endedWatch` someone stopped: the results it queued are no longer wanted. */
+  stopped: Schema.optional(Schema.Boolean),
+  /** When the first watch began whose run results still count. Absent means this one. */
+  resultsSince: Schema.optional(IsoDateTime),
   /** The runs on the ended PR's head could not be listed yet, so one may still be unknown. */
   runsUnlisted: Schema.optional(Schema.Boolean),
   /** How long the watch holds its thread. Absent means until every check finished. */

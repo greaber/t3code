@@ -949,6 +949,11 @@ function hasLiveRun(projection: Pick<OrchestrationV2ThreadProjection, "runs">): 
   return projection.runs.some(isLiveRun);
 }
 
+type PullRequestWatchCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "thread.pull-request.watch" }
+>;
+
 function withPullRequestWatch(
   link: ThreadPullRequestLink,
   watch: ThreadPullRequestWatch | undefined,
@@ -957,9 +962,8 @@ function withPullRequestWatch(
   if (watch !== undefined) return { ...rest, watch };
   const ended = previous ?? endedWatch;
   if (ended === undefined) return rest;
-  // Stopping also cancels the results it queued, which `endedAt` would keep.
-  const { endedAt: _at, runsUnlisted: _unlisted, ...stopped } = ended;
-  return { ...rest, endedWatch: stopped };
+  const { runsUnlisted: _, ...stopped } = ended;
+  return { ...rest, endedWatch: { ...stopped, stopped: true } };
 }
 
 function withFinalPullRequestWatch(
@@ -971,12 +975,21 @@ function withFinalPullRequestWatch(
 
 function followingEndedRuns(
   watch: ThreadPullRequestWatch,
-  runs: ReadonlyArray<{ readonly url: string; readonly attempt: number }>,
+  { headSha, runs }: NonNullable<PullRequestWatchCommand["endedRuns"]>,
   now: string,
 ): ThreadPullRequestWatch {
-  const { awaitingBaseline: _baseline, ...rest } = watch;
   return {
-    ...rest,
+    ...watch,
+    // A read already in flight does not know these runs, so its answer must not land.
+    startedAt: now,
+    resultsSince: watch.resultsSince ?? watch.startedAt,
+    ...(headSha !== watch.headSha && {
+      headSha,
+      failedChecks: [],
+      passed: false,
+      passedChecks: [],
+      conflicting: false,
+    }),
     endedAt: watch.endedAt ?? now,
     checksPending: false,
     dispatchedRuns: [
@@ -1270,11 +1283,14 @@ function isStalePullRequestWatchStamp(
           threadPullRequestKeysEqual(ending, stamp),
       ),
     );
-  const stopped =
-    link.watch === undefined && link.endedWatch?.endedAt === undefined && !endedWithNotice;
-  // A new watch on a reopened pull request does not report these again.
-  if (stamp.outlives === "runs") return stopped;
-  const replaced = latestWatch?.startedAt !== stamp.watchStartedAt;
+  if (latestWatch === undefined) return true;
+  const stopped = link.watch === undefined && latestWatch.stopped === true;
+  // A later watch does not report these again, unless someone stopped the one that queued them.
+  if (stamp.outlives === "runs") {
+    const since = latestWatch.resultsSince ?? latestWatch.startedAt;
+    return stopped || Date.parse(stamp.watchStartedAt) < Date.parse(since);
+  }
+  const replaced = latestWatch.startedAt !== stamp.watchStartedAt;
   if (stamp.outlives === "ending") return replaced || stopped;
   // The final notice outlives its watch, but a replacement watch supersedes it.
   if (stamp.watchEnded === true) return replaced;
@@ -1283,7 +1299,7 @@ function isStalePullRequestWatchStamp(
     // A watch the server ended with a final notice still owes the wakes it queued before it.
     (link.watch === undefined && !endedWithNotice) ||
     (link.watch !== undefined && stamp.headSha !== null && link.watch.headSha !== stamp.headSha) ||
-    latestWatch?.endedAt !== undefined ||
+    latestWatch.endedAt !== undefined ||
     pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
   );
 }
@@ -5762,8 +5778,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.type === "thread.pull-request.watch" &&
             endedRuns === undefined &&
             found.watch?.endedAt !== undefined
-              ? withPullRequestWatch(found, undefined)
+              ? withFinalPullRequestWatch(found, found.watch)
               : found;
+          const previous = existing.endedWatch?.stopped === true ? undefined : existing.endedWatch;
           const started =
             command.type === "thread.pull-request-watch.sync"
               ? existing.watch?.startedAt === command.startedAt
@@ -5814,6 +5831,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ...(existing.endedWatch?.checksAwaitedSince !== undefined && {
                         checksAwaitedSince: existing.endedWatch.checksAwaitedSince,
                       }),
+                      ...(previous && {
+                        resultsSince: previous.resultsSince ?? previous.startedAt,
+                      }),
                       remarksThrough: startedAt,
                       remarkIds: [],
                       wakes: 0,
@@ -5828,7 +5848,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.type === "thread.pull-request-watch.sync" && watch === undefined
               ? command.endedWatch
               : undefined;
-          const cancelsQueued = watch === undefined && found.endedWatch?.endedAt !== undefined;
+          const cancelsQueued =
+            command.type === "thread.pull-request.watch" &&
+            !command.watching &&
+            found.endedWatch !== undefined &&
+            found.endedWatch.stopped !== true;
           if (watch === found.watch && links === linked && !cancelsQueued) return thread;
           return {
             ...thread,
@@ -14403,7 +14427,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const pullRequests = thread.pullRequests ?? [];
-    if (pullRequests.some((link) => link.watch !== undefined)) {
+    const queuesResults = (link: ThreadPullRequestLink) =>
+      link.watch !== undefined ||
+      (link.endedWatch !== undefined && link.endedWatch.stopped !== true);
+    if (pullRequests.some(queuesResults)) {
       yield* emitEvent({
         type: "thread.pull-request-synced",
         threadId: thread.id,

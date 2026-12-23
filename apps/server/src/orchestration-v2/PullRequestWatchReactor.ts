@@ -664,19 +664,17 @@ export const make = Effect.gen(function* () {
     const headShaOf = ({ watch }: WatchTarget) => ending?.headSha ?? watch.headSha;
     // The last open read can predate a run started just before the merge.
     const lists = new Map<string, ReadonlyArray<PullRequestDispatchedRun> | null>();
+    const isDue = ({ watch }: WatchTarget) =>
+      watch.endedAt === undefined || watch.runsUnlisted === true;
     for (const target of group.targets) {
       const headSha = headShaOf(target);
-      const due =
-        target.watch.endedAt === undefined
-          ? // Only a host that has listed runs before has any.
-            target.watch.dispatchedRuns !== undefined
-          : target.watch.runsUnlisted === true;
-      if (!due || headSha === null || lists.has(headSha)) continue;
+      if (!isDue(target) || headSha === null || lists.has(headSha)) continue;
       lists.set(headSha, yield* listEndedRuns(group, headSha));
     }
     const listedFor = (target: WatchTarget) => {
       const headSha = headShaOf(target);
-      return headSha === null ? [] : lists.get(headSha);
+      if (headSha === null) return [];
+      return isDue(target) ? lists.get(headSha) : undefined;
     };
     const leftOut = (target: WatchTarget) =>
       owedRunsLeftOut(target.watch, { dispatchedRuns: listedFor(target) ?? null });

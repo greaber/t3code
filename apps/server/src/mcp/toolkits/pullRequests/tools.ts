@@ -280,6 +280,9 @@ export const alreadyEndedWatchNext = (state: "merged" | "closed") =>
 export const endedWatchFollowsRunsNext = (state: "merged" | "closed") =>
   `This PR is already ${state}. The watch stays on only for its unfinished workflow runs and wakes you as each finishes.`;
 
+export const endedWatchRunsUnreadNext = (state: "merged" | "closed") =>
+  `This PR is already ${state}. T3 Code could not read its workflow runs. If you still wait for one, call this again.`;
+
 export const CHECKS_ALREADY_PASSED_WATCH_NEXT =
   "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.";
 

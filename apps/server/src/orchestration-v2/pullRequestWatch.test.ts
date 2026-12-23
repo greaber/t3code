@@ -1666,7 +1666,7 @@ describe("pullRequestWatchEndMessage", () => {
       number: 7,
       url,
       ending: { state: "merged", baseBranch: "main", ...overrides },
-      report: { change: null, waiting: 0, expired: false },
+      report: { change: null, waiting: 0, expired: false, done: true },
     })!;
   const mergeCommitSha = "3b2f958603a51d8c42c4ede02eee7b8cb310b2d9";
 
@@ -1767,6 +1767,16 @@ describe("pullRequestWatchEndMessage", () => {
       assert.isUndefined(found.next.runsUnlisted);
       assert.isTrue(pass(failed.next, [], minute, []).done);
       assert.isTrue(pass(failed.next, [], 10 * minute, null).done);
+      // A run it does know keeps the watch on, but not the retries.
+      const other = pass(owing([1]), [suite(1, "pending")], 0, null);
+      assert.isTrue(other.next.runsUnlisted);
+      const later = pass(other.next, [suite(1, "pending")], 10 * minute, null);
+      assert.isFalse(later.done);
+      assert.isUndefined(later.next.runsUnlisted);
+
+      const wake = tell(failed, { state: "merged", baseBranch: "main" })!;
+      assert.include(wake.text, "was merged into main. T3 Code could not list its workflow runs.");
+      assert.equal(wake.notification.summary, "#7: merged");
     });
 
     it("gives up a day after the merge on a run it still sees unfinished", () => {

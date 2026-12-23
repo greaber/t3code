@@ -3775,7 +3775,10 @@ export const OrchestrationV2Command = Schema.Union([
     checksPending: Schema.optional(Schema.Boolean),
     /** On a merged or closed PR, the unfinished runs to follow; the watch follows nothing else. */
     endedRuns: Schema.optional(
-      Schema.Array(Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt })),
+      Schema.Struct({
+        headSha: TrimmedNonEmptyString,
+        runs: Schema.Array(Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt })),
+      }),
     ),
     link: Schema.optional(
       Schema.Struct({

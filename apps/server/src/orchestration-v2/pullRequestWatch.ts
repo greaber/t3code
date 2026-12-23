@@ -14,7 +14,7 @@ export const PULL_REQUEST_WATCH_WAKE_LIMIT = 10;
 export const PULL_REQUEST_WATCH_NO_CHECKS_MS = 15 * 60_000;
 /** A run can stay queued forever, and its watch must not hold a merged thread that long. */
 const ENDED_RUNS_LIMIT_MS = 24 * 60 * 60_000;
-/** With no run known, a list that keeps failing is not worth holding the thread for longer. */
+/** A list that keeps failing is not worth holding the thread for longer. */
 const UNLISTED_RUNS_LIMIT_MS = 10 * 60_000;
 const LISTED_ITEMS = 10;
 const SNIPPET_LENGTH = 200;
@@ -176,7 +176,9 @@ export function evaluateEndedPullRequestWatch(
   });
   const endedAt = watch.endedAt ?? DateTime.formatIso(DateTime.makeUnsafe(now));
   const age = now - Date.parse(endedAt);
-  const runsUnlisted = read.listed === undefined ? watch.runsUnlisted === true : listed === null;
+  const runsUnlisted =
+    age < UNLISTED_RUNS_LIMIT_MS &&
+    (read.listed === undefined ? watch.runsUnlisted === true : listed === null);
   // A failed read says nothing about the run, so only a much older end gives up on one unread.
   const readUrls = new Set([...(listed ?? []), ...read.followed.runs].map((run) => run.url));
   const allRead = (next ?? []).every((run) => !run.owed || readUrls.has(run.url));
@@ -197,7 +199,7 @@ export function evaluateEndedPullRequestWatch(
     change,
     waiting,
     expired,
-    done: expired || (waiting === 0 && (!runsUnlisted || age >= UNLISTED_RUNS_LIMIT_MS)),
+    done: expired || (waiting === 0 && !runsUnlisted),
   };
 }
 
@@ -718,10 +720,10 @@ export function pullRequestWatchEndMessage(input: {
     PullRequestDetail,
     "state" | "baseBranch" | "mergeCommitSha" | "mergedBy"
   > | null;
-  readonly report: Omit<EndedPullRequestReport, "next" | "done">;
+  readonly report: Omit<EndedPullRequestReport, "next">;
 }): PullRequestWatchWake | null {
   const { ending } = input;
-  const { change, waiting, expired } = input.report;
+  const { change, waiting, expired, done } = input.report;
   if (ending === null && change === null && !expired) return null;
   const merged = ending?.state === "merged";
   const how =
@@ -735,10 +737,12 @@ export function pullRequestWatchEndMessage(input: {
           ].join("")
         : "was closed without merging";
   const watching = expired
-    ? `. T3 Code stopped waiting for ${runCount(waiting)} started by hand that did not finish within a day.`
+    ? `. T3 Code stopped waiting for ${runCount(waiting)} started by hand that had not finished a day later.`
     : waiting > 0
       ? `. ${runCount(waiting)} started by hand ${waiting === 1 ? "is" : "are"} still running, and T3 Code wakes you as each finishes. Call unwatch_pull_request if you do not need the results.`
-      : ", so T3 Code stopped watching it.";
+      : done
+        ? ", so T3 Code stopped watching it."
+        : ". T3 Code could not list its workflow runs. It tries again for a few minutes, and wakes you if one started by hand finishes.";
   const failed = expired || (change !== null && runsFailed(change));
   return {
     text: [
@@ -760,7 +764,7 @@ export function pullRequestWatchEndMessage(input: {
       summary: `#${input.number}: ${[
         ...(ending === null ? [] : [merged ? "merged" : "closed"]),
         ...(change === null ? [] : [SUMMARY["runs-finished"]]),
-        ...(waiting > 0 && !expired ? [] : ["stopped watching"]),
+        ...(done ? ["stopped watching"] : []),
       ].join(", ")}`,
     },
   };

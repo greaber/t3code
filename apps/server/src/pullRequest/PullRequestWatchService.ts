@@ -68,6 +68,8 @@ export class PullRequestWatchService extends Context.Service<
         readonly wasWatching: boolean;
         /** Set when the PR already ended, so no watch was registered. */
         readonly state?: "merged" | "closed";
+        /** The ended PR's runs could not be read, so one may still be running unwatched. */
+        readonly runsUnread?: boolean;
         /** CI as the start read saw it. Checks that already passed never wake the watch. */
         readonly checksState?: PullRequestChecksState;
       },
@@ -143,23 +145,39 @@ const make = Effect.gen(function* () {
             : Effect.fail(new PullRequestWatchFailedError({ cause })),
         ),
       );
-    const owesRuns = before?.watch?.dispatchedRuns?.some((run) => run.owed) === true;
     // A watch on an ended PR has only its unfinished runs left to report.
     const alreadyEnded = Effect.fnUntraced(function* (state: "merged" | "closed") {
       const reference = { projectId: thread.projectId, ...target };
-      const running = yield* pullRequests.detail({ ...reference, allowStale: true }).pipe(
+      const read = pullRequests.detail({ ...reference, allowStale: false });
+      const ended = yield* read.pipe(
+        // A detail cached before the PR ended can miss its last push.
+        Effect.filterOrElse(
+          (detail) => detail.state !== "open",
+          () => pullRequests.invalidate({ reference }).pipe(Effect.andThen(read)),
+        ),
         Effect.flatMap(({ headSha }) =>
           headSha == null
-            ? Effect.succeed([])
-            : pullRequests.dispatchedRuns({ ...reference, headSha }),
+            ? Effect.succeed(null)
+            : pullRequests.dispatchedRuns({ ...reference, headSha }).pipe(
+                Effect.map((runs) => ({
+                  headSha,
+                  runs: runs
+                    .filter((run) => run.status === "pending")
+                    .map(({ url, attempt }) => ({ url, attempt })),
+                })),
+              ),
         ),
-        Effect.map((runs) => runs.filter((run) => run.status === "pending")),
-        Effect.orElseSucceed(() => []),
+        Effect.orElseSucceed(() => undefined),
       );
-      if (running.length > 0) {
-        yield* setWatch({ endedRuns: running.map(({ url, attempt }) => ({ url, attempt })) });
-      }
-      return { ...target, watching: owesRuns || running.length > 0, wasWatching, state };
+      const follows = ended != null && ended.runs.length > 0;
+      if (follows) yield* setWatch({ endedRuns: ended });
+      return {
+        ...target,
+        watching: wasWatching || follows,
+        wasWatching,
+        state,
+        ...(ended === undefined && { runsUnread: true }),
+      };
     });
     // A closed snapshot still gets a read below, since the PR may have reopened.
     if (watching && before?.snapshot?.state === "merged") return yield* alreadyEnded("merged");
