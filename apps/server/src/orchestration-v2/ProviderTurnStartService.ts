@@ -2167,8 +2167,10 @@ export const layer: Layer.Layer<
             handoff.delivery?.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
             handoff.delivery?.status === "pending",
         );
-        const rejectedHistory = yield* Effect.gen(function* () {
-          if (session.driver !== "codex" && session.driver !== "claudeAgent") return false;
+        const rejectedHistoryKind = yield* Effect.gen(function* () {
+          if (session.driver !== "codex" && session.driver !== "claudeAgent") {
+            return "none" as const;
+          }
           const acceptedAttemptIds = new Set(
             projection.providerTurns
               .filter(isDeliveredProviderTurn)
@@ -2187,14 +2189,14 @@ export const layer: Layer.Layer<
               previous.status !== "interrupted" &&
               previous.status !== "cancelled")
           )
-            return false;
+            return "none" as const;
           const previousAttempt = projection.attempts.find(
             (source) => source.id === previous.activeAttemptId,
           );
-          if (previousAttempt === undefined) return false;
+          if (previousAttempt === undefined) return "none" as const;
           if (previousAttempt.nativeThreadId !== undefined) {
             if (previousAttempt.nativeThreadId !== providerThread.nativeThreadRef?.nativeId)
-              return false;
+              return "none" as const;
           } else if (
             projection.contextHandoffs.some(
               (handoff) =>
@@ -2204,19 +2206,39 @@ export const layer: Layer.Layer<
                 handoff.coveredRunOrdinals.to >= previous.ordinal,
             )
           )
-            return false;
+            return "none" as const;
+          const previousLatestTurn = latestProviderTurnForAttempt(
+            projection.providerTurns,
+            previousAttempt.id,
+          );
           // The native resume RPC can succeed while persisted input still rejects every turn.
-          return (yield* projectionStore.getTurnStartHistory(input.threadId, [previous.id])).some(
+          const previousHistory = yield* projectionStore.getTurnStartHistory(input.threadId, [
+            previous.id,
+          ]);
+          const hasCodexRejectedInput =
+            session.driver === "codex" &&
+            previousHistory.some(
+              (item) =>
+                item.type === "error" &&
+                item.nodeId === previous.rootNodeId &&
+                (item.failure.code === "invalid_encrypted_content" ||
+                  classifyCodexManagedError(item.failure.message)?.code ===
+                    "invalid_encrypted_content" ||
+                  isCodexRejectedAudioInput(item.failure)),
+            );
+          if (hasCodexRejectedInput) return "codex_input" as const;
+          // Only treat a prior run as cyber-poisoned when its latest turn ended with a cyber block,
+          // so a run that recovered in-run onto a healthy session and later stopped/failed keeps it.
+          const hasLatestTurnCyberBlock = previousHistory.some(
             (item) =>
               item.type === "error" &&
               item.nodeId === previous.rootNodeId &&
-              (isCyberBlockFailure(item.failure) ||
-                (session.driver === "codex" &&
-                  (item.failure.code === "invalid_encrypted_content" ||
-                    classifyCodexManagedError(item.failure.message)?.code ===
-                      "invalid_encrypted_content" ||
-                    isCodexRejectedAudioInput(item.failure)))),
+              (previousLatestTurn === undefined ||
+                item.providerTurnId === null ||
+                item.providerTurnId === previousLatestTurn.id) &&
+              isCyberBlockFailure(item.failure),
           );
+          return hasLatestTurnCyberBlock ? ("cyber" as const) : ("none" as const);
         });
         const failForPendingWork = loadFromProvider(
           Effect.fail(
@@ -2229,9 +2251,15 @@ export const layer: Layer.Layer<
             }),
           ),
         );
-        if (rejectedHistory && (yield* hasPendingWork(providerThread))) {
+        const pendingWorkForRejectedHistory =
+          rejectedHistoryKind !== "none" && (yield* hasPendingWork(providerThread));
+        if (rejectedHistoryKind === "codex_input" && pendingWorkForRejectedHistory) {
           return yield* failForPendingWork;
         }
+        // Keep the live session when background work is still running after a cyber block instead of blocking follow-ups.
+        const rejectedHistory =
+          rejectedHistoryKind === "codex_input" ||
+          (rejectedHistoryKind === "cyber" && !pendingWorkForRejectedHistory);
         // A provider that cannot truncate rolls back into a fresh native session holding none of the kept turns.
         const nativeSessionLacksKeptTurns =
           !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
@@ -2693,8 +2721,12 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
-      const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
-        function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+      const startWithHandoffsInternal = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
+        function* (
+          turnInput: Parameters<typeof session.startTurn>[0],
+          compact = false,
+          textOverride?: string,
+        ) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const delivery = yield* deliverContextHandoffs({
@@ -2714,7 +2746,16 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (!(yield* isCurrentAttemptInStatus("running"))) {
+            yield* delivery.unsent.pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("Failed to restore unsent context handoffs", {
+                  runId: run.id,
+                }),
+              ),
+            );
+            return false;
+          }
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
@@ -2747,12 +2788,12 @@ export const layer: Layer.Layer<
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
-          const turnMessageText = turnInput.message.text;
+          const baseMessageText = textOverride ?? userText;
           const requestText =
-            turnInput.resume && prompted && turnMessageText === ""
+            turnInput.resume && prompted && baseMessageText === ""
               ? RESUME_PROMPT
-              : turnMessageText;
-          const text = slashCommand ? turnMessageText : withInlineContext(context, requestText);
+              : baseMessageText;
+          const text = slashCommand ? baseMessageText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2771,9 +2812,9 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === turnMessageText
+                  ...(text === baseMessageText
                     ? {}
-                    : { inlineContextLength: text.length - turnMessageText.length }),
+                    : { inlineContextLength: text.length - baseMessageText.length }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -2826,6 +2867,7 @@ export const layer: Layer.Layer<
               );
             }),
           );
+          return true;
         },
         Effect.mapError((cause) =>
           cause._tag === "ProviderAdapterTurnStartError"
@@ -2839,6 +2881,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const startWithHandoffs = (
+        turnInput: Parameters<typeof session.startTurn>[0],
+        compact = false,
+      ) => startWithHandoffsInternal(turnInput, compact).pipe(Effect.asVoid);
       // The start, not the resume, found the native session gone (resume was skipped for a loaded
       // thread), and nothing was prompted. Recover as a failed resume does, within this run.
       const recoverLostNativeSession = Effect.fn(
@@ -2963,8 +3009,37 @@ export const layer: Layer.Layer<
               }) {
                 if (
                   !(yield* isCurrentAttemptInStatus("running")) ||
-                  (yield* hasPendingWork(recovery.providerThread))
+                  (yield* runControls.hasUnpairedRunInterruptRequest()) ||
+                  (yield* hasPendingWork(recovery.providerThread)) ||
+                  (recovery.turnInput.message.createdBy === "agent" &&
+                    recovery.turnInput.message.creationSource === "provider")
                 ) {
+                  return undefined;
+                }
+                const currentRunState = yield* projectionStore.getThreadRecords(
+                  input.threadId,
+                  ["nodes", "subagents", "turnItems"],
+                  { turnItemRunIds: [run.id] },
+                );
+                const currentRunAllItems = currentRunState.turnItems.filter(
+                  (item) => item.runId === run.id,
+                );
+                // Decline replay if the run already spawned delegated/dynamic work or received an accepted steer
+                // that cannot be faithfully re-sent without risking duplicate actions or losing user changes.
+                const hasUnreplayableRunState =
+                  currentRunState.nodes.some(
+                    (node) => node.runId === run.id && node.id !== rootNode.id,
+                  ) ||
+                  currentRunState.subagents.some((subagent) => subagent.runId === run.id) ||
+                  currentRunAllItems.some(
+                    (item) =>
+                      item.type === "dynamic_tool" ||
+                      item.type === "subagent" ||
+                      item.type === "web_search" ||
+                      (item.type === "user_message" &&
+                        item.messageId !== recovery.turnInput.message.messageId),
+                  );
+                if (hasUnreplayableRunState) {
                   return undefined;
                 }
                 yield* Effect.logWarning("Recovering provider context in a fresh native session", {
@@ -2999,32 +3074,39 @@ export const layer: Layer.Layer<
                 }
                 const createdAt = yield* DateTime.now;
                 const history = yield* projectionStore.getTurnStartHistory(input.threadId);
-                const boundary = contextBoundaryOrdinal({
-                  runs: projection.runs,
-                  turnItems: history,
-                });
-                const from = Math.max(1, boundary);
-                const priorCleanItems = [
-                  ...(boundary === 0
-                    ? (yield* ContextHandoffService.readInheritedHandoffItems(
-                        projectionStore,
-                        projection.thread,
-                      )).filter((item) => !isCyberRefusalTurnItem(item))
-                    : []),
-                  ...history.filter(
-                    (item) =>
-                      !isCyberRefusalTurnItem(item) &&
-                      (item.runId === null
-                        ? boundary === 0
-                        : projection.runs.some(
-                            (source) =>
-                              source.id === item.runId &&
-                              source.ordinal >= boundary &&
-                              source.ordinal < run.ordinal &&
-                              source.status !== "rolled_back",
-                          )),
-                  ),
-                ];
+                let from: number;
+                let priorCleanItems: ReadonlyArray<OrchestrationV2TurnItem>;
+                if (run.freshContext === true) {
+                  from = run.ordinal;
+                  priorCleanItems = [];
+                } else {
+                  const boundary = contextBoundaryOrdinal({
+                    runs: projection.runs,
+                    turnItems: history,
+                  });
+                  from = Math.max(1, boundary);
+                  priorCleanItems = [
+                    ...(boundary === 0
+                      ? (yield* ContextHandoffService.readInheritedHandoffItems(
+                          projectionStore,
+                          projection.thread,
+                        )).filter((item) => !isCyberRefusalTurnItem(item))
+                      : []),
+                    ...history.filter(
+                      (item) =>
+                        !isCyberRefusalTurnItem(item) &&
+                        (item.runId === null
+                          ? boundary === 0
+                          : projection.runs.some(
+                              (source) =>
+                                source.id === item.runId &&
+                                source.ordinal >= boundary &&
+                                source.ordinal < run.ordinal &&
+                                source.status !== "rolled_back",
+                            )),
+                    ),
+                  ];
+                }
                 const currentRunCleanItems = history.filter(
                   (item) => item.runId === run.id && !isCyberRefusalTurnItem(item),
                 );
@@ -3193,6 +3275,16 @@ export const layer: Layer.Layer<
                   runId: run.id,
                   activeAttemptId: attempt.id,
                   expectedStatus: "running",
+                  unlessInterruptRequested: {
+                    requestId: idAllocator.derive.runSignalTurnItem({
+                      runId: run.id,
+                      signal: "interrupt-request",
+                    }),
+                    resultId: idAllocator.derive.runSignalTurnItem({
+                      runId: run.id,
+                      signal: "interrupt-result",
+                    }),
+                  },
                   events: [
                     ...recoveryEvents,
                     ...(yield* Effect.forEach(
@@ -3226,6 +3318,7 @@ export const layer: Layer.Layer<
                 });
                 if (!recoveryWrite.committed) return undefined;
                 if (cyberHandoff !== undefined) {
+                  resumeFellBack = true;
                   effectiveHandoffs = [
                     cyberHandoff,
                     ...effectiveHandoffs.filter(
@@ -3239,30 +3332,36 @@ export const layer: Layer.Layer<
                   providerThread: recoveredThread,
                   budget: freshContext.budget,
                   deliveredItemIds: freshContext.deliveredItemIds,
-                  retryHandoff: { handoffs: [], attachments: [] },
+                  retryHandoff:
+                    run.freshContext === true
+                      ? { handoffs: [], attachments: [] }
+                      : yield* prepareRetryHandoff(freshContext),
                 };
                 yield* inlineDeliveryLock.withPermits(1)(
                   Effect.sync(() => {
                     promptDroppedOnTerminal = false;
                   }),
                 );
-                const recoveryMessage = hasCurrentRunProgress
-                  ? {
-                      ...recovery.turnInput.message,
-                      text: "The previous session hit a safeguard block before finishing. Stay within the original request from the handed-off history above and continue from where you left off using a different step without repeating the blocked step verbatim; skip any sub-step that cannot run and note what was skipped.",
-                      attachments: [],
-                    }
-                  : recovery.turnInput.message;
+                const recoveryTextOverride = hasCurrentRunProgress
+                  ? [
+                      "The previous session hit a safeguard block before finishing. Continue the original request below using the handed-off progress above, taking a different step without repeating the blocked step verbatim; skip any sub-step that cannot run and note what was skipped.",
+                      userText,
+                    ]
+                      .filter((part) => part !== "")
+                      .join("\n\n")
+                  : undefined;
                 const { restartContinuationOfRunId: _ignoredRestart, ...baseTurnInput } =
                   recovery.turnInput;
-                const started = yield* startWithHandoffs({
-                  ...baseTurnInput,
-                  providerThread: recoveredThread,
-                  providerTurnOrdinal: recovery.providerTurnOrdinal,
-                  nativeThreadHasTurns: false,
-                  message: recoveryMessage,
-                }).pipe(
-                  Effect.as(true),
+                const started = yield* startWithHandoffsInternal(
+                  {
+                    ...baseTurnInput,
+                    providerThread: recoveredThread,
+                    providerTurnOrdinal: recovery.providerTurnOrdinal,
+                    nativeThreadHasTurns: false,
+                  },
+                  false,
+                  recoveryTextOverride,
+                ).pipe(
                   Effect.catchCauseIf(
                     (cause) => !Cause.hasInterruptsOnly(cause),
                     (cause) =>

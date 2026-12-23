@@ -500,4 +500,22 @@ it("classifies cyber block failures and synthetic refusal turn items precisely",
       streaming: false,
     }),
   );
+  assert.isFalse(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:quoted-inline"),
+      text: "The logs showed API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`. Here is the fix.",
+      streaming: false,
+    }),
+  );
+  assert.isFalse(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:quoted-multiline"),
+      text: "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`\n\nI updated the filter to ignore this.",
+      streaming: false,
+    }),
+  );
 });

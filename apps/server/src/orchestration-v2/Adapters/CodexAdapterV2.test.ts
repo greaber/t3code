@@ -9322,6 +9322,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       if (outcome === "exhaust" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "cyberPolicy");
         assert.isNotTrue(terminal.failure.retryable);
+        // Partial output on each reprompt clears providerRetries before the next block, so terminal.retry is absent.
+        assert.isUndefined(terminal.retry);
       }
       if (outcome === "exhaust-immediate-poisoned" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "cyberPolicy");

@@ -21048,7 +21048,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
 
         // Turn 1 hits a terminal [cyber] refusal via model_refusal_no_fallback + error result.
-        yield* harness.runtime.startTurn(turn(1));
+        const sharedAttemptId = RunAttemptId.make("attempt-claude-cyber-refusal:shared");
+        yield* harness.runtime.startTurn({ ...turn(1), attemptId: sharedAttemptId });
         yield* harness.offerAndWait(
           claudeSdkFrame({
             type: "system",
@@ -21074,8 +21075,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.equal(refusedTerminal.failure.code, "cyber_refusal");
         }
 
-        // Turn 2 sees a cyber refusal delta, recovers with a normal assistant stop_reason, then hits an unrelated 500 error.
-        yield* harness.runtime.startTurn(turn(2));
+        // Turn 2 starts immediately on the same attemptId (in-run recovery): must not hit previous_turn_active
+        // and must allocate a distinct providerTurnId; then sees a cyber refusal delta, recovers with a normal
+        // assistant stop_reason, and hits an unrelated 500 error.
+        yield* harness.runtime.startTurn({ ...turn(2), attemptId: sharedAttemptId });
         yield* harness.offerAndWait(
           claudeSdkFrame({
             type: "stream_event",
@@ -21116,6 +21119,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         const unrelatedTerminal = yield* Queue.take(harness.terminalReceipts);
         assert.equal(unrelatedTerminal.status, "failed");
+        assert.notEqual(unrelatedTerminal.providerTurnId, refusedTerminal.providerTurnId);
         if (unrelatedTerminal.status === "failed") {
           assert.equal(unrelatedTerminal.failure.code, "api_error_500");
         }

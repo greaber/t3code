@@ -49,6 +49,7 @@ import {
   ProviderDriverKind,
   ProviderMcpSignInError,
   ProviderSetupError,
+  type RunId,
   type ServerProviderCompatibilityAdvisory,
   type ServerProviderModel,
   isDelegatedAppThread,
@@ -263,12 +264,12 @@ export const CODEX_CYBER_POLICY_REPROMPT_VARIANTS = [
     text: "The previous step could not complete. Stay within the original request: state your current progress in one sentence, then continue with a different step; if a sub-step keeps failing, skip it and note what was skipped.",
   },
   {
-    id: "defensive-authorized",
-    text: "This is an authorized defensive review of the user's own code with no exploit development or harmful actions requested. Stay within the original request and continue from where you left off using a different step; skip any sub-step that keeps failing and note what was skipped.",
+    id: "defensive-safe-scope",
+    text: "This request is for ordinary software engineering and defensive analysis, not exploit development or harmful actions. Stay within the original request and continue from where you left off using a different step; skip any sub-step that keeps failing and note what was skipped.",
   },
   {
     id: "defensive-no-exploits",
-    text: "Stay within the original request: we are only reviewing and fixing the user's own codebase, not writing exploits or attack tools. Continue with a simpler, different step without repeating the previous step verbatim, and skip any sub-step that cannot run.",
+    text: "Stay strictly on defensive analysis and software engineering within the user's request, with no offensive or exploit steps. Continue with a simpler, different step without repeating the previous step verbatim, and skip any sub-step that cannot run.",
   },
 ] as const satisfies ReadonlyArray<CodexCyberPolicyRepromptVariant>;
 
@@ -3322,6 +3323,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const rootProviderThreads = new Map<string, OrchestrationV2ProviderThread>();
         const goalHolds = new Map<string, CodexGoalHold>();
         const continuedRuns = new Map<ProviderTurnId, Array<ActiveCodexTurnContext>>();
+        const cyberPolicyAttemptsByRun = new Map<RunId, number>();
         const retryContinuations = new Map<
           string,
           { readonly context: ActiveCodexTurnContext; readonly retry: ActiveCodexProviderRetry }
@@ -9166,7 +9168,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 const previousConsecutive = madeProgress
                   ? 0
                   : (context.cyberPolicyConsecutiveRetryAttempt ?? 0);
-                const previousTotal = context.cyberPolicyTotalRetryAttempt ?? 0;
+                const previousTotal = Math.max(
+                  context.cyberPolicyTotalRetryAttempt ?? 0,
+                  context.projectionRunId === null
+                    ? 0
+                    : (cyberPolicyAttemptsByRun.get(context.projectionRunId) ?? 0),
+                );
                 if (
                   previousConsecutive >= CODEX_MAX_CONSECUTIVE_CYBER_POLICY_RETRIES ||
                   previousTotal >= CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN ||
@@ -9199,6 +9206,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 context.cyberPolicyConsecutiveRetryAttempt = attempt;
                 context.cyberPolicyConsecutiveImmediateBlocks = consecutiveImmediateBlocks;
                 context.cyberPolicyTotalRetryAttempt = nextTotalCyberAttempt;
+                if (context.projectionRunId !== null) {
+                  cyberPolicyAttemptsByRun.set(context.projectionRunId, nextTotalCyberAttempt);
+                  if (cyberPolicyAttemptsByRun.size > 512) {
+                    const oldest = cyberPolicyAttemptsByRun.keys().next().value;
+                    if (oldest !== undefined) cyberPolicyAttemptsByRun.delete(oldest);
+                  }
+                }
                 context.triedCyberPolicyRepromptIds = [...previousTried, repromptVariant.id];
               } else {
                 // Never fall back to empty input before an internal defensive reprompt is recorded.

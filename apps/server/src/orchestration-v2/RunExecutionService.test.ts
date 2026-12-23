@@ -5658,8 +5658,11 @@ it.effect.each(["recovers", "second-block-stops"] as const)(
       }).pipe(Effect.provide(layerTest));
 
       assert.deepEqual(yield* Ref.get(recoveryCalls), [2]);
-      const runUpdates = (yield* Ref.get(writes)).filter((event) => event.type === "run.updated");
+      const recordedWrites = yield* Ref.get(writes);
+      const runUpdates = recordedWrites.filter((event) => event.type === "run.updated");
       assert.lengthOf(runUpdates, 1);
       assert.equal(runUpdates[0]?.payload.status, mode === "recovers" ? "completed" : "failed");
+      const attemptUpdates = recordedWrites.filter((event) => event.type === "run-attempt.updated");
+      assert.equal(attemptUpdates.at(-1)?.payload.nativeThreadId, "native-fresh");
     }),
 );

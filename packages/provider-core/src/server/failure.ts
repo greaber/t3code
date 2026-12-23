@@ -465,7 +465,8 @@ export function makeProviderRetryTurnItem(input: {
 }
 
 const CLAUDE_CYBER_REFUSAL_DETAIL = /\bDetails:\s*`?\[cyber\]`?/iu;
-const CLAUDE_CYBER_REFUSAL_SYNTHETIC_PREFIX = /(?:API Error:|safeguards flagged)/iu;
+const CLAUDE_CYBER_REFUSAL_SYNTHETIC_MESSAGE =
+  /^\s*API Error:[^\n]*\bDetails:\s*`?\[cyber\]`?[\s.]*$/iu;
 
 export function isCyberBlockFailure(
   failure: OrchestrationV2ProviderFailure | null | undefined,
@@ -484,10 +485,7 @@ export function isCyberRefusalTurnItem(item: OrchestrationV2TurnItem): boolean {
     return isCyberBlockFailure(item.failure);
   }
   if (item.type === "assistant_message") {
-    return (
-      CLAUDE_CYBER_REFUSAL_DETAIL.test(item.text) &&
-      CLAUDE_CYBER_REFUSAL_SYNTHETIC_PREFIX.test(item.text)
-    );
+    return CLAUDE_CYBER_REFUSAL_SYNTHETIC_MESSAGE.test(item.text);
   }
   return false;
 }
