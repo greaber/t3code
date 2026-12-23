@@ -1,33 +1,32 @@
 // @effect-diagnostics nodeBuiltinImport:off - raw sockets speak SOCKS5 to the proxy.
-import { describe, expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { beforeEach, describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as NodeDns from "node:dns";
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 
-import { publicProxy } from "./publicProxy.ts";
+import { publicProxy as makePublicProxy } from "./publicProxy.ts";
+
+const publicProxy = Effect.provide(makePublicProxy, NodeServices.layer);
 
 const OWN_PUBLIC_IPV4 = "198.51.100.7";
-vi.mock("node:os", async (importOriginal) => {
-  const actual = await importOriginal<typeof NodeOS>();
-  return {
-    ...actual,
-    networkInterfaces: () => ({
-      ...actual.networkInterfaces(),
-      "t3-test": [
-        {
-          address: OWN_PUBLIC_IPV4,
-          netmask: "255.255.255.0",
-          family: "IPv4",
-          mac: "00:00:00:00:00:00",
-          internal: false,
-          cidr: `${OWN_PUBLIC_IPV4}/24`,
-        },
-      ],
-    }),
-  };
+const network = vi.hoisted(() => ({ reads: 0, read: undefined as unknown }));
+vi.mock("../environment/networkInterfaces.ts", () => ({
+  readNetworkInterfaces: Effect.suspend(() => {
+    network.reads++;
+    return network.read as Effect.Effect<unknown>;
+  }),
+}));
+const held = Object.values(NodeOS.networkInterfaces()).flatMap((entries) => entries ?? []);
+beforeEach(() => {
+  network.reads = 0;
+  network.read = Effect.succeedSome({
+    all: [...held, { address: OWN_PUBLIC_IPV4, family: "IPv4", internal: false }],
+  });
 });
 
 // Clash and Mihomo answer every name from 198.18.0.0/16 in fake-IP mode.
@@ -139,9 +138,10 @@ describe("publicProxy", () => {
   it.effect("refuses every address this machine holds, even a public one", () =>
     Effect.gen(function* () {
       const { port } = yield* publicProxy;
-      const own = Object.values(NodeOS.networkInterfaces())
-        .flatMap((entries) => entries ?? [])
-        .filter((entry) => !entry.internal && !entry.address.startsWith("fe80"));
+      const own = [
+        { address: OWN_PUBLIC_IPV4, family: "IPv4" },
+        ...held.filter((entry) => !entry.internal && !entry.address.startsWith("fe80")),
+      ];
       const targets = own.flatMap((entry) =>
         entry.family === "IPv6"
           ? [ipv6Target(entry.address, 80)]
@@ -156,6 +156,51 @@ describe("publicProxy", () => {
         socket.destroy();
         expect(code).toBe(2);
       }
+    }),
+  );
+
+  it.effect("lets nothing through while it can't tell its own addresses, and asks once", () =>
+    Effect.gen(function* () {
+      network.read = Effect.succeedNone;
+      const { port } = yield* publicProxy;
+      const codes = yield* Effect.forEach(
+        [80, 81, 82],
+        (target) => connectThrough(port, ipv4Target("203.0.113.9", target)),
+        { concurrency: "unbounded" },
+      );
+      for (const { code, socket } of codes) {
+        socket.destroy();
+        expect(code).toBe(2);
+      }
+      expect(network.reads).toBe(1);
+    }),
+  );
+
+  it.effect("ends its open read and connection together with the capture", () =>
+    Effect.gen(function* () {
+      const reading = yield* Deferred.make<void>();
+      const ended = yield* Deferred.make<void>();
+      network.read = Deferred.succeed(reading, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Deferred.succeed(ended, undefined)),
+      );
+      const socket = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { port } = yield* publicProxy;
+          const client = NodeNet.connect(port, "127.0.0.1");
+          client.on("error", () => {});
+          client.write(Buffer.from([5, 1, 0]));
+          client.write(Buffer.concat([Buffer.from([5, 1, 0]), ipv4Target("203.0.113.9", 80)]));
+          yield* Deferred.await(reading);
+          return client;
+        }),
+      );
+      yield* Deferred.await(ended);
+      yield* Effect.callback<void>((resume) => {
+        if (socket.closed) return resume(Effect.void);
+        socket.once("close", () => resume(Effect.void));
+        socket.resume();
+      });
     }),
   );
 

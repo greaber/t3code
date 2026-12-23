@@ -408,6 +408,7 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,
+      ProviderContinuationRequests.layer,
     ),
   ),
 );

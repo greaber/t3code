@@ -17,6 +17,10 @@ import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { handoffTurn, idleHandoffRun } from "./ProviderHandoff.ts";
+import {
+  ProviderContinuationRequests,
+  type ProviderContinuationRequest,
+} from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Recovery from "./ProviderRuntimeRecoveryService.ts";
 import { makeRestartAdmission } from "./RestartAdmission.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
@@ -559,6 +563,7 @@ describe("a restart the server decides itself", () => {
   ) {
     const admission = makeRestartAdmission();
     const calls: string[] = [];
+    const open = new Set<ProviderContinuationRequest>();
     const reservation = (id: string) => ({
       check: () => Effect.succeed(options.check?.(id)),
       holdTools: (waitMs: number) =>
@@ -592,11 +597,12 @@ describe("a restart the server decides itself", () => {
             getRecoveryThreadIds: () =>
               Effect.succeed(Object.keys(projections).map((id) => ThreadId.make(id))),
             getRuntimeRecoveryProjection: (id) => Effect.succeed(projections[id]!),
-            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>() =>
+            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>(id: ThreadId) =>
               Effect.succeed({
                 turnItems: [],
                 attempts: [],
                 providerTurns: [],
+                subagents: projections[id]?.subagents ?? [],
               } as unknown as ProjectionStore.ProjectionRecords<K>),
             getHostedSessionIds: () =>
               Effect.succeed(
@@ -613,6 +619,11 @@ describe("a restart the server decides itself", () => {
                   .filter(([id]) => !skip.has(id))
                   .map(([threadId, count]) => ({ agent: "acp", threadId, programs: named(count) }));
               }),
+          }),
+          Layer.succeed(ProviderContinuationRequests, {
+            offer: () => Effect.void,
+            take: Effect.never,
+            open,
           }),
           Layer.mock(EventSink.EventSinkV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
@@ -639,7 +650,7 @@ describe("a restart the server decides itself", () => {
     const question = { otherWork: Effect.succeed([]), nextAdopts: Effect.succeed(() => true) };
     /** The server takes new work again. */
     const accepts = admission.track(Effect.succeed(true), Effect.succeed(false));
-    return { layer, calls, question, accepts, projections };
+    return { layer, calls, question, accepts, projections, open };
   }
 
   const answerFor = (
@@ -701,6 +712,159 @@ describe("a restart the server decides itself", () => {
       assert.deepEqual(answer.cuts, { antigravity: { running: 1, continued: 0 } });
       assert.isFalse(answer.allowed);
     }),
+  );
+
+  const asks = (tool: Overrides = {}, question: Overrides = {}) => ({
+    runtimeRequests: [
+      {
+        id: "ask",
+        kind: "user_input",
+        status: "pending",
+        nodeId: "question",
+        providerTurnId: "turn-g",
+        nativeRequestRef: { driver: "antigravity", nativeId: "question-g" },
+        responseCapability: { type: "live", providerSessionId: "session-g" },
+      },
+    ],
+    turnItems: [
+      item("dynamic_tool", {
+        status: "pending",
+        ordinal: 1,
+        toolName: "Run ask_question",
+        providerTurnId: "turn-g",
+        ...tool,
+      }),
+      item("user_input_request", {
+        status: "waiting",
+        ordinal: 2,
+        providerTurnId: "turn-g",
+        requestId: "ask",
+        nodeId: "question",
+        questions: [{ id: "q1", question: "Which branch?" }],
+        ...question,
+      }),
+    ],
+  });
+  const asked = asks();
+  const other = (kind: string, type = "live") => ({
+    ...asked.runtimeRequests[0],
+    id: "other",
+    kind,
+    nodeId: "other",
+    responseCapability: { type },
+  });
+  const inThread = (change: Overrides) => ({
+    ...asked,
+    thread: { ...thread("g", "antigravity").thread, ...change },
+  });
+  const beside = (field: "runtimeRequests" | "turnItems", entry: Overrides) => ({
+    ...asked,
+    [field]: [...asked[field], entry],
+  });
+  const alone = thread("g", "antigravity");
+
+  it.effect.each([
+    ["nothing else", asked, true],
+    [
+      "an older question that a restart kept",
+      beside("runtimeRequests", other("user_input", "message")),
+      false,
+    ],
+    [
+      "another agent",
+      {
+        ...asked,
+        runtimeRequests: asked.runtimeRequests.map((request) => ({
+          ...request,
+          nativeRequestRef: { driver: "cursor", nativeId: "question-g" },
+        })),
+      },
+      false,
+      "cursor",
+    ],
+    [
+      "a conversation nobody can resume",
+      {
+        ...asked,
+        providerThreads: [
+          {
+            ...alone.providerThreads[0],
+            nativeThreadRef: { ...alone.providerThreads[0]?.nativeThreadRef, strength: "weak" },
+          },
+        ],
+      },
+      false,
+    ],
+    [
+      "a queued message",
+      { ...asked, runs: [...alone.runs, { ...alone.runs[0], id: "next", status: "queued" }] },
+      false,
+    ],
+    [
+      "a subagent of its own",
+      { ...asked, subagents: [{ origin: "provider_native", status: "running" }] },
+      false,
+    ],
+    [
+      "a T3 subagent, whose report starts a turn",
+      { ...asked, subagents: [{ origin: "app_owned", status: "running" }] },
+      false,
+    ],
+    [
+      "a T3 subagent's result that was not delivered",
+      {
+        ...asked,
+        subagents: [
+          { origin: "app_owned", status: "completed", completionDelivery: { state: "pending" } },
+        ],
+      },
+      false,
+    ],
+    [
+      "a T3 subagent's result that was delivered",
+      {
+        ...asked,
+        subagents: [
+          { origin: "app_owned", status: "completed", completionDelivery: { state: "delivered" } },
+        ],
+      },
+      true,
+    ],
+    [
+      "a parent that waits for it",
+      inThread({
+        lineage: { ...alone.thread.lineage, relationshipToParent: "subagent" },
+      }),
+      false,
+    ],
+    [
+      "a parent on a linked machine",
+      inThread({ delegatedFrom: { environmentId: "box", threadId: "parent" } }),
+      false,
+    ],
+    ["a workflow that waits for it", inThread({ workflowRun: { runId: "flow" } }), false],
+    ["a second question", beside("runtimeRequests", other("user_input")), false],
+    ["an approval", beside("runtimeRequests", other("command")), false],
+    ["another tool call", asks({ toolName: "Run view_file" }), false],
+    ["a tool call before it", asks({ ordinal: 0 }), false],
+    ["a tool of an earlier turn", asks({ providerTurnId: "turn-before" }), false],
+    ["a tool that runs and asks", asks({ status: "running" }), false],
+    ["a command", beside("turnItems", item("command_execution")), false],
+    ["a question without text", asks({}, { questions: [{ id: "q1", question: " " }] }), false],
+  ] as ReadonlyArray<readonly [string, Overrides, boolean, string?]>)(
+    "cuts a turn that waits for an answer, with %s",
+    ([, change, cut, driver = "antigravity"]) =>
+      Effect.gen(function* () {
+        const counts = (continued: boolean) => ({
+          [driver]: { running: continued ? 0 : 1, continued: continued ? 1 : 0 },
+        });
+        const answer = yield* answerFor({ g: thread("g", driver, change) });
+        assert.deepEqual(answer.cuts, counts(cut));
+        // What it left running ends with it all the same.
+        const programs = new Map([["g", 1]]);
+        const busy = yield* answerFor({ g: thread("g", driver, change) }, {}, { programs });
+        assert.deepEqual(busy.cuts, counts(false));
+      }),
   );
 
   it.effect("cuts a turn that an update just before had cut too", () =>
@@ -888,6 +1052,41 @@ describe("a restart the server decides itself", () => {
       assert.isFalse(yield* hold!.confirm);
       yield* hold!.cancel;
       assert.isTrue(yield* test.accepts);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("restarts only once every finished job's report is stored or saved", () => {
+    const test = setup({
+      a: thread("a", "claudeAgent"),
+      b: thread("b", "codex"),
+      g: thread("g", "antigravity"),
+    });
+    const offered = (providerThreadId: string, extra: object = {}) =>
+      ({ providerThreadId, detail: null, ...extra }) as unknown as ProviderContinuationRequest;
+    return Effect.gen(function* () {
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const { hold } = yield* recovery.reserveUpdate!(test.question);
+      for (const [request, ready] of [
+        // It moves with its session.
+        [offered("provider-thread-a"), true],
+        // Stored with its task.
+        [offered("idle", { delegatedCompletion: {} }), true],
+        [offered("idle"), false],
+        [offered("provider-thread-b"), false],
+        [offered("provider-thread-g"), false],
+        // The thread has gone on in another Claude session since.
+        [offered("provider-thread-a-before", { threadId: "a", driver: "claudeAgent" }), false],
+      ] as const) {
+        test.open.add(request);
+        assert.equal(yield* hold!.confirm, ready, JSON.stringify(request));
+        test.open.delete(request);
+      }
+      assert.isTrue(yield* hold!.confirm);
+      yield* hold!.cancel;
+      test.open.add(offered("idle"));
+      assert.deepEqual((yield* recovery.answerRestart!(test.question)).waits, {
+        "a finished job's report is on its way": 1,
+      });
     }).pipe(Effect.provide(test.layer));
   });
 

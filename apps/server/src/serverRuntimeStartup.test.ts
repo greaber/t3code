@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -71,6 +72,7 @@ it.effect.each([
     const imports = { importedThreadCount: 0, importedMessageCount: 0 };
     const dependencies = Layer.mergeAll(
       NodeCrypto.layer,
+      Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({}),
       Path.layer,
       Layer.mock(ServerConfig.ServerConfig)({
         ...(yield* ServerConfig.deriveServerPaths("/bootstrap-project", undefined).pipe(

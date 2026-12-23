@@ -38,6 +38,9 @@ export interface ProviderContinuationRequest {
 export class ProviderContinuationRequests extends Context.Reference<{
   readonly offer: (request: ProviderContinuationRequest) => Effect.Effect<void>;
   readonly take: Effect.Effect<ProviderContinuationRequest>;
+  /** What was offered and is neither dispatched nor dropped yet. Only memory knows of it. */
+  readonly open?: ReadonlySet<ProviderContinuationRequest>;
+  readonly settle?: (request: ProviderContinuationRequest) => Effect.Effect<void>;
 }>("@t3tools/provider-core/server/ProviderContinuationRequests", {
   defaultValue: () => ({ offer: () => Effect.void, take: Effect.never }),
 }) {}
@@ -46,10 +49,18 @@ export const layer = Layer.effect(
   ProviderContinuationRequests,
   Effect.gen(function* () {
     const queue = yield* Queue.unbounded<ProviderContinuationRequest>();
+    const open = new Set<ProviderContinuationRequest>();
     return {
+      open,
+      settle: Effect.fn("ProviderContinuationRequests.settle")(function (
+        request: ProviderContinuationRequest,
+      ) {
+        return Effect.sync(() => void open.delete(request));
+      }),
       offer: Effect.fn("ProviderContinuationRequests.offer")(function (
         request: ProviderContinuationRequest,
       ) {
+        open.add(request);
         return Queue.offer(queue, request).pipe(Effect.asVoid);
       }),
       take: Queue.take(queue),

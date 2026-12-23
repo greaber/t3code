@@ -14,7 +14,6 @@ import * as Ref from "effect/Ref";
 import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeNet from "node:net";
-import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -24,6 +23,7 @@ import {
 } from "@t3tools/shared/hostClassification";
 
 import * as ServerConfig from "../config.ts";
+import { type NetworkInterfaces, readNetworkInterfaces } from "./networkInterfaces.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 import {
   isLoopbackHost,
@@ -32,16 +32,15 @@ import {
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
 
-type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
-
 // Stay below the config discovery timeout so slow Tailscale drops only the tailnet name.
 const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
 
 export class DirectEndpoints extends Context.Service<
   DirectEndpoints,
   {
-    readonly resolveAvailable: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
-    readonly resolve: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
+    /** Undefined if they can't be told now, so that clients keep what they know. */
+    readonly resolveAvailable: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint> | undefined>;
+    readonly resolve: () => Effect.Effect<ReadonlyArray<ServerDirectEndpoint> | undefined>;
   }
 >()("t3/environment/DirectEndpoints") {}
 
@@ -53,7 +52,7 @@ const isAdvertisableAddress = (address: string): boolean =>
 // macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
 const isTailscaleInterface = (
   name: string,
-  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+  entries: NonNullable<NetworkInterfaces[string]>,
 ): boolean =>
   /^tailscale/i.test(name) ||
   entries.some((entry) => entry.family === "IPv6" && isTailnetHost(entry.address));
@@ -62,7 +61,7 @@ export function resolveBoundEndpoints(input: {
   readonly platform: NodeJS.Platform;
   readonly host: string | undefined;
   readonly port: number;
-  readonly interfaces: NetworkInterfacesMap;
+  readonly interfaces: NetworkInterfaces;
   /** A cloud VM's private network is its provider's, which no client shares. */
   readonly onCloudVm?: boolean;
   readonly isolatedBridges?: ReadonlySet<string>;
@@ -186,7 +185,13 @@ export const make = Effect.gen(function* () {
 
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
-    const interfaces = NodeOS.networkInterfaces();
+    const listed = isLoopbackHost(config.host)
+      ? Option.some({})
+      : yield* readNetworkInterfaces.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+    if (Option.isNone(listed)) return;
+    const interfaces = listed.value;
     const isolatedBridges =
       platform === "linux" && isWildcardHost(config.host)
         ? yield* readIsolatedLinuxBridges(Object.keys(interfaces)).pipe(

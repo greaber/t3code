@@ -12442,7 +12442,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: reply.error,
           });
         }
-        replyText = reply.text;
+        // Its agent asked in a call that ended without the answer.
+        replyText = approvalTurnItem.responseMode === "message" ? reply.text : reply.lateText;
       }
 
       const now = yield* DateTime.now;

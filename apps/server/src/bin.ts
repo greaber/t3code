@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The service launcher starts before the CLI runtime.
 import * as NodeModule from "node:module";
+import * as NodeOS from "node:os";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
@@ -39,6 +40,10 @@ if (
     runtimeMain: import.meta.main,
   })
 ) {
+  // T3 and the Claude SDK read the C library's version from this report. Its list of network
+  // interfaces waits for a lock of the whole machine, and the server with it.
+  if (process.report) Object.assign(process.report, { excludeNetwork: true });
+
   // Logs go to stdout and stderr, which may be a closed desktop launcher pipe or a log file on
   // a full disk. Node emits a failed write as an unhandled stream error that crashes the process
   // and skips shutdown, so drop the line instead.
@@ -56,6 +61,8 @@ if (
   } else if (process.argv[2] === "__codex-host") {
     const { runCodexHost } = await import("./process/codexHost.ts");
     await runCodexHost();
+  } else if (process.argv[2] === "__network-interfaces") {
+    process.stdout.write(JSON.stringify(NodeOS.networkInterfaces()));
   } else if (process.argv[2] === "__process-launcher") {
     // Single executables host the launcher here; other builds run it with `node -e`.
     const { run } = await import("@effect/platform-node-shared/NodeChildProcessProxy");

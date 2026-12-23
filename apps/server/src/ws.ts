@@ -394,6 +394,7 @@ export const withLateConfigDiscovery = <E, R>(
 
   const lateDirectEndpoints = Stream.fromEffect(directEndpoints.resolve()).pipe(
     Stream.catchCause(() => Stream.empty),
+    Stream.filter((endpoints) => endpoints !== undefined),
     Stream.map((endpoints) => ({ type: "directEndpointsResolved" as const, endpoints })),
   );
 
@@ -420,7 +421,7 @@ export const withLateConfigDiscovery = <E, R>(
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "directEndpointsResolved": {
-            if (JSON.stringify(current.directEndpoints ?? []) === JSON.stringify(event.endpoints)) {
+            if (JSON.stringify(current.directEndpoints) === JSON.stringify(event.endpoints)) {
               return [current, []];
             }
             const next = { ...current, directEndpoints: event.endpoints };
@@ -447,7 +448,7 @@ export const resolveOpenDiscoveryForConfig = <T, D, E1, R1, E2, R2, E3, R3, E4, 
   readonly editors: Effect.Effect<ReadonlyArray<EditorId>, E1, R1>;
   readonly fileManagerRevealKind: Effect.Effect<FileManagerRevealKind | undefined, E2, R2>;
   readonly remoteOpenTargets: Effect.Effect<ReadonlyArray<T>, E3, R3>;
-  readonly directEndpoints: Effect.Effect<ReadonlyArray<D>, E4, R4>;
+  readonly directEndpoints: Effect.Effect<ReadonlyArray<D> | undefined, E4, R4>;
 }) =>
   Effect.all(
     {
@@ -462,10 +463,16 @@ export const resolveOpenDiscoveryForConfig = <T, D, E1, R1, E2, R2, E3, R3, E4, 
       // Same discovery-with-timeout treatment as editors: a slow probe must
       // not stall server.getConfig, so it degrades to an empty list.
       remoteOpenTargets: resolveAvailableEditorsForConfig(discovery.remoteOpenTargets),
-      directEndpoints: resolveAvailableEditorsForConfig(discovery.directEndpoints),
+      directEndpoints: resolveDiscoveryForConfig(discovery.directEndpoints, () => undefined),
     },
     { concurrency: "unbounded" },
-  ).pipe(Effect.map(({ editorConfig, ...endpoints }) => ({ ...editorConfig, ...endpoints })));
+  ).pipe(
+    Effect.map(({ editorConfig, directEndpoints, ...targets }) => ({
+      ...editorConfig,
+      ...targets,
+      ...(directEndpoints === undefined ? {} : { directEndpoints }),
+    })),
+  );
 // A failed scan leaves no cwd snapshot, so a client without the machine catalog gets it
 // as a pending snapshot, which it shows while it retries the scan.
 function workspaceSnapshotOrCatalog(

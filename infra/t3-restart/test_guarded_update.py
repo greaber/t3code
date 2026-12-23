@@ -149,6 +149,12 @@ def prompt(id, session, text):
         subprocess.run(["/bin/bash", "-c", COMMAND], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         update(session, "tool_call_update", status="completed", **call)
         urllib.request.urlopen(f"{ORIGIN}/hold/agy-thought/{os.getpid()}", timeout=100).read()
+    if "script: ask" in text:
+        update(session, "tool_call", status="pending", toolCallId="call_ask", title="Run ask_question", kind="other", rawInput={})
+        send(id="ask", method="elicitation/create", params=dict(sessionId=session, mode="form", message="1 question", requestedSchema=dict(
+            type="object", properties=dict(q1=dict(type="string", title="Which branch?", oneOf=[dict(const="1", title="Alpha"), dict(const="2", title="Beta")]),
+                                           q1_other=dict(type="string", title="Other")))))
+        return
     update(session, "agent_message_chunk", content=dict(type="text", text="agy done"))
     send(id=id, result=dict(stopReason="end_turn"))
 
@@ -421,9 +427,9 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
                     says("Automatic restart: off, only reporting what it would do", "Waiting: the server itself runs clone")
                     clone.kill()
                     clone.wait()
-                    says(f"Would restart into {target} now: moving 2 Claude turns, 1 Codex turn.")
+                    says(f"Would restart into {target} now: 2 Claude agents are not interrupted, 1 Codex agent is not interrupted.")
                     status = subprocess.run([sys.executable, "-I", WATCHER], capture_output=True, text=True, env=self.watcher_env(lab), timeout=60).stdout
-                    self.assertIn("Right now nothing would be lost: moving 2 Claude turns, 1 Codex turn.", status)
+                    self.assertIn("Right now nothing would be lost: 2 Claude agents are not interrupted, 1 Codex agent is not interrupted.", status)
                     time.sleep(2)
             finally:
                 clone.kill()
@@ -431,7 +437,7 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
             self.assertTrue(alive(pid))
             self.assertFalse((lab.home / ".local/state/t3-restart-when-idle/last").exists())
             with self.watcher(lab, act=True) as says:
-                says(f"Requested the restart into {target}: moving 2 Claude turns, 1 Codex turn.", f"Running {target}. Finished.", "Every moved turn went on (3).")
+                says(f"Requested the restart into {target}: 2 Claude agents are not interrupted, 1 Codex agent is not interrupted.", f"Running {target}. Finished.", "Every moved turn went on (3).")
             lab.serving(target)
             job, = lab.model.runs("idle-bg")
             self.assertTrue(alive(job))
@@ -598,6 +604,60 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
             self.settles(lab, pid, left("codex"))
             lab.model.release("codex1")
             self.settles(lab, pid, free)
+
+    def test_a_report_that_waits_behind_a_running_turn_moves_with_it(self):
+        with self.lab() as (lab, pid):
+            thread = lab.start("back")
+            lab.model.wait(lambda: lab.model.runs("back-bg") and lab.model.runs("back-fg"), "both commands")
+            # Claude reports the lost job to the next server, whose continued turn is already running.
+            os.kill(pid, 9)
+            lab.model.wait(lambda: lab.model.runs("back-next"), "the continued turn")
+            pid = lab.serving(lab.version)
+            statuses = lambda: [status for _, status in lab.runs(thread)]
+            deadline = time.monotonic() + 20
+            while statuses() != ["cancelled", "running", "queued"]:
+                self.assertLess(time.monotonic(), deadline, statuses())
+                time.sleep(0.05)
+            before = lab.runs(thread)
+            lab.stage(lab.versions[-1])
+            self.settles(lab, pid, dict(allowed=True, moves=dict(claudeAgent=1), waits={}, cuts={}))
+            self.commit(lab, pid)
+            command, = lab.model.runs("back-next")
+            self.assertTrue(alive(command))
+            self.assertEqual(lab.runs(thread), before)
+            lab.model.release("back-next")
+            while statuses() != ["cancelled", "completed", "completed"]:
+                self.assertLess(time.monotonic(), deadline + 60, statuses())
+                time.sleep(0.05)
+            # The same run delivered it, and no other one follows.
+            time.sleep(3)
+            self.assertEqual([run for run, _ in lab.runs(thread)], [run for run, _ in before])
+            self.assertEqual(lab.runs(thread)[-1][1], "completed")
+
+    def test_an_antigravity_question_stays_open_and_its_answer_goes_on(self):
+        with self.lab() as (lab, pid):
+            thread = json.loads(lab.t3("thread", "start", ".", "script: ask", "--provider", "antigravity", "--model", "neon", "--json"))["threadId"]
+            deadline = time.monotonic() + 30
+            while not (asked := lab.pending(thread)):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            lab.stage(lab.versions[-1])
+            self.settles(lab, pid, dict(allowed=True, moves={}, waits={}, cuts=dict(antigravity=dict(running=0, continued=1))))
+            self.commit(lab, pid)
+            prompts = lambda: list(map(json.loads, (lab.home / "prompts.jsonl").read_text().splitlines()))
+            # It doesn't go on by itself, or it would ask again.
+            time.sleep(3)
+            self.assertEqual((lab.pending(thread), [status for _, status in lab.runs(thread)], len(prompts())), (asked, ["cancelled"], 1))
+            lab.dispatch(type="runtime-request.respond", threadId=thread, requestId=asked[0], answers=dict(q1="2"))
+            deadline = time.monotonic() + 30
+            while [status for _, status in lab.runs(thread)] != ["cancelled", "completed"]:
+                self.assertLess(time.monotonic(), deadline, lab.runs(thread))
+                time.sleep(0.05)
+            (first, session, _), (second, resumed, text) = prompts()
+            self.assertNotEqual(first, second)
+            self.assertEqual(session, resumed)
+            self.assertIn("<user_request>\nWhich branch? Beta (option 2)\n</user_request>", text)
+            self.assertEqual(lab.pending(thread), [])
 
     def test_an_antigravity_turn_is_cut_only_between_commands_and_goes_on_by_itself(self):
         with self.lab() as (lab, pid):

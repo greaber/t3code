@@ -570,10 +570,14 @@ describe("ProviderContinuationService", () => {
           yield* Queue.take(refusals);
           yield* Effect.yieldNow;
           assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
+          // The restart must see that this thread still has something to show.
+          assert.strictEqual(requests.open?.size, 1);
           yield* admission.beginCancellation;
           yield* admission.resume;
           yield* Queue.take(dispatched);
           assert.isFalse(forgotten);
+          yield* Effect.yieldNow;
+          assert.strictEqual(requests.open?.size, 0);
         }).pipe(
           Effect.provide(
             layerTest({

@@ -103,12 +103,15 @@ everything again. The older request, which names the turns itself, stays for the
 The watcher adds only what the server can't know about itself: what systemd runs and will start, and
 programs that the server runs outside any thread, such as a clone.
 
-Codex and Claude always have to move. Agents without a host of their own, such as Antigravity, can't.
-Such a turn may be cut only if nothing it started is running and recovery continues it, so it loses
-no more than its current step. Records alone can't prove that, so T3 also counts the programs in the
-agent's scope. An agent without a scope of its own blocks the restart. A command it starts after the
-last check, in the seconds before the server stops, is cut with it. Freezing the scope would prevent
-that, but then the agent can't end cleanly.
+Codex and Claude always have to move. Agents without a host of their own, such as Antigravity,
+can't. Such a turn may be cut only if nothing it started is running and recovery continues it, so it
+loses no more than its current step. Records alone can't prove that, so T3 also counts the programs
+in the agent's scope. An Antigravity turn's own open question doesn't hold it back: the question
+stays, and the answer starts the next turn. That is only safe if the answer comes next. So another
+open question, a queued message, a subagent that works or whose result is not delivered, or a parent
+or workflow that waits for the turn blocks. An agent without a scope of its own blocks the restart.
+A command it starts after the last check, in the seconds before the server stops, is cut with it.
+Freezing the scope would prevent that, but then the agent can't end cleanly.
 
 A program that an idle agent left behind blocks the restart too, because it would end with the agent.
 An MCP server is not such a program. T3 tells the two apart by stdin and stdout: agents talk to their
@@ -126,7 +129,14 @@ before the sessions are parked, so a tool call that is let go then would fail. C
 permission and hook requests only to a new server, so the host keeps them for the old one. A host from
 `0.1.13-grant.36` drops them, so its session can't be reserved while it has work. A planned restart
 without a reservation still moves it. A wake that a reservation refuses is not lost either. It waits
-for the end, and is then decided anew.
+for the end, and is then decided anew. One that is queued behind a running turn moves along. Its
+message keeps its ID, so the next server's request for the same wake finds the run that exists.
+
+After a crash, or if the next server can't take the session over, a queued report is lost with the
+session that held its output, and nothing starts to replace it. Sending it again would need its own
+rules for stopped threads, delegated work, queued messages and further crashes. Instead, the note
+about lost background work says that it may have finished. A report whose job isn't in that note is
+lost without a word.
 
 ### Live Claude turns on Linux
 

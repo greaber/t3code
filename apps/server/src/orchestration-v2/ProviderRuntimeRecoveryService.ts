@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  isDelegatedAppThread,
   isProviderNativeSubagentThread,
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
@@ -50,6 +51,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { restartContinuationRun, restartStopRequested } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -234,6 +236,75 @@ const hasRunningWork = (projection: ProjectionStore.ProjectionRuntimeRecoverySta
       !isAppOwnedDelegationItem(item),
   );
 
+type RecoveryState = ProjectionStore.ProjectionRuntimeRecoveryState;
+const questionItemsOf = ({ turnItems }: RecoveryState) =>
+  new Map(
+    (turnItems ?? []).flatMap((item) =>
+      item.type === "user_input_request" ? [[item.requestId, item] as const] : [],
+    ),
+  );
+/**
+ * Open questions that outlive their agent. The callback can't, but in threads that accept messages
+ * the question stays, and its answer is sent as a new one.
+ */
+const answerableLater = (
+  { thread, runtimeRequests }: RecoveryState,
+  questionItems: ReturnType<typeof questionItemsOf>,
+) =>
+  runtimeRequests.filter((request) => {
+    const item = questionItems.get(request.id);
+    return (
+      request.status === "pending" &&
+      request.kind === "user_input" &&
+      request.responseCapability.type === "live" &&
+      item?.nodeId === request.nodeId &&
+      item.questions.length > 0 &&
+      item.questions.every((question) => question.question.trim().length > 0) &&
+      !isProviderNativeSubagentThread(thread)
+    );
+  });
+
+/** The only question of an Antigravity turn, if nothing else in its thread could start the next turn. */
+const onlyQuestion = (projection: RecoveryState, driver: string) => {
+  const { runs, runtimeRequests, thread } = projection;
+  const [asked, ...others] = runtimeRequests.filter(({ status }) => status === "pending");
+  if (
+    asked === undefined ||
+    others.length > 0 ||
+    driver !== "antigravity" ||
+    isDelegatedAppThread(thread) ||
+    thread.workflowRun !== undefined ||
+    nonterminalRuns(projection).length !== 1 ||
+    runs.some(({ status }) => status === "queued")
+  )
+    return;
+  const questionItems = questionItemsOf(projection);
+  return answerableLater(projection, questionItems).length === 0
+    ? undefined
+    : questionItems.get(asked.id);
+};
+
+/** The turn without that question, which stays open after a cut. Recovery may continue what is left. */
+const withoutQuestion = (
+  projection: RecoveryState,
+  question: NonNullable<ReturnType<typeof onlyQuestion>>,
+): RecoveryState => ({
+  ...projection,
+  runtimeRequests: projection.runtimeRequests.filter(({ id }) => id !== question.requestId),
+  turnItems: projection.turnItems.filter(
+    (item) =>
+      item !== question &&
+      // The tool that asks is pending until the answer comes.
+      !(
+        item.type === "dynamic_tool" &&
+        item.status === "pending" &&
+        item.toolName?.endsWith("ask_question") &&
+        item.providerTurnId === question.providerTurnId &&
+        item.ordinal === question.ordinal - 1
+      ),
+  ),
+});
+
 const handedThreadIds = (turns: readonly HandoffTurn[]) => [
   ...new Set(
     turns.flatMap((turn) => [
@@ -261,6 +332,7 @@ export const make = Effect.gen(function* () {
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const agentScope = yield* AgentScope;
+  const continuationRequests = yield* ProviderContinuationRequests;
   const preserved = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
   const kept = new Set<ThreadId>();
   const closeParkedHost = (id: HandoffTurn["sessionId"]) => {
@@ -483,6 +555,20 @@ export const make = Effect.gen(function* () {
     });
     return yield* reserveAll(restartAdmission, findParticipants, recheck);
   });
+  /** Whether a subagent still works, or has a result its parent has not seen. */
+  const awaitsSubagents = (threadId: ThreadId) =>
+    projections
+      .getThreadRecords(threadId, ["subagents"], { omitSettledSubagents: true })
+      .pipe(
+        Effect.map(({ subagents }) =>
+          subagents.some(
+            ({ status, completionDelivery }) =>
+              isOrchestrationV2WorkActive(status) ||
+              completionDelivery?.state === "pending" ||
+              completionDelivery?.state === "claimed",
+          ),
+        ),
+      );
   /**
    * Everything a restart would move, wait for or cut. While T3 tool calls are `held`, one that
    * looks as if it runs is only waiting for the next server.
@@ -544,10 +630,15 @@ export const make = Effect.gen(function* () {
         )
           ? "a T3 tool call is running"
           : undefined);
+      const question = onlyQuestion(projection, owner.driver);
+      const rest =
+        question && !(yield* awaitsSubagents(projection.thread.id))
+          ? withoutQuestion(projection, question)
+          : projection;
       session.continues &&=
         work.turns !== undefined &&
-        !running &&
-        restartContinuationRun(projection, now) !== undefined;
+        !hasRunningWork(rest) &&
+        restartContinuationRun(rest, now) !== undefined;
       if (canMove(owner.driver)) moving.add(projection.thread.id);
       else cuts.set(projection.thread.id, session);
       if (canMove(owner.driver) && work.sessionId !== undefined)
@@ -579,6 +670,19 @@ export const make = Effect.gen(function* () {
       const programs = beside && ((yield* beside) ?? ["unknown"]);
       if (programs?.length) left.push({ agent: "codex", threadId: undefined, programs });
     }
+    // Delegated results are stored, and a Claude session that moves saves what it offered.
+    const carried = new Set(
+      [...groups.values()].flatMap((turns) =>
+        turns.flatMap(({ providerThread: { driver, id } }) =>
+          driver === "claudeAgent" ? [id] : [],
+        ),
+      ),
+    );
+    const unsaved = [...(continuationRequests.open ?? [])].some(
+      ({ delegatedCompletion, providerThreadId }) =>
+        delegatedCompletion === undefined && !carried.has(providerThreadId),
+    );
+    if (unsaved) serverWork.push("a finished job's report is on its way");
     // Its agent ends with the server and takes the program along.
     if (left.length > 0) serverWork.push("an idle agent left a program running");
     return {
@@ -827,24 +931,8 @@ export const make = Effect.gen(function* () {
       const pendingRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );
-      const questionItems = new Map(
-        (projection.turnItems ?? []).flatMap((item) =>
-          item.type === "user_input_request" ? [[item.requestId, item] as const] : [],
-        ),
-      );
-      // The lost provider callback cannot resume; persisted questions can be
-      // answered by a new user message in threads that accept messages.
-      const questions = pendingRequests.filter((request) => {
-        const item = questionItems.get(request.id);
-        return (
-          request.kind === "user_input" &&
-          request.responseCapability.type === "live" &&
-          item?.nodeId === request.nodeId &&
-          item.questions.length > 0 &&
-          item.questions.every((question) => question.question.trim().length > 0) &&
-          !isProviderNativeSubagentThread(projection.thread)
-        );
-      });
+      const questionItems = questionItemsOf(projection);
+      const questions = answerableLater(projection, questionItems);
       const recoveredRequestIds = new Set(questions.map((request) => request.id));
       // An orphaned message-mode question has no card to answer or dismiss.
       const messageRequests = pendingRequests.filter(
@@ -1538,7 +1626,10 @@ export const make = Effect.gen(function* () {
             runId: noteRun.id,
             restartCancelledBackgroundWork: mergeRestartCancelledBackgroundWork(
               noteRun.restartCancelledBackgroundWork ?? [],
-              work,
+              // A queued report is lost with its session, and doesn't say which work it is about.
+              bufferedMessageIds.size === 0
+                ? work
+                : work.map((entry) => ({ ...entry, mayHaveFinished: true as const })),
             ),
           },
         });

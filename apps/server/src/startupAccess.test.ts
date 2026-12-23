@@ -228,7 +228,7 @@ describe("headlessServeOutput", () => {
       expect(issued).toBe(1);
       expect(text).toContain("Token: FIXTURECODE1");
       expect(text).toContain("#token=FIXTURECODE1");
-    }),
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("prints the address and the pair command for the background service", () =>
@@ -244,6 +244,6 @@ describe("headlessServeOutput", () => {
           "",
         ].join("\n"),
       );
-    }),
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

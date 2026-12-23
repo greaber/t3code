@@ -6745,6 +6745,11 @@ interface ForkedSkillProgress {
   turnEnded: boolean;
 }
 
+type WakeOffer = Pick<
+  ProviderContinuationRequests.ProviderContinuationRequest,
+  "threadId" | "providerThreadId" | "driver" | "detail" | "notification"
+> & { readonly messageId: MessageId };
+
 interface SavedClaudeSession {
   readonly refs: Readonly<Record<string, unknown>>;
   readonly collections: Readonly<
@@ -6755,6 +6760,15 @@ interface SavedClaudeSession {
   readonly updates: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
   /** Buffered outcomes the subagents' cards already show. */
   readonly appliedOutcomes: ReadonlyArray<SDKMessage>;
+  /** What was noted about buffered messages when they arrived. Releases before .40 save neither. */
+  readonly arrivals?: ReadonlyArray<{
+    readonly message: SDKMessage;
+    readonly at: DateTime.Utc | undefined;
+    readonly usage: ClaudeLedgerUsage | undefined;
+    readonly reportsContextWindow: boolean;
+    readonly startsMonitorWake: boolean;
+  }>;
+  readonly contextWindows?: ReadonlyMap<string, number>;
 }
 
 interface ParkedClaudeSession {
@@ -7760,6 +7774,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               readonly retired: "unopened" | "opened" | null;
               // Offered as Monitor progress, which starts no delegated follow-up.
               readonly monitorEvent: boolean;
+              // Another server asks for the same message again, which starts its run only once.
+              readonly offer?: WakeOffer;
             }
           >(),
         );
@@ -11958,6 +11974,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const monitorEvent =
             ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)?.size ?? 0) ===
               0 && isClaudeMonitorEventWake(buffered?.messages ?? []);
+          const messageId = yield* idAllocator.allocate
+            .message({ threadId: route.threadId, ordinal: 0 })
+            .pipe(Effect.orDie);
           const shouldOffer = yield* Ref.modify(requestedContinuations, (current) => {
             if (current.has(nativeThreadId)) {
               return [false, current] as const;
@@ -11987,15 +12006,29 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
           });
-          // A process reset can clear and re-latch this thread; a stale request must not retire the newer wake.
-          const retire = (): Effect.Effect<void> =>
-            sdkMessageLock.withPermits(1)(retireOfferedWake(nativeThreadId, token));
-          yield* continuationRequests.offer({
+          const offer: WakeOffer = {
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
             driver: CLAUDE_PROVIDER,
+            messageId,
             detail: buffered?.detail ?? null,
             ...(notification === null ? {} : { notification }),
+          };
+          yield* Ref.update(requestedContinuations, (current) => {
+            const latch = current.get(nativeThreadId);
+            return latch?.token === token
+              ? new Map(current).set(nativeThreadId, { ...latch, offer })
+              : current;
+          });
+          yield* requestWake(nativeThreadId, token, offer);
+        });
+
+        const requestWake = (nativeThreadId: string, token: symbol, offer: WakeOffer) => {
+          // A process reset can clear and re-latch this thread; a stale request must not retire the newer wake.
+          const retire = (): Effect.Effect<void> =>
+            sdkMessageLock.withPermits(1)(retireOfferedWake(nativeThreadId, token));
+          return continuationRequests.offer({
+            ...offer,
             clearIfCurrent: retire,
             dispatchIfCurrent: (dispatch) =>
               Effect.flatMap(Ref.get(requestedContinuations), (current) => {
@@ -12006,7 +12039,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             onRunEndedWithoutStarting: retire,
           });
-        });
+        };
 
         // Drops what the unstarted continuation would have shown. Starts of subagents still running stay
         // because later child frames and notifications resolve their owner from them.
@@ -12015,7 +12048,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           token: symbol,
         ) {
           const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
-          if (latch?.token !== token) return;
+          // What came after it was retired belongs to the next wake.
+          if (latch?.token !== token || latch.retired !== null) return;
           const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages;
           const messages = buffered ?? [];
           const endIndex =
@@ -16662,10 +16696,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (turn.promptUuid === null && !turn.nativeWakeStarted))
           )
             return "a turn that is starting or stopping";
-          // Messages no wake asked for yet, such as a rate limit notice, wait for one there too.
           if (
             [...(yield* Ref.get(requestedContinuations)).values()].some(
-              (wake) => wake.retired === null,
+              (wake) => wake.retired === null && wake.offer === undefined,
             )
           )
             return "a wake on its way to the thread";
@@ -16679,6 +16712,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const reason = yield* whyTurnStays(target, updates);
           if (reason !== undefined) return { unsupported: reason };
           const turn = yield* Ref.get(activeTurn);
+          const buffered = [...(yield* Ref.get(wakeBuffers)).values()].flatMap(
+            ({ messages }) => messages,
+          );
           return ClaudeHandoff.saveGraph(
             {
               refs: Object.fromEntries(
@@ -16688,9 +16724,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turn,
               live,
               updates,
-              appliedOutcomes: [...(yield* Ref.get(wakeBuffers)).values()].flatMap(({ messages }) =>
-                messages.filter((message) => appliedSubagentOutcomes.has(message)),
-              ),
+              appliedOutcomes: buffered.filter((message) => appliedSubagentOutcomes.has(message)),
+              arrivals: buffered.map((message) => ({
+                message,
+                at: bufferedResultArrivals.get(message),
+                usage: resultLedgerUsage.get(message),
+                reportsContextWindow: resultsReportingNewContextWindow.has(message),
+                startsMonitorWake: monitorEventWakeStarts.has(message),
+              })),
+              contextWindows: reportedContextWindows,
             } satisfies SavedClaudeSession,
             // Belongs to this process. Rejoining makes new ones.
             (value) =>
@@ -16927,6 +16969,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           for (const { bytes } of pendingSubagentFrames.byToolUseId.values())
             pendingSubagentFrames.bytes += bytes;
           for (const message of saved.appliedOutcomes) appliedSubagentOutcomes.add(message);
+          for (const { message, ...noted } of saved.arrivals ?? []) {
+            if (noted.at !== undefined) bufferedResultArrivals.set(message, noted.at);
+            if (noted.usage !== undefined) resultLedgerUsage.set(message, noted.usage);
+            if (noted.reportsContextWindow) resultsReportingNewContextWindow.add(message);
+            if (noted.startsMonitorWake) monitorEventWakeStarts.add(message);
+          }
+          for (const [model, window] of saved.contextWindows ?? [])
+            reportedContextWindows.set(model, window);
           const { live, turn } = saved;
           if (live.modelLedger !== undefined) modelLedgers.set(nativeThreadId, live.modelLedger);
           if (turn !== null) {
@@ -16965,9 +17015,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             yield* startTaskOutputTail(nativeItemId, task);
           for (const [toolUseId, { progress }] of forkedSkillTranscripts)
             yield* startForkedSkillTranscript(toolUseId, progress);
+          // Once open, Claude can bring another wake, which asks for itself.
+          const wakes = yield* Ref.get(requestedContinuations);
           const context = yield* openQuery(turnInput, live.nativeThreadId, queryPolicy, adoption);
           yield* Deferred.succeed(restored, undefined);
           requestedQueries.add(context.query);
+          for (const [id, { token, retired, offer }] of wakes)
+            if (retired === null && offer !== undefined) yield* requestWake(id, token, offer);
           if (turn?.unansweredRequestSince !== undefined)
             yield* watchUnansweredRequest(turn, turn.unansweredRequestSince);
           const retry =

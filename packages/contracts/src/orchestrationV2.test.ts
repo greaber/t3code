@@ -12,6 +12,7 @@ import {
   TrimmedNonEmptyString,
 } from "./index.ts";
 import {
+  formatAsyncAnswer,
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2FileSearchResult,
@@ -773,5 +774,43 @@ describe("withMessageSenderNote", () => {
     ],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+});
+
+describe("formatAsyncAnswer", () => {
+  const late = (question: string, value: string | string[], multiSelect = false) => {
+    const answer = formatAsyncAnswer(
+      [
+        {
+          id: "q",
+          header: "Q",
+          question,
+          multiSelect,
+          options: [4, 6, 8].map((count, index) => ({
+            label: `${count}`,
+            description: "Workers",
+            value: `${index + 1}`,
+          })),
+        },
+      ],
+      { q: value },
+      {},
+    );
+    return "error" in answer ? answer.error : answer.lateText;
+  };
+
+  it.each([
+    ["How many workers?", "3", "How many workers? 8 (option 3)"],
+    ["How many workers?", "12", "How many workers? 12"],
+    ["Pick a\n number", "Any", "Pick a number: Any"],
+    ["/goal", "Yes", "1. /goal: Yes"],
+    [`${"long ".repeat(40)}?`, "1", `${"long ".repeat(24).trimEnd()}… 4 (option 1)`],
+  ])("tells an agent that was cut what %j was answered with", (question, value, text) => {
+    expect(late(question, value)).toBe(text);
+  });
+
+  it("keeps a typed number apart from a choice where several are allowed", () => {
+    expect(late("Which?", ["3", "1"], true)).toBe("Which? 8 (option 3), 4 (option 1)");
+    expect(late("Which?", "3", true)).toBe("Which? 3");
   });
 });

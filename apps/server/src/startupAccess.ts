@@ -14,19 +14,19 @@ import { QrCode } from "@t3tools/shared/qrCode";
 import { buildPairingAppLink } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import { type NetworkInterfaces, readNetworkInterfaces } from "./environment/networkInterfaces.ts";
 
 export interface HeadlessServeAccessInfo {
   readonly connectionString: string;
   readonly token: string;
   readonly pairingUrl: string;
 }
-
-type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
 
 export const isLoopbackHost = (host: string | undefined): boolean => {
   if (!host || host.length === 0) {
@@ -148,7 +148,7 @@ export const resolveLocalOrigin = (host: string | undefined, port: number): stri
 
 const resolveHeadlessConnectionHost = (
   host: string | undefined,
-  interfaces: NetworkInterfacesMap,
+  interfaces: NetworkInterfaces,
   privateNetworkOnly: boolean,
   platform: NodeJS.Platform,
 ): string => {
@@ -193,7 +193,7 @@ export const resolveHeadlessConnectionString = (
   host: string | undefined,
   port: number,
   options: {
-    readonly interfaces?: NetworkInterfacesMap;
+    readonly interfaces?: NetworkInterfaces;
     readonly privateNetworkOnly?: boolean | undefined;
     readonly platform: NodeJS.Platform;
   },
@@ -275,7 +275,13 @@ const resolveServeConnectionString = Effect.gen(function* () {
   return resolveHeadlessConnectionString(
     serverConfig.host,
     resolveListeningPort(httpServer.address, serverConfig.port),
-    { privateNetworkOnly: serverConfig.privateNetworkOnly, platform },
+    {
+      privateNetworkOnly: serverConfig.privateNetworkOnly,
+      platform,
+      interfaces: isWildcardHost(serverConfig.host)
+        ? Option.getOrElse(yield* readNetworkInterfaces, () => ({}))
+        : {},
+    },
   );
 });
 

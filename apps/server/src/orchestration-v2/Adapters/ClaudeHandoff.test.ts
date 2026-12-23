@@ -191,7 +191,7 @@ const setup = Effect.fnUntraced(function* (
   settings = defaultSettings,
 ) {
   const woken = yield* Deferred.make<void>();
-  const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+  const makeAdapter = ClaudeAdapterV2.makeClaudeAdapterV2({
     instanceId,
     settings,
     environment,
@@ -290,6 +290,8 @@ const setup = Effect.fnUntraced(function* (
       metadata: JSON.parse(JSON.stringify(parked ?? null)),
       close: async () => {},
     } as unknown as CodexHost.HostConnection);
+    // Every server has its own.
+    const adapter = yield* makeAdapter;
     const runtime = yield* adapter.openSession({
       threadId,
       providerSessionId,
@@ -324,6 +326,13 @@ const setup = Effect.fnUntraced(function* (
     },
     get parked() {
       return parked as { format: number; session: Parameters<typeof loadGraph>[0] };
+    },
+    get saved() {
+      const { session } = parked as { session: Parameters<typeof loadGraph>[0] };
+      return loadGraph(JSON.parse(JSON.stringify(session))) as {
+        readonly arrivals: ReadonlyArray<{ message: SDKMessage; at: DateTime.Utc | undefined }>;
+        readonly contextWindows: ReadonlyMap<string, number>;
+      };
     },
     emit: (message: SDKMessage) => Queue.offer(process!.messages, message).pipe(Effect.asVoid),
     /** The model check answers again once every session was taken over. */
@@ -667,6 +676,179 @@ describe("a Claude session that changes servers", () => {
       ),
     );
   const isEnded = (event: Update) => event.type === "turn.terminal";
+  const laterTurn =
+    (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+    (id: string, ordinal: number, createdBy: "user" | "agent") => ({
+      ...input,
+      runId: RunId.make(id),
+      attemptId: RunAttemptId.make(id),
+      providerTurnOrdinal: ordinal,
+      message: {
+        ...input.message,
+        messageId: MessageId.make(id),
+        createdBy,
+        creationSource: createdBy === "agent" ? ("provider" as const) : ("web" as const),
+      },
+    });
+
+  const reportBehindTurn = Effect.fnUntraced(function* (restarts: number) {
+    frames = 0;
+    yield* TestClock.setTime(0);
+    const { lab, first, input, target } = yield* begin();
+    // Claude reports what the whole session has used so far.
+    const spent = (text: string, inputTokens: number, contextWindow: number) =>
+      ({
+        ...result(text),
+        modelUsage: {
+          "claude-opus-5-6": { inputTokens, outputTokens: inputTokens, contextWindow },
+        },
+      }) as unknown as SDKMessage;
+    yield* first.emit(spent("Started the build", 1_000, 200_000));
+    yield* first.until(isEnded);
+    yield* first.emit(background("task_notification", { status: "completed", summary: "built" }));
+    yield* first.emit(frame({ type: "system", subtype: "init" }));
+    yield* first.emit(toolUse("report", "Read", { file_path: "/log" }));
+    yield* first.emit(spent("The build finished", 1_777, 500_000));
+    yield* Deferred.await(lab.woken);
+    yield* TestClock.adjust("1 minute");
+
+    // The user was faster, so the report's own run is queued behind this one.
+    const turn = laterTurn(input);
+    const user = turn("user", 2, "user");
+    yield* first.runtime.startTurn(user);
+    const started = yield* first.until((event) => event.type === "provider_turn.updated");
+    const [providerTurn] = started.flatMap((event) =>
+      event.type === "provider_turn.updated" ? [event.providerTurn] : [],
+    );
+    const running = { ...target, runId: user.runId, providerTurn: providerTurn! };
+    assert.isUndefined(yield* first.runtime.restartReservation!.check([running]));
+
+    let server = first;
+    for (let restart = 1; restart <= restarts; restart++) {
+      assert.isTrue(yield* server.park([running]));
+      server = yield* lab.open(true);
+      yield* server.runtime.rejoinTurn!(user, running);
+      // T3 starts a run only once for the same message, and watches it again.
+      assert.lengthOf(lab.offered, restart + 1);
+      const asked = lab.offered.map(({ messageId, detail, notification }) =>
+        JSON.stringify({ messageId, detail, notification }),
+      );
+      assert.strictEqual(new Set(asked).size, 1);
+      assert.include(asked[0], '"messageId":"message:');
+      const arrived = lab.saved.arrivals.find(({ message }) => message.type === "result")?.at;
+      assert.strictEqual(arrived && DateTime.toEpochMillis(arrived), 0);
+      assert.deepEqual([...lab.saved.contextWindows], [["claude-opus-5-6", 500_000]]);
+    }
+    lab.finishHandoffs();
+    const wake = lab.offered.at(-1)!;
+    const dispatch = wake.dispatchIfCurrent!(Effect.succeed("dispatched"));
+    assert.deepEqual(yield* dispatch, Option.some("dispatched"));
+
+    const isReport = (event: Update) =>
+      event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === "report";
+    yield* server.emit(result("Still on it"));
+    const before = yield* server.until(
+      (event) => event.type === "turn.terminal" && event.providerTurnId === providerTurn!.id,
+    );
+    assert.isFalse(before.some(isReport));
+    yield* TestClock.adjust("1 minute");
+    yield* server.runtime.startTurn(turn("wake", 3, "agent"));
+    const reported = yield* server.until(isEnded);
+    assert.isTrue(reported.some(isReport));
+    assert.deepEqual(yield* dispatch, Option.none());
+    assert.isFalse(yield* server.runtime.hasPendingBackgroundWork!);
+    // The attachment budget is saved with the thread, which this test never does.
+    const text = JSON.stringify(reported).replaceAll(/"bytesUsed":\d+/g, '"bytesUsed":0');
+    return JSON.parse(text) as unknown[];
+  });
+
+  it.effect("hands over a finished job's report that waits behind a running turn", () =>
+    Effect.gen(function* () {
+      const stayed = yield* reportBehindTurn(0);
+      const text = JSON.stringify(stayed);
+      assert.include(text, '"otherUsage":{"inputTokens":776,"outputTokens":776}');
+      assert.include(text, '"maxTokens":500000');
+      // The report looks the same, with what it cost.
+      assert.deepEqual(yield* reportBehindTurn(2), stayed);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  const job = (subtype: string, id: string, extra: object = {}) =>
+    background(subtype, { task_id: id, tool_use_id: `${id}-call`, ...extra });
+  const jobStarted = (id: string) =>
+    job("task_started", id, { task_type: "local_bash", is_backgrounded: true, description: id });
+  const jobEnded = (id: string) =>
+    job("task_notification", id, { status: "completed", summary: `${id} ended` });
+  const wakeStarts = () => frame({ type: "system", subtype: "init" });
+
+  it.effect("still knows a Monitor's wake behind a report it hands over", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      yield* first.emit(toolUse("watch-call", "Monitor", { description: "watch", command: "w" }));
+      yield* first.emit(jobStarted("watch"));
+      yield* first.emit(result("Watching"));
+      yield* first.until(isEnded);
+      for (const message of [jobEnded("build"), wakeStarts(), result("Built")])
+        yield* first.emit(message);
+      yield* first.emit(wakeStarts());
+      yield* first.emit(toolUse("look", "Read", { file_path: "/log" }));
+      yield* Deferred.await(lab.woken);
+
+      const moved = { ...target, settled: true as const };
+      // Messages are handled in order, so everything before this job is buffered once it shows.
+      yield* first.emit(jobStarted("last"));
+      yield* first.until((event) => JSON.stringify(event).includes('"last"'));
+      assert.isTrue(yield* first.park([moved]));
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!(input, moved);
+      assert.lengthOf(lab.offered, 2);
+      // T3 cancels the report's run, so the Monitor's wake is next.
+      yield* lab.offered[1]!.onRunEndedWithoutStarting!();
+      assert.strictEqual(lab.offered[2]?.notification?.source.kind, "monitor");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("asks once for a report that arrives while the next server takes over", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      yield* first.emit(result("Started the build"));
+      yield* first.until(isEnded);
+      const moved = { ...target, settled: true as const };
+      assert.isTrue(yield* first.park([moved]));
+      lab.whileAdopting(() =>
+        Effect.forEach([jobEnded("build"), wakeStarts(), result("Built")], lab.emit),
+      );
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!(input, moved);
+      yield* Deferred.await(lab.woken);
+      yield* TestClock.adjust("10 seconds");
+      assert.lengthOf(lab.offered, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps a later job's report when a cancelled one is cancelled again", () =>
+    Effect.gen(function* () {
+      const { lab, first } = yield* begin();
+      yield* first.emit(jobStarted("docs"));
+      yield* first.emit(result("Started both"));
+      yield* first.until(isEnded);
+      yield* first.emit(jobEnded("build"));
+      yield* first.emit(wakeStarts());
+      yield* Deferred.await(lab.woken);
+      const [report] = lab.offered;
+      yield* report!.onRunEndedWithoutStarting!();
+      yield* first.emit(jobEnded("docs"));
+      yield* TestClock.adjust("1 second");
+      yield* report!.clearIfCurrent!();
+      yield* first.emit(result("Built"));
+      yield* first.emit(wakeStarts());
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(
+        lab.offered.map(({ detail }) => detail),
+        ["build ended", "docs ended"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
 
   it.effect.each(
     (["rate limit notice", "nested subagent", "nested subagent's end"] as const).flatMap((held) =>
@@ -702,18 +884,7 @@ describe("a Claude session that changes servers", () => {
       yield* first.emit(says("outer", "working"));
       yield* first.until(isText("working"));
 
-      const turn = (id: string, ordinal: number, createdBy: "user" | "agent") => ({
-        ...input,
-        runId: RunId.make(id),
-        attemptId: RunAttemptId.make(id),
-        providerTurnOrdinal: ordinal,
-        message: {
-          ...input.message,
-          messageId: MessageId.make(id),
-          createdBy,
-          creationSource: createdBy === "agent" ? ("provider" as const) : ("web" as const),
-        },
-      });
+      const turn = laterTurn(input);
       let moved = { input, target: { ...target, settled: true as true | undefined } };
       if (state === "running") {
         const next = turn("later", 2, "user");

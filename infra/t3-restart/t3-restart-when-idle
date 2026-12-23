@@ -40,7 +40,44 @@ LONG_WAIT = 2 * 60 * 60
 REPLY, HELD = 12, 6
 # A request that leads nowhere holds every agent for up to 30 s.
 RETRY, TRIES = 10 * 60, 3
-AGENTS = {"acp": "ACP", "claudeAgent": "Claude"}
+AGENTS = {"acp": "ACP", "antigravity": "Gemini", "claudeAgent": "Claude"}
+PLURAL = {"is": "are", "has": "have", "was": "were", "waits": "wait", "belongs": "belong", "needs": "need"}
+SINGULAR = {many: one for one, many in PLURAL.items()}
+# How the server names what an agent does, and what that means to a reader.
+DOES = {
+    "a T3 tool call is running": "is using a T3 tool",
+    "it is between steps": "is between two steps",
+    "a web search is running": "is searching the web",
+    "its history is being compacted": "is compacting the conversation",
+    "a command outlives its turn": "has a command running beyond the turn",
+    "a turn is starting": "is about to start",
+    "a wake on its way to the thread": "is about to report a finished job",
+    "another turn": "has just moved on to another turn",
+    "a turn that is starting or stopping": "is just starting or stopping",
+    "a stop or change is on its way": "is about to be stopped or changed",
+    "a model change on its way": "is switching models",
+    "an MCP server is waiting for an answer": "waits for an answer to an MCP server",
+    "a request to Claude is unanswered": "is busy answering T3",
+    "its background work cannot be handed over": "has background work that a restart would end",
+    "its turn cannot be handed over": "is in the middle of a turn that a restart would end",
+    "continuing after an update is off": "belongs to a project whose agents are not to continue after an update",
+    "the next version cannot take it over": "is of a kind that the new version can't take over",
+    "its host is from an older release": "was started by an older T3 version and would not survive a restart",
+    "a file its launch arguments name has changed": "needs a fresh start, because a settings file changed",
+    "it has too much state to hand over": "has too much going on to survive a restart",
+    "it is not hosted": "was started in a way that no restart leaves running",
+    "T3 tools bypass the host": "was started in a way that no restart leaves running",
+    "no matching live process": "has no running process that could be moved",
+}
+SAYS = {
+    "server work is queued": "T3 is finishing some work of its own",
+    "a turn is starting": "an agent is about to start",
+    "a finished job's report is on its way": "a finished job is about to report to its agent",
+    "an idle agent left a program running": "a finished agent left a program running",
+    "work without an agent session": "an agent has unfinished work but no running process",
+    "a session refused the reservation": "an agent started something at the last moment",
+    "reservations are off": "this server can't hold its agents for a restart",
+}
 REPORTS = "off, only reporting what it would do"
 STOPPED = f"{TRIES} requests in a row led to no restart, so this update is not tried again. Check the service, then run this with --arm."
 DONE = {"skipped": "This update is skipped. Run this with --arm to resume it.",
@@ -196,7 +233,7 @@ def another_restart(act):
         RESTARTING.unlink(missing_ok=True)
         tell("Removed the marker of a restart that never happened.")
         return None
-    return "the marker of a restart that never happened is in the way"
+    return "a file left by a restart that never happened is in the way"
 
 
 def guard_socket(pid):
@@ -237,6 +274,11 @@ def agent_name(agent):
     return AGENTS.get(agent) or agent[:1].upper() + agent[1:]
 
 
+def agents(n, agent, does):
+    verb, rest = does.split(" ", 1)
+    return f"{plural(n, f'{agent_name(agent)} agent')} {verb if n == 1 else PLURAL.get(verb, verb)} {rest}"
+
+
 def reasons_of(answer):
     """What the server waits for, in plain words."""
     found = []
@@ -245,23 +287,22 @@ def reasons_of(answer):
         agent, separator, what = reason.partition(": ")
         if reason == "an idle agent left a program running" and left:
             continue
-        found.append(f"{agent_name(agent)}: {what} ({plural(n, 'turn')})" if separator else reason)
+        found.append(agents(n, agent, DOES.get(what, f"is not ready: {what}")) if separator else SAYS.get(reason, reason))
     for owner in left:
         thread = f" in thread {owner['threadId']}" if owner.get("threadId") else ""
-        found.append(f"an idle {agent_name(owner['agent'])} left {', '.join(owner['programs'])} running{thread}")
+        found.append(f"a finished {agent_name(owner['agent'])} agent left {', '.join(owner['programs'])} running{thread}")
     for agent, cut in answer["cuts"].items():
         if cut["running"]:
-            found.append(f"{agent_name(agent)}: {plural(cut['running'], 'turn')} can't move, and a restart would lose something of it")
+            found.append(agents(cut["running"], agent, "is in the middle of something that a restart would interrupt"))
     if not answer["allowed"] and not found:
         found.append("the server gives no reason")
     return found
 
 
 def effects_of(answer):
-    moves = [plural(n, f"{agent_name(agent)} turn") for agent, n in sorted(answer["moves"].items())]
-    cuts = [plural(cut["continued"], f"{agent_name(agent)} turn") for agent, cut in sorted(answer["cuts"].items()) if cut["continued"]]
-    return "; ".join([*(["moving " + ", ".join(moves)] if moves else []),
-                      *(["cutting and continuing " + ", ".join(cuts)] if cuts else [])]) or "nothing is running"
+    stays = [agents(n, agent, "is not interrupted") for agent, n in sorted(answer["moves"].items())]
+    cuts = [agents(cut["continued"], agent, "is interrupted, then continued") for agent, cut in sorted(answer["cuts"].items()) if cut["continued"]]
+    return ", ".join(stays + cuts) or "no agent is working"
 
 
 def open_work(group):
@@ -278,9 +319,9 @@ def open_work(group):
         db.execute("PRAGMA query_only = ON")
         for what, query in {
             # Repeated for the partial index over unfinished runs.
-            "a running turn": """orchestration_v2_projection_runs WHERE status IN ('preparing','starting','running','waiting')
+            "an agent at work": """orchestration_v2_projection_runs WHERE status IN ('preparing','starting','running','waiting')
                 AND status IN ('queued','preparing','starting','running','waiting')""",
-            "queued server work": "orchestration_v2_effect_outbox WHERE status IN ('pending','running')",
+            "unfinished work of T3 itself": "orchestration_v2_effect_outbox WHERE status IN ('pending','running')",
             "a workflow": "workflow_runs WHERE status NOT IN ('completed','stopped','skipped','cancelled')",
             "a webhook": "scheduled_task_webhook_pending",
         }.items():
@@ -323,7 +364,7 @@ def unchanged(identity, group, key, installed):
     require(stamp(identity[3]) == installed, "The staged version changed.")
 
 
-def reserve(identity, group, key, installed):
+def reserve(identity, group, key, installed, armed):
     """Asks for the restart and returns what it moves. Raises Cancel if it won't happen."""
     target, started = identity[3], time.monotonic()
     with question(identity, "reserve") as (held, peer):
@@ -335,7 +376,7 @@ def reserve(identity, group, key, installed):
         moved = held_runs(held["ready"])
         require(time.monotonic() - started < HELD, "Checking everything again took too long for one reservation.")
         # The request can reach the launcher and its acknowledgement still get lost.
-        record(key, "attempted")
+        record(key, "attempted", armed=armed)
         reply = b""
         with contextlib.suppress(OSError):
             peer.sendall(b"commit\n")
@@ -432,7 +473,7 @@ def notification(key):
         return saved[1]
 
 
-def record(key, action, thread=None):
+def record(key, action, thread=None, armed=None):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -442,8 +483,11 @@ def record(key, action, thread=None):
             require((prior == "attempted") == (action == "declined"), DONE["attempted"])
             for name in ("last", "tries", "said") if action == "arm" else ("last",):
                 (STATE / name).unlink(missing_ok=True)
+            if action == "arm":
+                write("armed", f"{time.time()}\n")
             return
         require(not prior, f"This update was already {prior}.")
+        require(action != "attempted" or read("armed") == (armed or []), "This update was skipped and resumed meanwhile.")
         if action == "notify":
             require(THREAD_ID.fullmatch(thread), "Invalid thread id.")
             require(notification(key) in (None, thread), "Another thread is already waiting.")
@@ -512,7 +556,7 @@ def report_activation(key, target, pid, moved, pause):
         tell("Activation notice sent.")
 
 
-def close(identity, group, key, installed):
+def close(identity, group, key, installed, armed):
     """Restarts a server on which nothing is open. Its own launcher checks none of this."""
     target = identity[3]
     output("systemctl", "--user", "daemon-reload")
@@ -521,19 +565,19 @@ def close(identity, group, key, installed):
     reasons, answer = look(identity, group)
     require(not reasons and answer is None, "Something was opened at the last moment.")
     unchanged(identity, group, key, installed)
-    record(key, "attempted")
+    record(key, "attempted", armed=armed)
     tell(f"Nothing was open for {lasted(CLOSED)}. Restarting into {target}.")
     restart(identity)
 
 
-def activate(identity, group, key, installed, decided, pause):
+def activate(identity, group, key, installed, decided, armed, pause):
     """Restarts into the staged version, with the server's reservation if it decided that."""
     moved = None
     try:
         if decided:
-            moved = reserve(identity, group, key, installed)
+            moved = reserve(identity, group, key, installed, armed)
         else:
-            close(identity, group, key, installed)
+            close(identity, group, key, installed, armed)
         pid = verify_restart(identity, pause)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if disposition(key) != "attempted":
@@ -576,7 +620,8 @@ class Journal:
     def note(self, reasons, text=None, free=False):
         """What the update waits for, or the text if that is nothing. Only `free` means that it could restart."""
         # Counts and threads change all the time.
-        kinds = [re.sub(r"\b\d+ | \(\d+ turns?\)| in thread \S+|(?<=turn|sion|inal|tool)s\b", "", line) for line in reasons]
+        kinds = [re.sub(r"\b\d+ | in thread \S+|(?<=gent|sion|inal|tool)s\b", "", line) for line in reasons]
+        kinds = [re.sub(r"(?<= agent )(\w+)", lambda verb: SINGULAR.get(verb[0], verb[0]), kind) for kind in kinds]
         self.latest.update(zip(kinds, reasons))
         self.checks += 1
         self.free += free
@@ -611,15 +656,16 @@ def follow(*, clock=time.monotonic, pause=time.sleep):
                     journal.said = reason
                 pause(SAMPLE)
                 continue
+            armed = read("armed")
             identity, group = snapshot()
             if passed != stamp(identity[3]):
                 passed = preflight(identity[3])
             reasons, answer = look(identity, group, acts())
             if reasons or answer:
                 closed = None
-            # Something could have been open in a gap between the checks.
-            elif not closed or closed[1:] != (key, identity) or clock() - checked > 3 * SAMPLE:
-                closed = (clock(), key, identity)
+            # Something could have been open in a gap between the checks. Once armed again, it starts anew.
+            elif not closed or closed[1:] != (key, identity, armed) or clock() - checked > 3 * SAMPLE:
+                closed = (clock(), key, identity, armed)
             checked = clock()
             _, left = tries(key)
             if not reasons and closed and checked - closed[0] < CLOSED:
@@ -628,7 +674,7 @@ def follow(*, clock=time.monotonic, pause=time.sleep):
                 free, text = True, f"Would restart into {identity[3]} now: {effects_of(answer) if answer else 'nothing is open'}."
             elif not reasons:
                 require(not left, f"The last request led to no restart. The next one can come in {lasted(left + 59)}.")
-                activate(identity, group, key, passed, answer is not None, pause)
+                activate(identity, group, key, passed, answer is not None, armed, pause)
         except Cancel as exc:
             reason = str(exc).removesuffix(".")
             reasons, closed = [reason[:1].lower() + reason[1:]], None
