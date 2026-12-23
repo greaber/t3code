@@ -8831,21 +8831,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     });
 
   it.effect(
-    "samples distinct security-jargon-free cyberPolicy reprompt variants without immediate repeat",
+    "samples distinct plain and defensive cyberPolicy reprompt variants without immediate repeat",
     () =>
       Effect.gen(function* () {
-        const forbidden =
-          /\b(cyber\w*|exploit\w*|attack\w*|payload\w*|offensive|adversarial|safety filter)\b/i;
+        const defensiveTerms = /\b(defensive|exploit\w*|attack\w*)\b/i;
         const variantIds = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.map((v) => v.id);
         assert.equal(new Set(variantIds).size, variantIds.length);
         assert.isAtLeast(variantIds.length, 5);
         for (const variant of CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS) {
           assert.isAbove(variant.text.trim().length, 0);
-          assert.isFalse(
-            forbidden.test(variant.text),
-            `Variant ${variant.id} should avoid classifier-trigger wording: ${variant.text}`,
-          );
         }
+        const plainVariants = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter(
+          (variant) => !defensiveTerms.test(variant.text),
+        );
+        const defensiveVariants = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter(
+          (variant) => defensiveTerms.test(variant.text),
+        );
+        assert.isAtLeast(plainVariants.length, 2);
+        assert.isAtLeast(defensiveVariants.length, 2);
 
         const firstBurst = yield* predictCyberPolicyRepromptBurst(101, variantIds.length);
         assert.deepEqual(new Set(firstBurst.map((v) => v.id)), new Set(variantIds));
@@ -8870,6 +8873,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "recover-first",
     "recover-second",
     "exhaust",
+    "exhaust-immediate-poisoned",
     "start-fails-second",
     "stop-backoff",
     "stop-during-reprompt",
@@ -8989,7 +8993,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ? 0
           : outcome === "exhaust"
             ? 5
-            : outcome === "recover-second" || outcome === "start-fails-second"
+            : outcome === "exhaust-immediate-poisoned" ||
+                outcome === "recover-second" ||
+                outcome === "start-fails-second"
               ? 2
               : 1;
       const expectedVariants = yield* predictCyberPolicyRepromptBurst(seed, retries);
@@ -9039,8 +9045,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             entries.push(entry);
           }
         }
+        if (outcome === "exhaust") {
+          // Partial model output resets consecutive immediate-block detection so all 5 attempts run.
+          entries.push({
+            type: "emit_inbound",
+            frame: {
+              method: "item/agentMessage/delta",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId(attempt),
+                itemId: `partial-${attempt}`,
+                delta: "Working on next step",
+              },
+            },
+          });
+        }
         if (
           outcome === "exhaust" ||
+          outcome === "exhaust-immediate-poisoned" ||
           ((outcome === "recover-second" || outcome === "start-fails-second") && attempt === 1)
         ) {
           entries.push(...failureEntries(attempt));
@@ -9277,6 +9299,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(
         terminal?.status,
         outcome === "exhaust" ||
+          outcome === "exhaust-immediate-poisoned" ||
           outcome === "start-fails-second" ||
           outcome === "bare-failure-after-reprompt" ||
           outcome === "unrelated-failure-after-reprompt" ||
@@ -9299,7 +9322,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       if (outcome === "exhaust" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "cyberPolicy");
         assert.isNotTrue(terminal.failure.retryable);
-        assert.equal(terminal.retry?.attempt, 5);
+      }
+      if (outcome === "exhaust-immediate-poisoned" && terminal?.status === "failed") {
+        assert.equal(terminal.failure.code, "cyberPolicy");
+        assert.isNotTrue(terminal.failure.retryable);
+        assert.equal(terminal.retry?.attempt, 2);
         assert.equal(terminal.retry?.maxAttempts, 5);
       }
       if (outcome === "start-fails-second" && terminal?.status === "failed") {
@@ -9377,12 +9404,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.deepEqual(
           stats.map((record) => record.outcome),
           [
-            "blocked_immediately",
-            "blocked_immediately",
-            "blocked_immediately",
-            "blocked_immediately",
-            "blocked_immediately",
+            "partial_then_blocked",
+            "partial_then_blocked",
+            "partial_then_blocked",
+            "partial_then_blocked",
+            "partial_then_blocked",
           ],
+        );
+      } else if (outcome === "exhaust-immediate-poisoned") {
+        assert.deepEqual(
+          stats.map((record) => record.outcome),
+          ["blocked_immediately", "blocked_immediately"],
         );
       } else if (outcome === "recover-second") {
         assert.deepEqual(
@@ -19177,6 +19209,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             );
           }
           for (let attempt = 0; attempt < 5; attempt++) {
+            if (attempt > 0) {
+              entries.push(
+                notification(`partial output ${goalTurn}-${attempt}`, "item/agentMessage/delta", {
+                  threadId: nativeThreadId,
+                  turnId: `goal-cyber-${goalTurn}-${attempt}`,
+                  itemId: `goal-partial-${goalTurn}-${attempt}`,
+                  delta: "Working on goal step",
+                }),
+              );
+            }
             entries.push(
               notification(`cyber failure ${goalTurn}-${attempt}`, "turn/completed", {
                 threadId: nativeThreadId,

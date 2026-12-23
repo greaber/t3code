@@ -463,3 +463,31 @@ export function makeProviderRetryTurnItem(input: {
     retry: input.retry,
   };
 }
+
+const CLAUDE_CYBER_REFUSAL_DETAIL = /\bDetails:\s*`?\[cyber\]`?/iu;
+const CLAUDE_CYBER_REFUSAL_SYNTHETIC_PREFIX = /(?:API Error:|safeguards flagged)/iu;
+
+export function isCyberBlockFailure(
+  failure: OrchestrationV2ProviderFailure | null | undefined,
+): boolean {
+  if (failure == null) return false;
+  return (
+    failure.code === "cyberPolicy" ||
+    failure.code === "cyber_policy" ||
+    failure.code === "cyber_refusal" ||
+    CLAUDE_CYBER_REFUSAL_DETAIL.test(failure.message)
+  );
+}
+
+export function isCyberRefusalTurnItem(item: OrchestrationV2TurnItem): boolean {
+  if (item.type === "error") {
+    return isCyberBlockFailure(item.failure);
+  }
+  if (item.type === "assistant_message") {
+    return (
+      CLAUDE_CYBER_REFUSAL_DETAIL.test(item.text) &&
+      CLAUDE_CYBER_REFUSAL_SYNTHETIC_PREFIX.test(item.text)
+    );
+  }
+  return false;
+}

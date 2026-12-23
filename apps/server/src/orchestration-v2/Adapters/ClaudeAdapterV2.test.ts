@@ -21031,6 +21031,107 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   );
 
   it.effect(
+    "tags terminal Claude cyber refusals as cyber_refusal and clears the flag after recovery",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        const turn = (ordinal: number) =>
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(`attempt-claude-cyber-refusal:${ordinal}`),
+            text: `Request ${ordinal}`,
+            attachments: [],
+            providerTurnOrdinal: ordinal,
+          });
+
+        // Turn 1 hits a terminal [cyber] refusal via model_refusal_no_fallback + error result.
+        yield* harness.runtime.startTurn(turn(1));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "model_refusal_no_fallback",
+            api_refusal_category: "cyber",
+            api_refusal_explanation: "Flagged for cyber",
+            uuid: "00000000-0000-4000-8000-000000000c10",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000c11",
+            result:
+              "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
+            isError: true,
+            terminalReason: "api_error",
+          }),
+        );
+        const refusedTerminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(refusedTerminal.status, "failed");
+        if (refusedTerminal.status === "failed") {
+          assert.equal(refusedTerminal.failure.code, "cyber_refusal");
+        }
+
+        // Turn 2 sees a cyber refusal delta, recovers with a normal assistant stop_reason, then hits an unrelated 500 error.
+        yield* harness.runtime.startTurn(turn(2));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "stream_event",
+            event: {
+              type: "message_delta",
+              delta: {
+                stop_reason: "refusal",
+                stop_details: { type: "refusal", category: "cyber" },
+              },
+              usage: {},
+            },
+            parent_tool_use_id: null,
+            uuid: "00000000-0000-4000-8000-000000000c12",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "stream_event",
+            event: {
+              type: "message_delta",
+              delta: { stop_reason: "end_turn" },
+              usage: {},
+            },
+            parent_tool_use_id: null,
+            uuid: "00000000-0000-4000-8000-000000000c13",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000c14",
+            result: "API Error: 500 internal server error",
+            isError: true,
+            terminalReason: "api_error",
+            apiErrorStatus: 500,
+          }),
+        );
+        const unrelatedTerminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(unrelatedTerminal.status, "failed");
+        if (unrelatedTerminal.status === "failed") {
+          assert.equal(unrelatedTerminal.failure.code, "api_error_500");
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
     "recreates an idle delegated process on the next turn after a live model switch crosses the 5m/1h TTL boundary",
     () =>
       Effect.gen(function* () {

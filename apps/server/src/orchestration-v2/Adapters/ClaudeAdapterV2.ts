@@ -253,6 +253,7 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
+  isCyberBlockFailure,
   makeProviderFailure,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
@@ -1074,6 +1075,14 @@ function classifyClaudeSetModelError(
     });
   }
   return error;
+}
+
+function isClaudeCyberStopDetails(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).category === "cyber"
+  );
 }
 
 interface ClaudeModelRestrictionNotice {
@@ -7299,7 +7308,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             },
           });
         });
-        // Kept off ClaudeLiveQueryContext so live restart handoff keeps format 1.
+        // Kept off ClaudeLiveQueryContext / ActiveClaudeTurnContext so live restart handoff keeps format 1.
+        const cyberRefusedTurns = new WeakMap<ActiveClaudeTurnContext, true>();
         const pendingStartupModelRestrictions = new WeakMap<
           ClaudeLiveQueryContext,
           ClaudeModelRestrictionNotice
@@ -12747,6 +12757,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               context.streamUsage = { messageId: event.message.id, usage };
               yield* emitContextUsage(context, usage, true);
             } else if (event.type === "message_delta") {
+              const stopDetails =
+                "stop_details" in event.delta ? event.delta.stop_details : undefined;
+              if (event.delta.stop_reason === "refusal" && isClaudeCyberStopDetails(stopDetails)) {
+                cyberRefusedTurns.set(context, true);
+              } else if (event.delta.stop_reason != null) {
+                cyberRefusedTurns.delete(context);
+              }
               const usage: typeof event.usage | null | undefined = event.usage;
               const stream = context.streamUsage;
               if (stream?.usage && usage != null) {
@@ -12847,6 +12864,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             !message.parent_tool_use_id &&
             !context.reasoning.snapshots.has(message.uuid)
           ) {
+            const assistantMsg = message.message as unknown as Record<string, unknown>;
+            if (isClaudeCyberStopDetails(assistantMsg.stop_details)) {
+              cyberRefusedTurns.set(context, true);
+            } else if (
+              assistantMsg.stop_reason != null &&
+              assistantMsg.stop_reason !== "refusal" &&
+              assistantMsg.model !== "<synthetic>"
+            ) {
+              cyberRefusedTurns.delete(context);
+            }
             context.reasoning.snapshots.add(message.uuid);
             // The SDK snapshots each completed block; count thinking blocks separately to preserve streamed ids.
             for (const block of message.message.content) {
@@ -13106,6 +13133,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             context.compaction = null;
             return;
+          }
+
+          if (
+            message.type === "system" &&
+            (message as unknown as Record<string, unknown>).subtype ===
+              "model_refusal_no_fallback" &&
+            (message as unknown as Record<string, unknown>).api_refusal_category === "cyber"
+          ) {
+            cyberRefusedTurns.set(context, true);
           }
 
           if (
@@ -13996,6 +14032,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     usageLimited,
                   );
             let terminalFailure = resultFailure;
+            if (
+              terminalFailure !== null &&
+              terminalFailure.class !== "usage_limit" &&
+              context.authenticationFailureMessage === undefined &&
+              (cyberRefusedTurns.has(context) ||
+                isCyberBlockFailure(terminalFailure) ||
+                (message.subtype === "success" &&
+                  message.is_error &&
+                  isCyberBlockFailure({ ...terminalFailure, message: message.result })))
+            ) {
+              terminalFailure = {
+                ...terminalFailure,
+                code: "cyber_refusal",
+              };
+            }
             if (resultFailure?.class === "usage_limit") {
               const resetTimes = Array.from(context.rateLimitResetTimes.values());
               const assistantLimit = context.latestAssistantRateLimit;
