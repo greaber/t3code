@@ -13,6 +13,8 @@ export interface ProviderTextDeltaUpdate {
 }
 
 export interface ProviderTextDeltaCoalescer {
+  /** Text not yet complete. A restarted server restores it. */
+  readonly buffered: Ref.Ref<Map<string, BufferedProviderText>>;
   readonly append: (input: {
     readonly turnId: string;
     readonly itemId: string;
@@ -104,6 +106,7 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
     });
 
     return {
+      buffered,
       append: ({ turnId, itemId, delta }) =>
         delta.length === 0
           ? Effect.void

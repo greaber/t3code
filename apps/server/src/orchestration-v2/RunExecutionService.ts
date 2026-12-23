@@ -389,10 +389,11 @@ export function makeProviderEventRoutingState(input: {
   readonly providerTurnId: ProviderTurnId | null;
   readonly relatedThreadIds?: ReadonlyArray<ThreadId>;
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
+  readonly rootTurnEnded?: boolean;
 }): ProviderEventRoutingState {
   return {
     ownedThreadIds: new Set([input.identity.threadId, ...(input.relatedThreadIds ?? [])]),
-    rootTurnEnded: false,
+    rootTurnEnded: input.rootTurnEnded ?? false,
     workflowMemberParents: new Map(),
     ownedProviderThreadIds: new Set([
       input.identity.providerThreadId,
@@ -1290,6 +1291,7 @@ export const layer: Layer.Layer<
             identity: routeIdentity,
             inheritedBackgroundTurnItems,
             providerTurnId: input.rejoin?.providerTurn.id ?? input.attempt.providerTurnId,
+            rootTurnEnded: input.rejoin?.settled === true,
             ...(input.relatedThreadIds === undefined
               ? {}
               : { relatedThreadIds: input.relatedThreadIds }),
@@ -1298,12 +1300,16 @@ export const layer: Layer.Layer<
               : { relatedProviderThreadIds: input.relatedProviderThreadIds }),
           }),
         );
-        const rootTerminalSeen = yield* Ref.make(false);
-        const rootRunFinalized = yield* Ref.make(false);
+        const rootTerminalSeen = yield* Ref.make(input.rejoin?.settled === true);
+        const rootRunFinalized = yield* Ref.make(input.rejoin?.settled === true);
         const providerThreadOwnerLost = yield* Ref.make(false);
         const pendingBackgroundProviderTurns = new Set<ProviderTurnId>();
         const activeChildProviderTurns = yield* Ref.make<ReadonlySet<ProviderTurnId>>(new Set());
-        const activeChildSubagents = yield* Ref.make<ReadonlyMap<NodeId, ThreadId>>(new Map());
+        // A rejoined run knows its open subagents. Learning them from the first updates would be too
+        // late: an ended run stops listening as soon as it sees nothing left to wait for.
+        const activeChildSubagents = yield* Ref.make<ReadonlyMap<NodeId, ThreadId>>(
+          new Map(input.rejoin?.children?.map((child) => [child.subagentId, child.parentThreadId])),
+        );
         const activeBackgroundTurnItems = yield* Ref.make<
           ReadonlySet<OrchestrationV2TurnItem["id"]>
         >(new Set(inheritedBackgroundTurnItemsById.keys()));
@@ -2069,6 +2075,7 @@ export const layer: Layer.Layer<
               Effect.gen(function* () {
                 const terminal = yield* Ref.get(terminalEvent);
                 if (terminal === null) {
+                  if (input.rejoin?.settled === true) return;
                   // A session release interrupts or fails the stream; a clean
                   // end without a terminal means the run would never settle.
                   return yield* new RunExecutionIngestError({
@@ -2341,62 +2348,64 @@ export const layer: Layer.Layer<
           input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
         const startTurn =
-          input.rejoin !== undefined
-            ? (input.session.rejoinTurn?.(turnInput, input.rejoin) ??
-              Effect.fail(
-                new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: input.session.driver,
-                  detail: "The running provider session could not be rejoined",
-                }),
-              ))
-            : input.resume === true
-              ? (input.session.resumeTurn?.({
-                  ...resumeInput,
-                  messageId: input.message.messageId,
-                }) ??
+          input.rejoin?.listensOnly === true
+            ? Effect.void
+            : input.rejoin !== undefined
+              ? (input.session.rejoinTurn?.(turnInput, input.rejoin) ??
                 Effect.fail(
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                  new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: input.session.driver,
-                    threadId: input.run.threadId,
-                    providerThreadId: input.providerThread.id,
-                    runId: input.run.id,
-                    cause: new ProviderAdapter.ProviderResumeUnsupportedError({
-                      driver: input.session.driver,
-                      providerThreadId: input.providerThread.id,
-                    }),
+                    detail: "The running provider session could not be rejoined",
                   }),
                 ))
-              : compact
-                ? (input.session.compactThread?.(turnInput) ??
+              : input.resume === true
+                ? (input.session.resumeTurn?.({
+                    ...resumeInput,
+                    messageId: input.message.messageId,
+                  }) ??
                   Effect.fail(
                     new ProviderAdapter.ProviderAdapterTurnStartError({
                       driver: input.session.driver,
                       threadId: input.run.threadId,
                       providerThreadId: input.providerThread.id,
                       runId: input.run.id,
-                      cause: new ProviderAdapter.ProviderCompactionUnsupportedError({
+                      cause: new ProviderAdapter.ProviderResumeUnsupportedError({
                         driver: input.session.driver,
                         providerThreadId: input.providerThread.id,
                       }),
                     }),
                   ))
-                : input.session
-                    .startTurn(turnInput)
-                    .pipe(
-                      Effect.catch((error) =>
-                        input.recoverLostNativeSession === undefined
-                          ? Effect.fail(error)
-                          : input
-                              .recoverLostNativeSession(turnInput, error)
-                              .pipe(
-                                Effect.flatMap((recovered) =>
-                                  recovered === undefined
-                                    ? Effect.fail(error)
-                                    : Ref.set(latestProviderThread, recovered),
+                : compact
+                  ? (input.session.compactThread?.(turnInput) ??
+                    Effect.fail(
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: input.session.driver,
+                        threadId: input.run.threadId,
+                        providerThreadId: input.providerThread.id,
+                        runId: input.run.id,
+                        cause: new ProviderAdapter.ProviderCompactionUnsupportedError({
+                          driver: input.session.driver,
+                          providerThreadId: input.providerThread.id,
+                        }),
+                      }),
+                    ))
+                  : input.session
+                      .startTurn(turnInput)
+                      .pipe(
+                        Effect.catch((error) =>
+                          input.recoverLostNativeSession === undefined
+                            ? Effect.fail(error)
+                            : input
+                                .recoverLostNativeSession(turnInput, error)
+                                .pipe(
+                                  Effect.flatMap((recovered) =>
+                                    recovered === undefined
+                                      ? Effect.fail(error)
+                                      : Ref.set(latestProviderThread, recovered),
+                                  ),
                                 ),
-                              ),
-                      ),
-                    );
+                        ),
+                      );
         yield* Effect.andThen(shouldStart, startTurn).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.

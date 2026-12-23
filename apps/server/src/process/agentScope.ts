@@ -410,15 +410,16 @@ export const make = Effect.gen(function* () {
     if (values.get("ActiveState") !== "active") return false;
     const controlGroup = values.get("ControlGroup") ?? "";
     // cgroup.kill (Linux 5.14+) kills the whole tree at once; systemd's kill is the fallback.
-    const killedByCgroup =
-      controlGroup.length > 0 &&
-      (yield* fileSystem
-        .writeFileString(path.join("/sys/fs/cgroup", controlGroup, "cgroup.kill"), "1")
+    const killGroup = (...child: ReadonlyArray<string>) =>
+      fileSystem
+        .writeFileString(path.join("/sys/fs/cgroup", controlGroup, ...child, "cgroup.kill"), "1")
         .pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
-        ));
-    if (killedByCgroup) return true;
+        );
+    // A hosted Claude has a group of its own. Its host stays to keep the session until it is gone.
+    if (controlGroup.length > 0 && ((yield* killGroup("claude")) || (yield* killGroup())))
+      return true;
     const killed = yield* run(scope.systemctl, [
       "--user",
       "kill",
@@ -518,6 +519,10 @@ export const make = Effect.gen(function* () {
     kill,
     controlGroups,
     clear,
+    adopt: Effect.fn("AgentScope.adopt")(function* (threadId, unit) {
+      const scope = yield* systemd;
+      if (scope !== undefined) yield* track(scope.systemctl, threadId, unit);
+    }),
   } satisfies AgentScopeShape;
 });
 

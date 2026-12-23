@@ -9,6 +9,8 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
+import type { StdioCommand } from "./claudeBridge.ts";
+
 interface Launch {
   binaryPath: string;
   args: readonly string[];
@@ -16,6 +18,8 @@ interface Launch {
 }
 
 interface HostInput extends Launch {
+  /** Hosts Claude, whose command comes with `start`. The other launch fields only identify it. */
+  claude?: true;
   stateDir: string;
   sessionId: string;
   instanceId: string;
@@ -23,7 +27,7 @@ interface HostInput extends Launch {
   wrap: (
     command: string,
     args: readonly string[],
-  ) => Promise<{ command: string; args: readonly string[] }>;
+  ) => Promise<{ command: string; args: readonly string[]; unit?: string | undefined }>;
 }
 
 interface Credential {
@@ -42,7 +46,20 @@ export interface CodexHostConnection {
   close(): Promise<void>;
 }
 
+export interface HostConnection extends CodexHostConnection {
+  /** Holds new T3 tool calls and waits for running ones. Parking or a timeout ends the hold. */
+  drainTools(timeoutMs: number): Promise<boolean>;
+  /** The host has released this session, or is gone. */
+  readonly closed: Promise<void>;
+}
+
+/** What a new host prints: it listens, or it has no systemd scope of its own to run Claude in. */
+export const HOST_BOOT = { ready: "1", noScope: "0" };
+
 export interface HostBootstrap extends Launch {
+  claude?: true | undefined;
+  /** The systemd scope created for this host alone. */
+  scope?: string | undefined;
   key: string;
   identity: string;
   nonce: string;
@@ -51,12 +68,13 @@ export interface HostBootstrap extends Launch {
 export type HostRequest =
   | { type: "status" }
   | { type: "retire" }
-  | { type: "start"; nonce: string }
+  | { type: "start"; nonce: string; stdio?: StdioCommand | undefined }
   | { type: "adopt"; identity: string }
   | { type: "register"; input: Credential & { threadId: string } }
   | { type: "unregister"; threadId: string }
   | { type: "reserveRestart"; controllerPid: number }
   | { type: "cancelRestart" }
+  | { type: "drainTools"; timeoutMs: number }
   | { type: "park"; metadata: unknown }
   | { type: "close" };
 
@@ -252,10 +270,12 @@ export function readFrames(socket: NodeNet.Socket, receive: (frame: unknown) => 
   socket.on("error", () => socket.destroy());
 }
 
+/** Returns the systemd scope the host runs in, if it has one of its own. */
 async function launch(input: HostInput, config: HostBootstrap) {
   const entry = import.meta.url.endsWith(".ts") ? "../bin.ts" : "./bin.mjs";
   const args = NodeSea.isSea() ? [] : [NodeURL.fileURLToPath(new URL(entry, import.meta.url))];
   const wrapped = await input.wrap(process.execPath, [...args, "__codex-host"]);
+  if (config.claude && !wrapped.unit) throw new Error(failure.scope);
   const child = NodeChildProcess.spawn(wrapped.command, wrapped.args, {
     env: {
       ...process.env,
@@ -270,7 +290,7 @@ async function launch(input: HostInput, config: HostBootstrap) {
   // socket (including a still-running old helper) can never satisfy this handshake.
   await new Promise<void>((resolve, reject) => {
     let settled = false;
-    const failed = () => {
+    const failed = (reason?: unknown) => {
       if (settled) return;
       settled = true;
       NodeTimers.clearTimeout(timer);
@@ -278,7 +298,7 @@ async function launch(input: HostInput, config: HostBootstrap) {
       child.stdout.destroy();
       child.kill();
       child.unref();
-      reject(new Error(failure.start));
+      reject(new Error(reason === failure.scope ? failure.scope : failure.start));
     };
     const timer = NodeTimers.setTimeout(failed, 10_000);
     child.once("error", failed);
@@ -286,7 +306,9 @@ async function launch(input: HostInput, config: HostBootstrap) {
     child.stdin.on("error", failed);
     child.stdout.on("error", failed);
     child.stdout.once("data", (data: Buffer) => {
-      if (settled || data.toString() !== "1") return failed();
+      if (settled) return;
+      if (data.toString() === HOST_BOOT.noScope) return failed(failure.scope);
+      if (data.toString() !== HOST_BOOT.ready) return failed();
       settled = true;
       NodeTimers.clearTimeout(timer);
       child.stdout.destroy();
@@ -294,14 +316,16 @@ async function launch(input: HostInput, config: HostBootstrap) {
       child.unref();
       resolve();
     });
-    child.stdin.end(JSON.stringify(config));
+    child.stdin.end(JSON.stringify({ ...config, scope: wrapped.unit }));
   });
+  return wrapped.unit;
 }
 
-// The Claude SDK sets this on its first query, often between Codex startup and
-// adoption. Strip it before applying explicit provider settings, never from the identity alone.
+// The Claude SDK sets its version on its first query, often between Codex startup and
+// adoption, and turning on Claude's own handoff must not change what identifies Codex.
+// Strip both before applying explicit provider settings, never from the identity alone.
 export function inheritedCodexEnvironment(host: NodeJS.ProcessEnv) {
-  const { CLAUDE_AGENT_SDK_VERSION: _sdk, ...environment } = host;
+  const { CLAUDE_AGENT_SDK_VERSION: _sdk, T3CODE_DURABLE_CLAUDE: _claude, ...environment } = host;
   return environment;
 }
 
@@ -309,6 +333,7 @@ export function inheritedCodexEnvironment(host: NodeJS.ProcessEnv) {
 // helper frames, launch arguments, paths or environment values.
 const failure = {
   start: "Codex host failed to start or is already running",
+  scope: "Codex host has no systemd scope of its own",
   control: "Codex host control socket missing or unsafe",
   disconnect: "Codex host disconnected",
   timeout: "Codex host timed out",
@@ -317,6 +342,10 @@ const failure = {
   refused: "Codex host refused the handshake",
   snapshot: "Codex host snapshot could not be decoded",
 };
+
+/** Claude can't be hosted here. Nothing was started. */
+export const lacksHostScope = (cause: unknown) =>
+  cause instanceof Error && cause.message === failure.scope;
 
 export function describeConnectionFailure(cause: unknown) {
   const message = cause instanceof Error ? cause.message : undefined;
@@ -361,6 +390,7 @@ function connect(paths: HostPaths) {
     });
   return {
     request,
+    closed: new Promise<void>((resolve) => socket.once("close", () => resolve())),
     disconnect() {
       socket.destroy();
     },
@@ -419,7 +449,32 @@ export async function retireParkedCodexHost(stateDir: string, sessionId: string)
   }
 }
 
-export async function openCodexHost(input: HostInput): Promise<CodexHostConnection> {
+/** Session ids that have a host, live or stale. Reads two listings instead of probing every id. */
+export async function hostedSessions(stateDir: string, sessionIds: readonly string[]) {
+  const prefix = `t3-codex-${process.geteuid?.()}-`;
+  const [directories, sockets, state] = await Promise.all([
+    NodeFS.promises.readdir("/tmp"),
+    // A lock outlives its directory if something cleans /tmp.
+    NodeFS.promises.readFile("/proc/net/unix", "utf8"),
+    NodeFS.promises.realpath(stateDir),
+  ]);
+  const hosts = new Set(directories.filter((name) => name.startsWith(prefix)));
+  for (const [, name] of sockets.matchAll(/ @\/tmp\/(t3-codex-\d+-[a-f0-9]{40})$/gm))
+    hosts.add(name!);
+  if (hosts.size === 0) return [];
+  return sessionIds.filter((id) => hosts.has(prefix + digest([state, id]).slice(0, 40)));
+}
+
+/** Connects to the parked host, or launches one and starts it at once. */
+export async function openCodexHost(input: HostInput): Promise<HostConnection> {
+  return (await prepareCodexHost(input)).start();
+}
+
+/** Launches a host, unless adopting one. It gives up by itself if `start` doesn't follow. */
+export async function prepareCodexHost(input: HostInput): Promise<{
+  readonly scope: string | undefined;
+  readonly start: (stdio?: StdioCommand) => Promise<HostConnection>;
+}> {
   const key = await hostKey(input.stateDir, input.sessionId);
   const paths = hostPaths(key);
   // These describe this invocation of systemd or the T3 launcher and change on restart.
@@ -459,12 +514,24 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
       .map((name) => [name, matchingEnvironment[name]]),
   ]);
   const nonce = NodeCrypto.randomUUID();
-  if (!input.adopt) await launch(input, { key, identity, nonce, binaryPath, args, env });
-  const { request, disconnect } = connect(paths);
+  const { claude } = input;
+  const scope = input.adopt
+    ? undefined
+    : await launch(input, { key, identity, nonce, binaryPath, args, env, claude });
+  return {
+    scope,
+    start: (stdio) =>
+      connectHost(
+        paths,
+        input.adopt ? { type: "adopt", identity } : { type: "start", nonce, stdio },
+      ),
+  };
+}
+
+async function connectHost(paths: HostPaths, handshake: HostRequest): Promise<HostConnection> {
+  const { request, disconnect, closed } = connect(paths);
   try {
-    const response = await request(
-      input.adopt ? { type: "adopt", identity } : { type: "start", nonce },
-    );
+    const response = await request(handshake);
     if (response === "identity-changed") throw new Error(failure.identity);
     if (response === "socket-changed") throw new Error(failure.native);
     if (typeof response !== "object" || response === null || !("metadata" in response))
@@ -524,6 +591,10 @@ export async function openCodexHost(input: HostInput): Promise<CodexHostConnecti
           cancelling = restartProbe(reply);
         }
         if (!(await cancelling)) throw new Error("Codex restart cancellation failed.");
+      },
+      closed,
+      async drainTools(timeoutMs) {
+        return (await request({ type: "drainTools", timeoutMs })) === true;
       },
       async park(metadata) {
         try {

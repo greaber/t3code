@@ -946,7 +946,7 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
-  readonly getCodexSessionIds: () => Effect.Effect<
+  readonly getHostedSessionIds: () => Effect.Effect<
     ReadonlyArray<ProviderSessionId>,
     ProjectionStoreV2Error
   >;
@@ -5397,10 +5397,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     // A replacement may have recorded the session as stopped and then exited before retiring
     // the host. Include stopped sessions even when no thread is eligible for recovery anymore.
-    const getCodexSessionIds = Effect.fn("ProjectionStore.getCodexSessionIds")(
+    const getHostedSessionIds = Effect.fn("ProjectionStore.getHostedSessionIds")(
       function* () {
         const rows = yield* sql<{ provider_session_id: string }>`
-          SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions WHERE driver = 'codex'
+          SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions
+          WHERE driver IN ('codex', 'claudeAgent')
         `;
         return rows.map((row) => ProviderSessionId.make(row.provider_session_id));
       },
@@ -10794,7 +10795,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getProviderControlContext: readOnReader(getProviderControlContext),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
-      getCodexSessionIds: readOnReader(getCodexSessionIds),
+      getHostedSessionIds: readOnReader(getHostedSessionIds),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),

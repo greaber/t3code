@@ -50,6 +50,7 @@ import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeLatestUpdates } from "./Adapters/ClaudeHandoff.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -2227,6 +2228,58 @@ it.effect("keeps ingesting a child thread's late background item completion", ()
       "subagent:completed",
       "turn_item:completed",
     ]);
+  }),
+);
+
+it.effect.each([
+  { name: "a restart", options: {} },
+  { name: "a restart that another run handed over", options: { listensOnly: true } },
+] as const)("follows an ended run's work after $name without settling it again", ({ options }) =>
+  Effect.gen(function* () {
+    const observed = yield* runBackgroundItemScenario(
+      "bg-rejoin-settled",
+      (ids) => [
+        // Repeated first, before anything names the subagent that is still running.
+        {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: {
+            id: ids.rootProviderTurnId,
+            providerThreadId: ids.providerThreadId,
+            runAttemptId: ids.attemptId,
+            status: "completed",
+          },
+        } as ProviderAdapter.ProviderAdapterV2Event,
+        subagentEvent(ids, "running"),
+        childBackgroundTurnItemEvent(ids, "running", 1),
+        childBackgroundTurnItemEvent(ids, "completed", 2),
+        subagentEvent(ids, "completed"),
+      ],
+      { rejoinSettled: true, ...options },
+    );
+    assert.deepEqual(observed, [
+      "subagent:running",
+      "turn_item:running",
+      "turn_item:completed",
+      "subagent:completed",
+    ]);
+  }),
+);
+
+it.effect("stores an ended subagent's last work before an ended run stops listening", () =>
+  Effect.gen(function* () {
+    const observed = yield* runBackgroundItemScenario(
+      "bg-rejoin-ended-subagent",
+      (ids) => {
+        // Claude's adapter reports the end first and its result after. None of it was saved yet.
+        const updates = makeLatestUpdates();
+        updates.record(subagentEvent(ids, "completed"), 0);
+        updates.record(childBackgroundTurnItemEvent(ids, "completed", 2), 0);
+        return updates.list(0, () => true, undefined);
+      },
+      { rejoinSettled: true },
+    );
+    assert.deepEqual(observed, ["turn_item:completed", "subagent:completed"]);
   }),
 );
 
@@ -4736,6 +4789,10 @@ function runBackgroundItemScenario(
     readonly onEventsConsumed?: Effect.Effect<void>;
     // Owner-gated root snapshots store nothing, as after a newer run claims the thread.
     readonly providerThreadOwnerLost?: boolean;
+    // A restarted server picks up a run that had already ended.
+    readonly rejoinSettled?: true;
+    // Another run of the same session hands it over. This one only listens.
+    readonly listensOnly?: true;
     readonly afterEvents?: (
       activity: PreviewAgentActivity.PreviewAgentActivity["Service"],
     ) => Effect.Effect<void>;
@@ -4864,7 +4921,33 @@ function runBackgroundItemScenario(
             };
           }),
           startTurn: () => Effect.void,
+          rejoinTurn: () =>
+            options?.listensOnly ? Effect.die("a listener must not rejoin") : Effect.void,
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        ...(options?.rejoinSettled === undefined
+          ? {}
+          : {
+              relatedThreadIds: [ids.childThreadId],
+              rejoin: {
+                settled: true,
+                ...(options.listensOnly ? { listensOnly: true as const } : {}),
+                children: [
+                  {
+                    subagentId: ids.subagentNodeId,
+                    parentThreadId: ids.threadId,
+                    threadId: ids.childThreadId,
+                    providerThreadId: null,
+                  },
+                ],
+                activated: Effect.succeed(true),
+                requests: [],
+                completedItems: new Set<string>(),
+                threadId: ids.threadId,
+                runId: ids.runId,
+                providerThread: { id: ids.providerThreadId } as OrchestrationV2ProviderThread,
+                providerTurn: { id: ids.rootProviderTurnId } as OrchestrationV2ProviderTurn,
+              },
+            }),
         run: {
           id: ids.runId,
           threadId: ids.threadId,
