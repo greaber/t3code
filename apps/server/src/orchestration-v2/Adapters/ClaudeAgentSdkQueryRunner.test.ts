@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the fake CLI and its leftover child are real processes.
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
+import type { HostConnection } from "../../process/codexHostClient.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
@@ -623,6 +624,52 @@ it.effect.each([
         "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.",
       );
   }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect.each([
+  { name: "succeeds once Claude answers and its tools are routed", outcome: "Success" },
+  { name: "fails when Claude does not answer", answers: false },
+  { name: "fails when Claude does not answer, without any tools", answers: false, tools: false },
+  { name: "fails when its tools cannot be routed", routes: false },
+])("adopting a running CLI $name", ({ answers = true, routes = true, tools = true, outcome }) =>
+  Effect.gen(function* () {
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
+      const { signal } = new AbortController();
+      options?.spawnClaudeCodeProcess?.({ command: "claude", args: [], env: {}, signal });
+      return {
+        initializationResult: async () => {
+          if (!answers) throw new Error("no answer");
+        },
+        setMcpServers: vi.fn(() => Promise.reject(new Error("an adopted CLI is still connected"))),
+        close: vi.fn(),
+        [Symbol.asyncDispose]: async () => {},
+      } as unknown as ClaudeSdk.Query;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const closed = Promise.withResolvers<void>();
+    const connection = {
+      socketPath: "/nonexistent",
+      closed: closed.promise,
+      close: async () => closed.resolve(),
+      register: async () => {
+        if (!routes) throw new Error("no relay");
+        return { endpoint: "http://127.0.0.1:1/mcp", authorizationHeader: "Bearer stable" };
+      },
+    } as unknown as HostConnection;
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const { mcpServers, ...options } = resumedMcpQueryInput.options;
+    const opened = yield* runner
+      .open({
+        ...resumedMcpQueryInput,
+        options: tools ? { ...options, mcpServers } : options,
+        adopt: { connection, setup: undefined, scope: undefined },
+      })
+      .pipe(Effect.result);
+    assert.equal(opened._tag, outcome ?? "Failure");
+    // A failed adoption has given up the host, which stops Claude.
+    if (opened._tag === "Failure") yield* Effect.promise(() => closed.promise);
+    else yield* opened.success.close;
+  }).pipe(Effect.scoped, Effect.provide(realQueryRunner)),
 );
 
 function fakeClaudeCli(script: string): string {

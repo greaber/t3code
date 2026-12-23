@@ -7,7 +7,11 @@ import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 
 import { ServerConfig } from "../config.ts";
-import { desktopUpdateRestartPending, plannedRestart } from "./updateHandoff.ts";
+import {
+  desktopUpdateRestartPending,
+  nextServerRejoinsClaude,
+  plannedRestart,
+} from "./updateHandoff.ts";
 
 it.effect.each(["tunnel", "provider"])(
   "preserves restart intent when %s shuts down first",
@@ -37,4 +41,40 @@ it.effect.each(["tunnel", "provider"])(
         ),
       ),
     ),
+);
+
+it.effect("knows from the launcher's record whether the next version can rejoin Claude", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const dir = (yield* Path.Path).join(config.baseDir, "runtime");
+    yield* fs.makeDirectory(dir, { recursive: true });
+    const running = "0.1.13-grant.40";
+    const rejoins = (activeVersion: string, targetVersion?: string) =>
+      Effect.gen(function* () {
+        const update = {
+          id: "update",
+          fromVersion: activeVersion,
+          targetVersion,
+          dbPath: "/db",
+          status: "pending",
+        };
+        const state = { protocol: 4, activeVersion, ...(targetVersion ? { update } : {}) };
+        yield* fs.writeFileString(`${dir}/service-state.json`, JSON.stringify(state));
+        return yield* nextServerRejoinsClaude(running);
+      });
+    // Without a launcher the same version comes back.
+    assert.isTrue(yield* nextServerRejoinsClaude(running));
+    assert.isTrue(yield* rejoins(running));
+    assert.isTrue(yield* rejoins("0.1.13-grant.36"));
+    assert.isTrue(yield* rejoins(running, "0.1.14-grant.1"));
+    assert.isFalse(yield* rejoins("0.1.13-grant.35"));
+    assert.isFalse(yield* rejoins(running, "0.1.14"));
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest("/workspace", { prefix: "t3-next-version-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
 );

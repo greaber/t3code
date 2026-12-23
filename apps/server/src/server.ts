@@ -38,6 +38,7 @@ import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ServerConfig from "./config.ts";
+import packageJson from "../package.json" with { type: "json" };
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 import {
@@ -204,7 +205,11 @@ import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
-import { pendingServiceUpdateExists, plannedRestart } from "./cloud/updateHandoff.ts";
+import {
+  nextServerRejoinsClaude,
+  pendingServiceUpdateExists,
+  plannedRestart,
+} from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
@@ -687,16 +692,22 @@ const layerOrchestrationApplication = Layer.merge(
 
 // The launcher kills a server that takes over 5 s to stop, and parking follows this.
 const TOOL_CALL_DRAIN_MS = 1_500;
-const layerDrainToolCalls = Layer.effectDiscard(
+const layerPrepareRestart = Layer.effectDiscard(
   Effect.gen(function* () {
     const { T3CODE_DURABLE_CLAUDE } = yield* HostProcess.Environment;
-    const { drainToolCalls } = yield* ProviderSessionManager.ProviderSessionManagerV2;
-    if (T3CODE_DURABLE_CLAUDE !== "1" || drainToolCalls === undefined) return;
-    const context = yield* Effect.context<Effect.Services<typeof plannedRestart>>();
+    const { prepareRestart } = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    if (T3CODE_DURABLE_CLAUDE !== "1" || prepareRestart === undefined) return;
+    const context =
+      yield* Effect.context<Effect.Services<ReturnType<typeof nextServerRejoinsClaude>>>();
     yield* Effect.addFinalizer(() =>
-      Effect.flatMap(plannedRestart, (planned) =>
-        planned ? drainToolCalls(TOOL_CALL_DRAIN_MS) : Effect.void,
-      ).pipe(Effect.provideContext(context)),
+      Effect.gen(function* () {
+        if (!(yield* plannedRestart)) return;
+        if (yield* nextServerRejoinsClaude(packageJson.version))
+          return yield* prepareRestart(TOOL_CALL_DRAIN_MS);
+        yield* Effect.logWarning(
+          "The next T3 version cannot rejoin running Claude sessions, so this restart interrupts them",
+        );
+      }).pipe(Effect.provideContext(context)),
     );
   }),
 );
@@ -1465,7 +1476,7 @@ const layerMakeServer = Layer.unwrap(
       withRootRequestSpans,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
       // Built after the routes, so it runs before they close and cut off tool calls.
-      (routes) => layerDrainToolCalls.pipe(Layer.provideMerge(routes)),
+      (routes) => layerPrepareRestart.pipe(Layer.provideMerge(routes)),
     );
     const layerServerApplication = Layer.mergeAll(
       layerRoutes,

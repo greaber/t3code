@@ -1,6 +1,7 @@
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
+import * as Equal from "effect/Equal";
 
 /**
  * Bump when the adapter's saved state changes shape. A session saved in another format isn't
@@ -107,6 +108,15 @@ export function loadGraph({ root, nodes }: SavedGraph): unknown {
   }
   return read(root);
 }
+
+/** Compares by saved form, where an absent field and an undefined one are the same. */
+export const sameSavedValue = (left: unknown, right: unknown) =>
+  Equal.equals(
+    ...([left, right].map((value) => JSON.parse(JSON.stringify(value ?? null))) as [
+      unknown,
+      unknown,
+    ]),
+  );
 
 type Update = ProviderAdapter.ProviderAdapterV2Event;
 

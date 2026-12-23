@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Runs in the standalone host helper, without the CLI runtime.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
-import * as NodeTimers from "node:timers";
 import * as NodeTimersPromises from "node:timers/promises";
 
 import { CLAUDE_GROUP_WATCH_SCRIPT } from "./claudeGroupWatch.ts";
@@ -61,139 +61,70 @@ export function repeatsRequest(frame: ControlFrame) {
   return REPEATED_REQUESTS.has(frame.request?.subtype ?? "");
 }
 
-const KEPT_LIMIT = 64 * 1024 * 1024;
-
-export interface ProcessRow {
-  readonly pid: number;
-  readonly ppid: number;
-  readonly group: number;
-  /** With the pid, identifies one process. The kernel hands a pid out again after it exits. */
-  readonly started: string;
+/** The part of a host's systemd scope that holds Claude and everything it starts. */
+export interface ControlGroup {
+  readonly add: (pid: number) => void;
+  /** The kernel kills every member at once, so none can be missed or mistaken for another process. */
+  readonly kill: () => void;
+  readonly isEmpty: () => boolean;
 }
 
-function processRow(pid: number): ProcessRow | undefined {
+/**
+ * This process's control group, if it is the scope `unit` that AgentScope created for this launch
+ * alone. A name that only looks right belongs to whoever started this host, such as an agent
+ * running its own T3 server.
+ */
+export function ownScope(cgroup: string, unit: string | undefined): string | undefined {
+  const group = /^0::(\/.+)\n?$/.exec(cgroup)?.[1];
+  return unit && group?.endsWith(`/${unit}`) ? group : undefined;
+}
+
+/** Undefined without a scope of this host's own, or on a kernel without cgroup.kill (Linux 5.14). */
+export function claimControlGroup(unit: string | undefined): ControlGroup | undefined {
   try {
-    const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
-    // The command can hold spaces and parentheses.
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (fields[0] === "Z" || fields[0] === "X") return;
-    return { pid, ppid: Number(fields[1]), group: Number(fields[2]), started: fields[19] ?? "" };
+    const scope = ownScope(NodeFS.readFileSync("/proc/self/cgroup", "utf8"), unit);
+    if (!scope) return;
+    const directory = `/sys/fs/cgroup${scope}/claude`;
+    NodeFS.mkdirSync(directory);
+    NodeFS.accessSync(`${directory}/cgroup.kill`, NodeFS.constants.W_OK);
+    return {
+      add: (pid) => NodeFS.writeFileSync(`${directory}/cgroup.procs`, String(pid)),
+      kill: () => NodeFS.writeFileSync(`${directory}/cgroup.kill`, "1"),
+      isEmpty: () =>
+        /^populated 0$/m.test(NodeFS.readFileSync(`${directory}/cgroup.events`, "utf8")),
+    };
   } catch {
     return;
   }
 }
 
-const processTable = () =>
-  NodeFS.readdirSync("/proc").flatMap((name) =>
-    /^\d+$/.test(name) ? (processRow(Number(name)) ?? []) : [],
-  );
-
-/** Jobs Claude starts lead their own sessions, so its process group alone misses them. */
-function descendants(root: number, table: readonly ProcessRow[]) {
-  const children = Map.groupBy(table, (row) => row.ppid);
-  const found: ProcessRow[] = [];
-  const queue = [root];
-  for (let pid = queue.pop(); pid !== undefined; pid = queue.pop()) {
-    for (const row of children.get(pid) ?? []) {
-      found.push(row);
-      queue.push(row.pid);
-    }
-  }
-  return found;
-}
-
-function cgroupPids(directory: string): number[] {
-  try {
-    const pids = NodeFS.readFileSync(`${directory}/cgroup.procs`, "utf8")
-      .split("\n")
-      .filter(Boolean);
-    const nested = NodeFS.readdirSync(directory, { withFileTypes: true }).filter((entry) =>
-      entry.isDirectory(),
-    );
-    return [
-      ...pids.map(Number),
-      ...nested.flatMap((entry) => cgroupPids(`${directory}/${entry.name}`)),
-    ];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * The control group this host may empty, from /proc/self/cgroup. `unit` is the scope AgentScope
- * created for this launch alone. Any other scope belongs to whoever started this host, such as an
- * agent running its own T3 server, however its name looks.
- */
-export function ownControlGroup(cgroup: string, unit: string | undefined): string | undefined {
-  const group = /^0::(\/.+)\n?$/.exec(cgroup)?.[1];
-  return unit && group?.endsWith(`/${unit}`) ? group : undefined;
-}
-
-/** What an exited Claude left running. Nothing else may be signalled. */
-export function leftoverProcesses(input: {
-  readonly table: readonly ProcessRow[];
-  /** This host. */
-  readonly self: number;
-  /** Undefined if Claude never started. */
-  readonly claude: number | undefined;
-  /** Claude's descendants while it still ran. */
-  readonly tracked: readonly ProcessRow[];
-  /** Members of the control group from `ownControlGroup`. */
-  readonly scoped: readonly number[];
-}): readonly ProcessRow[] {
-  const { table, self, claude, tracked, scoped } = input;
-  if (claude === undefined || claude <= 1) return [];
-  const started = new Map(tracked.map((row) => [row.pid, row.started]));
-  // Its leader has exited, so a live process with that pid means another group took the number.
-  const groupReused = table.some((row) => row.pid === claude);
-  const members = new Set(scoped);
-  const own = table.filter(
-    (row) =>
-      started.get(row.pid) === row.started ||
-      (row.group === claude && !groupReused) ||
-      members.has(row.pid),
-  );
-  // A job can have started more since it was tracked.
-  const found = new Set([...own, ...own.flatMap((row) => descendants(row.pid, table))]);
-  return [...found].filter((row) => row.pid > 1 && row.pid !== self);
-}
-
-async function stopLeftovers(
-  claude: number | undefined,
-  jobs: readonly ProcessRow[],
-  unit: string | undefined,
-) {
-  const group = ownControlGroup(NodeFS.readFileSync("/proc/self/cgroup", "utf8"), unit);
-  let tracked = jobs;
-  for (let delay = 25; ; delay = Math.min(1_000, delay * 2)) {
-    // Members first: one that exits before the table is read is then simply missing from it.
-    const scoped = group ? cgroupPids(`/sys/fs/cgroup${group}`) : [];
-    const left = leftoverProcesses({
-      table: processTable(),
-      self: process.pid,
-      claude,
-      tracked,
-      scoped,
-    });
-    if (left.length === 0) return;
-    // Killing a parent orphans its children, so remember them first.
-    tracked = left;
-    for (const row of left) {
-      if (processRow(row.pid)?.started !== row.started) continue;
-      try {
-        process.kill(row.pid, "SIGKILL");
-      } catch {}
-    }
+/** False if members outlast the wait, such as one stuck in a hung mount. */
+async function emptyGroup(group: ControlGroup, waitMs: number) {
+  group.kill();
+  const deadline = AbortSignal.timeout(waitMs);
+  for (let delay = 5; !group.isEmpty(); delay = Math.min(200, delay * 2)) {
+    if (deadline.aborted) return false;
     await NodeTimersPromises.setTimeout(delay);
   }
+  return true;
 }
 
+// A timer that lost its race must not keep the finished host running.
+const pause = (ms: number) => NodeTimersPromises.setTimeout(ms, undefined, { ref: false });
+
+const KEPT_LIMIT = 64 * 1024 * 1024;
+const KEPT_STDERR_LIMIT = 16 * 1024;
+
 /**
- * Runs Claude and serves its stdio on the host's native socket, so another server can take over
- * reading it. The child's "close" waits until every process Claude started is gone. `unit` is the
- * scope created for this host, if there is one.
+ * Runs Claude in `group` and serves its stdio on the host's native socket, so another server can
+ * take over reading it.
  */
-export function startClaudeBridge(config: StdioCommand, path: string, unit: string | undefined) {
+export function startClaudeBridge(
+  config: StdioCommand,
+  path: string,
+  group: ControlGroup,
+  jobsWaitMs = 10_000,
+) {
   const cwd = config.cwd ?? ".";
   const child = NodeChildProcess.spawn(
     "/bin/sh",
@@ -208,46 +139,52 @@ export function startClaudeBridge(config: StdioCommand, path: string, unit: stri
     { env: config.env, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"], detached: true },
   );
   const [, , , , gate] = child.stdio;
-  if (gate && "end" in gate) {
+  if (child.pid !== undefined && gate && "end" in gate) {
     gate.on("error", () => {});
-    gate.end("ready\n");
+    try {
+      // Claude waits behind the gate, so nothing it starts can be outside the group.
+      group.add(child.pid);
+      gate.end("ready\n");
+    } catch {
+      child.kill("SIGKILL");
+    }
   }
 
   let reader: NodeNet.Socket | undefined;
   let live = false;
   const kept: string[] = [];
   let keptSize = 0;
+  let keptStderr = "";
   const attached = Promise.withResolvers<void>();
-  let tracked: ProcessRow[] = [];
 
   const send = (frame: string) => {
     if (reader && !reader.write(frame + "\n")) child.stdout.pause();
   };
-  const deliver = (frame: string) => {
-    if (live) return send(frame);
-    kept.push(frame);
-    keptSize += frame.length;
-    if (keptSize > KEPT_LIMIT) child.stdout.pause();
-  };
   readLines(child.stdout, (line) => {
-    const frame = live ? undefined : controlFrame(line);
+    if (live) return send(BRIDGE.line + line);
+    const frame = controlFrame(line);
     // An answer belongs to the server that asked.
     if (frame?.type === "control_response" || (frame && repeatsRequest(frame))) return;
-    deliver(BRIDGE.line + line);
+    kept.push(BRIDGE.line + line);
+    keptSize += line.length;
+    if (keptSize > KEPT_LIMIT) child.stdout.pause();
   });
-  child.stderr
-    .setEncoding("utf8")
-    .on("data", (text: string) => deliver(BRIDGE.stderr + JSON.stringify(text)));
+  child.stderr.setEncoding("utf8").on("data", (text: string) => {
+    if (live) send(BRIDGE.stderr + JSON.stringify(text));
+    else keptStderr = (keptStderr + text).slice(-KEPT_STDERR_LIMIT);
+  });
   child.stdin.on("error", () => {});
 
   const server = NodeNet.createServer((socket) => {
     socket.on("error", () => socket.destroy());
-    socket.on("drain", () => child.stdout.resume());
+    socket.on("drain", () => {
+      if (reader === socket) child.stdout.resume();
+    });
     socket.on("close", () => {
       if (reader !== socket) return;
       reader = undefined;
       live = false;
-      child.stdout.resume();
+      if (keptSize <= KEPT_LIMIT) child.stdout.resume();
     });
     readLines(socket, (frame) => {
       const tag = frame[0];
@@ -256,9 +193,13 @@ export function startClaudeBridge(config: StdioCommand, path: string, unit: stri
         reader = socket;
         live = true;
         attached.resolve();
+        if (keptStderr) send(BRIDGE.stderr + JSON.stringify(keptStderr));
+        keptStderr = "";
         for (const line of kept.splice(0)) send(line);
         keptSize = 0;
-        return child.stdout.resume();
+        // Otherwise its own "drain" resumes Claude, once this server has read what was kept.
+        if (!socket.writableNeedDrain) child.stdout.resume();
+        return;
       }
       if (tag === BRIDGE.line) return void child.stdin.write(frame.slice(1) + "\n");
       if (tag === BRIDGE.end) return void child.stdin.end();
@@ -271,32 +212,40 @@ export function startClaudeBridge(config: StdioCommand, path: string, unit: stri
   server.on("error", () => child.kill("SIGKILL"));
   server.listen(path);
 
-  child.once("error", () => server.close());
-  child.once("exit", (code, signal) => {
-    const drained = new Promise<void>((resolve) => {
-      if (child.stdout.readableEnded) return resolve();
-      child.stdout.once("end", resolve);
-      // A process Claude left behind can hold the pipe open.
-      NodeTimers.setTimeout(resolve, 500);
-    });
+  // Claude is confirmed gone here. Its jobs, detached ones too, go with it.
+  async function cleanUp(code: number | null, signal: NodeJS.Signals | null) {
+    const emptied = await emptyGroup(group, jobsWaitMs).catch(() => false);
+    if (!child.stdout.readableEnded) {
+      // A job that outlasts the wait can hold the pipe open.
+      const ended = NodeEvents.EventEmitter.once(child.stdout, "end").catch(() => {});
+      await Promise.race([ended, pause(500)]);
+    }
     // Claude can fail before its first server attaches, and its error says why.
-    const reported = Promise.race([attached.promise, NodeTimersPromises.setTimeout(2_000)]);
-    void drained
-      .then(() => stopLeftovers(child.pid, tracked, unit))
-      .then(() => reported)
-      .then(() => {
-        send(BRIDGE.exit + JSON.stringify({ code, signal }));
-        reader?.end();
-        server.close();
-        for (const stream of child.stdio) stream?.destroy();
-      });
-  });
+    await Promise.race([attached.promise, pause(2_000)]);
+    send(BRIDGE.exit + JSON.stringify({ code, signal, jobsLeft: !emptied }));
+  }
   return {
     child,
-    /** Call before signalling Claude. Its jobs lose their parent once it exits. */
-    trackJobs() {
-      if (child.pid && child.exitCode === null && child.signalCode === null)
-        tracked = descendants(child.pid, processTable());
+    kill() {
+      try {
+        group.kill();
+      } catch {
+        child.kill("SIGKILL");
+      }
     },
+    /** Settles once Claude is gone and its jobs are too, or have outlasted the wait. */
+    stopped: new Promise<void>((resolve) => {
+      // Node also reports a failed kill this way, while Claude still runs.
+      child.on("error", () => child.pid === undefined && resolve());
+      child.once("exit", (code, signal) => {
+        void cleanUp(code, signal)
+          .catch(() => {})
+          .then(resolve);
+      });
+    }).then(() => {
+      reader?.end();
+      server.close();
+      for (const stream of child.stdio) stream?.destroy();
+    }),
   };
 }

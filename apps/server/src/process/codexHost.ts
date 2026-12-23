@@ -8,6 +8,7 @@ import * as NodeTimers from "node:timers";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 
 import {
+  HOST_BOOT,
   hostPaths,
   lockHost,
   ownedSocket,
@@ -17,7 +18,7 @@ import {
   type HostRequest,
 } from "./codexHostClient.ts";
 import { createCodexMcpRelay } from "./codexMcpRelay.ts";
-import { startClaudeBridge } from "./claudeBridge.ts";
+import { claimControlGroup, startClaudeBridge } from "./claudeBridge.ts";
 
 async function prepareHost(paths: ReturnType<typeof hostPaths>) {
   const lock = await lockHost(paths);
@@ -60,6 +61,8 @@ export async function runCodexHost(
   readCgroup = (path: string) => NodeFS.readFileSync(path, "utf8"),
 ) {
   const config = JSON.parse(await NodeStreamConsumers.text(process.stdin)) as HostBootstrap;
+  const claudeGroup = config.claude ? claimControlGroup(config.scope) : undefined;
+  if (config.claude && !claudeGroup) return void process.stdout.write(HOST_BOOT.noScope);
   const paths = hostPaths(config.key);
   const { lock, relay } = await prepareHost(paths);
   let child: NodeChildProcess.ChildProcess | undefined;
@@ -78,7 +81,7 @@ export async function runCodexHost(
       controller = undefined;
       if (!parked) stop();
     });
-    readFrames(socket, (frame) => handle(socket, frame as HostRequest));
+    readFrames(socket, (frame) => receive(socket, frame as HostRequest));
   });
 
   function signalChild(signal: NodeJS.Signals) {
@@ -89,6 +92,8 @@ export async function runCodexHost(
       child.kill(signal);
     }
   }
+
+  const killChild = () => (bridge ? bridge.kill() : signalChild("SIGKILL"));
 
   function stop() {
     if (stopping) return;
@@ -109,10 +114,11 @@ export async function runCodexHost(
         );
     };
     if (!child) return finish();
-    child.once("close", finish);
-    bridge?.trackJobs();
+    // Claude's jobs can outlive it, and the session is free only once they are gone.
+    if (bridge) void bridge.stopped.then(finish);
+    else child.once("close", finish);
     signalChild("SIGTERM");
-    NodeTimers.setTimeout(() => signalChild("SIGKILL"), 2_000).unref();
+    NodeTimers.setTimeout(killChild, 2_000).unref();
   }
 
   const ownsNativeSocket = () =>
@@ -160,6 +166,21 @@ export async function runCodexHost(
     });
   }
 
+  // Replies carry no id, so nothing may overtake the one a drain still owes.
+  const waiting: Array<() => void> = [];
+  let draining = false;
+  function receive(socket: NodeNet.Socket, command: HostRequest) {
+    if (draining) waiting.push(() => receive(socket, command));
+    else handle(socket, command);
+  }
+  async function drainTools(socket: NodeNet.Socket, timeoutMs: number) {
+    draining = true;
+    const drained = await relay.drain(timeoutMs);
+    draining = false;
+    if (!stopping && !socket.writableEnded) socket.write(JSON.stringify(drained) + "\n");
+    for (const next of waiting.splice(0)) next();
+  }
+
   function handle(socket: NodeNet.Socket, command: HostRequest) {
     if (stopping || socket.writableEnded) return socket.destroy();
     if (command.type === "status") {
@@ -173,13 +194,18 @@ export async function runCodexHost(
     if (command.type === "start" && !controller && !child && command.nonce === config.nonce) {
       controller = socket.setTimeout(0);
       // Codex serves its own socket. Claude only has stdio, so the host serves one for it.
-      if (config.stdio) bridge = startClaudeBridge(config.stdio, paths.native, config.scope);
+      if (claudeGroup) {
+        if (!command.stdio) return stop();
+        bridge = startClaudeBridge(command.stdio, paths.native, claudeGroup);
+      }
       child = bridge?.child ?? spawnCodex(config, paths.native);
       child.on("error", stop);
-      child.once("close", () => {
+      const ended = () => {
         child = undefined;
         stop();
-      });
+      };
+      if (bridge) void bridge.stopped.then(ended);
+      else child.once("close", ended);
       ready(socket);
       return;
     }
@@ -218,10 +244,7 @@ export async function runCodexHost(
         relay.unregister(command.threadId);
         return socket.write("true\n");
       case "drainTools":
-        void relay
-          .drain(command.timeoutMs)
-          .then((drained) => socket.write(JSON.stringify(drained) + "\n"));
-        return;
+        return void drainTools(socket, command.timeoutMs);
       case "park":
         // The server still needs the controller while it prepares ordinary shutdown recovery.
         if (!("metadata" in command) || !ownsNativeSocket() || !relay.park())
@@ -235,7 +258,9 @@ export async function runCodexHost(
   }
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stop);
-  process.on("exit", () => signalChild("SIGKILL"));
+  process.on("exit", () => {
+    if (child) killChild();
+  });
   server.on("error", stop);
-  server.listen(paths.control, () => process.stdout.write("1"));
+  server.listen(paths.control, () => process.stdout.write(HOST_BOOT.ready));
 }

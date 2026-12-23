@@ -786,8 +786,15 @@ export type ProviderAdapterV2SubagentOutcome = {
 export interface RunningProviderTurn {
   /** The turn has ended. Its session is kept for work it left in the background. */
   readonly settled?: true;
-  /** Threads of the native subagents still running in its session, nested ones included. */
+  /**
+   * An earlier turn of a session another turn hands over. Only its run listens again, for the
+   * subagents it launched: their updates belong to it until one is resumed by a later run.
+   */
+  readonly listensOnly?: true;
+  /** Threads of the native subagents it launched that still run, nested ones included. */
   readonly children?: ReadonlyArray<{
+    readonly subagentId: OrchestrationV2Subagent["id"];
+    readonly parentThreadId: ThreadId;
     readonly threadId: ThreadId;
     readonly providerThreadId: ProviderThreadId | null;
   }>;
@@ -820,8 +827,11 @@ export interface ProviderAdapterV2SessionRuntime {
     ) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
   };
-  /** Call before a planned restart closes T3's tool endpoint: holds new calls and waits for running ones. */
-  readonly drainToolCalls?: (timeoutMs: number) => Effect.Effect<boolean>;
+  /**
+   * Call before a planned restart closes T3's tool endpoint: holds new calls and waits for running
+   * ones. A provider that has this parks only after it, and only if no call was left running.
+   */
+  readonly prepareRestart?: (timeoutMs: number) => Effect.Effect<void>;
   readonly parkForRestart?: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
   readonly rejoinTurn?: (
     input: ProviderAdapterV2TurnInput,

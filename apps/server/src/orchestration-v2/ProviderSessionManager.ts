@@ -316,7 +316,7 @@ export interface ProviderSessionManagerV2Shape {
     instanceId: ProviderInstanceId,
     sessionId: ProviderSessionId,
   ) => Effect.Effect<boolean>;
-  readonly drainToolCalls?: (timeoutMs: number) => Effect.Effect<void>;
+  readonly prepareRestart?: (timeoutMs: number) => Effect.Effect<void>;
   readonly open: (input: {
     /** Keep an installation-dependent runtime live through preparation, until its turn takes over. */
     readonly useScope?: Scope.Scope;
@@ -3716,11 +3716,11 @@ export const layerWithOptions = (
             Effect.map((adapter) => adapter.preservesSession === true),
             Effect.orElseSucceed(() => false),
           ),
-        drainToolCalls: (timeoutMs) =>
+        prepareRestart: (timeoutMs) =>
           Effect.flatMap(Ref.get(sessions), (current) =>
             Effect.forEach(
               current.values(),
-              ({ runtime }) => runtime.drainToolCalls?.(timeoutMs) ?? Effect.void,
+              ({ runtime }) => runtime.prepareRestart?.(timeoutMs) ?? Effect.void,
               { concurrency: "unbounded", discard: true },
             ),
           ),

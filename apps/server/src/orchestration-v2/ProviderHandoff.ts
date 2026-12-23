@@ -17,12 +17,15 @@ const isActiveRun = ({ status }: { readonly status: string }) =>
 const isLiveSession = (session: { readonly status: string }) =>
   session.status !== "stopped" && session.status !== "error";
 
+const isNativeWork = (task: ProjectionRuntimeRecoveryState["subagents"][number]) =>
+  task.origin === "provider_native" && isOrchestrationV2WorkActive(task.status);
+
 /**
- * The ended run whose work an idle session still carries, or undefined if the thread is busy or
- * more than one session has work.
+ * The last run of an idle session that still has work, or undefined if the thread is busy or more
+ * than one session has work.
  */
 export function idleHandoffRun(projection: ProjectionRuntimeRecoveryState) {
-  const { thread, runs, providerThreads, providerSessions } = projection;
+  const { thread, runs, providerThreads, subagents } = projection;
   if (
     thread.deletedAt !== null ||
     thread.archivedAt !== null ||
@@ -30,17 +33,19 @@ export function idleHandoffRun(projection: ProjectionRuntimeRecoveryState) {
     runs.some(isActiveRun)
   )
     return;
+  // Claude's task list can leave out a subagent whose own thread still shows it running.
+  const launchers = new Set(subagents.filter(isNativeWork).map((task) => task.runId));
+  const launchedOn = new Set(
+    runs.filter((run) => launchers.has(run.id)).map((run) => run.providerThreadId),
+  );
   const [providerThread, ...others] = providerThreads.filter(
     (candidate) =>
       candidate.appThreadId === thread.id &&
       candidate.ownerNodeId === null &&
-      (candidate.pendingBackgroundTasks?.length ?? 0) > 0,
+      ((candidate.pendingBackgroundTasks?.length ?? 0) > 0 || launchedOn.has(candidate.id)),
   );
-  const session = providerSessions.find(
-    (candidate) => candidate.id === providerThread?.providerSessionId,
-  );
-  if (!providerThread || !session || others.length > 0 || !isLiveSession(session)) return;
-  const run = runs
+  if (!providerThread || others.length > 0) return;
+  return runs
     .filter(
       (candidate) =>
         candidate.status !== "queued" &&
@@ -51,28 +56,32 @@ export function idleHandoffRun(projection: ProjectionRuntimeRecoveryState) {
       (latest, candidate) => (latest && latest.ordinal > candidate.ordinal ? latest : candidate),
       undefined,
     );
-  return run && { run, providerThread, session };
 }
 
-export function idleHandoff(
-  { run, providerThread, session }: NonNullable<ReturnType<typeof idleHandoffRun>>,
+/** An ended run on its live session, with the turn it ran. */
+export function endedHandoff(
+  { providerThreads, providerSessions }: ProjectionRuntimeRecoveryState,
+  run: ProjectionRuntimeRecoveryState["runs"][number],
   { attempts, providerTurns }: ProjectionRecords<"attempts" | "providerTurns">,
 ): HandoffTurn | undefined {
+  const providerThread = providerThreads.find((candidate) => candidate.id === run.providerThreadId);
+  const session = providerSessions.find(
+    (candidate) => candidate.id === providerThread?.providerSessionId,
+  );
   const attempt = attempts.find((candidate) => candidate.id === run.activeAttemptId);
   const providerTurn = providerTurns.find((turn) => turn.runAttemptId === attempt?.id);
-  return (
-    providerTurn && {
-      settled: true,
-      requests: [],
-      run,
-      threadId: run.threadId,
-      runId: run.id,
-      providerThread,
-      providerTurn,
-      session,
-      sessionId: session.id,
-    }
-  );
+  if (!providerThread || !session || !isLiveSession(session) || !attempt || !providerTurn) return;
+  return {
+    settled: true,
+    requests: [],
+    run,
+    threadId: run.threadId,
+    runId: run.id,
+    providerThread,
+    providerTurn,
+    session,
+    sessionId: session.id,
+  };
 }
 
 /**

@@ -2230,17 +2230,31 @@ it.effect("keeps ingesting a child thread's late background item completion", ()
   }),
 );
 
-it.effect("follows an ended run's work after a restart without settling the run again", () =>
+it.effect.each([
+  { name: "a restart", options: {} },
+  { name: "a restart that another run handed over", options: { listensOnly: true } },
+] as const)("follows an ended run's work after $name without settling it again", ({ options }) =>
   Effect.gen(function* () {
     const observed = yield* runBackgroundItemScenario(
       "bg-rejoin-settled",
       (ids) => [
+        // Repeated first, before anything names the subagent that is still running.
+        {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: {
+            id: ids.rootProviderTurnId,
+            providerThreadId: ids.providerThreadId,
+            runAttemptId: ids.attemptId,
+            status: "completed",
+          },
+        } as ProviderAdapter.ProviderAdapterV2Event,
         subagentEvent(ids, "running"),
         childBackgroundTurnItemEvent(ids, "running", 1),
         childBackgroundTurnItemEvent(ids, "completed", 2),
         subagentEvent(ids, "completed"),
       ],
-      { rejoinSettled: true },
+      { rejoinSettled: true, ...options },
     );
     assert.deepEqual(observed, [
       "subagent:running",
@@ -4759,6 +4773,8 @@ function runBackgroundItemScenario(
     readonly providerThreadOwnerLost?: boolean;
     // A restarted server picks up a run that had already ended.
     readonly rejoinSettled?: true;
+    // Another run of the same session hands it over. This one only listens.
+    readonly listensOnly?: true;
     readonly afterEvents?: (
       activity: PreviewAgentActivity.PreviewAgentActivity["Service"],
     ) => Effect.Effect<void>;
@@ -4887,7 +4903,8 @@ function runBackgroundItemScenario(
             };
           }),
           startTurn: () => Effect.void,
-          rejoinTurn: () => Effect.void,
+          rejoinTurn: () =>
+            options?.listensOnly ? Effect.die("a listener must not rejoin") : Effect.void,
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
         ...(options?.rejoinSettled === undefined
           ? {}
@@ -4895,6 +4912,15 @@ function runBackgroundItemScenario(
               relatedThreadIds: [ids.childThreadId],
               rejoin: {
                 settled: true,
+                ...(options.listensOnly ? { listensOnly: true as const } : {}),
+                children: [
+                  {
+                    subagentId: ids.subagentNodeId,
+                    parentThreadId: ids.threadId,
+                    threadId: ids.childThreadId,
+                    providerThreadId: null,
+                  },
+                ],
                 activated: Effect.succeed(true),
                 requests: [],
                 completedItems: new Set<string>(),

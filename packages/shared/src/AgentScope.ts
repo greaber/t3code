@@ -39,6 +39,8 @@ export interface AgentScopeShape {
    * it, even when the next session runs without one (Cursor, OpenCode).
    */
   readonly clear: (threadId: string) => Effect.Effect<void>;
+  /** Attributes a scope an earlier server started, so `kill` and `oomKilled` still find it. */
+  readonly adopt?: (threadId: string, unit: string) => Effect.Effect<void>;
 }
 
 export interface AgentControlGroups {

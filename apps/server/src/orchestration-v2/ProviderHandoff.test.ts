@@ -3,7 +3,10 @@ import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import { ServerConfig } from "../config.ts";
@@ -217,6 +220,7 @@ describe("sessions that keep their own work", () => {
   const subagent = {
     status: "running",
     origin: "provider_native",
+    runId: "run-a",
     childThreadId: child,
     providerThreadId: "child-provider-thread",
   };
@@ -252,28 +256,41 @@ describe("sessions that keep their own work", () => {
 
   it("finds an idle session by its last run, and only while exactly one has work", () => {
     const a = idle();
-    assert.equal(idleHandoffRun(a)?.run.id, "run-a");
+    assert.equal(idleHandoffRun(a)?.id, "run-a");
     // Snoozing hides a thread. Its benchmark keeps running.
     assert.isDefined(idleHandoffRun(idle({ thread: { ...a.thread, snoozedUntil: "later" } })));
     for (const change of [
       { runs: [{ ...a.runs[0], status: "waiting" }] },
       { runs: [{ ...a.runs[0], startedAt: null }] },
       { thread: { ...a.thread, archivedAt: "now" } },
-      { providerThreads: [{ ...a.providerThreads[0], pendingBackgroundTasks: [] }] },
+      { providerThreads: [{ ...a.providerThreads[0], pendingBackgroundTasks: [] }], subagents: [] },
       { providerThreads: [...a.providerThreads, ...a.providerThreads] },
-      { providerSessions: [{ ...a.providerSessions[0], status: "stopped" }] },
     ])
       assert.isUndefined(idleHandoffRun(idle(change)));
+    // Claude's own task list can leave a running subagent out.
+    const onlySubagent = {
+      providerThreads: [{ ...a.providerThreads[0], pendingBackgroundTasks: [] }],
+      subagents: [subagent],
+    };
+    assert.equal(idleHandoffRun(idle(onlySubagent))?.id, "run-a");
   });
 
-  function setupIdle(rejoins: boolean) {
-    const reconciled: string[] = [];
-    const steps: string[] = [];
-    const parkForRestart = vi.fn((_turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
-      Effect.succeed(true),
-    );
-    const a = running("a");
-    const layer = Recovery.layer.pipe(
+  function recoveryLayer(options: {
+    readonly threads: readonly ThreadId[];
+    readonly projection: (id: ThreadId) => ProjectionStore.ProjectionRuntimeRecoveryState;
+    readonly parkForRestart: (
+      turns: readonly ProviderAdapter.RunningProviderTurn[],
+    ) => Effect.Effect<boolean>;
+    readonly rejoin: (turn: ProviderAdapter.RunningProviderTurn) => Effect.Effect<boolean>;
+    readonly onReconcile: (threadId: string) => void;
+    readonly onStop?: (step: string) => void;
+  }) {
+    const { parkForRestart } = options;
+    const records = (attempt: string) => ({
+      attempts: [{ id: attempt, status: "completed" }],
+      providerTurns: [{ id: `turn-of-${attempt}`, runAttemptId: attempt, status: "completed" }],
+    });
+    return Recovery.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
           ServerSettings.layerTest(),
@@ -282,32 +299,24 @@ describe("sessions that keep their own work", () => {
           Layer.succeed(HostProcess.Environment, { T3CODE_DURABLE_CLAUDE: "1" }),
           Layer.succeed(ServerConfig, { stateDir: "/state" } as never),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getRecoveryThreadIds: () => Effect.succeed([a.thread.id, child]),
+            getRecoveryThreadIds: () => Effect.succeed([...options.threads]),
             getHostedSessionIds: () => Effect.succeed([session]),
-            getRuntimeRecoveryProjection: (id) =>
-              Effect.succeed(
-                id === child
-                  ? running("child", {
-                      runs: [],
-                      attempts: [],
-                      providerTurns: [],
-                      runtimeRequests: [],
-                    })
-                  : idle(),
-              ),
-            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>() =>
+            getRuntimeRecoveryProjection: (id) => Effect.succeed(options.projection(id)),
+            getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>(
+              _id: ThreadId,
+              _fields: ReadonlyArray<K>,
+              filter?: ProjectionStore.ProjectionRecordFilter,
+            ) =>
               Effect.succeed({
                 turnItems: [],
-                attempts: a.attempts,
-                providerTurns: [{ ...a.providerTurns[0], status: "completed" }],
+                ...records(filter?.attemptIds?.[0] ?? "none"),
               } as unknown as ProjectionStore.ProjectionRecords<K>),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             withProviderBatch: (effect) => effect as never,
             commitCommand: (input) =>
               Effect.sync(() => {
-                reconciled.push(input.threadId);
-                steps.push("reconcile");
+                options.onReconcile(input.threadId);
                 return { cancelledEffectCount: 0 } as never;
               }),
           }),
@@ -325,14 +334,40 @@ describe("sessions that keep their own work", () => {
               } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
             hasParkedSession: () => Effect.succeed(true),
             preservesSession: () => Effect.succeed(true),
-            release: () => Effect.sync(() => void steps.push("close")),
-            retireHost: () => Effect.sync(() => void steps.push("confirm stopped")),
+            release: () => Effect.sync(() => options.onStop?.("close")),
+            retireHost: () => Effect.sync(() => options.onStop?.("confirm stopped")),
           }),
-          Layer.mock(ProviderTurnStartServiceV2)({ rejoin: () => Effect.succeed(rejoins) }),
+          Layer.mock(ProviderTurnStartServiceV2)({ rejoin: options.rejoin }),
         ),
       ),
     );
-    return { layer, parkForRestart, reconciled, steps };
+  }
+
+  function setupIdle(
+    rejoins: boolean,
+    change = (projection: ProjectionStore.ProjectionRuntimeRecoveryState) => projection,
+  ) {
+    const reconciled: string[] = [];
+    const steps: string[] = [];
+    const parkForRestart = vi.fn((_turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
+      Effect.succeed(true),
+    );
+    const rejoin = vi.fn((_turn: ProviderAdapter.RunningProviderTurn) => Effect.succeed(rejoins));
+    const layer = recoveryLayer({
+      threads: [ThreadId.make("a"), child],
+      projection: (id) =>
+        id === child
+          ? running("child", { runs: [], attempts: [], providerTurns: [], runtimeRequests: [] })
+          : change(idle()),
+      parkForRestart,
+      rejoin,
+      onReconcile: (threadId) => {
+        reconciled.push(threadId);
+        steps.push("reconcile");
+      },
+      onStop: (step) => steps.push(step),
+    });
+    return { layer, parkForRestart, rejoin, reconciled, steps };
   }
 
   it.effect("parks an idle session with its subagents and leaves both threads alone", () => {
@@ -343,13 +378,98 @@ describe("sessions that keep their own work", () => {
       yield* recovery.reconcile("shutdown");
       const [turn] = parkForRestart.mock.calls[0]?.[0] ?? [];
       assert.isTrue(turn?.settled);
-      assert.equal(turn?.providerTurn.id, "turn-a");
-      assert.deepEqual(turn?.children, [
-        { threadId: child, providerThreadId: "child-provider-thread" as never },
-      ]);
+      assert.equal(turn?.providerTurn.id as string, "turn-of-attempt-a");
+      assert.deepEqual(
+        turn?.children?.map((entry) => entry.threadId),
+        [child],
+      );
       assert.deepEqual(reconciled, []);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect.each(["running", "completed"])(
+    "lets an earlier run listen for its subagent when the later one is %s",
+    (status) => {
+      const { layer, parkForRestart, rejoin } = setupIdle(true, (projection) => {
+        const [first] = projection.runs;
+        const [providerThread] = projection.providerThreads;
+        const later = running("a", { subagents: [{ ...subagent, runId: "run-old" }] });
+        const run = { ...later.runs[0], threadId: "a", ordinal: 2, startedAt: "then", status };
+        return {
+          ...later,
+          runs: [{ ...first, id: "run-old", activeAttemptId: "attempt-old" }, run],
+          providerThreads: [{ ...providerThread, pendingBackgroundTasks: [] }],
+          ...(status === "running" ? {} : { attempts: [], providerTurns: [], runtimeRequests: [] }),
+        } as unknown as ProjectionStore.ProjectionRuntimeRecoveryState;
+      });
+      return Effect.gen(function* () {
+        const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+        yield* recovery.parkForUpdate ?? Effect.die("Handoff is off");
+        const summary = parkForRestart.mock.calls[0]?.[0].map((turn) => [
+          turn.runId,
+          turn.listensOnly === true,
+          turn.settled === true,
+          turn.children?.map((entry) => entry.threadId),
+        ]);
+        assert.deepEqual(summary as unknown[], [
+          ["run-old", true, true, [child]],
+          ["run-a", false, status !== "running", []],
+        ]);
+        // Both runs subscribe before the later one repeats the session's open updates.
+        yield* recovery.activateHandoffs;
+        assert.deepEqual(rejoin.mock.calls.map(([turn]) => turn.runId) as unknown[], [
+          "run-old",
+          "run-a",
+        ]);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect("parks and rejoins sessions side by side, so a hung one costs only itself", () =>
+    Effect.gen(function* () {
+      const names = ["a", "b", "c", "d"];
+      // Each step waits for the others, which would never come one after the other.
+      const parked = yield* Latch.make(false);
+      const rejoined = yield* Latch.make(false);
+      let parking = 0;
+      let rejoining = 0;
+      const reconciled: string[] = [];
+      const projection = (name: string) => {
+        const base = running(name, { runtimeRequests: [] });
+        const id = `session-${name}`;
+        return {
+          ...base,
+          providerThreads: [{ ...base.providerThreads[0], providerSessionId: id }],
+          providerSessions: [{ ...base.providerSessions[0], id }],
+        } as unknown as ProjectionStore.ProjectionRuntimeRecoveryState;
+      };
+      const layer = recoveryLayer({
+        threads: names.map((name) => ThreadId.make(name)),
+        projection: (id) => projection(id),
+        parkForRestart: () =>
+          Effect.suspend(() => (++parking === names.length ? parked.open : parked.await)).pipe(
+            Effect.as(true),
+          ),
+        rejoin: ({ threadId }) =>
+          threadId === "a"
+            ? Effect.never
+            : Effect.suspend(() =>
+                ++rejoining === names.length - 1 ? rejoined.open : rejoined.await,
+              ).pipe(Effect.as(true)),
+        onReconcile: (threadId) => reconciled.push(threadId),
+      });
+      yield* Effect.gen(function* () {
+        const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+        yield* recovery.parkForUpdate ?? Effect.die("Handoff is off");
+        const activating = yield* Effect.forkChild(recovery.activateHandoffs);
+        yield* rejoined.await;
+        assert.deepEqual(reconciled, []);
+        yield* TestClock.adjust("25 seconds");
+        yield* Fiber.join(activating);
+        assert.deepEqual(reconciled, ["a"]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
 
   it.effect("confirms the old agent stopped before it reconciles a failed rejoin", () => {
     const { layer, reconciled, steps } = setupIdle(false);

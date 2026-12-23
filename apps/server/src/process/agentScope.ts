@@ -518,6 +518,10 @@ export const make = Effect.gen(function* () {
     kill,
     controlGroups,
     clear,
+    adopt: Effect.fn("AgentScope.adopt")(function* (threadId, unit) {
+      const scope = yield* systemd;
+      if (scope !== undefined) yield* track(scope.systemctl, threadId, unit);
+    }),
   } satisfies AgentScopeShape;
 });
 

@@ -21,12 +21,14 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as CodexHost from "../../process/codexHostClient.ts";
@@ -164,11 +166,13 @@ const setup = Effect.fnUntraced(function* () {
         Effect.gen(function* () {
           const messages = yield* Queue.unbounded<SDKMessage>();
           process = { messages, input };
+          if (input.adopt) yield* whileAdopting(input.options);
           return {
             hosted: {
               movable: () => true,
               setup: () => ({ subtype: "initialize" }),
-              drainTools: () => Effect.succeed(drains),
+              scope: "t3code-claude-0123abcd.scope",
+              drainTools: () => drain,
               routeTools: (servers) => Effect.succeed(servers),
               detach: Effect.sync(() => ++detached > 0),
               reattach: Effect.sync(() => void --detached),
@@ -211,8 +215,9 @@ const setup = Effect.fnUntraced(function* () {
     | undefined;
   let parked: unknown;
   let detached = 0;
-  let drains = true;
+  let drain = Effect.succeed(true);
   let rejoining = false;
+  let whileAdopting = (_: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions) => Effect.void;
 
   const open = Effect.fnUntraced(function* (adopt: boolean) {
     rejoining = adopt;
@@ -236,9 +241,13 @@ const setup = Effect.fnUntraced(function* () {
       );
       return seen;
     });
+    /** What a planned restart does with this session. */
+    const park = (turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
+      runtime.prepareRestart!(10).pipe(Effect.andThen(runtime.parkForRestart!(turns)));
     return {
       runtime,
       until,
+      park,
       emit: (message: SDKMessage) => Queue.offer(process!.messages, message),
     };
   });
@@ -254,7 +263,15 @@ const setup = Effect.fnUntraced(function* () {
     get detached() {
       return detached;
     },
-    failDrain: () => (drains = false),
+    drainWith: (next: typeof drain) => {
+      drain = next;
+    },
+    /** Claude repeats its open requests here, while it answers the new server's first one. */
+    whileAdopting: (run: typeof whileAdopting) => {
+      whileAdopting = run;
+    },
+    adoptedQuery: () => process?.input.adopt,
+    identity: () => vi.mocked(CodexHost.openCodexHost).mock.calls.at(-1)?.[0].args ?? [],
   };
 });
 
@@ -303,12 +320,22 @@ const turnInput = (
   runtimePolicy,
 });
 
+const askTool = (
+  options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+  name: string,
+  input: Record<string, unknown>,
+  id: string,
+  decisionReason?: string,
+) =>
+  options.canUseTool?.(name, input, {
+    ...(decisionReason === undefined ? {} : { decisionReason }),
+    signal: new AbortController().signal,
+    toolUseID: id,
+    requestId: id,
+  });
 function askQuestion(options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions, id: string) {
-  void options.canUseTool?.(
-    "AskUserQuestion",
-    { questions: [{ question: "Which?", header: "H", options: [{ label: "A" }] }] },
-    { signal: new AbortController().signal, toolUseID: id, requestId: id },
-  );
+  const questions = [{ question: "Which?", header: "H", options: [{ label: "A" }] }];
+  void askTool(options, "AskUserQuestion", { questions }, id);
 }
 
 const isItem = (status: string, type: string) => (event: Update) =>
@@ -375,12 +402,14 @@ describe("a Claude session that changes servers", () => {
       )[0]!;
       yield* first.runtime.respondToRuntimeRequest({ requestId: answered, answers: {} });
 
-      assert.isTrue(yield* first.runtime.parkForRestart!([target]));
+      // An earlier run only listens. This session holds the last one.
+      assert.isTrue(
+        yield* first.park([{ ...target, runId: RunId.make("old"), listensOnly: true }, target]),
+      );
+      lab.whileAdopting((options) => Effect.sync(() => askQuestion(options, "ask")));
       const second = yield* lab.open(true);
       yield* second.runtime.rejoinTurn!(input, target);
       assert.strictEqual(lab.options.resume ?? lab.options.sessionId, NATIVE);
-      // Claude asks the next server again.
-      askQuestion(lab.options, "ask");
       yield* second.emit(
         frame({
           type: "user",
@@ -413,7 +442,7 @@ describe("a Claude session that changes servers", () => {
       yield* first.emit(result("Started the build"));
       yield* first.until((event) => event.type === "turn.terminal");
       const idle = { ...target, settled: true as const };
-      assert.isTrue(yield* first.runtime.parkForRestart!([idle]));
+      assert.isTrue(yield* first.park([idle]));
       const second = yield* lab.open(true);
       yield* second.runtime.rejoinTurn!(input, idle);
       assert.isTrue(yield* second.runtime.hasPendingBackgroundWork!);
@@ -431,21 +460,108 @@ describe("a Claude session that changes servers", () => {
     Effect.gen(function* () {
       const { lab, first, target } = yield* begin();
       const other = { ...target.providerTurn, id: "other" as typeof target.providerTurn.id };
-      assert.isFalse(yield* first.runtime.parkForRestart!([{ ...target, providerTurn: other }]));
-      assert.isFalse(yield* first.runtime.parkForRestart!([{ ...target, settled: true }]));
+      assert.isFalse(yield* first.park([{ ...target, providerTurn: other }]));
+      assert.isFalse(yield* first.park([{ ...target, settled: true }]));
       // Each refusal went back to reading.
       assert.strictEqual(lab.detached, 0);
-      lab.failDrain();
-      assert.isFalse(yield* first.runtime.drainToolCalls!(10));
+      lab.drainWith(Effect.succeed(false));
+      assert.isFalse(yield* first.park([target]));
+      assert.isUndefined(lab.parked);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("parks only after the server prepared this restart", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      // The server skips it when an older release comes next, which would start a second Claude.
       assert.isFalse(yield* first.runtime.parkForRestart!([target]));
       assert.isUndefined(lab.parked);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("gives up on a host that never answers, so the others can still move", () =>
+    Effect.gen(function* () {
+      const { lab, first, target } = yield* begin();
+      lab.drainWith(Effect.never);
+      const parking = yield* Effect.forkChild(first.park([target]));
+      yield* TestClock.adjust("1 second");
+      assert.isFalse(yield* Fiber.join(parking));
+      assert.isUndefined(lab.parked);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("rejoins only under the permissions the turn started with", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      assert.isTrue(yield* first.park([target]));
+      const second = yield* lab.open(true);
+      // The host compares this, so changed launch arguments cannot take over either.
+      assert.include(lab.identity()[0]!, '"launchArgs":""');
+      const tightened = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        ...runtimePolicy,
+        runtimeMode: "approval-required",
+      });
+      const error = yield* Effect.flip(
+        second.runtime.rejoinTurn!({ ...input, runtimePolicy: tightened }, target),
+      );
+      assert.include(String(error.cause), "permissions changed");
+      assert.isUndefined(lab.adoptedQuery());
+      // The same session still rejoins when nothing changed.
+      yield* second.runtime.rejoinTurn!(input, target);
+      assert.isDefined(lab.adoptedQuery());
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("judges a repeated request by the permission mode Claude is in now", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      yield* first.emit(frame({ type: "system", subtype: "status", permissionMode: "plan" }));
+      yield* first.emit(toolUse("command", "Bash", { command: "rm -rf build" }));
+      yield* first.until(isItem("running", "command_execution"));
+      assert.isTrue(yield* first.park([target]));
+      // The turn started without permission checks, where this removal is denied unasked.
+      lab.whileAdopting((options) =>
+        Effect.sync(() => {
+          void askTool(options, "Bash", { command: "rm -rf build" }, "command", "Dangerous rm");
+        }),
+      );
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!(input, target);
+      yield* second.until(isItem("waiting", "approval_request"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps the session a /clear moved to across two restarts", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      const cleared = "22222222-2222-4222-8222-222222222222";
+      yield* first.emit(frame({ type: "system", subtype: "init", session_id: cleared }));
+      yield* first.emit(toolUse("command", "Bash", { command: "make" }));
+      yield* first.until(isItem("running", "command_execution"));
+      const nativeThreadRef = { ...input.providerThread.nativeThreadRef!, nativeId: cleared };
+      const providerThread = { ...input.providerThread, nativeThreadRef };
+      const moved = { ...target, providerThread };
+      assert.isTrue(yield* first.park([moved]));
+      const second = yield* lab.open(true);
+      yield* second.runtime.rejoinTurn!({ ...input, providerThread }, moved);
+      assert.isTrue(yield* second.park([moved]));
+      const third = yield* lab.open(true);
+      yield* third.runtime.rejoinTurn!({ ...input, providerThread }, moved);
+      yield* third.emit(result("Built"));
+      const ended = yield* third.until((event) => event.type === "turn.terminal");
+      const ids = ended.flatMap((event) =>
+        event.type === "provider_thread.updated"
+          ? [event.providerThread.nativeThreadRef?.nativeId]
+          : [],
+      );
+      assert.equal(ids.at(-1), cleared);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("refuses another format, and the saved fields match this one", () =>
     Effect.gen(function* () {
       const { lab, first, target } = yield* begin();
-      assert.isTrue(yield* first.runtime.parkForRestart!([target]));
+      assert.isTrue(yield* first.park([target]));
       const saved = loadGraph(lab.parked.session) as Record<string, Record<string, unknown>>;
       // A change here is a new format: bump CLAUDE_HANDOFF_FORMAT, then update the list.
       assert.deepEqual(

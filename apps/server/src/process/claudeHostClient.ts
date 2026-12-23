@@ -44,12 +44,18 @@ export class HostedClaude extends NodeEvents.EventEmitter {
   private readonly unsent: string[] = [];
   /** Requests one side sent and the other hasn't answered. The next server can't answer them. */
   private readonly open = new Set<string>();
-  private exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+  private exit:
+    | { code: number | null; signal: NodeJS.Signals | null; jobsLeft: boolean }
+    | undefined;
   private exited = false;
   private released = false;
   private detached = false;
   /** Detach requests sent, and markers for their answers that the reader has passed. */
   private readonly detaches = { sent: 0, read: 0 };
+  /** Claude is gone, but something it started could not be killed. */
+  get leftJobs() {
+    return this.exit?.jobsLeft === true;
+  }
   private readonly host: Promise<HostConnection>;
   private readonly onStderr: (text: string) => void;
 
@@ -88,12 +94,15 @@ export class HostedClaude extends NodeEvents.EventEmitter {
     const socket = NodeNet.createConnection(host.socketPath);
     socket.on("error", () => socket.destroy());
     readLines(socket, (frame) => this.receive(frame[0], frame.slice(1)));
-    // Once parked, an ended stream would settle a turn that is still running.
-    socket.once("close", () => {
-      if (!this.released) this.stdout.end();
-    });
-    // The bridge can end before the host has released its lock.
-    void host.closed.then(() => this.finish());
+    const ended = new Promise<void>((resolve) =>
+      socket.once("close", () => {
+        // Once parked, an ended stream would settle a turn that is still running.
+        if (!this.released) this.stdout.end();
+        resolve();
+      }),
+    );
+    // The exit code comes on this socket, and the session is free once the host has closed the other.
+    void Promise.all([ended, host.closed]).then(() => this.finish());
     this.socket = socket;
     for (const frame of [BRIDGE.attach, ...this.unsent.splice(0)]) socket.write(frame + "\n");
   }

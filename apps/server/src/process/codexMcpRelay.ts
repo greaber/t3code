@@ -436,7 +436,7 @@ export async function createCodexMcpRelay() {
       reserved = true;
       const timeout = AbortSignal.timeout(timeoutMs);
       while (!canPark()) {
-        if (timeout.aborted) {
+        if (timeout.aborted || !server.listening) {
           cancelRestart();
           return false;
         }
