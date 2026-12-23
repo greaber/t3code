@@ -12563,7 +12563,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             occurredAt: now,
             payload: {
               ...thread,
-              suggestion: null,
               snoozedUntil: null,
               snoozedAt: null,
               updatedAt: now,

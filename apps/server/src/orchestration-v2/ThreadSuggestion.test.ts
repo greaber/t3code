@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -80,7 +81,11 @@ const withThread = <E, R>(
     readonly set: (
       input?: OrchestrationV2ThreadSuggestionInput | null,
     ) => Effect.Effect<void, never, SecureRandom.SecureRandom>;
-    readonly ask: (kind: OrchestrationV2RuntimeRequest["kind"]) => Effect.Effect<RuntimeRequestId>;
+    /** A question is answered by message unless `live`, when its provider waits for the answer. */
+    readonly ask: (
+      kind: OrchestrationV2RuntimeRequest["kind"],
+      live?: boolean,
+    ) => Effect.Effect<RuntimeRequestId>;
   }) => Effect.Effect<void, E, R>,
 ) =>
   Effect.gen(function* () {
@@ -134,7 +139,7 @@ const withThread = <E, R>(
       yield* Fiber.join(finished);
       yield* drain;
 
-      const ask = (kind: OrchestrationV2RuntimeRequest["kind"]) =>
+      const ask = (kind: OrchestrationV2RuntimeRequest["kind"], live = kind !== "user_input") =>
         Effect.gen(function* () {
           const { providerSessions } = yield* threads.getThreadRecords(threadId, [
             "providerSessions",
@@ -157,10 +162,9 @@ const withThread = <E, R>(
                   nativeRequestRef: null,
                   kind,
                   status: "pending",
-                  responseCapability:
-                    kind === "user_input"
-                      ? { type: "message" }
-                      : { type: "live", providerSessionId: providerSessions[0]!.id },
+                  responseCapability: live
+                    ? { type: "live", providerSessionId: providerSessions[0]!.id }
+                    : { type: "message" },
                   createdAt: now,
                   resolvedAt: null,
                 },
@@ -480,6 +484,42 @@ it.effect.each([
       yield* drain;
       assert.equal(yield* runsOf(messageId), 1);
       assert.isNull(yield* current);
+    }),
+  ),
+);
+
+it.effect("answering a live question after its thread's snooze ran out keeps the suggestion", () =>
+  withThread(({ ask, current, dispatch, drain, set }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const snoozedUntil = Effect.map(
+        threads.getThreadShell(threadId),
+        (shell) => shell?.snoozedUntil ?? null,
+      );
+      const requestId = yield* ask("user_input", true);
+      yield* dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("snooze"),
+        threadId,
+        snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 })),
+      });
+      // Short, or the idle provider session closes and takes its question with it.
+      yield* TestClock.adjust("2 minutes");
+      yield* set();
+      const id = (yield* current)?.id;
+      // The snooze ran out but is still recorded, so the answer is what clears it.
+      assert.isNotNull(yield* snoozedUntil);
+      yield* dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("answer"),
+        threadId,
+        requestId,
+        answers: { color: "Blue" },
+      });
+      yield* drain;
+      assert.isNull(yield* snoozedUntil);
+      assert.isDefined(id);
+      assert.equal((yield* current)?.id, id);
     }),
   ),
 );
