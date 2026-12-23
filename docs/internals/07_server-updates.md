@@ -54,10 +54,9 @@ host. Only a planned service restart or launcher update can leave that host runn
 or unexpected loss of the server closes the host. Existing stdio sessions cannot be converted in
 place. The setting does not schedule an update or override an operator's idle checks.
 
-On managed Linux hosts the [idle watcher](../../infra/t3-restart/t3-restart-when-idle) can also request
+On managed Linux hosts the [watcher](../../infra/t3-restart/t3-restart-when-idle) can also request
 a handoff when both `T3CODE_DURABLE_CODEX=1` and `T3CODE_RESTART_READINESS=1` were loaded from
-`service.env`. The watcher accounts for work outside the provider, including terminals and upcoming
-jobs. Only the serving process knows whether it can preserve every live turn and tool connection.
+`service.env`. Only the serving process knows whether it can preserve every live turn and tool connection.
 It must reserve every participating host and pause dispatches, terminal launches and settings
 writes together. The same pause protects an explicit idle reservation. The server verifies
 that no provider work has started even if there are no Codex turns eligible for handoff.
@@ -65,7 +64,7 @@ A refusal or abandonment before commit releases the reservations. After commit o
 that owns this server can act on its time-limited request. The launcher checks systemd will start
 the staged executable on exit. The watcher only verifies the result, since a delayed restart by
 service name could stop a different server. Rejoining still depends on timely startup and compatible
-configuration. Older launchers and helpers require ordinary idle activation.
+configuration. Without a reservation the watcher waits until nothing is open at all.
 
 Treat all threads sharing one Codex process as a single handoff. The host can keep the native
 turns and MCP connections alive, but the outgoing server owns the callbacks and credentials.
@@ -96,11 +95,13 @@ A server that does start claims or retires every host at once.
 
 #### Asking the server
 
-A watcher can also let the server decide, over the same private socket. `{"ask":"answer"}` pauses
+The watcher lets the server decide, over the same private socket. `{"ask":"answer"}` pauses
 nothing and returns what a restart would move, wait for and cut. `{"ask":"reserve"}` holds every
 session at once if the [rule](../../apps/server/src/orchestration-v2/RestartAnswer.ts) allows the
 restart, and names the turns it holds. Closing the socket releases them, and a commit checks
-everything again.
+everything again. The older request, which names the turns itself, stays for the watcher before this one.
+The watcher adds only what the server can't know about itself: what systemd runs and will start, and
+programs that the server runs outside any thread, such as a clone.
 
 Codex and Claude always have to move. Agents without a host of their own, such as Antigravity, can't.
 Such a turn may be cut only if nothing it started is running and recovery continues it, so it loses
@@ -162,5 +163,3 @@ the Codex setting. The rules above apply, with these differences:
 - **The next version.** One that can't take over a parked Claude would start a second. Each version's
   preflight reports the handoff numbers it accepts, and the installer saves them in `handoff.json`
   beside it. A server parks Claude only for a version that saved its own number.
-
-The idle watcher does not move Claude sessions yet. It still waits for their turns and background work.

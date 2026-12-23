@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import shlex
 import shutil
@@ -28,6 +29,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from test_claude_handoff import MODEL, Lab, Model, alive  # noqa: E402
 
 WATCHER = Path(__file__).with_name("t3-restart-when-idle")
+# The last one that decided by itself. fork-release.md says how to go back to it.
+OLD_WATCHER = "2e4f9398f59:infra/t3-restart/t3-restart-when-idle"
 READY = all(os.getenv(f"T3_HANDOFF_{name}") for name in ("CLI", "NEXT_CLI", "CLAUDE", "CODEX"))
 UNIT = "t3-guarded-update-test"
 
@@ -244,17 +247,18 @@ class ServiceLab(Lab):
         environment.pop("T3CODE_DURABLE_CLAUDE", None)
         unit.write_text("\n".join([
             "[Service]", "Type=simple", f"WorkingDirectory={self.repo}",
-            *(f'Environment="{key}={value}"' for key, value in environment.items()), f"EnvironmentFile={self.flags}",
+            # Unquoted, as the installer writes them. `t3 service restart` reads its home from here.
+            *(f"Environment={key}={value}" for key, value in environment.items()), f"EnvironmentFile={self.flags}",
             f"ExecStart={self.runtime / 'versions' / version / 't3'} __service-launcher",
             "KillMode=mixed", "Restart=always", "RestartSec=1",
             f"StandardOutput=append:{self.log}", f"StandardError=append:{self.log}", ""]))
 
-    def serving(self, version, seconds=60):
+    def serving(self, version, seconds=60, asks=True):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             with suppress(OSError, ValueError, KeyError):
                 state = json.loads((self.data / "server-runtime.json").read_text())
-                if state["serverVersion"] == version and alive(state["pid"]) and (self.data / f"restart-{state['pid']}.sock").exists():
+                if state["serverVersion"] == version and alive(state["pid"]) and (self.data / f"restart-{state['pid']}.sock").exists() == asks:
                     self.select(version)
                     return state["pid"]
             time.sleep(0.05)
@@ -366,24 +370,121 @@ class GuardedUpdate(unittest.TestCase):
         print(f"Reserved in {reserved - started:.1f} s, committed in {committed - reserved:.1f} s, "
               f"stopped in {stopped - committed:.1f} s, serving {serving - stopped:.1f} s later.")
 
-    def test_the_installed_watcher_still_moves_codex_turns(self):
+    @contextmanager
+    def watcher(self, lab, script=WATCHER, act=False, closed=300):
+        """The running watcher, and a function that waits until it said something."""
+        out = lab.home / "watcher.log"
+        # A check every second instead of every thirty.
+        code = f"""import sys, types
+watcher = types.ModuleType("watcher"); exec(open({str(script)!r}).read(), watcher.__dict__)
+watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"]; watcher.main()"""
+        with out.open("w") as log:
+            process = subprocess.Popen([sys.executable, "-I", "-u", "-c", code], stdout=log, stderr=log, env=self.watcher_env(lab, act))
+
+        def says(*lines):
+            deadline = time.monotonic() + 60
+            while not all(line in out.read_text() for line in lines):
+                self.assertLess(time.monotonic(), deadline, out.read_text())
+                if process.poll() is not None:
+                    self.assertTrue(all(line in out.read_text() for line in lines), out.read_text())
+                time.sleep(0.05)
+
+        try:
+            yield says
+        finally:
+            process.terminate()
+            process.wait(30)
+            print(out.read_text())
+
+    def watcher_env(self, lab, act=False):
+        return dict(HOME=str(lab.home), PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"], **(dict(T3_RESTART_ACT="1") if act else {}))
+
+    def test_the_watcher_only_reports_until_it_may_act_and_waits_for_what_the_server_itself_runs(self):
+        with self.lab() as (lab, pid):
+            threads = [self.codex(lab), lab.start("fall")]
+            # This turn ends, and its job goes on.
+            ended = lab.start("idle")
+            lab.model.wait(lambda: lab.model.runs("fall-fg") and lab.model.runs("idle-bg"), "Claude commands")
+            deadline = time.monotonic() + 20
+            while [status for _, status in lab.runs(ended)] != ["completed"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            before = [lab.runs(thread) for thread in threads]
+            target = lab.versions[-1]
+            shutil.copy("/usr/bin/sleep", lab.home / "clone")
+            clone = subprocess.Popen([lab.home / "clone", "200"])
+            try:
+                group = Path("/sys/fs/cgroup" + systemctl("show", "t3code.service", "-p", "ControlGroup", "--value"))
+                (group / "cgroup.procs").write_text(str(clone.pid))
+                lab.stage(target)
+                with self.watcher(lab) as says:
+                    says("Automatic restart: off, only reporting what it would do", "Waiting: the server itself runs clone")
+                    clone.kill()
+                    clone.wait()
+                    says(f"Would restart into {target} now: moving 2 Claude turns, 1 Codex turn.")
+                    status = subprocess.run([sys.executable, "-I", WATCHER], capture_output=True, text=True, env=self.watcher_env(lab), timeout=60).stdout
+                    self.assertIn("Right now nothing would be lost: moving 2 Claude turns, 1 Codex turn.", status)
+                    time.sleep(2)
+            finally:
+                clone.kill()
+                clone.wait()
+            self.assertTrue(alive(pid))
+            self.assertFalse((lab.home / ".local/state/t3-restart-when-idle/last").exists())
+            with self.watcher(lab, act=True) as says:
+                says(f"Requested the restart into {target}: moving 2 Claude turns, 1 Codex turn.", f"Running {target}. Finished.", "Every moved turn went on (3).")
+            lab.serving(target)
+            job, = lab.model.runs("idle-bg")
+            self.assertTrue(alive(job))
+            self.finish(lab, threads, before)
+
+    def test_a_server_that_cannot_tell_is_restarted_once_everything_is_closed(self):
         with self.lab() as (lab, _):
+            # An operator who opted out. Agents close soon after their last turn here.
+            lab.flags.write_text(lab.flags.read_text().replace("T3CODE_RESTART_READINESS=1", "T3CODE_RESTART_READINESS=0") + "T3CODE_PROVIDER_IDLE_TIMEOUT_MS=4000\n")
+            systemctl("restart", "t3code.service")
+            lab.serving(lab.version, asks=False)
+            lab.start("nothing")
+            lab.stage(lab.versions[-1])
+            with self.watcher(lab, act=True, closed=3) as says:
+                says("Waiting: 1 open Claude session", "Everything is closed.", "Nothing was open for", f"Running {lab.versions[-1]}. Finished.")
+
+    def test_turns_that_a_restart_cuts_do_not_pass_as_moved(self):
+        with self.lab() as (lab, pid):
+            running, ended = lab.start("fall"), lab.start("idle")
+            lab.model.wait(lambda: lab.model.runs("fall-fg") and lab.model.runs("idle-bg"), "both commands")
+            deadline = time.monotonic() + 20
+            while [status for _, status in lab.runs(ended)] != ["completed"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            watcher = runpy.run_path(str(WATCHER))
+            watcher["database"].__globals__["DATA"] = lab.data
+            both = {f"thread {thread}" for thread in (running, ended)}
+            moved = watcher["held_runs"]([lab.runs(thread)[0][0] for thread in (running, ended)])
+            self.assertEqual(watcher["check_moved"](*moved), (set(), both))
+            # Nothing is parked for a server that dies.
+            os.kill(pid, 9)
+            deadline = time.monotonic() + 60
+            while watcher["check_moved"](*moved)[0] != both:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.2)
+            lab.serving(lab.version)
+            self.assertEqual(watcher["check_moved"](*moved), (both, set()))
+
+    def test_the_watcher_before_this_one_can_take_over_again(self):
+        with self.lab() as (lab, _):
+            old = lab.home / "old-watcher"
+            old.write_text(subprocess.run(["git", "-C", Path(__file__).parent, "show", OLD_WATCHER], capture_output=True, text=True, check=True).stdout)
             threads = [self.codex(lab), self.codex(lab)]
             before = [lab.runs(thread) for thread in threads]
             lab.stage(lab.versions[-1])
-            out = lab.home / "watcher.log"
-            with out.open("w") as log:
-                watcher = subprocess.Popen([sys.executable, "-I", "-u", WATCHER, "--follow"], stdout=log, stderr=log,
-                                           env=dict(HOME=str(lab.home), PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"]))
-                try:
-                    watcher.wait(120)
-                finally:
-                    if watcher.poll() is None:
-                        watcher.terminate()
-                        watcher.wait()
-            said = out.read_text()
-            for line in ("Requested guarded activation of", f"Running {lab.versions[-1]}. Finished.", "Confirmed 2 original provider turns."):
-                self.assertIn(line, said)
+            with self.watcher(lab) as says:
+                says("Would restart into")
+            command = lambda script, action: subprocess.run([sys.executable, "-I", script, action], check=True, env=self.watcher_env(lab), timeout=60)
+            command(WATCHER, "--cancel")
+            with self.watcher(lab, old) as says:
+                says("Current update skipped.")
+                command(old, "--arm")
+                says("Requested guarded activation of", f"Running {lab.versions[-1]}. Finished.", "Confirmed 2 original provider turns.")
             lab.serving(lab.versions[-1])
             self.finish(lab, threads, before)
 
