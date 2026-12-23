@@ -130,6 +130,10 @@ class Model:
             **{f"launch{n}": [agent(f"kid{n}")] for n in "123"},
             **{f"kid{n}": [bash(f"kid{n}-fg")] for n in "123"},
             "follow1": [bash("follow1-fg")],
+            # Its subagent starts one of its own while the thread is idle.
+            "nest": [agent("outer")],
+            "outer": [bash("outer-fg"), agent("inner")],
+            "inner": [bash("inner-fg")],
             "idle": [bash("idle-bg", run_in_background=True)],
             "nap": [bash("nap-bg", run_in_background=True)],
             "question": [("AskUserQuestion", dict(questions=[dict(
@@ -448,6 +452,7 @@ class LiveHandoff(unittest.TestCase):
                     "steer": self.begin(lab, "steer", "steer-fg"),
                     "stream": self.begin(lab, "stream", "stream-pause"),
                     **{f"launch{n}": self.begin(lab, f"launch{n}", f"kid{n}-fg") for n in "123"},
+                    "nest": self.begin(lab, "nest", "outer-fg"),
                     "question": lab.start("question"),
                     "approval": json.loads(lab.tool(
                         "t3_thread_launch", projectId=self.project, title="approval", message="script: approval",
@@ -455,22 +460,30 @@ class LiveHandoff(unittest.TestCase):
                         modelSelection=dict(instanceId="claudeAgent", model=MODEL, options=dict(effort="low"))))["threadId"],
                 }
                 lab.tool("t3_thread_send", threadId=threads["steer"], message="steered words", mode="steer")
-                ended = lambda: all(lab.runs(threads[f"launch{n}"])[-1][1] == "completed" for n in "123")
+                ended = lambda: all(lab.runs(threads[name])[-1][1] == "completed" for name in ("launch1", "launch2", "launch3", "nest"))
                 lab.until(first, ended, "launching runs")
+                model.release("outer-fg")
+                model.wait(lambda: model.runs("inner-fg"), "nested subagent")
+                # Snoozing hides a thread that keeps working.
+                until = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 86400))
+                lab.dispatch(type="thread.snooze", threadId=threads["main"], snoozedUntil=until)
+                snoozed = lambda: [value for value, in lab.rows("""
+                    SELECT payload_json->>'$.snoozedUntil' FROM orchestration_v2_projection_threads WHERE thread_id=?""", threads["main"])]
+                self.assertEqual(snoozed(), [until])
                 for n in "12":
                     lab.t3("thread", "send", threads[f"launch{n}"], f"script: follow{n}")
                 model.wait(lambda: model.runs("follow1-fg"), "later run")
                 requests = lambda: [lab.pending(threads[name]) for name in ("question", "approval")]
                 asked = lab.until(first, lambda: all(requests()) and requests(), "open requests")
                 state = lambda: {name: lab.runs(thread) for name, thread in threads.items()}
-                settled = lambda: all(state()[name][-1][1] == "completed" for name in ("idle", "nap", "launch2")) \
+                settled = lambda: all(state()[name][-1][1] == "completed" for name in ("idle", "nap", "nest", "launch2")) \
                     and len(state()["launch2"]) == 2 and state()
                 before = lab.until(first, settled, "idle threads")
                 working = {name: before[name][-1][1] for name in ("main", "gap", "steer", "stream", "launch1", "question", "approval")}
                 self.assertEqual(set(working.values()), {"running"})
             jobs = dict(model.started)
             self.assertEqual(len(jobs), len(model.started))
-            self.assertTrue(all(map(alive, jobs.values())))
+            self.assertTrue(all(alive(pid) for name, pid in jobs.items() if name != "outer-fg"))
             # These finish while no server is running.
             model.release("gap-fg", "nap-bg")
             with lab.server(planned=True) as second:
@@ -479,10 +492,12 @@ class LiveHandoff(unittest.TestCase):
                 lab.until(second, lambda: len(state()["nap"]) == 2 and state()["nap"][-1][1] == "completed", "wake from the gap")
                 self.assertEqual({k: v for k, v in state().items() if k not in ("gap", "nap")},
                                  {k: v for k, v in before.items() if k not in ("gap", "nap")})
+                self.assertEqual(snoozed(), [until])
             lab.select(lab.versions[-1])
             with lab.server() as third:
                 self.assertEqual(requests(), asked)
-                self.assertTrue(all(alive(jobs[name]) for name in jobs if name not in ("gap-fg", "nap-bg")))
+                self.assertEqual(snoozed(), [until])
+                self.assertTrue(all(alive(jobs[name]) for name in jobs if name not in ("gap-fg", "nap-bg", "outer-fg")))
                 lab.dispatch(type="runtime-request.respond", threadId=threads["question"], requestId=asked[0][0],
                              answers={"Which branch?": "Beta"})
                 lab.dispatch(type="runtime-request.respond", threadId=threads["approval"], requestId=asked[1][0],
@@ -520,9 +535,12 @@ class LiveHandoff(unittest.TestCase):
                 # A changed prompt would drop instructions and the prompt cache of a long conversation.
                 self.assertEqual({name: len(model.prompts[name]) for name in before}, dict.fromkeys(before, 1))
                 # Each card still belongs to the run that launched it and holds what its subagent said.
+                # A subagent that started while its thread was idle appears at the next wake, in that run.
                 self.assertEqual([(status, run, commands) for status, run, _, commands in cards()],
-                                 [("completed", before[name][0][0], "completed") for name in ("main", "launch1", "launch2", "launch3")])
-                self.assertTrue(all(name in result for name, (_, _, result, _) in zip(("child", "kid1", "kid2", "kid3"), cards())))
+                                 [("completed", before[name][0][0], "completed") for name in ("main", "launch1", "launch2", "launch3", "nest")]
+                                 + [("completed", after["nest"][1][0], "completed")])
+                self.assertTrue(all(name in result for name, (_, _, result, _)
+                                    in zip(("child", "kid1", "kid2", "kid3", "outer", "inner"), cards())))
                 self.assertEqual(lab.rows("""
                     SELECT type, status FROM orchestration_v2_projection_turn_items
                     WHERE status NOT IN ('completed') AND type<>'user_message'"""), [])
