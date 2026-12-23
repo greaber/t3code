@@ -385,25 +385,30 @@ export const make = Effect.gen(function* () {
         ).pipe(
           Effect.zip(
             pullRequest.state !== "open" || pullRequest.headSha == null
-              ? Effect.succeed([] as ReadonlyArray<GitHubWorkflowRunApproval>)
-              : cli.listUnfinishedWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
+              ? Effect.undefined
+              : cli.listHeadWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
                   Effect.catchIf(
                     (error) =>
                       error._tag !== "GitHubApiRateLimitError" &&
                       error._tag !== "SourceControlRateLimitPausedError",
-                    () => Effect.succeed([] as ReadonlyArray<GitHubWorkflowRunApproval>),
+                    // Without access to Actions there is nothing to follow, now or later.
+                    (error) =>
+                      ["forbidden", "not-found"].includes(gitHubProviderFailure(error).reason)
+                        ? Effect.undefined
+                        : Effect.succeed(null),
                   ),
                 ),
             { concurrent: true },
           ),
-          Effect.map(([workflowApprovals, unfinishedRuns]) => ({
+          Effect.map(([workflowApprovals, headRuns]) => ({
             ...pullRequest,
             author: withAvatar(pullRequest.author, new Map(), input.host),
             checks: withWorkflowApprovals(
-              withUnfinishedWorkflowRuns(pullRequest.checks, unfinishedRuns),
+              withUnfinishedWorkflowRuns(pullRequest.checks, headRuns?.unfinished ?? []),
               workflowApprovals.runs,
               workflowApprovals.unavailable,
             ),
+            ...(headRuns === undefined ? {} : { dispatchedRuns: headRuns?.dispatched ?? null }),
             ...(workflowApprovals.unavailable
               ? {}
               : { workflowApprovalsRequired: workflowApprovals.runs.length }),
@@ -769,6 +774,8 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("runAction"))),
 
+    getDispatchedRun: (input) =>
+      cli.getWorkflowRun(input).pipe(Effect.mapError(fail("getDispatchedRun"))),
     getCheckLogs: (input) => cli.readCheckLogs(input).pipe(Effect.mapError(fail("getCheckLogs"))),
     rerunChecks: (input) => cli.rerunChecks(input).pipe(Effect.mapError(fail("rerunChecks"))),
 

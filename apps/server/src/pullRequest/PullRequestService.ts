@@ -27,6 +27,7 @@ import {
   type PullRequestCommentInput,
   type PullRequestCommentUpdateInput,
   type PullRequestDetail,
+  type PullRequestDispatchedRun,
   type PullRequestPreview,
   type PullRequestChecks,
   type PullRequestDiffFileContentsInput,
@@ -284,6 +285,10 @@ export class PullRequestService extends Context.Service<
     readonly runAction: (
       input: PullRequestActionInput,
     ) => Effect.Effect<PullRequestSummary | undefined, PullRequestError>;
+    /** One workflow run by its URL, wherever its commit is now. */
+    readonly dispatchedRun: (
+      input: PullRequestRef & { readonly url: string },
+    ) => Effect.Effect<PullRequestDispatchedRun, PullRequestError>;
     /** Tails of the failing checks' logs, or only the named check's. */
     readonly checkLogs: (
       input: PullRequestRef & { readonly check?: string; readonly tailLines: number },
@@ -646,6 +651,9 @@ function withRateLimitBackoff(
       ? {}
       : { getFileRevisions: wrap("getFileRevisions", api.getFileRevisions) }),
     runAction: interactive("runAction", api.runAction),
+    ...(api.getDispatchedRun === undefined
+      ? {}
+      : { getDispatchedRun: wrap("getDispatchedRun", api.getDispatchedRun) }),
     ...(api.getCheckLogs === undefined
       ? {}
       : { getCheckLogs: interactive("getCheckLogs", api.getCheckLogs) }),
@@ -2043,6 +2051,9 @@ export const make = Effect.gen(function* () {
             ...(changeRequest.workflowApprovalsRequired === undefined
               ? {}
               : { workflowApprovalsRequired: changeRequest.workflowApprovalsRequired }),
+            ...(changeRequest.dispatchedRuns === undefined
+              ? {}
+              : { dispatchedRuns: changeRequest.dispatchedRuns }),
             ...(changeRequest.mergeQueueRemoval === undefined
               ? {}
               : { mergeQueueRemoval: changeRequest.mergeQueueRemoval }),
@@ -4042,6 +4053,25 @@ export const make = Effect.gen(function* () {
     }));
   });
 
+  const dispatchedRun: PullRequestService["Service"]["dispatchedRun"] = Effect.fn(
+    "PullRequestService.dispatchedRun",
+  )(function* (input) {
+    const project = yield* requireProject(input);
+    const read = project.api.getDispatchedRun;
+    if (read === undefined) {
+      return yield* new PullRequestOperationError({
+        operation: "dispatchedRun",
+        detail: "This host has no workflow runs.",
+      });
+    }
+    return yield* read({
+      cwd: project.project.workspaceRoot,
+      repository: project.repository,
+      host: project.host,
+      url: input.url,
+    }).pipe(Effect.mapError(toPullRequestError("dispatchedRun")));
+  });
+
   const DEFAULT_CHECK_LOGS = 5;
   const checkLogs: PullRequestService["Service"]["checkLogs"] = Effect.fn(
     "PullRequestService.checkLogs",
@@ -4340,6 +4370,7 @@ export const make = Effect.gen(function* () {
       Cache.get(changeBreakdownCache, refCacheKey(input)),
     ),
     runAction: runActionAndInvalidate,
+    dispatchedRun,
     checkLogs,
     rerunChecks,
     update: invalidatedByMutation(update),

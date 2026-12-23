@@ -564,6 +564,30 @@ describe("derivePendingBackgroundWork kinds", () => {
         ],
       });
       expect(backgroundWorkHoldsCompletion(untilMerged)).toBe(true);
+
+      const holdsForRun = (owed: boolean) =>
+        backgroundWorkHoldsCompletion(
+          derivePendingBackgroundWork({
+            latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+            providerThreads: [],
+            turnItems: [],
+            pullRequests: [
+              {
+                ...link(1, { state: "open" }),
+                watch: {
+                  ...watch,
+                  passed: true,
+                  checksPending: false,
+                  dispatchedRuns: [
+                    { url: "https://github.com/o/r/actions/runs/1", attempt: 1, owed },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      expect(holdsForRun(true)).toBe(true);
+      expect(holdsForRun(false)).toBe(false);
     });
 
     it("lists no watch while a run is active", () => {

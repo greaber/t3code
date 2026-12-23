@@ -22,6 +22,7 @@ import type {
   PullRequestListState,
   PullRequestMergeCapabilities,
   PullRequestMergeMethod,
+  PullRequestDispatchedRun,
   PullRequestMergeQueueRemoval,
   PullRequestMergeability,
   PullRequestOmittedFileStat,
@@ -286,6 +287,7 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly autoMergeEnabled?: boolean;
   readonly autoMergeMethod?: PullRequestMergeMethod;
   readonly workflowApprovalsRequired?: number;
+  readonly dispatchedRuns?: ReadonlyArray<PullRequestDispatchedRun> | null;
   readonly mergeQueueRemoval?: PullRequestMergeQueueRemoval;
 }
 
@@ -585,6 +587,11 @@ export interface PullRequestProviderApi {
       readonly updateMethod?: PullRequestUpdateMethod;
     },
   ) => Effect.Effect<ProviderChangeRequestSummary | void, PullRequestProviderError>;
+
+  /** One workflow run by its URL. Only hosts that report `dispatchedRuns` need it. */
+  readonly getDispatchedRun?: (
+    input: ProviderRepositoryRef & { readonly url: string },
+  ) => Effect.Effect<PullRequestDispatchedRun, PullRequestProviderError>;
 
   /** Tails of the named checks' logs. A check the host holds no log for gets a `detail`. */
   readonly getCheckLogs?: (

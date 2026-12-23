@@ -30,6 +30,7 @@ import {
   type PullRequestActor,
   type PullRequestReferenceCandidate,
   type PullRequestComment,
+  type PullRequestDispatchedRun,
   type PullRequestCommit,
   type PullRequestFileViewed,
   type PullRequestInvolvement,
@@ -73,7 +74,8 @@ import {
   decodeCommitFilesJson,
   pullRequestChecksFromContexts,
   decodeWorkflowRunsJson,
-  decodeUnfinishedWorkflowRunsJson,
+  decodeHeadWorkflowRunsJson,
+  decodeWorkflowRunJson,
   type GitHubPullRequestCore,
   type GitHubPullRequestFileStat,
   type GitHubPullRequestWatchFingerprint,
@@ -123,6 +125,7 @@ import {
   type GitHubPullRequestStack,
   type GitHubReviewThreadComments,
   type GitHubRepositoryAccess,
+  type GitHubHeadWorkflowRuns,
   type GitHubWorkflowRunApproval,
   type GitHubReviewThreadEntry,
   type GitHubReviewThreadPage,
@@ -604,13 +607,20 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly isCrossRepository: boolean;
     }) => Effect.Effect<ReadonlyArray<GitHubWorkflowRunApproval>, GitHubPullRequestApiError>;
 
-    /** The head's workflow runs that have not finished, the latest 100. */
-    readonly listUnfinishedWorkflowRuns: (input: {
+    /** Of the head's latest 100 workflow runs. */
+    readonly listHeadWorkflowRuns: (input: {
       readonly cwd: string;
       readonly repository: string;
       readonly host: string;
       readonly headSha: string;
-    }) => Effect.Effect<ReadonlyArray<GitHubWorkflowRunApproval>, GitHubPullRequestApiError>;
+    }) => Effect.Effect<GitHubHeadWorkflowRuns, GitHubPullRequestApiError>;
+
+    readonly getWorkflowRun: (input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly host: string;
+      readonly url: string;
+    }) => Effect.Effect<PullRequestDispatchedRun, GitHubPullRequestApiError>;
 
     readonly getPullRequestStack: (input: {
       readonly cwd: string;
@@ -2239,19 +2249,30 @@ export const make = Effect.gen(function* () {
       },
     ),
     listWorkflowRunsRequiringApproval,
-    listUnfinishedWorkflowRuns: Effect.fn("GitHubPullRequestApi.listUnfinishedWorkflowRuns")(
-      function (input) {
-        const { owner, name } = parseRepositorySelector(input.repository);
-        // Read with every pull request detail, so revalidate it.
-        return revalidatedRestRead({
-          cwd: input.cwd,
-          host: input.host,
-          operation: "listUnfinishedWorkflowRuns",
-          path: `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(input.headSha)}&per_page=100`,
-          decode: decodeUnfinishedWorkflowRunsJson,
-        });
-      },
-    ),
+    listHeadWorkflowRuns: Effect.fn("GitHubPullRequestApi.listHeadWorkflowRuns")(function (input) {
+      const { owner, name } = parseRepositorySelector(input.repository);
+      // Read with every pull request detail, so revalidate it.
+      return revalidatedRestRead({
+        cwd: input.cwd,
+        host: input.host,
+        operation: "listHeadWorkflowRuns",
+        path: `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(input.headSha)}&per_page=100`,
+        decode: decodeHeadWorkflowRunsJson,
+      });
+    }),
+
+    getWorkflowRun: Effect.fn("GitHubPullRequestApi.getWorkflowRun")(function (input) {
+      const { owner, name } = parseRepositorySelector(input.repository);
+      const id = /\/actions\/runs\/(\d+)/.exec(input.url)?.[1] ?? "0";
+      // Polled until the run finishes, so revalidate it.
+      return revalidatedRestRead({
+        cwd: input.cwd,
+        host: input.host,
+        operation: "getWorkflowRun",
+        path: `repos/${owner}/${name}/actions/runs/${id}`,
+        decode: (raw) => decodeWorkflowRunJson(raw, input.url),
+      });
+    }),
 
     getPullRequestStack: Effect.fn("GitHubPullRequestApi.getPullRequestStack")(function (input) {
       const { owner, name } = parseRepositorySelector(input.repository);

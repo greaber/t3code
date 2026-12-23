@@ -1975,6 +1975,8 @@ describe("pull request watch fingerprints", () => {
       readonly reviews: number;
       readonly removals: number;
       readonly timelineItems: number;
+      readonly checkSuites: number;
+      readonly suiteMovedAt: string;
     }) => ({
       state: "OPEN",
       mergeable: "MERGEABLE",
@@ -1987,6 +1989,10 @@ describe("pull request watch fingerprints", () => {
         nodes: [
           {
             commit: {
+              checkSuites: {
+                totalCount: input.checkSuites,
+                nodes: [{ updatedAt: "2026-10-05T10:00:00Z" }, { updatedAt: input.suiteMovedAt }],
+              },
               statusCheckRollup: {
                 contexts: {
                   checkRunCountsByState: [
@@ -2011,6 +2017,8 @@ describe("pull request watch fingerprints", () => {
       reviews: 1,
       removals: 0,
       timelineItems: 3,
+      checkSuites: 2,
+      suiteMovedAt: "2026-10-05T11:00:00Z",
     };
     const before = fingerprint(base);
     const checkFinished = fingerprint({ ...base, running: 1, failed: 1 });
@@ -2018,6 +2026,10 @@ describe("pull request watch fingerprints", () => {
     const replied = fingerprint({ ...base, reviews: 2 });
 
     expect(checkFinished.status).not.toBe(before.status);
+    // Runs started by hand join no count: a new one adds a suite, a rerun only moves its own.
+    expect(fingerprint({ ...base, checkSuites: 3 }).status).not.toBe(before.status);
+    const rerun = fingerprint({ ...base, suiteMovedAt: "2026-10-05T12:00:00Z" });
+    expect(rerun.status).not.toBe(before.status);
     expect(checkFinished.remarks).toBe(before.remarks);
     expect(summaryEdited.remarks).not.toBe(before.remarks);
     expect(summaryEdited.status).toBe(before.status);

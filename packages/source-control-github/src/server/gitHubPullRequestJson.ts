@@ -11,6 +11,7 @@ import type {
   PullRequestPreview,
   PullRequestCheck,
   PullRequestCheckStatus,
+  PullRequestDispatchedRun,
   PullRequestChecksState,
   PullRequestComment,
   PullRequestCommit,
@@ -223,17 +224,18 @@ export function toReactions(
   return reactions;
 }
 
-const RawWorkflowRunsSchema = Schema.Struct({
-  workflow_runs: Schema.Array(
-    Schema.Struct({
-      id: Schema.Int,
-      pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
-      name: Schema.optional(Schema.NullOr(Schema.String)),
-      html_url: Schema.optional(Schema.NullOr(Schema.String)),
-      status: Schema.optional(Schema.NullOr(Schema.String)),
-    }),
-  ),
+const RawWorkflowRunSchema = Schema.Struct({
+  id: Schema.Int,
+  pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+  conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+  event: Schema.optional(Schema.NullOr(Schema.String)),
+  run_attempt: Schema.optional(Schema.NullOr(Schema.Int)),
+  head_sha: Schema.optional(Schema.NullOr(Schema.String)),
 });
+const RawWorkflowRunsSchema = Schema.Struct({ workflow_runs: Schema.Array(RawWorkflowRunSchema) });
 
 const RawPullRequestFileSchema = Schema.Struct({
   filename: Schema.String,
@@ -850,6 +852,7 @@ function toDetail(raw: DetailFields): GitHubPullRequestDetail {
 
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
+const decodeWorkflowRun = decodeJsonResult(RawWorkflowRunSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
 const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
 
@@ -1050,12 +1053,19 @@ const stateCounts = (counts: StateCounts) =>
 export function toPullRequestWatchFingerprint(
   pr: WatchedPullRequest,
 ): GitHubPullRequestWatchFingerprint {
-  const contexts = pr.commits.nodes?.[0]?.commit.statusCheckRollup?.contexts;
+  const commit = pr.commits.nodes?.[0]?.commit;
+  const contexts = commit?.statusCheckRollup?.contexts;
   return {
     status: [
       pr.state,
       pr.mergeable,
       pr.headRefOid,
+      // A run started by hand joins none of the counts below, but it adds or moves a check suite.
+      commit?.checkSuites?.totalCount ?? 0,
+      (commit?.checkSuites?.nodes ?? []).reduce(
+        (newest, suite) => (suite != null && suite.updatedAt > newest ? suite.updatedAt : newest),
+        "",
+      ),
       stateCounts(contexts?.checkRunCountsByState ?? null),
       stateCounts(contexts?.statusContextCountsByState ?? null),
       pr.mergeQueueRemovals?.filteredCount ?? 0,
@@ -1195,14 +1205,39 @@ const UNFINISHED_WORKFLOW_RUN_STATUSES = new Set([
   "in_progress",
 ]);
 
-/** Workflow runs GitHub has not finished, which may have no check runs on the head yet. */
-export function decodeUnfinishedWorkflowRunsJson(
+export interface GitHubHeadWorkflowRuns {
+  /** Runs GitHub has not finished, which may have no check runs on the head yet. */
+  readonly unfinished: ReadonlyArray<GitHubWorkflowRunApproval>;
+  /** Every run started by hand. GitHub never lists these on the pull request. */
+  readonly dispatched: ReadonlyArray<PullRequestDispatchedRun>;
+}
+
+const toDispatchedRun = (
+  run: typeof RawWorkflowRunSchema.Type,
+  url: string,
+): PullRequestDispatchedRun => ({
+  name: trimmed(run.name) ?? `Workflow run ${run.id}`,
+  status: toCheckStatus({ status: run.status, conclusion: run.conclusion }),
+  url,
+  attempt: Math.max(1, run.run_attempt ?? 1),
+  headSha: trimmed(run.head_sha),
+});
+
+export const decodeWorkflowRunJson = (raw: string, url: string) =>
+  Result.map(decodeWorkflowRun(raw), (run) => toDispatchedRun(run, url));
+
+export function decodeHeadWorkflowRunsJson(
   raw: string,
-): Result.Result<ReadonlyArray<GitHubWorkflowRunApproval>, DecodeFailure> {
+): Result.Result<GitHubHeadWorkflowRuns, DecodeFailure> {
   const decoded = decodeWorkflowRuns(raw);
   if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
-  return Result.succeed(
-    decoded.success.workflow_runs
+  const runs = decoded.success.workflow_runs;
+  return Result.succeed({
+    dispatched: runs.flatMap((run) => {
+      const url = trimmed(run.html_url);
+      return run.event !== "workflow_dispatch" || url === null ? [] : [toDispatchedRun(run, url)];
+    }),
+    unfinished: runs
       .filter((run) => UNFINISHED_WORKFLOW_RUN_STATUSES.has(run.status ?? ""))
       .map((run) => ({
         pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
@@ -1210,7 +1245,7 @@ export function decodeUnfinishedWorkflowRunsJson(
         name: trimmed(run.name) ?? `Workflow run ${run.id}`,
         url: trimmed(run.html_url),
       })),
-  );
+  });
 }
 
 export function toPullRequestHeads(result: PullRequestHeads.Result): {

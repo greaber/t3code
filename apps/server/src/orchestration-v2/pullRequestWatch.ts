@@ -3,6 +3,7 @@ import type {
   PullRequestCheck,
   PullRequestComment,
   PullRequestDetail,
+  PullRequestDispatchedRun,
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -14,6 +15,10 @@ export const PULL_REQUEST_WATCH_NO_CHECKS_MS = 15 * 60_000;
 const LISTED_ITEMS = 10;
 const SNIPPET_LENGTH = 200;
 
+interface FinishedRun extends PullRequestDispatchedRun {
+  readonly onHead: boolean;
+}
+
 export type PullRequestWatchChange =
   | { readonly kind: "checks-failed"; readonly failed: ReadonlyArray<PullRequestCheck> }
   | { readonly kind: "checks-passed"; readonly count: number; readonly required: boolean }
@@ -21,6 +26,11 @@ export type PullRequestWatchChange =
       readonly kind: "checks-finished";
       readonly passed: number;
       readonly failing: ReadonlyArray<PullRequestCheck>;
+    }
+  | {
+      readonly kind: "runs-finished";
+      readonly finished: ReadonlyArray<FinishedRun>;
+      readonly gone: ReadonlyArray<string>;
     }
   | { readonly kind: "checks-awaiting-approval"; readonly checks: ReadonlyArray<PullRequestCheck> }
   | { readonly kind: "remarks"; readonly remarks: ReadonlyArray<PullRequestComment> }
@@ -32,6 +42,8 @@ export type PullRequestWatchChange =
 export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
   readonly next: ThreadPullRequestWatch;
+  /** Runs started by hand whose result is still owed. */
+  readonly runsWaiting: number;
   readonly exhausted: boolean;
 }
 
@@ -51,6 +63,82 @@ function isReviewAcknowledgement(remark: PullRequestComment): boolean {
   );
 }
 
+type WatchedRuns = NonNullable<ThreadPullRequestWatch["dispatchedRuns"]>;
+
+/** Owed runs the head's list left out, read one by one, and those that can no longer be read. */
+export interface FollowedRuns {
+  readonly runs: ReadonlyArray<PullRequestDispatchedRun>;
+  readonly gone: ReadonlyArray<string>;
+}
+
+export function owedRunsLeftOut(
+  watch: ThreadPullRequestWatch,
+  detail: Pick<PullRequestDetail, "dispatchedRuns">,
+): ReadonlyArray<string> {
+  return (watch.dispatchedRuns ?? [])
+    .filter((run) => run.owed && !detail.dispatchedRuns?.some((listed) => listed.url === run.url))
+    .map((run) => run.url);
+}
+
+/** A push does not settle what is owed: a suite is often run once per pull request. */
+function evaluateDispatchedRuns(input: {
+  readonly watch: ThreadPullRequestWatch;
+  readonly headMoved: boolean;
+  readonly headSha: string | null;
+  readonly listed: ReadonlyArray<PullRequestDispatchedRun> | null;
+  readonly followed: FollowedRuns;
+}): {
+  readonly next: WatchedRuns | undefined;
+  readonly waiting: number;
+  readonly change: Extract<PullRequestWatchChange, { readonly kind: "runs-finished" }> | null;
+} {
+  const { watch, headMoved, headSha, listed, followed } = input;
+  const known = watch.dispatchedRuns;
+  const next = new Map(
+    (known ?? []).filter((run) => run.owed || !headMoved).map((run) => [run.url, run]),
+  );
+  for (const url of followed.gone) next.delete(url);
+  const finished: Array<FinishedRun> = [];
+  for (const found of [...(listed ?? []), ...followed.runs]) {
+    const onHead = found.headSha === null || headSha === null || found.headSha === headSha;
+    const run = { ...found, onHead };
+    const { url, attempt } = run;
+    const seen = next.get(url);
+    if (seen !== undefined && attempt < seen.attempt) continue;
+    const pending = run.status === "pending";
+    const owed =
+      seen?.attempt === attempt
+        ? seen.owed
+        : pending ||
+          known !== undefined ||
+          headMoved ||
+          // Finished before the first read is old news, unless the watch owed it by name before it
+          // followed runs.
+          watch.owedChecks?.includes(run.name) === true;
+    next.set(url, { url, attempt, owed: owed && pending });
+    // The agent moved on to the new head's run of the same workflow. Any other cancellation is
+    // news, as when the run hit its time limit.
+    const replaced =
+      run.status === "cancelled" && !onHead && listed?.some((other) => other.name === run.name);
+    if (owed && !pending && !replaced) finished.push(run);
+  }
+  return {
+    next: known === undefined && listed === null ? undefined : [...next.values()],
+    waiting: [...next.values()].filter((run) => run.owed).length,
+    change:
+      finished.length === 0 && followed.gone.length === 0
+        ? null
+        : {
+            kind: "runs-finished",
+            finished: finished.toSorted(
+              (left, right) =>
+                Number(right.status === "failure") - Number(left.status === "failure"),
+            ),
+            gone: followed.gone,
+          },
+  };
+}
+
 export function evaluatePullRequestWatch(
   watch: ThreadPullRequestWatch,
   detail: Pick<
@@ -58,6 +146,7 @@ export function evaluatePullRequestWatch(
     | "capabilities"
     | "headSha"
     | "checks"
+    | "dispatchedRuns"
     | "mergeability"
     | "viewer"
     | "author"
@@ -66,6 +155,7 @@ export function evaluatePullRequestWatch(
   >,
   remarks: ReadonlyArray<PullRequestComment> | null,
   now: number,
+  followed: FollowedRuns = { runs: [], gone: [] },
 ): PullRequestWatchReport {
   const changes: Array<PullRequestWatchChange> = [];
   // A read without a head says nothing about pushes, so it keeps the last known one.
@@ -78,7 +168,6 @@ export function evaluatePullRequestWatch(
   let passed = headMoved ? false : watch.passed;
   let passedChecks = headMoved ? [] : watch.passedChecks;
   let owedChecks = headMoved ? [] : (watch.owedChecks ?? []);
-  const owedBefore = owedChecks;
   let awaitingApproval = headMoved ? [] : (watch.awaitingApproval ?? []);
   let approvalAnnounced = headMoved ? false : (watch.approvalAnnounced ?? false);
   // A watch with no answer (saved before the field, or since a push) waits only while the clock
@@ -86,7 +175,32 @@ export function evaluatePullRequestWatch(
   let checksPending = headMoved ? false : (watch.checksPending ?? watch.checksAwaitedSince != null);
   // An unavailable approval read cannot establish success or that no checks exist.
   const unread = detail.checks.some((check) => check.placeholder === true);
-  const checks = detail.checks.filter((check) => check.placeholder !== true);
+  // Runs started by hand are followed one by one; names cannot tell two apart. A required check
+  // can link to such a run and still be a check of its own.
+  const headRuns = detail.dispatchedRuns ?? null;
+  const dispatched = evaluateDispatchedRuns({
+    watch,
+    headMoved,
+    headSha,
+    listed: headRuns,
+    followed,
+  });
+  const checks = detail.checks.filter(
+    (check) =>
+      check.placeholder !== true &&
+      !(
+        check.status === "pending" &&
+        check.required !== true &&
+        headRuns?.some((run) => run.url === check.url)
+      ),
+  );
+  // A watch saved before it followed runs owes them by name. A name the checks lack may be such a
+  // run, so it stays owed until a list succeeds and counts for nothing else.
+  const unlisted =
+    detail.dispatchedRuns !== undefined && watch.dispatchedRuns === undefined
+      ? owedChecks.filter((name) => !checks.some((check) => check.name === name))
+      : [];
+  const owedBefore = owedChecks.filter((name) => !unlisted.includes(name));
   const failed = checks.filter(isFailedCheck);
   const awaiting = checks.filter((check) => check.status === "action-required");
   const failedBefore = failedChecks;
@@ -208,6 +322,12 @@ export function evaluatePullRequestWatch(
         : [...new Set([...told, ...gateNames])];
   }
 
+  if (dispatched.change !== null) changes.push(dispatched.change);
+  if (detail.dispatchedRuns === null && unlisted.length > 0) {
+    owedChecks = [...new Set([...owedChecks, ...unlisted])];
+    checksPending = true;
+  }
+
   // Only a head never read with checks waits for them; a legacy watch's clock starts at its next
   // push. CI can register late on any host, so every host waits, but running out of time is news
   // only where a host always reports checks: elsewhere an empty list can mean there are none.
@@ -217,7 +337,7 @@ export function evaluatePullRequestWatch(
       : (watch.checksAwaitedSince ?? null);
   let checksAwaitedSince = checks.length > 0 ? null : awaitedBefore;
   const awaitedMs = checksAwaitedSince === null ? 0 : now - Date.parse(checksAwaitedSince);
-  if (!unread && awaitedMs >= PULL_REQUEST_WATCH_NO_CHECKS_MS) {
+  if (!unread && dispatched.waiting === 0 && awaitedMs >= PULL_REQUEST_WATCH_NO_CHECKS_MS) {
     if (detail.capabilities.checksAlwaysReport === true) {
       changes.push({ kind: "no-checks", minutes: Math.round(awaitedMs / 60_000) });
     }
@@ -306,8 +426,10 @@ export function evaluatePullRequestWatch(
         }),
       checksAwaitedSince,
       checksPending,
+      ...(dispatched.next !== undefined && { dispatchedRuns: dispatched.next }),
       ...(watch.until !== undefined && { until: watch.until }),
     },
+    runsWaiting: dispatched.waiting,
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
   };
 }
@@ -421,6 +543,16 @@ function changeLines(
         `- Every check has finished${context.commit}: ${change.passed} passed, ${change.failing.length} still failing:`,
         ...listed(change.failing, failedCheckLine),
       ];
+    case "runs-finished":
+      return [
+        "- Workflow runs started by hand finished:",
+        ...listed(
+          change.finished,
+          (run) =>
+            `  - ${run.name}: ${run.status}${run.onHead ? "" : " (on an earlier commit)"} ${run.url}`,
+        ),
+        ...listed(change.gone, (url) => `  - can no longer be read: ${url}`),
+      ];
     case "checks-awaiting-approval":
       return [
         `- Checks are waiting for approval or action from a maintainer${context.commit}:`,
@@ -458,6 +590,7 @@ function changeLines(
 const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   "checks-failed": "checks failed",
   "checks-passed": "checks passed",
+  "runs-finished": "workflow runs finished",
   "checks-finished": "checks finished",
   "checks-awaiting-approval": "checks await approval",
   remarks: "new comments",
@@ -543,9 +676,15 @@ export function pullRequestWatchMessage(input: {
     baseBranch: input.baseBranch,
     commit: input.headSha === null ? "" : ` on ${input.headSha.slice(0, 7)}`,
   };
+  const { runsWaiting } = input.report;
   const text = [
     `Update on pull request #${input.number} (${input.url}), which T3 Code is watching for you:`,
     ...changes.flatMap((change) => changeLines(change, context)),
+    ...(runsWaiting === 0 || exhausted
+      ? []
+      : [
+          `- Still running: ${runsWaiting} workflow ${runsWaiting === 1 ? "run" : "runs"} started by hand. T3 Code wakes you as each finishes while this pull request is open.`,
+        ]),
     "",
     exhausted
       ? `T3 Code stopped watching after ${PULL_REQUEST_WATCH_WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to watch it again.`
@@ -555,6 +694,8 @@ export function pullRequestWatchMessage(input: {
     (change) =>
       change.kind === "checks-failed" ||
       change.kind === "checks-finished" ||
+      (change.kind === "runs-finished" &&
+        change.finished.some((run) => run.status === "failure" || run.status === "cancelled")) ||
       change.kind === "conflicting" ||
       change.kind === "needs-rebase" ||
       change.kind === "merge-queue-removed",
@@ -567,7 +708,13 @@ export function pullRequestWatchMessage(input: {
       source: { kind: "monitor" },
       outcome: failed
         ? "failed"
-        : changes.every((change) => change.kind === "checks-passed")
+        : changes.every(
+              (change) =>
+                change.kind === "checks-passed" ||
+                (change.kind === "runs-finished" &&
+                  change.gone.length === 0 &&
+                  change.finished.every((run) => run.status !== "action-required")),
+            )
           ? "completed"
           : "updated",
       summary: `#${input.number}: ${summary.join(", ")}`,

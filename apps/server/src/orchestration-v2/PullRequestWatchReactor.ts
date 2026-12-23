@@ -6,6 +6,7 @@ import {
   type PullRequestActivity,
   type PullRequestComment,
   type PullRequestDetail,
+  type PullRequestDispatchedRun,
   type PullRequestRef,
   type PullRequestThreadCommentsResult,
   type ThreadPullRequestLink,
@@ -50,6 +51,7 @@ import { isTerminalRunStatus } from "./ThreadManagementService.ts";
 import {
   combinePullRequestWatchWakes,
   evaluatePullRequestWatch,
+  owedRunsLeftOut,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
@@ -230,6 +232,9 @@ function planRead(
 const checksPendingBeforeOf = ({ watch }: WatchTarget) =>
   watch.checksPending === undefined ? {} : { checksPendingBefore: watch.checksPending };
 
+const dispatchedRunsKey = ({ dispatchedRuns }: ThreadPullRequestWatch) =>
+  dispatchedRuns?.map((run) => `${run.url} ${run.attempt} ${run.owed}`).join("\n");
+
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
     left.startedAt === right.startedAt &&
@@ -249,6 +254,7 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.awaitingBaseline === right.awaitingBaseline &&
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
+    dispatchedRunsKey(left) === dispatchedRunsKey(right) &&
     left.until === right.until
   );
 }
@@ -717,6 +723,37 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  /** An owed run leaves the head's list on a push, and a read can miss one. */
+  const readLeftOutRuns = Effect.fn("PullRequestWatchReactor.readLeftOutRuns")(function* (
+    group: WatchGroup,
+    detail: PullRequestDetail,
+  ) {
+    const runs: Array<PullRequestDispatchedRun> = [];
+    const gone: Array<string> = [];
+    const urls = new Set(group.targets.flatMap(({ watch }) => owedRunsLeftOut(watch, detail)));
+    yield* Effect.forEach(
+      urls,
+      (url) =>
+        pullRequests.dispatchedRun({ ...referenceOf(group), url }).pipe(
+          Effect.map((run) => void runs.push(run)),
+          // Any other failure leaves the run owed for the next read.
+          Effect.catchCause((cause) => {
+            const reason = providerFailureReason(cause);
+            if (reason === "not-found" || reason === "forbidden") {
+              return Effect.sync(() => void gone.push(url));
+            }
+            return reason === "rate-limited"
+              ? Effect.void
+              : logFailure("pull request watch run read failed", { pullRequest: group.key, url })(
+                  cause,
+                );
+          }),
+        ),
+      { concurrency: GROUP_READS, discard: true },
+    );
+    return { runs, gone };
+  });
+
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
     input: WatchGroup,
     fingerprint: ProviderChangeRequestWatchFingerprint | null,
@@ -840,6 +877,18 @@ export const make = Effect.gen(function* () {
           fingerprint === null ? QUIET_REREAD_MS : FINGERPRINT_REREAD_MS,
         )
       : null;
+    const followed = yield* readLeftOutRuns(group, detail);
+    const reports = new Map(
+      group.targets.map((target) => [
+        target,
+        evaluatePullRequestWatch(target.watch, detail, remarks, now, {
+          runs: followed.runs.filter((run) =>
+            owedRunsLeftOut(target.watch, detail).includes(run.url),
+          ),
+          gone: followed.gone.filter((url) => owedRunsLeftOut(target.watch, detail).includes(url)),
+        }),
+      ]),
+    );
     lastReads.set(group.key, {
       at:
         plan.activity || last === undefined
@@ -848,14 +897,18 @@ export const make = Effect.gen(function* () {
       fingerprint: group.fingerprint,
       inFlight:
         detail.mergeability === "unknown" ||
-        detail.checks.some((check) => check.status === "pending"),
+        detail.checks.some((check) => check.status === "pending") ||
+        // A failed list may hide a new run, and the fingerprint already counts it.
+        detail.dispatchedRuns === null ||
+        // Nothing the fingerprint covers says when an owed run finishes.
+        [...reports.values()].some((report) => report.runsWaiting > 0),
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
       watches: new Set(group.targets.map(watchKey)),
       status: fingerprint?.status ?? null,
       remarks: fingerprint?.remarks ?? null,
     });
     yield* eachTarget(group, (target) => {
-      const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
+      const report = reports.get(target)!;
       if (report.changes.length > 0) {
         const wake = {
           ...pullRequestWatchMessage({
@@ -865,7 +918,10 @@ export const make = Effect.gen(function* () {
             headSha: report.next.headSha,
             report,
           }),
-          includesRemarks: report.changes.some((change) => change.kind === "remarks"),
+          // A run's result outlives a newer head too.
+          includesRemarks: report.changes.some(
+            (change) => change.kind === "remarks" || change.kind === "runs-finished",
+          ),
         };
         // An ending watch keeps what this pass saw, so watching again starts from it.
         return hold(

@@ -125,6 +125,17 @@ export const PullRequestCheck = Schema.Struct({
 });
 export type PullRequestCheck = typeof PullRequestCheck.Type;
 
+/** A workflow run someone started by hand on the head. Hosts leave these off the checks. */
+export const PullRequestDispatchedRun = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  status: PullRequestCheckStatus,
+  url: TrimmedNonEmptyString,
+  /** Rises when the same run is run again. */
+  attempt: PositiveInt,
+  headSha: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type PullRequestDispatchedRun = typeof PullRequestDispatchedRun.Type;
+
 export const PullRequestReactionContent = Schema.Literals([
   "thumbs-up",
   "thumbs-down",
@@ -693,6 +704,11 @@ export const PullRequestDetail = Schema.Struct({
   autoMergeEnabled: Schema.optional(Schema.Boolean),
   autoMergeMethod: Schema.optional(PullRequestMergeMethod),
   workflowApprovalsRequired: Schema.optional(NonNegativeInt),
+  /**
+   * Finished ones included. Null when this read could not list them, absent where the host has
+   * none or its credential cannot see them. Unfinished ones are also in `checks`.
+   */
+  dispatchedRuns: Schema.optional(Schema.NullOr(Schema.Array(PullRequestDispatchedRun))),
   /** Absent where the host has no merge queue or does not report one. */
   mergeQueueRemoval: Schema.optional(PullRequestMergeQueueRemoval),
   maintainerCanModify: Schema.optional(Schema.Boolean),
