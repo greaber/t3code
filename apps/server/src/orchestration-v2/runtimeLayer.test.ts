@@ -13435,6 +13435,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           assert.notInclude(first, "- task: build");
           assert.deepEqual(later, [report]);
         }
+        // A crash can come between sending it and noting that.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'pending'
+          WHERE thread_id = ${threadId} AND effect_type = 'background-report.send'`;
+        yield* worker.drain();
+        assert.lengthOf(
+          (yield* texts()).filter((text) => text === report),
+          1,
+        );
         // Another crash before the agent took it neither loses nor repeats it.
         yield* TestClock.adjust("1 second");
         yield* recovery.reconcile("startup");

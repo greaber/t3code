@@ -630,7 +630,7 @@ class LiveHandoff(unittest.TestCase):
             with lab.server() as third:
                 model.release("back-next")
                 # Claude names no job here, so T3's own words have to do.
-                told = lambda: [raw for _, _, raw in model.requests if '"text": "Background task completed.' in raw]
+                told = lambda: [raw for _, _, raw in model.requests if r"additional approval.]\n\nBackground task completed." in raw]
                 model.wait(told, "report as a message")
                 lab.until(third, lambda: statuses()[-1] == "completed", "answer to the report")
                 self.assertEqual(statuses().count("completed"), 2)
