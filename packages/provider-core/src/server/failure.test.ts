@@ -491,6 +491,27 @@ it("classifies cyber block failures and synthetic refusal turn items precisely",
       streaming: false,
     }),
   );
+  assert.isTrue(
+    isCyberRefusalTurnItem({
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("msg:cyber-refusal-multiline"),
+      text: [
+        "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup).",
+        "",
+        "Try rephrasing the request in a new session or change your model.",
+        "",
+        "Learn more: https://support.claude.com/en/articles/8106465",
+        "",
+        "Details: `[cyber]`",
+        "",
+        "Request ID: req_011Cgm7PGbSMpgF1Zz4erdNm",
+        "",
+        "Message ID: msg_011Cgm7PGsZHH5Pm2PPTWqUV",
+      ].join("\n"),
+      streaming: false,
+    }),
+  );
   assert.isFalse(
     isCyberRefusalTurnItem({
       ...base,

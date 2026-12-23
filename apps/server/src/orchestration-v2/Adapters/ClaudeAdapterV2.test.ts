@@ -21066,7 +21066,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             result:
               "API Error: Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
             isError: true,
-            terminalReason: "api_error",
+            terminalReason: "completed",
           }),
         );
         const refusedTerminal = yield* Queue.take(harness.terminalReceipts);

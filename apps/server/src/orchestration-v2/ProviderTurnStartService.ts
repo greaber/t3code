@@ -2746,7 +2746,10 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) {
+          if (
+            !(yield* isCurrentAttemptInStatus("running")) ||
+            (yield* runControls.hasUnpairedRunInterruptRequest())
+          ) {
             yield* delivery.unsent.pipe(
               Effect.catchCause(() =>
                 Effect.logWarning("Failed to restore unsent context handoffs", {
@@ -3011,6 +3014,8 @@ export const layer: Layer.Layer<
                   !(yield* isCurrentAttemptInStatus("running")) ||
                   (yield* runControls.hasUnpairedRunInterruptRequest()) ||
                   (yield* hasPendingWork(recovery.providerThread)) ||
+                  (session.driver === "codex" &&
+                    recovery.providerThread.goal?.status === "active") ||
                   (recovery.turnInput.message.createdBy === "agent" &&
                     recovery.turnInput.message.creationSource === "provider")
                 ) {
@@ -3018,22 +3023,24 @@ export const layer: Layer.Layer<
                 }
                 const currentRunState = yield* projectionStore.getThreadRecords(
                   input.threadId,
-                  ["nodes", "subagents", "turnItems"],
+                  ["subagents", "turnItems"],
                   { turnItemRunIds: [run.id] },
                 );
                 const currentRunAllItems = currentRunState.turnItems.filter(
                   (item) => item.runId === run.id,
                 );
-                // Decline replay if the run already spawned delegated/dynamic work or received an accepted steer
-                // that cannot be faithfully re-sent without risking duplicate actions or losing user changes.
+                // Read-only Claude inspection built-ins map to dynamic_tool; allow replay after them,
+                // while declining side-effecting MCP/delegation/web tools, subagents, or accepted steers.
+                const safeReadOnlyTools = new Set(["read", "grep", "glob", "ls", "toolsearch"]);
+                const isReplaySafeDynamicTool = (toolName: string | null | undefined) =>
+                  session.driver === "claudeAgent" &&
+                  toolName != null &&
+                  safeReadOnlyTools.has(toolName.toLowerCase().replaceAll(/[\s_-]/g, ""));
                 const hasUnreplayableRunState =
-                  currentRunState.nodes.some(
-                    (node) => node.runId === run.id && node.id !== rootNode.id,
-                  ) ||
                   currentRunState.subagents.some((subagent) => subagent.runId === run.id) ||
                   currentRunAllItems.some(
                     (item) =>
-                      item.type === "dynamic_tool" ||
+                      (item.type === "dynamic_tool" && !isReplaySafeDynamicTool(item.toolName)) ||
                       item.type === "subagent" ||
                       item.type === "web_search" ||
                       (item.type === "user_message" &&
@@ -3319,12 +3326,18 @@ export const layer: Layer.Layer<
                 if (!recoveryWrite.committed) return undefined;
                 if (cyberHandoff !== undefined) {
                   resumeFellBack = true;
+                  const ownProviderThreadIds = new Set(
+                    projection.providerThreads.map((candidate) => candidate.id),
+                  );
                   effectiveHandoffs = [
                     cyberHandoff,
                     ...effectiveHandoffs.filter(
                       (candidate) =>
-                        candidate.targetRunId === run.id &&
-                        candidate.strategy !== "full_thread_summary",
+                        candidate.strategy === "fork_delta_summary" ||
+                        candidate.strategy === "manual_context" ||
+                        candidate.fromProviderThreadIds.some(
+                          (sourceId) => !ownProviderThreadIds.has(sourceId),
+                        ),
                     ),
                   ];
                 }

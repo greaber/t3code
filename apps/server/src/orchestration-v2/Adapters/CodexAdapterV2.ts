@@ -248,7 +248,7 @@ export const decodeCodexCyberPolicyRepromptStatJson = Schema.decodeUnknownEffect
   CodexCyberPolicyRepromptStatJson,
 );
 
-// A/B pool comparing plain continuation prompts against explicit defensive / authorized-owner
+// A/B pool comparing plain continuation prompts against explicit defensive / non-exploit
 // framing in `codex-cyber-policy-reprompts.ndjson`.
 export const CODEX_CYBER_POLICY_REPROMPT_VARIANTS = [
   {

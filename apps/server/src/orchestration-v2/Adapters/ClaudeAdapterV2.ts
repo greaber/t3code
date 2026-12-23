@@ -14049,6 +14049,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   );
             let terminalFailure = resultFailure;
             if (
+              !interrupted &&
+              terminalFailure === null &&
+              cyberRefusedTurns.has(context) &&
+              message.subtype === "success" &&
+              message.stop_reason === "refusal"
+            ) {
+              terminalFailure = makeProviderFailure({
+                class: "provider_error",
+                code: "cyber_refusal",
+                message:
+                  message.result.trim() !== ""
+                    ? message.result
+                    : "Claude Code's safeguards flagged a response in this turn. Details: `[cyber]`",
+              });
+            }
+            if (
               terminalFailure !== null &&
               terminalFailure.class !== "usage_limit" &&
               context.authenticationFailureMessage === undefined &&
@@ -14106,7 +14122,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             const status = interrupted
               ? "interrupted"
-              : limitedCompaction !== null
+              : limitedCompaction !== null || terminalFailure?.code === "cyber_refusal"
                 ? "failed"
                 : terminalStatusFromResult(message, failureHint);
             // Claude answers a steer it has not read yet as the next native turn, which echoes

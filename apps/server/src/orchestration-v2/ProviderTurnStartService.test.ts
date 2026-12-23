@@ -4247,17 +4247,55 @@ effectIt.effect(
       yield* harness.start;
       expect(capturedInput?.recoverCyberBlockedSession).toBeDefined();
 
-      // Simulate completed mid-run tool work + synthetic cyber refusal before calling in-run recovery.
+      // Simulate realistic adapter nodes + completed mid-run Read/command work + multiline synthetic cyber refusal.
       const runningProjection = harness.projection();
+      const cmdNodeId = NodeId.make("node:mid-run-cmd");
+      const refusalNodeId = NodeId.make("node:mid-run-refusal");
       harness.setProjection({
         ...runningProjection,
+        nodes: [
+          ...runningProjection.nodes,
+          {
+            ...runningProjection.nodes[0]!,
+            id: cmdNodeId,
+            parentNodeId: rootNodeId,
+            kind: "tool_call",
+            status: "completed",
+          },
+          {
+            ...runningProjection.nodes[0]!,
+            id: refusalNodeId,
+            parentNodeId: rootNodeId,
+            kind: "assistant_message",
+            status: "completed",
+          },
+        ],
         turnItems: [
           ...runningProjection.turnItems,
+          {
+            id: TurnItemId.make("item:mid-run-read"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: cmdNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 100,
+            status: "completed",
+            title: "Read src/auth.ts",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "Read",
+            input: { file_path: "src/auth.ts" },
+          },
           {
             id: TurnItemId.make("item:mid-run-cmd"),
             threadId: current.thread.id,
             runId,
-            nodeId: rootNodeId,
+            nodeId: cmdNodeId,
             providerThreadId: providerThread.id,
             providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
             nativeItemRef: null,
@@ -4274,6 +4312,26 @@ effectIt.effect(
             output: "src/auth.ts | 10 +++++-----",
           },
           {
+            id: TurnItemId.make("item:mid-run-cyber-msg"),
+            threadId: current.thread.id,
+            runId,
+            nodeId: refusalNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 102,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message",
+            messageId: MessageId.make("msg:mid-run-refusal"),
+            text: "API Error: Opus 5.5's safeguards flagged this session.\n\nDetails: `[cyber]`\n\nRequest ID: req_123\n\nMessage ID: msg_456",
+            streaming: false,
+          },
+          {
             id: TurnItemId.make("item:mid-run-cyber-err"),
             threadId: current.thread.id,
             runId,
@@ -4282,7 +4340,7 @@ effectIt.effect(
             providerTurnId: ProviderTurnId.make("provider-turn:mid-run"),
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: 102,
+            ordinal: 103,
             status: "failed",
             title: "Provider error",
             startedAt: now,
@@ -4561,6 +4619,79 @@ effectIt.effect(
         "UNRELATED_PRIOR_CONVERSATION_SECRET",
       );
       expect(freshCase.startedTurns[0]?.message.text).toBe("Review PR #42.");
+
+      // 4) Concurrent Stop (unpaired interrupt request) blocks recovery before starting a fresh turn.
+      let stopPending = false;
+      const stopHarness = makeLocalCommandHarness({
+        text: "Review PR #42.",
+        projectionStore: {
+          hasUnpairedRunInterruptRequest: () => Effect.sync(() => stopPending),
+          getTurnStartHistory: (_threadId, runIds) =>
+            Effect.sync(() => {
+              const items = stopHarness.projection().turnItems;
+              return runIds === undefined
+                ? items
+                : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
+            }),
+        },
+      });
+      const stopCurrent = stopHarness.projection();
+      const stopProviderThread = {
+        ...stopCurrent.providerThreads[0]!,
+        driver,
+        providerInstanceId: instanceId,
+        nativeThreadRef: { driver, nativeId: "native-stop-old", strength: "strong" as const },
+      };
+      stopHarness.setProjection({
+        ...stopCurrent,
+        thread: { ...stopCurrent.thread, modelSelection: { instanceId, model: "claude-opus-5-6" } },
+        providerThreads: [stopProviderThread],
+        runs: [
+          {
+            ...stopCurrent.runs[0]!,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+          },
+        ],
+      });
+      const stopStartedTurns: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+      stopHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver,
+          providerSession: {
+            id: ProviderSessionId.make("session:cyber-stop-guard"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp/native-account-command",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          ensureThread: vi.fn(() =>
+            Effect.succeed({
+              ...stopProviderThread,
+              nativeThreadRef: { driver, nativeId: "native-stop-new", strength: "strong" as const },
+            }),
+          ),
+          resumeThread: () => Effect.succeed(stopProviderThread),
+          startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+            stopStartedTurns.push(turnInput);
+            return Effect.void;
+          },
+        } as never),
+      );
+      let stopCaptured: RunExecutionService.RunExecutionServiceV2StartRootRunInput | undefined;
+      stopHarness.startRootRun.mockImplementation((startInput) => {
+        stopCaptured = startInput;
+        return Effect.void;
+      });
+      yield* stopHarness.start;
+      stopPending = true;
+      expect(yield* callRecovery(stopCaptured!)).toBeUndefined();
+      expect(stopStartedTurns).toHaveLength(0);
     }),
 );
 

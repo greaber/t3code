@@ -5443,12 +5443,14 @@ it.effect("drops a child's held text once the child is handed to another run", (
   }),
 );
 
-it.effect.each(["recovers", "second-block-stops"] as const)(
+it.effect.each(["recovers", "second-block-stops", "stop-during-recovery"] as const)(
   "handles bounded 1-shot in-run fresh-session recovery after a terminal cyber block (%s)",
   (mode) =>
     Effect.gen(function* () {
       const writes = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
       const recoveryCalls = yield* Ref.make<ReadonlyArray<number>>([]);
+      const interruptedTurns = yield* Ref.make<ReadonlyArray<ProviderTurnId>>([]);
+      const stopRequested = yield* Ref.make(false);
       const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>();
       const threadId = ThreadId.make(`thread:cyber-recovery:${mode}`);
       const runId = RunId.make(`run:cyber-recovery:${mode}`);
@@ -5526,6 +5528,22 @@ it.effect.each(["recovers", "second-block-stops"] as const)(
           providerSessionId: ProviderSessionId.make(`session:cyber-recovery:${mode}`),
           session: {
             events: Stream.fromQueue(events),
+            interruptTurn: (interruptInput: { readonly providerTurnId: ProviderTurnId }) =>
+              Ref.update(interruptedTurns, (ids) => [...ids, interruptInput.providerTurnId]).pipe(
+                Effect.andThen(
+                  Queue.offer(events, {
+                    type: "turn.terminal",
+                    driver: claudeDriver,
+                    providerThreadId,
+                    providerTurnId: interruptInput.providerTurnId,
+                    runOrdinal: 1,
+                    status: "interrupted",
+                    failure: null,
+                    threadDisposition: "reusable",
+                  }),
+                ),
+                Effect.asVoid,
+              ),
             startTurn: () =>
               Queue.offerAll(events, [
                 {
@@ -5585,8 +5603,13 @@ it.effect.each(["recovers", "second-block-stops"] as const)(
           } as OrchestrationV2RunAttempt,
           attemptId,
           providerTurnOrdinal: 1,
+          shouldStartProviderTurn: () => Effect.succeed(true),
+          hasUnpairedRunInterruptRequest: () => Ref.get(stopRequested),
           recoverCyberBlockedSession: (recovery) =>
             Ref.update(recoveryCalls, (calls) => [...calls, recovery.providerTurnOrdinal]).pipe(
+              Effect.tap(() =>
+                mode === "stop-during-recovery" ? Ref.set(stopRequested, true) : Effect.void,
+              ),
               Effect.andThen(
                 Queue.offerAll(events, [
                   {
@@ -5604,31 +5627,37 @@ it.effect.each(["recovers", "second-block-stops"] as const)(
                       nativeTurnRef: null,
                     },
                   },
-                  mode === "recovers"
-                    ? {
-                        type: "turn.terminal",
-                        driver: claudeDriver,
-                        providerThreadId,
-                        providerTurnId: secondTurnId,
-                        runOrdinal: 1,
-                        status: "completed",
-                        failure: null,
-                        threadDisposition: "reusable",
-                      }
-                    : {
-                        type: "turn.terminal",
-                        driver: claudeDriver,
-                        providerThreadId,
-                        providerTurnId: secondTurnId,
-                        runOrdinal: 1,
-                        status: "failed",
-                        failureItemOrdinal: 102,
-                        failure: makeProviderFailure({
-                          code: "cyber_refusal",
-                          message: "Safeguards flagged response again. Details: `[cyber]`",
-                        }),
-                        threadDisposition: "reusable",
-                      },
+                  ...(mode === "recovers"
+                    ? [
+                        {
+                          type: "turn.terminal" as const,
+                          driver: claudeDriver,
+                          providerThreadId,
+                          providerTurnId: secondTurnId,
+                          runOrdinal: 1,
+                          status: "completed" as const,
+                          failure: null,
+                          threadDisposition: "reusable" as const,
+                        },
+                      ]
+                    : mode === "stop-during-recovery"
+                      ? []
+                      : [
+                          {
+                            type: "turn.terminal" as const,
+                            driver: claudeDriver,
+                            providerThreadId,
+                            providerTurnId: secondTurnId,
+                            runOrdinal: 1,
+                            status: "failed" as const,
+                            failureItemOrdinal: 102,
+                            failure: makeProviderFailure({
+                              code: "cyber_refusal",
+                              message: "Safeguards flagged response again. Details: `[cyber]`",
+                            }),
+                            threadDisposition: "reusable" as const,
+                          },
+                        ]),
                 ]),
               ),
               Effect.as({ providerThread: recoveredProviderThread, started: true }),
@@ -5661,8 +5690,19 @@ it.effect.each(["recovers", "second-block-stops"] as const)(
       const recordedWrites = yield* Ref.get(writes);
       const runUpdates = recordedWrites.filter((event) => event.type === "run.updated");
       assert.lengthOf(runUpdates, 1);
-      assert.equal(runUpdates[0]?.payload.status, mode === "recovers" ? "completed" : "failed");
+      assert.equal(
+        runUpdates[0]?.payload.status,
+        mode === "recovers"
+          ? "completed"
+          : mode === "stop-during-recovery"
+            ? "interrupted"
+            : "failed",
+      );
       const attemptUpdates = recordedWrites.filter((event) => event.type === "run-attempt.updated");
       assert.equal(attemptUpdates.at(-1)?.payload.nativeThreadId, "native-fresh");
+      assert.deepEqual(
+        yield* Ref.get(interruptedTurns),
+        mode === "stop-during-recovery" ? [secondTurnId] : [],
+      );
     }),
 );

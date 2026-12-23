@@ -466,7 +466,7 @@ export function makeProviderRetryTurnItem(input: {
 
 const CLAUDE_CYBER_REFUSAL_DETAIL = /\bDetails:\s*`?\[cyber\]`?/iu;
 const CLAUDE_CYBER_REFUSAL_SYNTHETIC_MESSAGE =
-  /^\s*API Error:[^\n]*\bDetails:\s*`?\[cyber\]`?[\s.]*$/iu;
+  /^\s*API Error:[\s\S]*?\bDetails:\s*`?\[cyber\]`?(?:\s*\n+\s*(?:Request ID|Message ID):\s*\S+)*[\s.]*$/iu;
 
 export function isCyberBlockFailure(
   failure: OrchestrationV2ProviderFailure | null | undefined,
