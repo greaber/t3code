@@ -703,6 +703,88 @@ describe("a restart the server decides itself", () => {
     }),
   );
 
+  const asks = (tool: Overrides = {}, question: Overrides = {}) => ({
+    runtimeRequests: [
+      {
+        id: "ask",
+        kind: "user_input",
+        status: "pending",
+        nodeId: "question",
+        providerTurnId: "turn-g",
+        responseCapability: { type: "live", providerSessionId: "session-g" },
+      },
+    ],
+    turnItems: [
+      item("dynamic_tool", { status: "pending", ordinal: 1, ...tool }),
+      item("user_input_request", {
+        status: "waiting",
+        ordinal: 2,
+        requestId: "ask",
+        nodeId: "question",
+        questions: [{ id: "q1", question: "Which branch?" }],
+        ...question,
+      }),
+    ],
+  });
+  const other = (kind: string, type = "live") => ({
+    ...asks().runtimeRequests[0],
+    id: "other",
+    kind,
+    nodeId: "other",
+    responseCapability: { type },
+  });
+  const delegated = thread("g", "antigravity").thread;
+
+  it.effect.each([
+    ["nothing else", asks(), 1, 0],
+    [
+      "an older question from before a restart",
+      { ...asks(), runtimeRequests: [...asks().runtimeRequests, other("user_input", "message")] },
+      1,
+      0,
+    ],
+    // These would be lost, or nobody could answer the question afterwards.
+    [
+      "an approval",
+      { ...asks(), runtimeRequests: [...asks().runtimeRequests, other("command")] },
+      0,
+      1,
+    ],
+    ["a tool that runs and asks", asks({ status: "running" }), 0, 1],
+    ["another tool call", asks({ ordinal: 0 }), 0, 1],
+    ["a command", { ...asks(), turnItems: [...asks().turnItems, item("command_execution")] }, 0, 1],
+    [
+      "a subagent in the background",
+      { ...asks(), subagents: [{ origin: "provider_native", status: "running" }] },
+      0,
+      1,
+    ],
+    ["a question without text", asks({}, { questions: [{ id: "q1", question: " " }] }), 0, 1],
+    [
+      "a parent that waits for it",
+      {
+        ...asks(),
+        thread: {
+          ...delegated,
+          lineage: { ...delegated.lineage, relationshipToParent: "subagent" },
+        },
+      },
+      0,
+      1,
+    ],
+  ] as const)(
+    "cuts an Antigravity turn that waits for an answer, with %s",
+    ([, change, continued, running]) =>
+      Effect.gen(function* () {
+        const answer = yield* answerFor({ g: thread("g", "antigravity", change) });
+        assert.deepEqual(answer.cuts, { antigravity: { running, continued } });
+        // What it left running ends with it all the same.
+        const programs = new Map([["g", 1]]);
+        const busy = yield* answerFor({ g: thread("g", "antigravity", change) }, {}, { programs });
+        assert.deepEqual(busy.cuts, { antigravity: { running: 1, continued: 0 } });
+      }),
+  );
+
   it.effect("cuts a turn that an update just before had cut too", () =>
     Effect.gen(function* () {
       const [run] = thread("g", "antigravity").runs;

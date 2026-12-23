@@ -105,7 +105,9 @@ programs that the server runs outside any thread, such as a clone.
 
 Codex and Claude always have to move. Agents without a host of their own, such as Antigravity, can't.
 Such a turn may be cut only if nothing it started is running and recovery continues it, so it loses
-no more than its current step. Records alone can't prove that, so T3 also counts the programs in the
+no more than its current step. One that only waits for a person's answer may be cut too: the question
+stays open, and the answer starts the next turn. A delegated turn may not, because its parent would
+hear that the task ended. Records alone can't prove that, so T3 also counts the programs in the
 agent's scope. An agent without a scope of its own blocks the restart. A command it starts after the
 last check, in the seconds before the server stops, is cut with it. Freezing the scope would prevent
 that, but then the agent can't end cleanly.
@@ -126,7 +128,8 @@ before the sessions are parked, so a tool call that is let go then would fail. C
 permission and hook requests only to a new server, so the host keeps them for the old one. A host from
 `0.1.13-grant.36` drops them, so its session can't be reserved while it has work. A planned restart
 without a reservation still moves it. A wake that a reservation refuses is not lost either. It waits
-for the end, and is then decided anew.
+for the end, and is then decided anew. One that is queued behind a running turn moves along. Its
+message keeps its ID, so the next server's request for the same wake finds the run that exists.
 
 ### Live Claude turns on Linux
 

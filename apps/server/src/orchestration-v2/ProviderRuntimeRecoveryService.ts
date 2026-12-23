@@ -234,6 +234,63 @@ const hasRunningWork = (projection: ProjectionStore.ProjectionRuntimeRecoverySta
       !isAppOwnedDelegationItem(item),
   );
 
+type RecoveryState = ProjectionStore.ProjectionRuntimeRecoveryState;
+const questionItemsOf = ({ turnItems }: RecoveryState) =>
+  new Map(
+    (turnItems ?? []).flatMap((item) =>
+      item.type === "user_input_request" ? [[item.requestId, item] as const] : [],
+    ),
+  );
+/**
+ * Open questions that outlive their agent. The callback can't, but in threads that accept messages
+ * the question stays, and its answer is sent as a new one.
+ */
+const answerableLater = (
+  { thread, runtimeRequests }: RecoveryState,
+  questionItems: ReturnType<typeof questionItemsOf>,
+) =>
+  runtimeRequests.filter((request) => {
+    const item = questionItems.get(request.id);
+    return (
+      request.status === "pending" &&
+      request.kind === "user_input" &&
+      request.responseCapability.type === "live" &&
+      item?.nodeId === request.nodeId &&
+      item.questions.length > 0 &&
+      item.questions.every((question) => question.question.trim().length > 0) &&
+      !isProviderNativeSubagentThread(thread)
+    );
+  });
+
+/**
+ * Whether a cut costs a turn nothing, because it does nothing but wait for a person. A delegated one
+ * is different: its parent would hear that the task ended.
+ */
+const onlyWaitsForAnswer = (projection: RecoveryState) => {
+  const questionItems = questionItemsOf(projection);
+  const asked = answerableLater(projection, questionItems);
+  // The tool call that asked never started. It is the item right before the question.
+  const before = new Set(asked.map(({ id }) => (questionItems.get(id)?.ordinal ?? Number.NaN) - 1));
+  return (
+    asked.length > 0 &&
+    projection.runtimeRequests.every(
+      (request) =>
+        request.status !== "pending" ||
+        asked.includes(request) ||
+        request.responseCapability.type === "message",
+    ) &&
+    nonterminalRuns(projection).every((run) => run.status === "running") &&
+    projection.thread.lineage.relationshipToParent !== "subagent" &&
+    !hasRunningWork({
+      ...projection,
+      turnItems: projection.turnItems.filter(
+        (item) =>
+          !(item.type === "dynamic_tool" && item.status === "pending" && before.has(item.ordinal)),
+      ),
+    })
+  );
+};
+
 const handedThreadIds = (turns: readonly HandoffTurn[]) => [
   ...new Set(
     turns.flatMap((turn) => [
@@ -545,9 +602,10 @@ export const make = Effect.gen(function* () {
           ? "a T3 tool call is running"
           : undefined);
       session.continues &&=
-        work.turns !== undefined &&
-        !running &&
-        restartContinuationRun(projection, now) !== undefined;
+        onlyWaitsForAnswer(projection) ||
+        (work.turns !== undefined &&
+          !running &&
+          restartContinuationRun(projection, now) !== undefined);
       if (canMove(owner.driver)) moving.add(projection.thread.id);
       else cuts.set(projection.thread.id, session);
       if (canMove(owner.driver) && work.sessionId !== undefined)
@@ -827,24 +885,8 @@ export const make = Effect.gen(function* () {
       const pendingRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );
-      const questionItems = new Map(
-        (projection.turnItems ?? []).flatMap((item) =>
-          item.type === "user_input_request" ? [[item.requestId, item] as const] : [],
-        ),
-      );
-      // The lost provider callback cannot resume; persisted questions can be
-      // answered by a new user message in threads that accept messages.
-      const questions = pendingRequests.filter((request) => {
-        const item = questionItems.get(request.id);
-        return (
-          request.kind === "user_input" &&
-          request.responseCapability.type === "live" &&
-          item?.nodeId === request.nodeId &&
-          item.questions.length > 0 &&
-          item.questions.every((question) => question.question.trim().length > 0) &&
-          !isProviderNativeSubagentThread(projection.thread)
-        );
-      });
+      const questionItems = questionItemsOf(projection);
+      const questions = answerableLater(projection, questionItems);
       const recoveredRequestIds = new Set(questions.map((request) => request.id));
       // An orphaned message-mode question has no card to answer or dismiss.
       const messageRequests = pendingRequests.filter(

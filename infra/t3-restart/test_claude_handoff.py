@@ -147,6 +147,7 @@ class Model:
             "late": [bash("late-fg")],
             "fall": [bash("fall-fg"), bash("fall-next")],
             "gap": [bash("gap-fg"), t3("t3_environment_read")],
+            "back": [bash("back-bg", run_in_background=True), bash("back-fg"), bash("back-next")],
             "ending": [bash("ending-fg")],
             "leave": [("Bash", dict(command=self.detach("claude-left"), description="leave"))],
             "steer": [bash("steer-fg"), bash("steer-next")],

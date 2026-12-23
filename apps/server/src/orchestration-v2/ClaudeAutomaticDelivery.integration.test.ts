@@ -824,6 +824,8 @@ it.effect("offers a continuation for a later wake after a queued continuation is
     const random = yield* SecureRandom.SecureRandom;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const continuations: ProviderContinuationRequests.ProviderContinuationRequest[] = [];
+    let request: typeof ProviderContinuationRequests.ProviderContinuationRequests.Service.offer =
+      () => Effect.die("no adapter yet");
     const services =
       yield* Effect.context<
         Effect.Services<ReturnType<typeof ClaudeAdapterV2.makeClaudeAdapterV2>>
@@ -831,6 +833,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
     const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
       Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        request = requests.offer;
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
           instanceId: modelSelection.instanceId,
           settings,
@@ -960,12 +963,32 @@ it.effect("offers a continuation for a later wake after a queued continuation is
         (run) => run.status === "queued",
       );
       assert.ok(continuationRun !== undefined);
+      // The server after a restart asks for the same one again. It finds the run and watches it.
+      const asked = yield* Deferred.make<void>();
+      const released = yield* Deferred.make<void>();
+      const [first] = continuations;
+      yield* request({
+        ...first!,
+        dispatchIfCurrent: (dispatch) =>
+          first!.dispatchIfCurrent!(dispatch).pipe(
+            Effect.ensuring(Deferred.succeed(asked, undefined)),
+          ),
+        onRunEndedWithoutStarting: () => Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+      });
+      yield* Deferred.await(asked);
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(threadId)).runs
+          .filter((run) => run.userMessageId === first!.messageId)
+          .map((run) => run.id),
+        [continuationRun.id],
+      );
       yield* orchestrator.dispatch({
         type: "queued-run.cancel",
         commandId: CommandId.make("cancel"),
         threadId,
         runId: continuationRun.id,
       });
+      yield* Deferred.await(released);
       yield* offerAndWait(result("wake-1-result", false));
       yield* worker.drain();
       yield* orchestrator.resumeQueuedRuns;
