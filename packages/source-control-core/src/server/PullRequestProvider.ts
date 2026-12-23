@@ -588,6 +588,11 @@ export interface PullRequestProviderApi {
     },
   ) => Effect.Effect<ProviderChangeRequestSummary | void, PullRequestProviderError>;
 
+  /** One workflow run by its URL. Only hosts that report `dispatchedRuns` need it. */
+  readonly getDispatchedRun?: (
+    input: ProviderRepositoryRef & { readonly url: string },
+  ) => Effect.Effect<PullRequestDispatchedRun, PullRequestProviderError>;
+
   /** Tails of the named checks' logs. A check the host holds no log for gets a `detail`. */
   readonly getCheckLogs?: (
     input: ProviderRepositoryRef & {

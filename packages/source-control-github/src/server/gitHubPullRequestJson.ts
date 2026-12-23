@@ -224,20 +224,17 @@ export function toReactions(
   return reactions;
 }
 
-const RawWorkflowRunsSchema = Schema.Struct({
-  workflow_runs: Schema.Array(
-    Schema.Struct({
-      id: Schema.Int,
-      pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
-      name: Schema.optional(Schema.NullOr(Schema.String)),
-      html_url: Schema.optional(Schema.NullOr(Schema.String)),
-      status: Schema.optional(Schema.NullOr(Schema.String)),
-      conclusion: Schema.optional(Schema.NullOr(Schema.String)),
-      event: Schema.optional(Schema.NullOr(Schema.String)),
-      run_attempt: Schema.optional(Schema.NullOr(Schema.Int)),
-    }),
-  ),
+const RawWorkflowRunSchema = Schema.Struct({
+  id: Schema.Int,
+  pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+  conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+  event: Schema.optional(Schema.NullOr(Schema.String)),
+  run_attempt: Schema.optional(Schema.NullOr(Schema.Int)),
 });
+const RawWorkflowRunsSchema = Schema.Struct({ workflow_runs: Schema.Array(RawWorkflowRunSchema) });
 
 const RawPullRequestFileSchema = Schema.Struct({
   filename: Schema.String,
@@ -854,6 +851,7 @@ function toDetail(raw: DetailFields): GitHubPullRequestDetail {
 
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
+const decodeWorkflowRun = decodeJsonResult(RawWorkflowRunSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
 const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
 
@@ -1061,8 +1059,12 @@ export function toPullRequestWatchFingerprint(
       pr.state,
       pr.mergeable,
       pr.headRefOid,
-      // A run started by hand joins none of the counts below, but it adds a check suite.
+      // A run started by hand joins none of the counts below, but it adds or moves a check suite.
       commit?.checkSuites?.totalCount ?? 0,
+      (commit?.checkSuites?.nodes ?? []).reduce(
+        (newest, suite) => (suite != null && suite.updatedAt > newest ? suite.updatedAt : newest),
+        "",
+      ),
       stateCounts(contexts?.checkRunCountsByState ?? null),
       stateCounts(contexts?.statusContextCountsByState ?? null),
       pr.mergeQueueRemovals?.filteredCount ?? 0,
@@ -1209,6 +1211,19 @@ export interface GitHubHeadWorkflowRuns {
   readonly dispatched: ReadonlyArray<PullRequestDispatchedRun>;
 }
 
+const toDispatchedRun = (
+  run: typeof RawWorkflowRunSchema.Type,
+  url: string,
+): PullRequestDispatchedRun => ({
+  name: trimmed(run.name) ?? `Workflow run ${run.id}`,
+  status: toCheckStatus({ status: run.status, conclusion: run.conclusion }),
+  url,
+  attempt: Math.max(1, run.run_attempt ?? 1),
+});
+
+export const decodeWorkflowRunJson = (raw: string, url: string) =>
+  Result.map(decodeWorkflowRun(raw), (run) => toDispatchedRun(run, url));
+
 export function decodeHeadWorkflowRunsJson(
   raw: string,
 ): Result.Result<GitHubHeadWorkflowRuns, DecodeFailure> {
@@ -1218,16 +1233,7 @@ export function decodeHeadWorkflowRunsJson(
   return Result.succeed({
     dispatched: runs.flatMap((run) => {
       const url = trimmed(run.html_url);
-      return run.event !== "workflow_dispatch" || url === null
-        ? []
-        : [
-            {
-              name: trimmed(run.name) ?? `Workflow run ${run.id}`,
-              status: toCheckStatus({ status: run.status, conclusion: run.conclusion }),
-              url,
-              attempt: run.run_attempt ?? 1,
-            },
-          ];
+      return run.event !== "workflow_dispatch" || url === null ? [] : [toDispatchedRun(run, url)];
     }),
     unfinished: runs
       .filter((run) => UNFINISHED_WORKFLOW_RUN_STATUSES.has(run.status ?? ""))

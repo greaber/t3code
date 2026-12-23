@@ -30,6 +30,7 @@ import {
   type PullRequestActor,
   type PullRequestReferenceCandidate,
   type PullRequestComment,
+  type PullRequestDispatchedRun,
   type PullRequestCommit,
   type PullRequestFileViewed,
   type PullRequestInvolvement,
@@ -74,6 +75,7 @@ import {
   pullRequestChecksFromContexts,
   decodeWorkflowRunsJson,
   decodeHeadWorkflowRunsJson,
+  decodeWorkflowRunJson,
   type GitHubPullRequestCore,
   type GitHubPullRequestFileStat,
   type GitHubPullRequestWatchFingerprint,
@@ -612,6 +614,13 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly host: string;
       readonly headSha: string;
     }) => Effect.Effect<GitHubHeadWorkflowRuns, GitHubPullRequestApiError>;
+
+    readonly getWorkflowRun: (input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly host: string;
+      readonly url: string;
+    }) => Effect.Effect<PullRequestDispatchedRun, GitHubPullRequestApiError>;
 
     readonly getPullRequestStack: (input: {
       readonly cwd: string;
@@ -2249,6 +2258,19 @@ export const make = Effect.gen(function* () {
         operation: "listHeadWorkflowRuns",
         path: `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(input.headSha)}&per_page=100`,
         decode: decodeHeadWorkflowRunsJson,
+      });
+    }),
+
+    getWorkflowRun: Effect.fn("GitHubPullRequestApi.getWorkflowRun")(function (input) {
+      const { owner, name } = parseRepositorySelector(input.repository);
+      const id = /\/actions\/runs\/(\d+)/.exec(input.url)?.[1] ?? "0";
+      // Polled until the run finishes, so revalidate it.
+      return revalidatedRestRead({
+        cwd: input.cwd,
+        host: input.host,
+        operation: "getWorkflowRun",
+        path: `repos/${owner}/${name}/actions/runs/${id}`,
+        decode: (raw) => decodeWorkflowRunJson(raw, input.url),
       });
     }),
 

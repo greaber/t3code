@@ -385,13 +385,17 @@ export const make = Effect.gen(function* () {
         ).pipe(
           Effect.zip(
             pullRequest.state !== "open" || pullRequest.headSha == null
-              ? Effect.succeed(null)
+              ? Effect.undefined
               : cli.listHeadWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
                   Effect.catchIf(
                     (error) =>
                       error._tag !== "GitHubApiRateLimitError" &&
                       error._tag !== "SourceControlRateLimitPausedError",
-                    () => Effect.succeed(null),
+                    // Without access to Actions there is nothing to follow, now or later.
+                    (error) =>
+                      ["forbidden", "not-found"].includes(gitHubProviderFailure(error).reason)
+                        ? Effect.undefined
+                        : Effect.succeed(null),
                   ),
                 ),
             { concurrent: true },
@@ -404,7 +408,7 @@ export const make = Effect.gen(function* () {
               workflowApprovals.runs,
               workflowApprovals.unavailable,
             ),
-            dispatchedRuns: headRuns?.dispatched ?? null,
+            ...(headRuns === undefined ? {} : { dispatchedRuns: headRuns?.dispatched ?? null }),
             ...(workflowApprovals.unavailable
               ? {}
               : { workflowApprovalsRequired: workflowApprovals.runs.length }),
@@ -770,6 +774,8 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("runAction"))),
 
+    getDispatchedRun: (input) =>
+      cli.getWorkflowRun(input).pipe(Effect.mapError(fail("getDispatchedRun"))),
     getCheckLogs: (input) => cli.readCheckLogs(input).pipe(Effect.mapError(fail("getCheckLogs"))),
     rerunChecks: (input) => cli.rerunChecks(input).pipe(Effect.mapError(fail("rerunChecks"))),
 

@@ -9,13 +9,14 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   PULL_REQUEST_WATCH_WAKE_LIMIT,
   evaluatePullRequestWatch as evaluate,
+  owedRunsLeftOut,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
 } from "./pullRequestWatch.ts";
 
 // These cases read the head once or at one moment, so the no-checks notice never comes due.
 const evaluatePullRequestWatch = (
-  ...args: Parameters<typeof evaluate> extends [...infer Head, number] ? Head : never
+  ...args: Parameters<typeof evaluate> extends [...infer Head, number, unknown?] ? Head : never
 ) => evaluate(...args, 0);
 
 const STARTED = "2026-10-02T12:00:00.000Z";
@@ -708,31 +709,41 @@ describe("evaluatePullRequestWatch", () => {
       ...check("gate", status),
       required: true,
     });
+    type Read = Partial<Detail> & { readonly followed?: Parameters<typeof evaluate>[4] };
     /** Each read's news in turn, from one watch. */
-    const follow = (reads: ReadonlyArray<Partial<Detail>>, started = watch()) => {
+    const follow = (reads: ReadonlyArray<Read>, started = watch()) => {
       let current = started;
-      const told = reads.map((read) => {
-        const report = evaluatePullRequestWatch(
+      const told = reads.map(({ followed, ...read }) => {
+        const report = evaluate(
           current,
           detail({ checks: [gate("success")], ...read }),
           noRemarks,
+          0,
+          followed,
         );
         current = report.next;
         return report.changes.flatMap((change) =>
           change.kind === "runs-finished"
             ? [
-                `${change.finished.map((done) => `${done.name} ${done.status}`).join(", ")}; ${change.waiting} left`,
+                ...change.finished.map((done) => `${done.name} ${done.status}`),
+                ...change.gone.map(() => "gone"),
               ]
-            : change.kind === "checks-passed"
-              ? [`passed ${change.count}`]
-              : [change.kind],
+            : [change.kind],
         );
       });
       return { told, last: current };
     };
+    const wakeOf = (report: ReturnType<typeof evaluate>) =>
+      pullRequestWatchMessage({
+        number: 1,
+        url: "https://github.com/o/r/pull/1",
+        baseBranch: "main",
+        headSha: report.next.headSha,
+        report,
+      });
 
     // regression: a finished run left the checks, and the wake owed for it went with it
-    it("tells how each ended after the required checks passed, once all have", () => {
+    it("tells how each ended after the required checks passed", () => {
       const { told, last } = follow([
         {
           // The host's pending entry for an unfinished run is the same run, not another check.
@@ -740,10 +751,10 @@ describe("evaluatePullRequestWatch", () => {
           dispatchedRuns: [dispatchedRun(1, "pending"), dispatchedRun(2, "pending")],
         },
         { dispatchedRuns: [dispatchedRun(1, "success"), dispatchedRun(2, "pending")] },
-        { dispatchedRuns: [dispatchedRun(1, "success"), dispatchedRun(2, "success")] },
-        { dispatchedRuns: [dispatchedRun(1, "success"), dispatchedRun(2, "success")] },
+        { dispatchedRuns: [dispatchedRun(1, "success"), dispatchedRun(2, "cancelled")] },
+        { dispatchedRuns: [dispatchedRun(1, "success"), dispatchedRun(2, "cancelled")] },
       ]);
-      assert.deepEqual(told, [["passed 1"], [], ["suite 1 success, suite 2 success; 0 left"], []]);
+      assert.deepEqual(told, [["checks-passed"], ["suite 1 success"], ["suite 2 cancelled"], []]);
       assert.isFalse(last.checksPending);
     });
 
@@ -753,41 +764,70 @@ describe("evaluatePullRequestWatch", () => {
         { dispatchedRuns: [] },
         { dispatchedRuns: null },
       ]);
-      assert.deepEqual(missed.told, [["passed 1"], [], []]);
+      assert.deepEqual(missed.told, [["checks-passed"], [], []]);
       assert.isTrue(missed.last.checksPending);
+      assert.deepEqual(owedRunsLeftOut(missed.last, { dispatchedRuns: [] }), [run(1)]);
       assert.deepEqual(
         follow([{ dispatchedRuns: [dispatchedRun(1, "success")] }], missed.last).told,
-        [["suite 1 success; 0 left"]],
+        [["suite 1 success"]],
       );
     });
 
-    it("tells a failure at once and never lets another run of the workflow hide it", () => {
+    it("follows a run past a push, but not one the push cancelled", () => {
+      const pushed = {
+        headSha: "bbbbbbbbbb",
+        checks: [gate("pending")],
+        dispatchedRuns: [dispatchedRun(3, "pending")],
+      };
+      const { told, last } = follow([
+        {
+          dispatchedRuns: [
+            dispatchedRun(1, "pending"),
+            dispatchedRun(2, "pending"),
+            dispatchedRun(4, "success"),
+          ],
+        },
+        {
+          ...pushed,
+          followed: {
+            runs: [dispatchedRun(1, "pending"), dispatchedRun(2, "cancelled")],
+            gone: [],
+          },
+        },
+        { ...pushed, followed: { runs: [dispatchedRun(1, "failure")], gone: [] } },
+      ]);
+      assert.deepEqual(told, [["checks-passed"], [], ["suite 1 failure"]]);
+      assert.deepEqual(owedRunsLeftOut(last, pushed), []);
+    });
+
+    it("stops waiting for a run the host no longer has", () => {
+      const { told, last } = follow([
+        { dispatchedRuns: [dispatchedRun(1, "pending")] },
+        { dispatchedRuns: [], followed: { runs: [], gone: [run(1)] } },
+      ]);
+      assert.deepEqual(told, [["checks-passed"], ["gone"]]);
+      assert.isFalse(last.checksPending);
+    });
+
+    it("tells every failure, whatever other runs of the workflow or later attempts do", () => {
       const { told } = follow([
         { dispatchedRuns: [dispatchedRun(1, "pending"), dispatchedRun(2, "pending")] },
         { dispatchedRuns: [dispatchedRun(1, "failure"), dispatchedRun(2, "pending")] },
-        { dispatchedRuns: [dispatchedRun(1, "failure"), dispatchedRun(2, "success")] },
-      ]);
-      assert.deepEqual(told, [
-        ["passed 1"],
-        ["suite 1 failure; 1 left"],
-        ["suite 2 success; 0 left"],
-      ]);
-    });
-
-    it("tells a second failure of the same suite, from a new run or a rerun", () => {
-      const { told } = follow([
-        { dispatchedRuns: [dispatchedRun(1, "pending")] },
-        { dispatchedRuns: [dispatchedRun(1, "failure")] },
         { dispatchedRuns: [dispatchedRun(1, "failure"), dispatchedRun(2, "failure")] },
         { dispatchedRuns: [dispatchedRun(1, "pending", 2), dispatchedRun(2, "failure")] },
         { dispatchedRuns: [dispatchedRun(1, "failure", 2), dispatchedRun(2, "failure")] },
+        // A lagging read of an earlier attempt is not news.
+        { dispatchedRuns: [dispatchedRun(1, "failure"), dispatchedRun(2, "failure")] },
+        { dispatchedRuns: [dispatchedRun(1, "failure", 2), dispatchedRun(2, "failure")] },
       ]);
       assert.deepEqual(told, [
-        ["passed 1"],
-        ["suite 1 failure; 0 left"],
-        ["suite 2 failure; 0 left"],
+        ["checks-passed"],
+        ["suite 1 failure"],
+        ["suite 2 failure"],
         [],
-        ["suite 1 failure; 0 left"],
+        ["suite 1 failure"],
+        [],
+        [],
       ]);
     });
 
@@ -797,7 +837,7 @@ describe("evaluatePullRequestWatch", () => {
         { checks: [gate("failure")], dispatchedRuns: [dispatchedRun(1, "pending")] },
         { checks: [gate("failure")], dispatchedRuns: [dispatchedRun(1, "success")] },
       ]);
-      assert.deepEqual(told, [["checks-failed"], [], ["suite 1 success; 0 left"]]);
+      assert.deepEqual(told, [["checks-failed"], [], ["suite 1 success"]]);
     });
 
     it("takes runs that finished before its first read as old news, but not a new head's", () => {
@@ -805,36 +845,72 @@ describe("evaluatePullRequestWatch", () => {
         { dispatchedRuns: [dispatchedRun(1, "failure")] },
         { headSha: "bbbbbbbbbb", dispatchedRuns: [dispatchedRun(2, "failure")] },
       ]);
-      assert.deepEqual(told, [["passed 1"], ["passed 1", "suite 2 failure; 0 left"]]);
+      assert.deepEqual(told, [["checks-passed"], ["checks-passed", "suite 2 failure"]]);
     });
 
-    it("says which runs failed and which are still running", () => {
-      const running = evaluatePullRequestWatch(
+    it("tells what a watch saved before it followed runs still owed", () => {
+      const saved = watch({
+        headSha: "aaaaaaaaaa",
+        passed: true,
+        passedChecks: ["gate"],
+        owedChecks: ["suite 1"],
+        checksPending: true,
+      });
+      const { told } = follow(
+        [{ dispatchedRuns: [dispatchedRun(1, "success"), dispatchedRun(2, "success")] }],
+        saved,
+      );
+      assert.deepEqual(told, [["suite 1 success"]]);
+    });
+
+    it("keeps a required check that links to such a run", () => {
+      const { told } = follow([
+        {
+          checks: [gate("success"), { ...gate("failure"), name: "suites", url: run(1) }],
+          dispatchedRuns: [dispatchedRun(1, "failure")],
+        },
+      ]);
+      assert.deepEqual(told, [["checks-failed", "checks-finished"]]);
+    });
+
+    it("keeps a thread waiting for its checks through an empty read beside a finished run", () => {
+      const { last } = follow([
+        { checks: [gate("pending")], dispatchedRuns: [dispatchedRun(1, "success")] },
+        { checks: [], dispatchedRuns: [dispatchedRun(1, "success")] },
+      ]);
+      assert.isTrue(last.checksPending);
+    });
+
+    it("never says the checks are done without naming what still runs", () => {
+      const report = evaluate(
         watch(),
         detail({
-          checks: [],
+          checks: [check("lint", "success")],
           dispatchedRuns: [dispatchedRun(1, "pending"), dispatchedRun(2, "pending")],
         }),
         noRemarks,
+        0,
       );
-      const report = evaluatePullRequestWatch(
-        running.next,
+      assert.include(
+        wakeOf(report).text,
+        "- All 1 check passed on aaaaaaa.\n- Still running: 2 workflow runs started by hand.",
+      );
+
+      const later = evaluate(
+        report.next,
         detail({
-          checks: [],
-          dispatchedRuns: [dispatchedRun(1, "failure"), dispatchedRun(2, "pending")],
+          headSha: "bbbbbbbbbb",
+          checks: [check("lint", "pending")],
+          dispatchedRuns: [],
         }),
         noRemarks,
+        0,
+        { runs: [dispatchedRun(1, "success"), dispatchedRun(2, "failure")], gone: [] },
       );
-      const wake = pullRequestWatchMessage({
-        number: 1,
-        url: "https://github.com/o/r/pull/1",
-        baseBranch: "main",
-        headSha: report.next.headSha,
-        report,
-      });
+      const wake = wakeOf(later);
       assert.include(
         wake.text,
-        `- Workflow runs started by hand finished on aaaaaaa, 1 still running:\n  - suite 1: failure ${run(1)}`,
+        `finished:\n  - suite 2: failure (on an earlier commit) ${run(2)}\n  - suite 1: success (on an earlier commit) ${run(1)}`,
       );
       assert.equal(wake.notification.outcome, "failed");
     });

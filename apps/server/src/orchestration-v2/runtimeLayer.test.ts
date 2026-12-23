@@ -7707,8 +7707,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  // regression: a read missed a running suite, so the watch forgot it and nobody heard it pass
-  it.effect("wakes for a run started by hand after a read that missed it", () =>
+  // regression: a push or a read that missed a running suite made the watch forget it
+  it.effect("wakes for a run started by hand after a push takes it off the head", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threadId = ThreadId.make("runtime-pull-request-watch-dispatched");
@@ -7749,7 +7749,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         url: "https://github.com/pingdotgg/t3code/actions/runs/1",
         attempt: 1,
       };
+      let headSha = "6074dd48ff";
       let dispatchedRuns: PullRequestDetail["dispatchedRuns"] = [{ ...suite, status: "pending" }];
+      let status: "pending" | "success" = "pending";
       const host = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -7757,6 +7759,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           // The host's own checks never change, so nothing prompts a read of the run's result.
           watchFingerprint: () => Effect.succeed({ status: "quiet", remarks: "none" }),
           invalidate: () => Effect.void,
+          dispatchedRun: ({ url }) => Effect.succeed({ ...suite, url, status }),
           detail: () =>
             Effect.sync(() => ({
               ...watchedPullRequestDetail({
@@ -7764,7 +7767,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 number: 16,
                 at: "2026-10-02T12:00:00.000Z",
               }),
-              headSha: "6074dd48ff",
+              headSha,
               checks: [
                 { name: "gate", status: "success", description: null, url: null, required: true },
                 // Hosts list an unfinished run here too, until it finishes.
@@ -7796,17 +7799,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       );
 
       yield* sweep;
+      headSha = "8e1f0c2b7a";
       dispatchedRuns = [];
       yield* sweep;
       yield* sweep;
       assert.lengthOf(yield* wakes, 0);
 
-      dispatchedRuns = [{ ...suite, status: "success" }];
+      status = "success";
       yield* sweep;
       yield* sweep;
       const told = yield* wakes;
       assert.lengthOf(told, 1);
-      assert.include(told[0]!.text, `macOS suite: success ${suite.url}`);
+      assert.include(told[0]!.text, `macOS suite: success (on an earlier commit) ${suite.url}`);
 
       yield* orchestrator.dispatch({
         type: "thread.pull-request.watch",

@@ -705,7 +705,7 @@ export const PullRequestDetail = Schema.Struct({
   workflowApprovalsRequired: Schema.optional(NonNegativeInt),
   /**
    * Finished ones included. Null when this read could not list them, absent where the host has
-   * none. Unfinished ones are also in `checks`.
+   * none or its credential cannot see them. Unfinished ones are also in `checks`.
    */
   dispatchedRuns: Schema.optional(Schema.NullOr(Schema.Array(PullRequestDispatchedRun))),
   /** Absent where the host has no merge queue or does not report one. */

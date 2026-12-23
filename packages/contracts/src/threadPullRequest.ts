@@ -131,7 +131,7 @@ export const ThreadPullRequestWatch = Schema.Struct({
   checksPending: Schema.optional(Schema.Boolean),
   /**
    * Runs started by hand that were seen on the head. One is owed until the agent is told how it
-   * finished, even through reads that miss it. Absent until a read lists them.
+   * finished, through pushes and reads that miss it. Absent until a read lists them.
    */
   dispatchedRuns: Schema.optional(
     Schema.Array(

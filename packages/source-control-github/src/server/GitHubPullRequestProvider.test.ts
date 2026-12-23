@@ -551,6 +551,50 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
   ),
 );
 
+it.effect.each([
+  { status: 502, dispatchedRuns: null },
+  { status: 403, dispatchedRuns: undefined },
+])("reports runs it cannot list ($status) as $dispatchedRuns", ({ status, dispatchedRuns }) =>
+  Effect.gen(function* () {
+    const provider = yield* make;
+    const detail = yield* provider.getChangeRequest({
+      cwd: "/w",
+      repository: "acme/web",
+      host: "github.com",
+      number: 7,
+    });
+
+    // A failed read is retried; without access to Actions there is nothing to retry.
+    expect(detail.dispatchedRuns).toBe(dispatchedRuns);
+    expect(detail.checks).toEqual(sameRepositoryChecks);
+  }).pipe(
+    Effect.provide(
+      Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+        getPullRequestDetail: () =>
+          Effect.succeed({ ...openDetail, isCrossRepository: false, checks: sameRepositoryChecks }),
+        listHeadWorkflowRuns: () =>
+          Effect.fail(
+            new GitHubRequestPolicy.GitHubApiResponseError({
+              host: "github.com",
+              operation: "listHeadWorkflowRuns",
+              status,
+            }),
+          ),
+        listWorkflowRunsRequiringApproval: () => Effect.succeed([]),
+        getViewerAccess: () =>
+          Effect.succeed({
+            canWrite: true,
+            canTriage: true,
+            canUpdate: true,
+            didAuthor: false,
+            mergeCapabilities: { merge: true, squash: true, rebase: true },
+            autoMergeAllowed: true,
+          }),
+      }),
+    ),
+  ),
+);
+
 it.effect("discovers workflow approval for a same-repository bot pull request", () =>
   Effect.gen(function* () {
     const provider = yield* make;

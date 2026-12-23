@@ -3340,6 +3340,37 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect("reads one workflow run, whatever its commit", () =>
+    Effect.gen(function* () {
+      const url = "https://github.com/acme/web/actions/runs/12";
+      mockedExecute.mockImplementation(() =>
+        Effect.succeed(
+          output(
+            encodeJson({
+              id: 12,
+              name: "ci",
+              html_url: url,
+              status: "completed",
+              conclusion: "timed_out",
+              run_attempt: 3,
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const run = yield* cli.getWorkflowRun({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        url,
+      });
+
+      expect(restCallsTo("actions/runs/")[0]?.path).toBe("repos/acme/web/actions/runs/12");
+      expect(run).toEqual({ name: "ci", status: "failure", url, attempt: 3 });
+    }),
+  );
+
   it.effect.each([true, false])(
     "refuses ambiguous workflow approval (fork: %s)",
     (isCrossRepository) =>
