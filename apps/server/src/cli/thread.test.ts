@@ -371,8 +371,10 @@ it.effect("--wait follows the sent run to its continuation's terminal status", (
 const laterRunReads = (
   laterRun: RunId,
   items: ReadonlyArray<{ readonly runId: RunId; readonly type: string }>,
+  pendingRequestCount = 0,
 ) => [
   {
+    thread: { pendingRequestCount },
     recentRuns: [
       { runId, ordinal: 1 },
       { runId: laterRun, ordinal: 2 },
@@ -424,9 +426,13 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const wakeRun = RunId.make("run-2");
-      const ownOnly = { recentRuns: [{ runId, ordinal: 1, status: "completed" }] };
+      const ownOnly = {
+        thread: { pendingRequestCount: 0 },
+        recentRuns: [{ runId, ordinal: 1, status: "completed" }],
+      };
       const withWake = (status: string) => [
         {
+          thread: { pendingRequestCount: 0 },
           recentRuns: [
             { runId, ordinal: 1, status: "completed" },
             { runId: wakeRun, ordinal: 2, status },
@@ -454,13 +460,7 @@ it.effect(
             resultRun: { runId: wakeRun, status: "completed" },
           },
         ],
-        t3_thread_read: [
-          ownOnly,
-          { thread: { pendingRequestCount: 0 } },
-          ownOnly,
-          ...withWake("running"),
-          ...withWake("completed"),
-        ],
+        t3_thread_read: [ownOnly, ownOnly, ...withWake("running"), ...withWake("completed")],
       });
 
       const fiber = yield* Effect.forkChild(waitForRun(tools, threadId, runId, true));
@@ -503,15 +503,17 @@ it.effect(
     }),
 );
 
-it.effect.each([false, true])(
-  "--wait records an interruption of its own work after another send (timeout first: %s)",
-  (timeout) =>
+it.effect.each([undefined, 0, 1])(
+  "--wait records an interruption of its own work after another send (pending on timeout: %s)",
+  (pending) =>
     Effect.gen(function* () {
       const sentRun = RunId.make("run-2");
       const { tools } = scriptedTools({
         t3_thread_wait: [
           { threadId, runId, status: "completed", timedOut: false },
-          ...(timeout ? [{ threadId, runId, status: "completed", timedOut: true }] : []),
+          ...(pending !== undefined
+            ? [{ threadId, runId, status: "completed", timedOut: true }]
+            : []),
           {
             threadId,
             runId,
@@ -520,10 +522,7 @@ it.effect.each([false, true])(
             resultRun: { runId, status: "interrupted" },
           },
         ],
-        t3_thread_read: [
-          ...laterRunReads(sentRun, [{ runId: sentRun, type: "user_message" }]),
-          { thread: { pendingRequestCount: 0 } },
-        ],
+        t3_thread_read: laterRunReads(sentRun, [{ runId: sentRun, type: "user_message" }], pending),
       });
       assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId, true), {
         type: "ended",
@@ -531,6 +530,21 @@ it.effect.each([false, true])(
         status: "interrupted",
       });
     }),
+);
+
+it.effect("--wait still surfaces a question on its own background wake", () =>
+  Effect.gen(function* () {
+    const { tools } = scriptedTools({
+      t3_thread_wait: [
+        { threadId, runId, status: "completed", timedOut: false },
+        { threadId, runId, status: "completed", timedOut: true },
+      ],
+      t3_thread_read: laterRunReads(RunId.make("run:own-wake"), [], 1),
+    });
+    assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId, true), {
+      type: "needs_input",
+    });
+  }),
 );
 
 it.effect("--wait stops when the thread waits for an answer instead of polling forever", () =>

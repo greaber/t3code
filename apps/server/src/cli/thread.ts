@@ -669,20 +669,23 @@ const runsAfter = Effect.fn("cli.thread.runsAfter")(function* (
   threadId: ThreadId,
   runId: RunId,
 ) {
-  const { recentRuns } = yield* tools.call(
+  const { recentRuns, thread } = yield* tools.call(
     "t3_thread_read",
     { threadId, limit: 1, runLimit: 50 },
     OrchestratorMcpThreadReadResult,
   );
   const own = recentRuns.find((run) => run.runId === runId);
-  if (own === undefined) return { later: [], sent: true };
+  if (own === undefined) return { later: [], sent: true, needsInput: false };
   const later = recentRuns.filter((run) => run.ordinal > own.ordinal);
-  if (later.length === 0) return { later, sent: false };
+  const pending = thread.pendingRequestCount > 0;
+  if (later.length === 0) return { later, sent: false, needsInput: pending };
   const { items } = yield* readTimeline(tools, threadId, "messages");
   const sent = items.some(
     (item) => item.type === "user_message" && later.some((run) => run.runId === item.runId),
   );
-  return { later, sent };
+  // A thread-wide question count can belong to a different send. Only act on it
+  // with the run list read alongside it, while this request still owns the thread.
+  return { later, sent, needsInput: pending && !sent };
 });
 
 /**
@@ -775,13 +778,7 @@ export const waitForRun = Effect.fn("cli.thread.waitForRun")(function* (
       return settled;
     }
     workOutlivedRun = true;
-    const { thread } = yield* tools.call(
-      "t3_thread_read",
-      { threadId, limit: 1, runLimit: 1 },
-      OrchestratorMcpThreadReadResult,
-    );
-    // Earlier runs have ended, so the request is on a run this one's work woke.
-    if (thread.pendingRequestCount > 0) return { type: "needs_input" } satisfies WaitOutcome;
+    if (after.needsInput) return { type: "needs_input" } satisfies WaitOutcome;
   }
 });
 

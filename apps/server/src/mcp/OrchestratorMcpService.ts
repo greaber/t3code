@@ -2101,7 +2101,15 @@ const make = Effect.gen(function* () {
             : undefined) ??
           null);
     const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
-    const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
+    // The latest terminal run on a reused thread can belong to a different helper.
+    const terminalTaskRuns =
+      terminalRun?.delegatedTaskId !== undefined && terminalRun.delegatedTaskId !== task.id
+        ? delegatedTaskRuns(childControls, terminalRun.delegatedTaskId)
+        : followupRuns?.some((run) => run.id === terminalRun?.id)
+          ? followupRuns
+          : undefined;
+    const terminalStatus =
+      terminalRun === undefined ? null : taskStatusForRun(terminalRun, terminalTaskRuns);
     const latestTerminalSummary = canExposeTaskRunResult(terminalRun)
       ? terminalRun.id === childRun?.id
         ? derivedResult
