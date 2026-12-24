@@ -1726,6 +1726,7 @@ it.effect("wakes a settled run whose native subagent ran on its own provider thr
       {
         kind: "subagent",
         label: "audit (id agent-thread)",
+        runId: settledRun,
         id: TurnItemId.make(`item:${threadId}:subagent`),
       },
     ]);

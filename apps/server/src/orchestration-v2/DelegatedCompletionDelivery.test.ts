@@ -5030,6 +5030,186 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
+    const seedRecoveredQuestion = (
+      child: { readonly childThreadId: ThreadId; readonly childRunId: RunId },
+      now: DateTime.Utc,
+    ) =>
+      Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const requestId = RuntimeRequestId.make(`request:question-answer:${child.childThreadId}`);
+        const nodeId = NodeId.make(`node:question-answer-request:${child.childThreadId}`);
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:seed-question-answer:${child.childThreadId}`),
+          events: [
+            {
+              id: EventId.make(`event:question-answer-request:${child.childThreadId}`),
+              type: "runtime-request.updated",
+              threadId: child.childThreadId,
+              nodeId,
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+            {
+              id: EventId.make(`event:question-answer-item:${child.childThreadId}`),
+              type: "turn-item.updated",
+              threadId: child.childThreadId,
+              nodeId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`turn-item:question-answer:${child.childThreadId}`),
+                type: "user_input_request",
+                threadId: child.childThreadId,
+                runId: child.childRunId,
+                nodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 0,
+                status: "waiting",
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                requestId,
+                questions: [
+                  { id: "color", header: "Color", question: "Which color?", options: [] },
+                ],
+              },
+            },
+          ],
+        });
+
+        return requestId;
+      });
+
+    it.effect.each(["answer", "stop", "dismiss"] as const)(
+      "holds an original child with a recovered question until %s",
+      (resolution) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const parentThreadId = ThreadId.make(`thread:question-open-parent:${resolution}`);
+          const projectId = ProjectId.make(`project:question-open:${resolution}`);
+          const parentRunId = RunId.make(`run:question-open-parent:${resolution}`);
+          const rootNodeId = NodeId.make(`node:question-open-parent:${resolution}`);
+          yield* seedParentWithTerminalTask({
+            threadId: parentThreadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId,
+            taskId: NodeId.make(`node:question-open-seed:${resolution}`),
+            deliveryState: "acknowledged",
+            now,
+          });
+          const child = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: `question-open-child:${resolution}`,
+            completionWake: "always",
+            continuationPending: false,
+            now,
+          });
+          const requestId = yield* seedRecoveredQuestion(child, now);
+          if (resolution === "stop") {
+            const run = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs[0]!;
+            yield* eventSink.write({
+              events: [
+                {
+                  type: "run.updated",
+                  threadId: child.childThreadId,
+                  runId: run.id,
+                  id: EventId.make("event:question-stop-root"),
+                  occurredAt: now,
+                  payload: {
+                    ...run,
+                    rootNodeId: NodeId.make("node:question-stop-root"),
+                    providerThreadId: parentProviderThreadId(child.childThreadId),
+                  },
+                },
+              ],
+            });
+          }
+          yield* orchestrator.recoverDelegatedTasks;
+          const readTask = orchestrator
+            .getThreadProjection(parentThreadId)
+            .pipe(
+              Effect.map((parent) => parent.subagents.find((task) => task.id === child.taskId)!),
+            );
+          assert.isNull((yield* readTask).result);
+          assert.isTrue(yield* orchestrator.delegatedTaskResultPending(child.childThreadId));
+          if (resolution !== "answer") {
+            const afterSequence = yield* eventSink.latestSequence();
+            if (resolution === "stop") {
+              const stopped = yield* orchestrator
+                .awaitRunInterrupt(child.childThreadId, child.childRunId)
+                .pipe(Effect.forkScoped({ startImmediately: true }));
+              yield* orchestrator.dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make("command:stop-question"),
+                threadId: child.childThreadId,
+                stopDelegatedTasks: false,
+              });
+              yield* Fiber.join(stopped);
+            } else {
+              const request = (yield* orchestrator.getThreadProjection(
+                child.childThreadId,
+              )).runtimeRequests.find((r) => r.id === requestId)!;
+              yield* eventSink.write({
+                events: [
+                  {
+                    type: "runtime-request.updated",
+                    threadId: child.childThreadId,
+                    id: EventId.make("event:question-dismissed"),
+                    occurredAt: now,
+                    nodeId: request.nodeId,
+                    payload: { ...request, status: "cancelled", resolvedAt: now },
+                  },
+                ],
+              });
+            }
+            yield* eventSink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" &&
+                  event.payload.id === child.taskId &&
+                  event.payload.result !== null,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+            assert.isFalse(yield* orchestrator.delegatedTaskResultPending(child.childThreadId));
+            return;
+          }
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`command:question-open:${resolution}`),
+            threadId: child.childThreadId,
+            requestId,
+            answers: { color: "Blue" },
+          });
+          const answerRun = (yield* orchestrator.getThreadProjection(
+            child.childThreadId,
+          )).runs.find((run) => run.userMessageId === MessageId.make(`async-answer:${requestId}`));
+          assert.isDefined(answerRun);
+          assert.isUndefined(answerRun?.delegatedTaskId);
+          assert.isNull((yield* readTask).result);
+        }),
+    );
+
     it.effect("serializes a recovered child answer with its parent and tracks the follow-up", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5080,60 +5260,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             },
           ],
         });
-        const requestId = RuntimeRequestId.make("request:question-answer");
-        const nodeId = NodeId.make("node:question-answer-request");
-        yield* eventSink.write({
-          commandId: CommandId.make("command:seed-question-answer"),
-          events: [
-            {
-              id: EventId.make("event:question-answer-request"),
-              type: "runtime-request.updated",
-              threadId: child.childThreadId,
-              nodeId,
-              occurredAt: now,
-              payload: {
-                id: requestId,
-                nodeId,
-                providerTurnId: null,
-                nativeRequestRef: null,
-                kind: "user_input",
-                status: "pending",
-                responseCapability: { type: "message" },
-                createdAt: now,
-                resolvedAt: null,
-              },
-            },
-            {
-              id: EventId.make("event:question-answer-item"),
-              type: "turn-item.updated",
-              threadId: child.childThreadId,
-              nodeId,
-              occurredAt: now,
-              payload: {
-                id: TurnItemId.make("turn-item:question-answer"),
-                type: "user_input_request",
-                threadId: child.childThreadId,
-                runId: child.childRunId,
-                nodeId,
-                providerThreadId: null,
-                providerTurnId: null,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 0,
-                status: "waiting",
-                title: null,
-                startedAt: now,
-                completedAt: null,
-                updatedAt: now,
-                requestId,
-                questions: [
-                  { id: "color", header: "Color", question: "Which color?", options: [] },
-                ],
-              },
-            },
-          ],
-        });
-
+        const requestId = yield* seedRecoveredQuestion(child, now);
         const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
         const parentHeld = yield* Deferred.make<void>();
         const releaseParent = yield* Deferred.make<void>();

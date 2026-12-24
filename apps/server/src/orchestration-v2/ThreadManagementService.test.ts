@@ -713,6 +713,96 @@ it.effect(
     }),
 );
 
+it.effect.each(["unrelated", "silent wake", "command owner", "question"] as const)(
+  "a named wait only returns its own final report (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:scoped");
+      const threadId = ThreadId.make("thread:scoped");
+      const run = (ordinal: number, extra: object = {}) =>
+        ({
+          id: RunId.make("run:scoped:" + ordinal),
+          ordinal,
+          status: "completed",
+          startedAt: DateTime.makeUnsafe(ordinal * 1000),
+          completedAt: DateTime.makeUnsafe(ordinal * 1000 + 100),
+          userMessageId: "message:" + ordinal,
+          ...extra,
+        }) as unknown as OrchestrationV2Run;
+      const first = run(1, scenario === "question" ? { status: "cancelled" } : {});
+      const second = run(
+        2,
+        scenario === "command owner"
+          ? {
+              restartCancelledBackgroundWork: [
+                { kind: "shell", label: "build", awaited: true, runId: first.id },
+              ],
+            }
+          : {},
+      );
+      const third = run(
+        3,
+        scenario === "command owner" ? { restartContinuationOfRunId: second.id } : {},
+      );
+      const runs = [first, second, third];
+      const messages = runs.map(({ id, userMessageId }, i) => ({
+        runId: id,
+        id: scenario === "question" && i === 2 ? "async-answer:request:color" : userMessageId,
+        ...(scenario === "silent wake" && i === 2
+          ? { notification: { source: { kind: "system" }, sourceRunId: first.id } }
+          : {}),
+      }));
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            restartContinuationPending: () => Effect.succeed(false),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            streamStoredEventsFrom: () => Stream.never,
+            getThreadRecords: (_id, _fields, filter) =>
+              Effect.succeed({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs,
+                providerThreads: [],
+                runtimeRequests: [],
+                subagents: [],
+                messages: filter?.monitorNotificationsOnly
+                  ? []
+                  : messages.filter(
+                      (m) => !filter?.messageRunIds || filter.messageRunIds.includes(m.runId),
+                    ),
+                turnItems: filter?.turnItemRequestIds
+                  ? [{ type: "user_input_request", requestId: "request:color", runId: first.id }]
+                  : filter?.turnItemRunIds?.includes(first.id)
+                    ? [{ type: "assistant_message", text: "The build passed." }]
+                    : [],
+              } as unknown as OrchestrationV2ThreadProjection),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+      const reply = yield* service.waitForThread({
+        projectId,
+        threadId,
+        runId: first.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(reply).toMatchObject({
+        timedOut: false,
+        run: { id: first.id },
+        resultRun: {
+          id: scenario === "command owner" || scenario === "question" ? third.id : first.id,
+        },
+      });
+    }),
+);
+
 it.effect("waitForThread settles delegated work on a thread rolled back past its only run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-rolled-back");
