@@ -258,6 +258,7 @@ export function restartContinuationBlocked(
   if (
     !settled &&
     turn !== undefined &&
+    isDeliveredProviderTurn(turn) &&
     (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
   )
     return true;

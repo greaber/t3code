@@ -1214,14 +1214,27 @@ it.effect("continues again after a continuation fails before its prompt", () =>
       status: "failed",
       restartContinuationOfRunId: runId,
     };
-    const dispatches = yield* continuationDispatches(
-      { ...cut, runs: [...cut.runs, failedStart] } as unknown as OrchestrationV2ThreadProjection,
-      failedStart.id,
-    );
-    assert.deepEqual(
-      dispatches.map((command) => command.restartContinuationOfRunId),
-      [failedStart.id],
-    );
+    const dropped = {
+      ...cut.providerTurns[0]!,
+      id: ProviderTurnId.make("turn:dropped"),
+      runAttemptId: failedStart.activeAttemptId,
+      status: "failed" as const,
+      promptDropped: true as const,
+    };
+    for (const providerTurns of [cut.providerTurns, [...cut.providerTurns, dropped]]) {
+      const dispatches = yield* continuationDispatches(
+        {
+          ...cut,
+          providerTurns,
+          runs: [...cut.runs, failedStart],
+        } as unknown as OrchestrationV2ThreadProjection,
+        failedStart.id,
+      );
+      assert.deepEqual(
+        dispatches.map((command) => command.restartContinuationOfRunId),
+        [failedStart.id],
+      );
+    }
   }),
 );
 
