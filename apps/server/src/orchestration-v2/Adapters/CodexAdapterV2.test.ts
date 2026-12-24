@@ -1503,7 +1503,7 @@ describe("CodexAdapterV2 process exit", () => {
           .pipe(Effect.tap(() => Effect.sync(() => assert.equal(runningAgents, 1)))),
       );
       assert.equal(runningAgents, 0);
-    }).pipe(Effect.provide(factoryLayer));
+    }).pipe(Effect.provide(factoryLayer.pipe(Layer.provide(NodeServices.layer))));
   });
 });
 

@@ -9329,7 +9329,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         })
         .pipe(Effect.result);
       assert.equal(steer._tag, "Failure");
-      assert.equal(steer.failure._tag, "ProviderAdapterSteerDeclinedError");
+      if (steer._tag === "Failure")
+        assert.equal(steer.failure._tag, "ProviderAdapterSteerDeclinedError");
       assert.lengthOf(harness.offeredMessages, 1);
     }).pipe(
       Effect.provide(

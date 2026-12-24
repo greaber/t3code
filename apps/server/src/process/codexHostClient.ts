@@ -36,6 +36,8 @@ interface Credential {
 }
 
 export interface CodexHostConnection {
+  /** Absent on older hosts. Used only to identify the running program. */
+  readonly launcherPid?: number;
   readonly socketPath: string;
   readonly metadata: unknown;
   register(input: Credential & { threadId: string }): Promise<Credential>;
@@ -561,6 +563,12 @@ async function connectHost(paths: HostPaths, handshake: HostRequest): Promise<Ho
     let cancelling: Promise<boolean> | undefined;
     return {
       socketPath: paths.native,
+      ...("launcherPid" in response &&
+      typeof response.launcherPid === "number" &&
+      Number.isSafeInteger(response.launcherPid) &&
+      response.launcherPid > 0
+        ? { launcherPid: response.launcherPid }
+        : {}),
       metadata,
       keepsRequests,
       async register(input) {

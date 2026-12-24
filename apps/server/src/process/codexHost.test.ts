@@ -329,6 +329,8 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
     await host.close();
     const next = await test.open({ adopt: true });
     expect(next.metadata).toEqual(metadata);
+    expect(next.launcherPid).toBeGreaterThan(0);
+    expect(next.launcherPid).toEqual(host.launcherPid);
   });
 
   it("only lets one controller reclaim a parked native process and its relay", async () => {
