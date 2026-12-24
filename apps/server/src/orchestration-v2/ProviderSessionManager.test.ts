@@ -530,6 +530,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       readonly providerSessionId: ProviderSessionId;
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
+    readonly programReplaced?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -657,6 +658,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.backgroundTasksEndWithProcess === false
             ? {}
             : { backgroundTasksEndWithProcess: true as const }),
+          ...(options.programReplaced === undefined
+            ? {}
+            : { programReplaced: options.programReplaced }),
           ...(options.hasPendingBackgroundWork === undefined
             ? {}
             : { hasPendingBackgroundWork: options.hasPendingBackgroundWork }),
@@ -739,6 +743,7 @@ function layerTest(input: {
     readonly armed: Ref.Ref<boolean>;
     readonly paused: Deferred.Deferred<void>;
   };
+  readonly programReplaced?: Effect.Effect<boolean>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
@@ -795,6 +800,7 @@ function layerTest(input: {
       ...(input.startupPhase === undefined ? {} : { startupPhase: input.startupPhase }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+      ...(input.programReplaced === undefined ? {} : { programReplaced: input.programReplaced }),
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
         : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
@@ -1431,6 +1437,66 @@ it.effect("ProviderSessionManagerV2 releases sessions when their provider instan
       Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, eventStreamsEnded, retired })),
     );
   }),
+);
+
+it.effect(
+  "a replaced program reopens a shared session unless another thread is starting on it",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const replaced = yield* Ref.make(false);
+      const background = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const open = Effect.fnUntraced(function* (name: string) {
+          const threadId = ThreadId.make(`thread-provider-session-manager-${name}`);
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+          });
+          return Effect.gen(function* () {
+            return yield* manager.open({
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy,
+              useScope: yield* Effect.scope,
+            });
+          });
+        });
+        const openFirst = Effect.scoped(yield* open("first"));
+        const openSecond = yield* open("second");
+        const original = yield* openFirst;
+        yield* Ref.set(replaced, true);
+        yield* Ref.set(background, true);
+        assert.strictEqual(yield* openFirst, original);
+        yield* Ref.set(background, false);
+        const reopened = yield* openFirst;
+        assert.notStrictEqual(reopened, original);
+        yield* Ref.set(replaced, false);
+        yield* Effect.gen(function* () {
+          assert.strictEqual(yield* openSecond, reopened);
+          yield* Ref.set(replaced, true);
+          assert.strictEqual(yield* openFirst, reopened);
+        }).pipe(Effect.scoped);
+        // The second thread's start ended without a turn.
+        assert.notStrictEqual(yield* openFirst, reopened);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            programReplaced: Ref.get(replaced),
+            hasPendingBackgroundWork: Ref.get(background),
+          }),
+        ),
+      );
+    }),
 );
 
 it.effect("an update waits for a busy shared runtime to close before replacing its tools", () =>

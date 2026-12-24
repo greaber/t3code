@@ -2,6 +2,7 @@ import {
   isDeliveredProviderTurn,
   latestProviderTurnForAttempt,
   type NodeId,
+  type RunId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderThread,
@@ -46,6 +47,7 @@ export function cancelledTurnItemWork(
   item: OrchestrationV2TurnItem,
   resumeId?: string,
 ): Work | undefined {
+  const owner = item.runId === null ? {} : { runId: item.runId };
   switch (item.type) {
     case "subagent": {
       const nativeId =
@@ -62,6 +64,7 @@ export function cancelledTurnItemWork(
               : ` (id ${nativeId})`,
         ),
         id: item.id,
+        ...owner,
       };
     }
     case "command_execution":
@@ -70,6 +73,7 @@ export function cancelledTurnItemWork(
         label: compactLabel(item.input) ?? compactLabel(item.title) ?? "background command",
         id: item.id,
         ...(item.completionWake === "always" ? { awaited: true as const } : {}),
+        ...owner,
       };
     case "dynamic_tool": {
       const monitor =
@@ -80,6 +84,7 @@ export function cancelledTurnItemWork(
         kind: monitor ? "monitor" : "task",
         label: compactLabel(item.title) ?? compactLabel(item.toolName) ?? "background tool",
         id: item.id,
+        ...owner,
       };
     }
     default:
@@ -115,11 +120,13 @@ function restartWorkKind(task: OrchestrationV2PendingBackgroundTask): Work["kind
 }
 
 export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTask): Work {
+  const owner = task.runId === undefined ? {} : { runId: task.runId };
   if (task.parentTaskId !== undefined) {
     return {
       kind: "subagent",
       label: labelWithId(task.description, "background task", ` (subagent ${task.parentTaskId})`),
       id: task.parentTaskId,
+      ...owner,
     };
   }
   const kind = restartWorkKind(task);
@@ -132,6 +139,7 @@ export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTa
       ) ?? "background task",
     id: task.taskId,
     ...(task.awaited === true ? { awaited: true as const } : {}),
+    ...owner,
   };
 }
 
@@ -258,6 +266,7 @@ export function restartContinuationBlocked(
   if (
     !settled &&
     turn !== undefined &&
+    isDeliveredProviderTurn(turn) &&
     (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
   )
     return true;
@@ -317,11 +326,32 @@ export function isAwaitedWork(work: Pick<Work, "kind" | "awaited">): boolean {
   return work.awaited === true || (work.kind !== "shell" && work.kind !== "monitor");
 }
 
+/**
+ * Lost work is recorded on the latest run, whose continuation restarts it. This tells whether that
+ * continuation restarts awaited work of the given runs, so their wait stays open for it.
+ */
+export function carriesAwaitedWorkOf(
+  source: Pick<OrchestrationV2Run, "restartCancelledBackgroundWork">,
+  owns: (runId: RunId) => boolean,
+): boolean {
+  return (source.restartCancelledBackgroundWork ?? []).some(
+    (work) => work.runId !== undefined && isAwaitedWork(work) && owns(work.runId),
+  );
+}
+
 export function runOutcome(
-  run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork">,
+  run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork"> & {
+    readonly id?: RunId;
+  },
+  owns = (id: RunId) => run.id === undefined || run.id === id,
 ): OrchestrationV2Run["status"] {
+  // A completed run can carry a restart note solely on behalf of another request.
   return (run.status === "completed" || run.status === "cancelled") &&
-    (run.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
+    (run.restartCancelledBackgroundWork ?? []).some(
+      (work) =>
+        isAwaitedWork(work) &&
+        (run.status === "cancelled" || work.runId === undefined || owns(work.runId)),
+    )
     ? "interrupted"
     : run.status;
 }
@@ -420,13 +450,23 @@ export function delegatedTaskAwaitsWork(
   );
 }
 
-/** A follow-up task's latest run, passing over queued work it no longer waits on, as the original task does. */
+/**
+ * A follow-up task's latest run, passing over queued work it no longer waits on, as the original
+ * task does. A held answer to its question is still its next work; a cancelled task passes no
+ * messages, as it waits for none.
+ */
 export function delegatedTaskResultRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
+  messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "runId">>,
 ): OrchestrationV2Run | undefined {
+  const answerRunIds = new Set(
+    messages.flatMap((message) => (message.id.startsWith("async-answer:") ? [message.runId] : [])),
+  );
   const taskRuns = runs.toSorted((a, b) => b.ordinal - a.ordinal);
   const awaited = taskRuns.filter(
-    (run) => !cancelledBeforeStart(run) && !(run.status === "queued" && run.queueHeld === true),
+    (run) =>
+      !cancelledBeforeStart(run) &&
+      !(run.status === "queued" && run.queueHeld === true && !answerRunIds.has(run.id)),
   );
   // Executing work reports the task's state; a reordered queue can finish a newer run before an older one.
   const executing = awaited.find((run) =>
@@ -483,12 +523,27 @@ export function continuationStartRetryDelayMs(
   return CONTINUATION_START_RETRY_DELAYS_MS[failedStarts - 1];
 }
 
+/** When a later, unrelated run carries the note, report for the latest owner of the
+ * lost work. A prompt cut mid-turn or awaiting its own work retains the report. */
+export function otherRestartReportOwners(
+  source: OrchestrationV2Run,
+  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
+) {
+  if (!isRestartNoteSource(source, providerTurns)) return [];
+  const ids = (source.restartCancelledBackgroundWork ?? [])
+    .filter(isAwaitedWork)
+    .map((work) => work.runId ?? source.id);
+  return ids.includes(source.id) ? [] : ids;
+}
+
 export function latestRestartContinuation(
   runs: ReadonlyArray<OrchestrationV2Run>,
   run: OrchestrationV2Run,
+  ownsReport?: (source: OrchestrationV2Run) => boolean,
 ): OrchestrationV2Run {
   let current = run;
   for (let hops = 0; hops < runs.length; hops++) {
+    if (ownsReport && !ownsReport(current)) break;
     const next = runs.find((candidate) => candidate.restartContinuationOfRunId === current.id);
     if (next === undefined) break;
     current = next;

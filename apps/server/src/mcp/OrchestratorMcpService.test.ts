@@ -423,6 +423,34 @@ describe("OrchestratorMcpService", () => {
         const chained = yield* service.taskStatus(scope, taskId);
         assert.isNull(chained.latestTerminalRunId);
         assert.isNull(chained.latestTerminalStatus);
+
+        // A restart can leave one helper's lost command on a different helper's finished turn.
+        const earlier = { ...childProjection.runs[0]!, status: "completed" as const };
+        const other = NodeId.make("node:other-helper");
+        for (const [source, carrier, expected] of [
+          [other, taskId, "completed"],
+          [taskId, taskId, "interrupted"],
+          [taskId, other, "completed"],
+        ] as const) {
+          childRuns = [
+            { ...earlier, delegatedTaskId: source },
+            {
+              ...earlier,
+              id: continuationRunId,
+              delegatedTaskId: carrier,
+              ordinal: 2,
+              startedAt: DateTime.makeUnsafe("2026-10-03T10:06:00Z"),
+              completedAt: DateTime.makeUnsafe("2026-10-03T10:07:00Z"),
+              restartCancelledBackgroundWork: [
+                { kind: "shell", label: "build", awaited: true, runId: cutRunId },
+              ],
+            },
+          ];
+          const carried = yield* service.taskStatus(scope, taskId);
+          assert.equal(carried.latestTerminalRunId, continuationRunId);
+          if (carrier === taskId) assert.equal(carried.status, expected);
+          assert.equal(carried.latestTerminalStatus, expected);
+        }
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
   );

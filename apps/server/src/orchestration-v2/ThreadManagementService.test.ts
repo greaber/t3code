@@ -37,6 +37,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { runOutcome } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
@@ -711,6 +712,239 @@ it.effect(
         .pipe(Effect.flip);
       expect(again.message).toContain("not asked for a result");
     }),
+);
+
+it.effect.each([
+  "unrelated",
+  "silent wake",
+  "silent delivery",
+  "silent grandchild",
+  "untagged wake",
+  "only one request",
+  "command wake lost second job",
+  "overlapping untagged wake",
+  "steered delivery",
+  "command owner",
+  "interrupted carrier",
+  "shared commands",
+  "two earlier owners",
+  "question",
+] as const)("a named wait only returns its own final report (%s)", (scenario) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:scoped");
+    const threadId = ThreadId.make("thread:scoped");
+    const run = (ordinal: number, extra: object = {}) =>
+      ({
+        id: RunId.make("run:scoped:" + ordinal),
+        requestedAt: DateTime.makeUnsafe(ordinal * 1000),
+        ordinal,
+        status: "completed",
+        startedAt: DateTime.makeUnsafe(ordinal * 1000),
+        completedAt: DateTime.makeUnsafe(ordinal * 1000 + 100),
+        userMessageId: "message:" + ordinal,
+        ...extra,
+      }) as unknown as OrchestrationV2Run;
+    const reused = scenario === "untagged wake" || scenario === "overlapping untagged wake";
+    const single = scenario === "only one request";
+    const declined = scenario === "command wake lost second job";
+    const first = run(
+      1,
+      scenario === "question"
+        ? { status: "cancelled" }
+        : scenario === "silent grandchild"
+          ? { delegatedTaskId: "task:followup" }
+          : scenario === "overlapping untagged wake"
+            ? { completedAt: DateTime.makeUnsafe(3100) }
+            : {},
+    );
+    const restart =
+      declined ||
+      scenario === "command owner" ||
+      scenario === "interrupted carrier" ||
+      scenario === "shared commands" ||
+      scenario === "two earlier owners";
+    const other = run(2);
+    const second = run(
+      3,
+      restart
+        ? {
+            ...(scenario === "interrupted carrier"
+              ? { status: "cancelled", activeAttemptId: "attempt:2" }
+              : {}),
+            restartCancelledBackgroundWork: [
+              { kind: "shell", label: "build", awaited: true, runId: first.id },
+              ...(scenario === "shared commands" || scenario === "two earlier owners"
+                ? [
+                    {
+                      kind: "shell",
+                      label: "test",
+                      awaited: true,
+                      runId: scenario === "shared commands" ? RunId.make("run:scoped:3") : other.id,
+                    },
+                  ]
+                : []),
+            ],
+          }
+        : {},
+    );
+    const third = run(4, restart ? { restartContinuationOfRunId: second.id } : {});
+    let pending = scenario === "two earlier owners";
+    const runs = pending
+      ? [first, other, second]
+      : declined
+        ? [first, second]
+        : single
+          ? [first, third]
+          : [first, second, third];
+    const messages = runs.map(({ id, userMessageId }, i) => ({
+      runId: id,
+      id: scenario === "question" && i === 2 ? "async-answer:request:color" : userMessageId,
+      ...((scenario === "silent delivery" ||
+        scenario === "silent grandchild" ||
+        scenario === "steered delivery") &&
+      i === 2
+        ? { delegatedCompletion: { parentRunId: first.id } }
+        : {}),
+      ...((single || reused) && id === third.id
+        ? { notification: { source: { kind: "command" } } }
+        : {}),
+      ...(declined && id === second.id
+        ? { notification: { source: { kind: "command" }, sourceRunId: first.id } }
+        : {}),
+      ...(scenario === "silent wake" && i === 2
+        ? { notification: { source: { kind: "system" }, sourceRunId: first.id } }
+        : {}),
+    }));
+    if (scenario === "steered delivery") messages.push({ id: "message:steer", runId: third.id });
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: (source) =>
+            Effect.succeed(pending && source.id === second.id),
+          awaitRestartContinuation: () => Effect.never,
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: () => Stream.never,
+          getThreadRecords: (_id, _fields, filter) =>
+            Effect.succeed({
+              thread: { id: threadId, projectId, deletedAt: null },
+              runs,
+              providerThreads: [],
+              providerTurns:
+                scenario === "interrupted carrier"
+                  ? [{ runAttemptId: "attempt:2", status: "cancelled" }]
+                  : [],
+              runtimeRequests: [],
+              subagents: [],
+              messages: filter?.monitorNotificationsOnly
+                ? []
+                : messages.filter(
+                    (m) => !filter?.messageRunIds || filter.messageRunIds.includes(m.runId),
+                  ),
+              turnItems: filter?.turnItemRequestIds
+                ? [{ type: "user_input_request", requestId: "request:color", runId: first.id }]
+                : ((single || reused) && filter?.turnItemRunIds?.includes(third.id)) ||
+                    (declined && filter?.turnItemRunIds?.includes(second.id)) ||
+                    filter?.turnItemRunIds?.includes(first.id)
+                  ? [{ type: "assistant_message", text: "The build passed." }]
+                  : [],
+            } as unknown as OrchestrationV2ThreadProjection),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const wait = service.waitForThread({
+      projectId,
+      threadId,
+      runId: first.id,
+      untilDelegatedWorkSettled: true,
+      timeoutMs: 1000,
+    });
+    if (pending) {
+      const current = yield* wait.pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect((yield* Fiber.join(current)).timedOut).toBe(true);
+      pending = false;
+      runs.push({ ...third, status: "running", completedAt: null });
+      const active = yield* wait.pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect((yield* Fiber.join(active)).timedOut).toBe(true);
+      runs[runs.length - 1] = third;
+      // Only the latest command owner receives this shared report.
+      const owner = yield* service.waitForThread({
+        projectId,
+        threadId,
+        runId: other.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(owner.resultRun).toMatchObject({ id: third.id, status: "completed" });
+    }
+    const reply = yield* wait;
+    if (declined) {
+      // The first job woke the agent. The second was cut before it could report.
+      const whole = yield* service.waitForThread({
+        projectId,
+        threadId,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect([runOutcome(reply.resultRun!), runOutcome(whole.resultRun!)]).toEqual([
+        "interrupted",
+        "interrupted",
+      ]);
+      return;
+    }
+    const unconfirmed = restart && scenario !== "command owner";
+    expect(reply).toMatchObject({
+      timedOut: false,
+      run: { id: first.id },
+      resultRun: {
+        status: unconfirmed ? "interrupted" : "completed",
+        id:
+          single ||
+          scenario === "command owner" ||
+          scenario === "question" ||
+          scenario === "steered delivery"
+            ? third.id
+            : first.id,
+      },
+    });
+    if (reused) {
+      // An earlier command may outlive its turn even if the turns never overlapped.
+      const latest = yield* service.waitForThread({
+        projectId,
+        threadId,
+        runId: second.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(latest.resultRun?.id).toBe(second.id);
+    }
+    if (restart) {
+      const carrier = yield* service.waitForThread({
+        projectId,
+        threadId,
+        runId: second.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(runOutcome(carrier.run!)).toBe("completed");
+      expect(runOutcome(carrier.resultRun!)).toBe("completed");
+      const expected =
+        scenario === "command owner" || scenario === "two earlier owners" ? second.id : third.id;
+      expect(carrier).toMatchObject({
+        timedOut: false,
+        run: { id: expected },
+        resultRun: { id: expected },
+      });
+    }
+  }),
 );
 
 it.effect("waitForThread settles delegated work on a thread rolled back past its only run", () =>

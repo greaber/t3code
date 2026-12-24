@@ -460,9 +460,9 @@ it.effect.each(["running", "waiting"])(
         {
           runId,
           restartCancelledBackgroundWork: [
-            { kind: "subagent", label: "Sleeper (id agent-1)", id: "item:native" },
+            { kind: "subagent", label: "Sleeper (id agent-1)", id: "item:native", runId },
             ...(status === "waiting"
-              ? [{ kind: "shell" as const, label: "ls", id: "item:shell" }]
+              ? [{ kind: "shell" as const, label: "ls", id: "item:shell", runId }]
               : []),
           ],
         },
@@ -812,7 +812,9 @@ it.effect.each([
         );
         const note = events.find((event) => event.type === "run.background-work-cancelled");
         assert.equal(note?.runId, runId);
-        assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [background.work]);
+        assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [
+          { ...background.work, runId },
+        ]);
         if (status === "completed")
           assert.isFalse(
             events.some((event) => event.type === "run.updated" && event.runId === runId),
@@ -1214,14 +1216,27 @@ it.effect("continues again after a continuation fails before its prompt", () =>
       status: "failed",
       restartContinuationOfRunId: runId,
     };
-    const dispatches = yield* continuationDispatches(
-      { ...cut, runs: [...cut.runs, failedStart] } as unknown as OrchestrationV2ThreadProjection,
-      failedStart.id,
-    );
-    assert.deepEqual(
-      dispatches.map((command) => command.restartContinuationOfRunId),
-      [failedStart.id],
-    );
+    const dropped = {
+      ...cut.providerTurns[0]!,
+      id: ProviderTurnId.make("turn:dropped"),
+      runAttemptId: failedStart.activeAttemptId,
+      status: "failed" as const,
+      promptDropped: true as const,
+    };
+    for (const providerTurns of [cut.providerTurns, [...cut.providerTurns, dropped]]) {
+      const dispatches = yield* continuationDispatches(
+        {
+          ...cut,
+          providerTurns,
+          runs: [...cut.runs, failedStart],
+        } as unknown as OrchestrationV2ThreadProjection,
+        failedStart.id,
+      );
+      assert.deepEqual(
+        dispatches.map((command) => command.restartContinuationOfRunId),
+        [failedStart.id],
+      );
+    }
   }),
 );
 

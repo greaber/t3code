@@ -140,6 +140,7 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as CodexHost from "../../process/codexHostClient.ts";
+import { watchCodexProgram } from "../../process/codexProgram.ts";
 import { connectCodexSocket } from "../../process/codexSocket.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
@@ -2136,6 +2137,7 @@ export interface CodexAppServerClientFactoryShape {
       readonly host?: CodexHost.CodexHostConnection;
       readonly intake?: Latch.Latch;
       readonly programs?: Effect.Effect<readonly string[] | undefined>;
+      readonly watchProgram?: Effect.Effect<Effect.Effect<boolean>>;
     },
     ProviderAdapter.ProviderAdapterOpenSessionError,
     Scope.Scope
@@ -2512,12 +2514,14 @@ export const layerAppServerClientFactory: Layer.Layer<
   CodexAppServerClientFactory,
   never,
   | ChildProcessSpawner.ChildProcessSpawner
+  | FileSystem.FileSystem
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
 > = Layer.effect(
   CodexAppServerClientFactory,
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const fileSystem = yield* FileSystem.FileSystem;
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
@@ -2600,6 +2604,9 @@ export const layerAppServerClientFactory: Layer.Layer<
               ...(yield* connectCodexSocket(host.socketPath, clientOptions, intake.await)),
               host,
               intake,
+              ...(host.launcherPid === undefined
+                ? {}
+                : { watchProgram: watchCodexProgram(host.launcherPid, fileSystem, spawner) }),
               programs: agentScope.codexPrograms?.(host.socketPath) ?? Effect.undefined,
             };
           });
@@ -2632,9 +2639,12 @@ export const layerAppServerClientFactory: Layer.Layer<
           ),
         );
         const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
-        return yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
-          Effect.provide(context),
-        );
+        return {
+          ...(yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+            Effect.provide(context),
+          )),
+          watchProgram: watchCodexProgram(handle.pid, fileSystem, spawner),
+        };
       }),
     });
   }),
@@ -2957,6 +2967,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         >(undefined);
         // Codex rejects a second initialize on the shared app-server.
         const initializePermit = yield* Semaphore.make(1);
+        let programReplaced = Effect.succeed(false);
         const ensureInitialized = initializePermit.withPermit(
           Effect.gen(function* () {
             const alreadyInitialized = yield* Ref.get(initialized);
@@ -3017,6 +3028,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
             if (refused) return yield* refused;
             yield* client.notify("initialized", undefined);
+            // Capture the native file after the launcher has started it, off the turn-start path.
+            if (client.watchProgram !== undefined) {
+              yield* client.watchProgram.pipe(
+                Effect.map((check) => {
+                  programReplaced = check;
+                }),
+                Effect.forkIn(scope),
+              );
+            }
             yield* Ref.set(initialized, true);
           }),
         );
@@ -3586,6 +3606,43 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           yield* emitGoalUpdate(nativeThreadId);
         });
 
+        const emitSystemNotice = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+          nativeItemId: string,
+          notice: {
+            readonly title: string;
+            readonly message: string;
+            readonly mcpSignIn?: { readonly server: string };
+            readonly level?: "warning";
+          },
+        ) {
+          const { ordinal, startedAt } = yield* resolveItemPosition(context, nativeItemId);
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: CODEX_PROVIDER,
+            turnItem: {
+              id: idAllocator.derive.turnItemFromProviderItem({
+                driver: CODEX_PROVIDER,
+                nativeItemId,
+              }),
+              threadId: context.projectionThreadId,
+              runId: context.projectionRunId,
+              nodeId: context.providerNodeId,
+              providerThreadId: context.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { ...codexNativeItemRef(nativeItemId), strength: "weak" },
+              parentItemId: null,
+              ordinal,
+              type: "system_notice",
+              status: "completed",
+              ...notice,
+              startedAt,
+              completedAt: startedAt,
+              updatedAt: startedAt,
+            },
+          });
+        });
+
         const emitMcpStartupFailures = Effect.fn("CodexAdapterV2.emitMcpStartupFailures")(
           function* (context: ActiveCodexTurnContext) {
             const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
@@ -3599,32 +3656,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (shown.get(name) === failure.message) continue;
               shown.set(name, failure.message);
               const nativeItemId = `mcp-startup-failed:${context.providerTurnId}:${name}`;
-              const { ordinal, startedAt } = yield* resolveItemPosition(context, nativeItemId);
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: {
-                  id: idAllocator.derive.turnItemFromProviderItem({
-                    driver: CODEX_PROVIDER,
-                    nativeItemId,
-                  }),
-                  threadId: context.projectionThreadId,
-                  runId: context.projectionRunId,
-                  nodeId: context.providerNodeId,
-                  providerThreadId: context.providerThread.id,
-                  providerTurnId: context.providerTurnId,
-                  nativeItemRef: { ...codexNativeItemRef(nativeItemId), strength: "weak" },
-                  parentItemId: null,
-                  ordinal,
-                  type: "system_notice",
-                  status: "completed",
-                  title: `MCP server ${name} failed to start`,
-                  message: failure.message,
-                  ...(failure.signIn ? { mcpSignIn: { server: name } } : {}),
-                  startedAt,
-                  completedAt: startedAt,
-                  updatedAt: startedAt,
-                },
+              yield* emitSystemNotice(context, nativeItemId, {
+                title: `MCP server ${name} failed to start`,
+                message: failure.message,
+                ...(failure.signIn ? { mcpSignIn: { server: name } } : {}),
               });
             }
           },
@@ -7487,6 +7522,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           },
                         ]),
                         detail: item.command,
+                        ...(context.projectionRunId === null
+                          ? {}
+                          : { sourceRunId: context.projectionRunId }),
                       },
                     });
                   }
@@ -8920,14 +8958,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     detail: codexNativeSubagentDetail(task),
                     // The detail is the whole wake; Codex buffers no output for it.
                     delivery: "message_text",
-                    notification: backgroundWorkNotification([
-                      {
-                        kind: "subagent",
-                        label: codexNativeSubagentLabel(task),
-                        outcome: input.status,
-                        childThreadId: input.context.subagent.childThreadId,
-                      },
-                    ]),
+                    notification: {
+                      ...backgroundWorkNotification([
+                        {
+                          kind: "subagent",
+                          label: codexNativeSubagentLabel(task),
+                          outcome: input.status,
+                          childThreadId: input.context.subagent.childThreadId,
+                        },
+                      ]),
+                      ...(parent.projectionRunId === null
+                        ? {}
+                        : { sourceRunId: parent.projectionRunId }),
+                    },
                   });
                 }
               }
@@ -9448,6 +9491,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             )
           ) {
             context.pendingRepromptText = undefined;
+          }
+          // Tools can lose their helpers without failing the turn itself.
+          if (context.subagent === null && status !== "interrupted" && (yield* programReplaced)) {
+            yield* emitSystemNotice(context, "codex-program-replaced:" + payload.turn.id, {
+              title: "Codex was updated outside T3 Code",
+              message: "If a tool failed, send another message to retry it.",
+              level: "warning",
+            });
           }
           const promptDropped = nativeStatus === "interrupted" && context.promptPending === true;
           const terminal = {
@@ -10774,6 +10825,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return withStartupPhase(session);
           },
           events: Stream.fromEffectRepeat(Queue.take(events)),
+          programReplaced: Effect.suspend(() => programReplaced),
           onTurnItemDelivered: (item) => {
             undeliveredResults.delete(item);
           },

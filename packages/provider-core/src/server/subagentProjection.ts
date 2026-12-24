@@ -265,7 +265,8 @@ export function monitorUpdateRunIds(
 
 /**
  * The same task's completed runs before `run`, latest first: where its report is when `run`
- * completed without saying anything. Ends at another task's run or at any other outcome.
+ * completed without saying anything. With explicit ancestry, only the task's own runs
+ * matter. Otherwise stop at the first different task ID.
  */
 export function delegatedTaskReportRuns(
   projection: {
@@ -273,10 +274,12 @@ export function delegatedTaskReportRuns(
     readonly messages: ReadonlyArray<MonitorNotice>;
   },
   run: OrchestrationV2Run,
+  taskRuns?: ReadonlyArray<OrchestrationV2Run>,
 ): ReadonlyArray<OrchestrationV2Run> {
   if (run.status !== "completed") return [];
   const monitorRuns = monitorUpdateRunIds(projection.messages, projection.runs);
-  const earlier = projection.runs
+  const owned = taskRuns?.some((candidate) => candidate.id === run.id) ? taskRuns : undefined;
+  const earlier = (owned ?? projection.runs)
     .filter(
       (candidate) =>
         candidate.id !== run.id &&
@@ -288,7 +291,8 @@ export function delegatedTaskReportRuns(
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : 1));
   const end = earlier.findIndex(
     (candidate) =>
-      candidate.status !== "completed" || candidate.delegatedTaskId !== run.delegatedTaskId,
+      candidate.status !== "completed" ||
+      (owned === undefined && candidate.delegatedTaskId !== run.delegatedTaskId),
   );
   return end === -1 ? earlier : earlier.slice(0, end);
 }
@@ -302,6 +306,7 @@ export function subagentResultForRun(
     readonly runs?: ReadonlyArray<OrchestrationV2Run>;
   },
   run: OrchestrationV2Run,
+  reportRuns?: ReadonlyArray<OrchestrationV2Run>,
 ) {
   const result = resultOfRun(projection, run);
   if (
@@ -311,10 +316,8 @@ export function subagentResultForRun(
     subagentStopNotice(projection, run) !== undefined
   )
     return result;
-  for (const earlier of delegatedTaskReportRuns(
-    { runs: projection.runs ?? [], messages: projection.messages },
-    run,
-  )) {
+  for (const earlier of reportRuns ??
+    delegatedTaskReportRuns({ runs: projection.runs ?? [], messages: projection.messages }, run)) {
     const report = resultOfRun(projection, earlier);
     if (report.messageId !== null || report.turnItemId !== null) return report;
   }
