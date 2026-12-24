@@ -503,28 +503,34 @@ it.effect(
     }),
 );
 
-it.effect("--wait records an interruption of its own work after another send", () =>
-  Effect.gen(function* () {
-    const sentRun = RunId.make("run-2");
-    const { tools } = scriptedTools({
-      t3_thread_wait: [
-        { threadId, runId, status: "completed", timedOut: false },
-        {
-          threadId,
-          runId,
-          status: "completed",
-          timedOut: false,
-          resultRun: { runId, status: "interrupted" },
-        },
-      ],
-      t3_thread_read: laterRunReads(sentRun, [{ runId: sentRun, type: "user_message" }]),
-    });
-    assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId, true), {
-      type: "ended",
-      runId,
-      status: "interrupted",
-    });
-  }),
+it.effect.each([false, true])(
+  "--wait records an interruption of its own work after another send (timeout first: %s)",
+  (timeout) =>
+    Effect.gen(function* () {
+      const sentRun = RunId.make("run-2");
+      const { tools } = scriptedTools({
+        t3_thread_wait: [
+          { threadId, runId, status: "completed", timedOut: false },
+          ...(timeout ? [{ threadId, runId, status: "completed", timedOut: true }] : []),
+          {
+            threadId,
+            runId,
+            status: "completed",
+            timedOut: false,
+            resultRun: { runId, status: "interrupted" },
+          },
+        ],
+        t3_thread_read: [
+          ...laterRunReads(sentRun, [{ runId: sentRun, type: "user_message" }]),
+          { thread: { pendingRequestCount: 0 } },
+        ],
+      });
+      assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId, true), {
+        type: "ended",
+        runId,
+        status: "interrupted",
+      });
+    }),
 );
 
 it.effect("--wait stops when the thread waits for an answer instead of polling forever", () =>

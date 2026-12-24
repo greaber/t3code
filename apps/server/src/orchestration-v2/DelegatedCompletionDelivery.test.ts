@@ -3332,13 +3332,14 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         };
       });
 
-    const followupGrandchild = (ending: "completed" | "recovered question") =>
+    const followupGrandchild = (
+      ending: "completed" | "silent" | "declined" | "recovered question",
+    ) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const now = yield* DateTime.now;
-        const scope =
-          ending === "completed" ? "followup-grandchild" : "followup-grandchild-question";
+        const scope = `followup-grandchild-${ending.replace(" ", "-")}`;
         const parentThreadId = ThreadId.make(`thread:${scope}-parent`);
         const projectId = ProjectId.make(`project:${scope}`);
         const parentRunId = RunId.make(`run:${scope}-parent`);
@@ -3413,6 +3414,28 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           completedAt: null,
           updatedAt: now,
         };
+        const report = (reportRunId: RunId) =>
+          ({
+            id: EventId.make(`event:${scope}-wake-result`),
+            type: "message.updated",
+            threadId: child.childThreadId,
+            runId: reportRunId,
+            occurredAt: now,
+            payload: {
+              id: MessageId.make(`message:${scope}-wake-result`),
+              threadId: child.childThreadId,
+              runId: reportRunId,
+              nodeId: null,
+              role: "assistant",
+              text: "The grandchild finished the next step.",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              createdAt: now,
+              updatedAt: now,
+            },
+          }) as const;
         yield* eventSink.write({
           commandId: reconcileCommandId(`${scope}-turn-ended`),
           events: [
@@ -3427,6 +3450,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
               occurredAt: now,
               payload: grandchild,
             },
+            ...(ending === "silent" ? [report(followupRun.id)] : []),
             {
               id: EventId.make(`event:${scope}-run-completed`),
               type: "run.updated",
@@ -3543,6 +3567,34 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         assert.isNull(waking?.result ?? null, "the follow-up closed before the child's wake ended");
 
+        if (ending === "declined") {
+          yield* eventSink.write({
+            commandId: reconcileCommandId("grandchild-second-command-cut"),
+            events: [
+              wakeRun("completed"),
+              {
+                id: EventId.make("event:grandchild-second-command-cut"),
+                type: "run.background-work-cancelled",
+                threadId: child.childThreadId,
+                runId: wakeRunId,
+                occurredAt: now,
+                payload: {
+                  runId: wakeRunId,
+                  restartCancelledBackgroundWork: [
+                    { kind: "shell", label: "test", awaited: true, runId: followupRun.id },
+                  ],
+                },
+              },
+            ],
+          });
+          yield* orchestrator.recoverDelegatedTask(child.childThreadId, { sourceRunId: wakeRunId });
+          const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(
+            parent.subagents.find((task) => task.id === followupTaskId)?.status,
+            "interrupted",
+          );
+          return;
+        }
         if (ending === "recovered question") {
           const requestId = yield* seedRecoveredQuestion({ ...child, childRunId: wakeRunId }, now);
           yield* eventSink.write({ events: [wakeRun("cancelled")] });
@@ -3565,30 +3617,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         }
         yield* eventSink.write({
           commandId: reconcileCommandId(`${scope}-wake-finished`),
-          events: [
-            {
-              id: EventId.make(`event:${scope}-wake-result`),
-              type: "message.updated",
-              threadId: child.childThreadId,
-              runId: wakeRunId,
-              occurredAt: now,
-              payload: {
-                id: MessageId.make(`message:${scope}-wake-result`),
-                threadId: child.childThreadId,
-                runId: wakeRunId,
-                nodeId: null,
-                role: "assistant",
-                text: "The grandchild finished the next step.",
-                attachments: [],
-                streaming: false,
-                createdBy: "agent",
-                creationSource: "server",
-                createdAt: now,
-                updatedAt: now,
-              },
-            },
-            wakeRun("completed"),
-          ],
+          events: [...(ending === "silent" ? [] : [report(wakeRunId)]), wakeRun("completed")],
         });
         yield* orchestrator.recoverDelegatedTasks;
         const settled = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
@@ -3599,6 +3628,13 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       });
     it.effect("holds a follow-up open while the child's own subagent still runs", () =>
       followupGrandchild("completed"),
+    );
+    it.effect(
+      "recovers a tagged report after a silent grandchild wake across an unrelated turn",
+      () => followupGrandchild("silent"),
+    );
+    it.effect("interrupts a follow-up when a grandchild wake carries its other lost command", () =>
+      followupGrandchild("declined"),
     );
     it.effect("continues the same follow-up when a grandchild wake asks a recovered question", () =>
       followupGrandchild("recovered question"),
@@ -5837,52 +5873,62 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
     }),
   );
 
-  it.effect("reports a child whose monitor the restart cut as interrupted, not completed", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const now = yield* DateTime.now;
-      const threadId = ThreadId.make("thread:restart-monitor-parent");
-      const projectId = ProjectId.make("project:restart-monitor-parent");
-      const runId = RunId.make("run:restart-monitor-parent");
-      const rootNodeId = NodeId.make("node:restart-monitor-parent-root");
-      yield* seedParentWithTerminalTask({
-        threadId,
-        projectId,
-        runId,
-        rootNodeId,
-        taskId: NodeId.make("node:restart-monitor-parent-settled"),
-        deliveryState: "delivered",
-        now,
-      });
-      const child = yield* seedRestartCancelledChild({
-        parentThreadId: threadId,
-        projectId,
-        parentRunId: runId,
-        rootNodeId,
-        name: "restart-monitor-child",
-        completionWake: "always",
-        continuationPending: true,
-        runStatus: "completed",
-        lostWork: [{ kind: "monitor", label: "Gate attempt 9", awaited: true }],
-        now,
-      });
-      yield* orchestrator.recoverDelegatedTasks;
-      const held = yield* orchestrator.getThreadProjection(threadId);
-      assert.equal(held.subagents.find((row) => row.id === child.taskId)?.status, "running");
+  it.effect.each([false, true])(
+    "reports a child whose monitor the restart cut as interrupted, not completed (earlier owner: %s)",
+    (earlier) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const name = earlier ? "earlier-monitor" : "restart-monitor";
+        const threadId = ThreadId.make(`thread:${name}-parent`);
+        const projectId = ProjectId.make(`project:${name}-parent`);
+        const runId = RunId.make(`run:${name}-parent`);
+        const rootNodeId = NodeId.make(`node:${name}-parent-root`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId: NodeId.make(`node:${name}-parent-settled`),
+          deliveryState: "delivered",
+          now,
+        });
+        const child = yield* seedRestartCancelledChild({
+          parentThreadId: threadId,
+          projectId,
+          parentRunId: runId,
+          rootNodeId,
+          name: `${name}-child`,
+          completionWake: "always",
+          continuationPending: true,
+          runStatus: "completed",
+          lostWork: [
+            {
+              kind: "monitor",
+              label: "Gate attempt 9",
+              awaited: true,
+              ...(earlier ? { runId: RunId.make("run:earlier-monitor-owner") } : {}),
+            },
+          ],
+          now,
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        const held = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(held.subagents.find((row) => row.id === child.taskId)?.status, "running");
 
-      yield* continueRestartedRun({
-        threadId: child.childThreadId,
-        sourceRunId: child.childRunId,
-      }).pipe(
-        Effect.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: false })),
-      );
+        yield* continueRestartedRun({
+          threadId: child.childThreadId,
+          sourceRunId: child.childRunId,
+        }).pipe(
+          Effect.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: false })),
+        );
 
-      const settled = yield* orchestrator.getThreadProjection(threadId);
-      const task = settled.subagents.find((row) => row.id === child.taskId);
-      assert.equal(task?.status, "interrupted");
-      assert.equal(task?.result, "Child task ended with status interrupted.");
-      assert.equal(task?.completionDelivery?.state, "claimed");
-    }),
+        const settled = yield* orchestrator.getThreadProjection(threadId);
+        const task = settled.subagents.find((row) => row.id === child.taskId);
+        assert.equal(task?.status, "interrupted");
+        assert.equal(task?.result, "Child task ended with status interrupted.");
+        assert.equal(task?.completionDelivery?.state, "claimed");
+      }),
   );
 
   // regression: #34401 a parent's Stop killed a child's background build but its task read completed

@@ -719,8 +719,10 @@ it.effect.each([
   "silent wake",
   "silent delivery",
   "silent grandchild",
-  "legacy wake",
-  "overlapping legacy wake",
+  "untagged wake",
+  "only one request",
+  "command wake lost second job",
+  "overlapping untagged wake",
   "steered delivery",
   "command owner",
   "interrupted carrier",
@@ -742,18 +744,21 @@ it.effect.each([
         userMessageId: "message:" + ordinal,
         ...extra,
       }) as unknown as OrchestrationV2Run;
-    const legacy = scenario === "legacy wake" || scenario === "overlapping legacy wake";
+    const reused = scenario === "untagged wake" || scenario === "overlapping untagged wake";
+    const single = scenario === "only one request";
+    const declined = scenario === "command wake lost second job";
     const first = run(
       1,
       scenario === "question"
         ? { status: "cancelled" }
         : scenario === "silent grandchild"
           ? { delegatedTaskId: "task:followup" }
-          : scenario === "overlapping legacy wake"
+          : scenario === "overlapping untagged wake"
             ? { completedAt: DateTime.makeUnsafe(3100) }
             : {},
     );
     const restart =
+      declined ||
       scenario === "command owner" ||
       scenario === "interrupted carrier" ||
       scenario === "shared commands" ||
@@ -784,7 +789,13 @@ it.effect.each([
     );
     const third = run(4, restart ? { restartContinuationOfRunId: second.id } : {});
     let pending = scenario === "two earlier owners";
-    const runs = pending ? [first, other, second] : [first, second, third];
+    const runs = pending
+      ? [first, other, second]
+      : declined
+        ? [first, second]
+        : single
+          ? [first, third]
+          : [first, second, third];
     const messages = runs.map(({ id, userMessageId }, i) => ({
       runId: id,
       id: scenario === "question" && i === 2 ? "async-answer:request:color" : userMessageId,
@@ -794,7 +805,12 @@ it.effect.each([
       i === 2
         ? { delegatedCompletion: { parentRunId: first.id } }
         : {}),
-      ...(legacy && i === 2 ? { notification: { source: { kind: "command" } } } : {}),
+      ...((single || reused) && id === third.id
+        ? { notification: { source: { kind: "command" } } }
+        : {}),
+      ...(declined && id === second.id
+        ? { notification: { source: { kind: "command" }, sourceRunId: first.id } }
+        : {}),
       ...(scenario === "silent wake" && i === 2
         ? { notification: { source: { kind: "system" }, sourceRunId: first.id } }
         : {}),
@@ -828,7 +844,8 @@ it.effect.each([
                   ),
               turnItems: filter?.turnItemRequestIds
                 ? [{ type: "user_input_request", requestId: "request:color", runId: first.id }]
-                : (legacy && filter?.turnItemRunIds?.includes(third.id)) ||
+                : ((single || reused) && filter?.turnItemRunIds?.includes(third.id)) ||
+                    (declined && filter?.turnItemRunIds?.includes(second.id)) ||
                     filter?.turnItemRunIds?.includes(first.id)
                   ? [{ type: "assistant_message", text: "The build passed." }]
                   : [],
@@ -869,6 +886,20 @@ it.effect.each([
       expect(owner.resultRun).toMatchObject({ id: third.id, status: "completed" });
     }
     const reply = yield* wait;
+    if (declined) {
+      // The first job woke the agent. The second was cut before it could report.
+      const whole = yield* service.waitForThread({
+        projectId,
+        threadId,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect([runOutcome(reply.resultRun!), runOutcome(whole.resultRun!)]).toEqual([
+        "interrupted",
+        "interrupted",
+      ]);
+      return;
+    }
     const unconfirmed = restart && scenario !== "command owner";
     expect(reply).toMatchObject({
       timedOut: false,
@@ -876,13 +907,16 @@ it.effect.each([
       resultRun: {
         status: unconfirmed ? "interrupted" : "completed",
         id:
-          scenario === "command owner" || scenario === "question" || scenario === "steered delivery"
+          single ||
+          scenario === "command owner" ||
+          scenario === "question" ||
+          scenario === "steered delivery"
             ? third.id
             : first.id,
       },
     });
-    if (legacy) {
-      // Unattributed provider replies can follow a sequential request, but not a competing one.
+    if (reused) {
+      // An earlier command may outlive its turn even if the turns never overlapped.
       const latest = yield* service.waitForThread({
         projectId,
         threadId,
@@ -890,7 +924,7 @@ it.effect.each([
         untilDelegatedWorkSettled: true,
         timeoutMs: 1000,
       });
-      expect(latest.resultRun?.id).toBe(scenario === "legacy wake" ? third.id : second.id);
+      expect(latest.resultRun?.id).toBe(second.id);
     }
     if (restart) {
       const carrier = yield* service.waitForThread({

@@ -343,16 +343,14 @@ export function runOutcome(
   run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork"> & {
     readonly id?: RunId;
   },
+  owns = (id: RunId) => run.id === undefined || run.id === id,
 ): OrchestrationV2Run["status"] {
-  // A completed run can carry a restart note solely on behalf of earlier runs.
+  // A completed run can carry a restart note solely on behalf of another request.
   return (run.status === "completed" || run.status === "cancelled") &&
     (run.restartCancelledBackgroundWork ?? []).some(
       (work) =>
         isAwaitedWork(work) &&
-        (run.status === "cancelled" ||
-          run.id === undefined ||
-          work.runId === undefined ||
-          work.runId === run.id),
+        (run.status === "cancelled" || work.runId === undefined || owns(work.runId)),
     )
     ? "interrupted"
     : run.status;

@@ -758,8 +758,8 @@ export const waitForRun = Effect.fn("cli.thread.waitForRun")(function* (
     if (result?.runId === finalRunId && result.status === "interrupted")
       return { ...settled, status: result.status };
     const after = yield* runsAfter(tools, threadId, finalRunId);
-    if (after.sent) return settled;
     if (!waited.timedOut) {
+      if (after.sent) return settled;
       if (result !== undefined && after.later.some((run) => run.runId === result.runId)) {
         // A run that work woke was not asked for the result; the run before it holds it.
         return {

@@ -1294,11 +1294,8 @@ const make = Effect.gen(function* () {
         for (const run of all.runs) {
           if (run.ordinal >= anchorRun.ordinal || continued.has(run.id)) continue;
           dropped.add(run.id);
-          if (
-            run.completedAt == null ||
-            DateTime.isGreaterThan(run.completedAt, anchorRun.requestedAt)
-          )
-            competingPrompt = true;
+          // A command can outlive its turn. Turn timestamps cannot identify its reply.
+          competingPrompt = true;
         }
       }
       for (const run of laterRuns) {
@@ -1325,7 +1322,7 @@ const make = Effect.gen(function* () {
           if (wakes.every((id) => !followed(id) || waitOnly.has(id))) waitOnly.add(run.id);
           continue;
         }
-        // Preserve untagged provider replies only when no other request overlapped or followed.
+        // An untagged reply is unambiguous only if there was no other request.
         if (own.some((message) => message.notification === undefined)) competingPrompt = true;
         if (competingPrompt || wakes.length > 0) dropped.add(run.id);
       }
@@ -1376,14 +1373,8 @@ const make = Effect.gen(function* () {
           return last;
         // A grandchild's completion wakes the follow-up without its task ID.
         const taskId = input.runId === undefined ? undefined : anchorRun.delegatedTaskId;
-        const taskRuns =
-          taskId === undefined
-            ? undefined
-            : new Set(delegatedTaskRuns(records, taskId).map((run) => run.id));
-        const sameTask = taskRuns?.has(last.id)
-          ? (candidate: OrchestrationV2Run) => taskRuns.has(candidate.id)
-          : undefined;
-        for (const earlier of delegatedTaskReportRuns(records, last, sameTask)) {
+        const taskRuns = taskId === undefined ? undefined : delegatedTaskRuns(records, taskId);
+        for (const earlier of delegatedTaskReportRuns(records, last, taskRuns)) {
           if (yield* hasReport(earlier)) return earlier;
           if (!(yield* isWake(earlier))) break;
         }
@@ -1416,24 +1407,30 @@ const make = Effect.gen(function* () {
         const pending = yield* orchestrator
           .delegatedTaskResultPending(input.threadId, undefined, watchContinuation)
           .pipe(Effect.mapError(loadError));
-        return pending ? undefined : yield* reportingRun(resultRun);
-      }
-      const pending = yield* Effect.findFirst(
-        all.runs.filter(
-          (run) =>
-            resumesWork(run) ||
-            (ownsKeptWork(run.id) && (run.id === resultRun.id || runRanAfter(run, resultRun))),
-        ),
-        orchestrator.restartContinuationPending,
-      );
-      if (Option.isSome(pending)) {
-        watchContinuation(pending.value);
-        return undefined;
+        if (pending) return undefined;
+      } else {
+        const pending = yield* Effect.findFirst(
+          all.runs.filter(
+            (run) =>
+              resumesWork(run) ||
+              (ownsKeptWork(run.id) && (run.id === resultRun.id || runRanAfter(run, resultRun))),
+          ),
+          orchestrator.restartContinuationPending,
+        );
+        if (Option.isSome(pending)) {
+          watchContinuation(pending.value);
+          return undefined;
+        }
       }
       const reported = yield* reportingRun(resultRun);
       if (
         waitOnly.has(reported.id) ||
-        all.runs.some((source) => runRanAfter(source, reported) && resumesWork(source))
+        all.runs.some(
+          (source) =>
+            ((source.id === reported.id && reported.status === "completed") ||
+              runRanAfter(source, reported)) &&
+            resumesWork(source),
+        )
       ) {
         return { ...run, status: "interrupted" as const };
       }

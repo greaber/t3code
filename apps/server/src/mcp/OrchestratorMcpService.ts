@@ -567,8 +567,16 @@ export const validateModelOptions = (
 
 function taskStatusForRun(
   run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork"> | undefined,
+  taskRuns?: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestratorMcpDelegateTaskResult["status"] {
-  switch (run === undefined ? undefined : runOutcome(run)) {
+  switch (
+    run === undefined
+      ? undefined
+      : runOutcome(
+          run,
+          (id) => taskRuns === undefined || taskRuns.some((candidate) => candidate.id === id),
+        )
+  ) {
     case "queued":
       return "queued";
     case "starting":
@@ -2026,7 +2034,7 @@ const make = Effect.gen(function* () {
     // Only the task's own result looks back for its report, and only among its own runs.
     const reportRuns =
       task.result === null && taskResultRun !== undefined
-        ? delegatedTaskReportRuns(childControls, taskResultRun)
+        ? delegatedTaskReportRuns(childControls, taskResultRun, followupRuns)
         : [];
     const resultRunIds = [
       ...new Set(
@@ -2049,13 +2057,11 @@ const make = Effect.gen(function* () {
       turnItems: resultRecords.turnItems,
     };
     const resultText = (run: OrchestrationV2Run) =>
-      subagentResultForRun(
-        { ...childProjection, runs: run.id === taskResultRun?.id ? reportRuns : [] },
-        run,
-      ).text;
+      subagentResultForRun(childProjection, run, run.id === taskResultRun?.id ? reportRuns : [])
+        .text;
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
-    const runStatus = taskStatusForRun(taskResultRun ?? childRun);
+    const runStatus = taskStatusForRun(taskResultRun ?? childRun, followupRuns);
     const status =
       task.result !== null
         ? taskStatusForRun(
@@ -4060,7 +4066,10 @@ const make = Effect.gen(function* () {
           ...(input.untilOutput === true ? { untilOutput: true } : {}),
         })
         .pipe(Effect.mapError(threadManagementFailure));
-      const status = result.run === null ? "idle" : runOutcome(result.run);
+      const status =
+        result.run === null
+          ? "idle"
+          : runOutcome(result.run, input.runId === undefined ? () => true : undefined);
       // A task's first run carries no task id; the child's untagged runs continue that task
       // until it has a result.
       const taskId =

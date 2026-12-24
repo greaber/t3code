@@ -1119,9 +1119,10 @@ function followUpOutcome(
   runs: ReadonlyArray<OrchestrationV2Run>,
   result: OrchestrationV2Run,
 ): OrchestrationV2Run["status"] {
-  const status = runOutcome(result);
-  if (status !== "completed" || runs.length === 0) return status;
+  if (runs.length === 0) return runOutcome(result, () => true);
   const ids = new Set(runs.map((run) => run.id));
+  const status = runOutcome(result, (id) => ids.has(id));
+  if (status !== "completed") return status;
   let lost = false;
   for (const source of child.runs) {
     if (!carriesAwaitedWorkOf(source, (id) => ids.has(id)) || !runRanAfter(source, result))
@@ -16421,11 +16422,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       // A run queued behind the report can end the task without saying anything.
       const reportFrom = { ...childRun, status: outcome };
-      let reportRuns = delegatedTaskReportRuns(childControls, reportFrom);
+      let reportRuns = delegatedTaskReportRuns(childControls, reportFrom, taskRuns);
       if (!reportRunsRead(childControls, reportFrom, reportRuns)) {
+        const full = yield* readAllDelegatedChildControls(childThreadId);
         reportRuns = delegatedTaskReportRuns(
-          yield* readAllDelegatedChildControls(childThreadId),
+          full,
           reportFrom,
+          delegatedTaskRuns(full, options.task.id),
         );
       }
       const resultRunIds = [childRun.id, ...reportRuns.map((run) => run.id)];
@@ -16512,7 +16515,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const now = yield* DateTime.now;
-      const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const result = subagentResultForRun(
+        childProjection,
+        { ...childRun, status: outcome },
+        reportRuns,
+      );
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -16718,7 +16725,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (taskCancelled ? cancelAwaitsWork : progress.state !== "result_available")
     )
       return;
-    const status = delegatedTaskTerminalStatus(runOutcome(resultRun));
+    const status = delegatedTaskTerminalStatus(
+      followUpOutcome(childControls, delegatedTaskRuns(childControls, resultTaskId), resultRun),
+    );
     if (status !== "interrupted" && status !== "cancelled" && !taskCancelled) return;
     if (
       yield* childAwaitsReply(
