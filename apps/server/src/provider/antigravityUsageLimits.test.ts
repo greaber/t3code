@@ -182,15 +182,17 @@ describe("Antigravity usage limits", () => {
         const path = yield* Path.Path;
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const usage = yield* probeWith({
-          script: `trap '' TERM; echo ready > "$(dirname "$0")/ready"; while :; do sleep 0.1; done`,
+          script: `trap '' TERM; echo ready > "$(dirname "$0")/ready"; for _ in $(seq 100); do sleep 0.1; done; touch "$(dirname "$0")/finished"`,
         });
-        // Reading the pipe returns once agy has set its trap.
-        const ready = path.join(path.dirname(usage.profileDirectory), "ready");
+        // Reading the pipe returns once agy has set its trap. Left alone, it finishes in 10 seconds.
+        const root = path.dirname(usage.profileDirectory);
+        const ready = path.join(root, "ready");
         yield* spawner.exitCode(ChildProcess.make("mkfifo", [ready]));
         const read = yield* usage.probe.pipe(Effect.forkChild({ startImmediately: true }));
         expect(yield* fs.readFileString(ready)).toBe("ready\n");
         yield* Fiber.interrupt(read);
         expect(Exit.isFailure(yield* Fiber.await(read))).toBe(true);
+        expect(yield* fs.exists(path.join(root, "finished"))).toBe(false);
       }).pipe(Effect.scoped, TestClock.withLive),
     );
 

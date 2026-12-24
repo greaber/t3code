@@ -413,8 +413,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     );
   });
   const resetUsage = Effect.gen(function* () {
-    lastUsageReadAt = undefined;
     yield* FiberHandle.clear(usageRead);
+    // After the wait: a refresh during it sets the time but cannot start a read.
+    lastUsageReadAt = undefined;
     if (options.clearUsage) yield* options.clearUsage;
   });
   // Publishes directly: the health check that publishes a read can hang for 90 seconds or fail.
