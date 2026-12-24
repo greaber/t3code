@@ -317,6 +317,7 @@ describe("OrchestratorMcpService", () => {
         turnItems: [],
       } as unknown as OrchestrationV2ThreadProjection;
       let childRuns = childProjection.runs;
+      let childMessages = childProjection.messages;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -325,7 +326,7 @@ describe("OrchestratorMcpService", () => {
             Effect.succeed(
               threadId === parentThreadId
                 ? parentProjection
-                : { ...childProjection, runs: childRuns },
+                : { ...childProjection, messages: childMessages, runs: childRuns },
             ),
           delegatedTaskResultPending: () =>
             readFails
@@ -450,6 +451,126 @@ describe("OrchestratorMcpService", () => {
           assert.equal(carried.latestTerminalRunId, continuationRunId);
           if (carrier === taskId) assert.equal(carried.status, expected);
           assert.equal(carried.latestTerminalStatus, expected);
+        }
+
+        // A grandchild can wake the other helper in a run with no explicit task ID.
+        const otherRun = RunId.make("run:other-helper");
+        const wakeId = RunId.make("run:grandchild-wake");
+        const nestedWakeId = RunId.make("run:nested-wake");
+        const wake = (id: RunId, parentRunId: RunId) => ({
+          id: MessageId.make("message:" + id),
+          threadId: childThreadId,
+          runId: id,
+          nodeId: null,
+          role: "user" as const,
+          text: "Child finished",
+          createdBy: "agent" as const,
+          creationSource: "server" as const,
+          attachments: [],
+          streaming: false,
+          createdAt: DateTime.makeUnsafe("2026-10-03T10:08:00Z"),
+          updatedAt: DateTime.makeUnsafe("2026-10-03T10:08:00Z"),
+          delegatedCompletion: {
+            parentRunId,
+            generation: 1,
+            taskIds: [NodeId.make("node:grandchild")],
+          },
+        });
+        // The helper being inspected must not change the outcome of that same wake.
+        for (const [source, expected] of [
+          [cutRunId, "completed"],
+          [otherRun, "interrupted"],
+        ] as const) {
+          for (const [first, second] of [
+            [taskId, other],
+            [other, taskId],
+          ] as const) {
+            childRuns = [
+              { ...earlier, delegatedTaskId: first },
+              {
+                ...earlier,
+                id: otherRun,
+                ordinal: 2,
+                delegatedTaskId: second,
+                startedAt: DateTime.makeUnsafe("2026-10-03T10:06:00Z"),
+                completedAt: DateTime.makeUnsafe("2026-10-03T10:07:00Z"),
+              },
+              {
+                ...earlier,
+                id: wakeId,
+                userMessageId: wake(wakeId, otherRun).id,
+                ordinal: 3,
+                delegatedTaskId: undefined,
+                startedAt: DateTime.makeUnsafe("2026-10-03T10:08:00Z"),
+                completedAt: DateTime.makeUnsafe("2026-10-03T10:09:00Z"),
+                restartCancelledBackgroundWork: [
+                  { kind: "shell", label: "build", awaited: true, runId: source },
+                ],
+              },
+            ];
+            childMessages = [wake(wakeId, otherRun)];
+            // The same completion steered into an unrelated turn cannot claim its result.
+            const wakeRuns = childRuns;
+            childRuns = [
+              ...wakeRuns.slice(0, -1),
+              { ...wakeRuns[2]!, userMessageId: MessageId.make("message:unrelated") },
+            ];
+            const unrelated = yield* service.taskStatus(scope, taskId);
+            assert.equal(unrelated.latestTerminalRunId, wakeId);
+            assert.equal(unrelated.latestTerminalStatus, "interrupted");
+
+            childRuns = wakeRuns;
+            const direct = yield* service.taskStatus(scope, taskId);
+            assert.equal(direct.latestTerminalRunId, wakeId);
+            assert.equal(direct.latestTerminalStatus, expected);
+            if (second === taskId) assert.equal(direct.status, expected);
+
+            // Ownership also travels over multiple completions, regardless of record order.
+            childRuns = [
+              ...childRuns,
+              {
+                ...childRuns[2]!,
+                id: nestedWakeId,
+                userMessageId: wake(nestedWakeId, wakeId).id,
+                ordinal: 4,
+                startedAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+                completedAt: DateTime.makeUnsafe("2026-10-03T10:11:00Z"),
+              },
+            ];
+            childMessages = [wake(nestedWakeId, wakeId), ...childMessages];
+            const nested = yield* service.taskStatus(scope, taskId);
+            assert.equal(nested.latestTerminalRunId, nestedWakeId);
+            assert.equal(nested.latestTerminalStatus, expected);
+            if (second === taskId) assert.equal(nested.status, expected);
+
+            // A second completion steered into a running wake keeps both helpers waiting.
+            const finishedRuns = childRuns;
+            const shared = {
+              ...wake(nestedWakeId, cutRunId),
+              id: MessageId.make("message:steered-completion"),
+            };
+            childMessages = [...childMessages].reverse().concat(shared);
+            childRuns = [
+              ...finishedRuns.slice(0, -1),
+              {
+                ...finishedRuns[3]!,
+                status: "running",
+                completedAt: null,
+                restartCancelledBackgroundWork: undefined,
+              },
+            ];
+            const active = yield* service.taskStatus(scope, taskId);
+            assert.equal(active.status, "running");
+            assert.equal(active.workState, "working");
+
+            childRuns = finishedRuns;
+            for (const messages of [childMessages, [...childMessages].reverse()]) {
+              childMessages = messages;
+              const finished = yield* service.taskStatus(scope, taskId);
+              assert.equal(finished.latestTerminalRunId, nestedWakeId);
+              assert.equal(finished.latestTerminalStatus, expected);
+            }
+          }
         }
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),

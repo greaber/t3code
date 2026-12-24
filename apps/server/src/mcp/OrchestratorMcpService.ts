@@ -805,6 +805,33 @@ function pageIncludesTerminalTaskResult(input: {
   );
 }
 
+// A second helper's completion can steer into a wake. Both helpers wait for it,
+// but the message that started the wake identifies whose terminal outcome it reports.
+function terminalTaskOwner(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
+  run: OrchestrationV2Run,
+): NodeId | undefined {
+  if (run.delegatedTaskId !== undefined) return run.delegatedTaskId;
+  const parents = new Map(
+    projection.messages.flatMap((message) =>
+      message.delegatedCompletion === undefined
+        ? []
+        : [[message.id, message.delegatedCompletion.parentRunId] as const],
+    ),
+  );
+  const runs = new Map(projection.runs.map((candidate) => [candidate.id, candidate]));
+  const seen = new Set<RunId>();
+  let current: OrchestrationV2Run | undefined = run;
+  while (current !== undefined && !seen.has(current.id)) {
+    if (current.delegatedTaskId !== undefined) return current.delegatedTaskId;
+    seen.add(current.id);
+    const parent: RunId | undefined = parents.get(current.userMessageId);
+    if (parent === undefined) break;
+    current = runs.get(parent);
+  }
+  return undefined;
+}
+
 function latestTerminalResultRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
   delegatedRun: OrchestrationV2Run | undefined,
@@ -2102,12 +2129,11 @@ const make = Effect.gen(function* () {
           null);
     const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
     // The latest terminal run on a reused thread can belong to a different helper.
+    const terminalOwner = terminalRun?.restartCancelledBackgroundWork?.length
+      ? terminalTaskOwner(childControls, terminalRun)
+      : undefined;
     const terminalTaskRuns =
-      terminalRun?.delegatedTaskId !== undefined && terminalRun.delegatedTaskId !== task.id
-        ? delegatedTaskRuns(childControls, terminalRun.delegatedTaskId)
-        : followupRuns?.some((run) => run.id === terminalRun?.id)
-          ? followupRuns
-          : undefined;
+      terminalOwner === undefined ? undefined : delegatedTaskRuns(childControls, terminalOwner);
     const terminalStatus =
       terminalRun === undefined ? null : taskStatusForRun(terminalRun, terminalTaskRuns);
     const latestTerminalSummary = canExposeTaskRunResult(terminalRun)
