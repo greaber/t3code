@@ -1258,6 +1258,34 @@ describe("a Claude session that changes servers", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("keeps a pending steer on the query handed to the next server", () =>
+    Effect.gen(function* () {
+      const { lab, first, input, target } = yield* begin();
+      yield* first.runtime.steerTurn({
+        threadId,
+        runId: input.runId,
+        providerThread: target.providerThread,
+        providerTurnId: target.providerTurn.id,
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("pending-steer"),
+          text: "Also check the answer",
+          attachments: [],
+        },
+      });
+      assert.isTrue(yield* first.park([target]));
+      const { live, turn } = loadGraph(lab.parked.session) as {
+        live: object;
+        turn: { pendingSteers: Map<string, { liveQuery: object }> };
+      };
+      assert.equal(turn.pendingSteers.size, 1);
+      const [steer] = turn.pendingSteers.values();
+      assert.isTrue(steer?.liveQuery === live);
+      assert.notProperty(live, "streamEnded");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("refuses another format, and the saved fields match this one", () =>
     Effect.gen(function* () {
       const { lab, first, target } = yield* begin();

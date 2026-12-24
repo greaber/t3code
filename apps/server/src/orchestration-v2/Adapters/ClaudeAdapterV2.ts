@@ -6289,7 +6289,7 @@ interface ClaudeLiveQueryContext {
   permissionMode: PermissionMode;
   stopping: boolean;
   // A finished process can still have buffered results waiting for the SDK message lock.
-  streamEnded: boolean;
+  streamEnded?: true;
   // A turn that had not attached when the CLI exited fails its start with this cause.
   exitCause: Cause.Cause<ClaudeAgentSdkQueryRunnerError> | undefined;
   readonly subagentsFromEarlierProcesses: ReadonlySet<ActiveClaudeSubagent>;
@@ -6305,7 +6305,8 @@ interface ClaudeLiveQueryContext {
   transcriptPath: string | undefined;
 }
 
-const hasClaudeQueryEnded = (query: ClaudeLiveQueryContext) => query.stopping || query.streamEnded;
+const hasClaudeQueryEnded = (query: ClaudeLiveQueryContext) =>
+  query.stopping || query.streamEnded === true;
 
 interface ActiveClaudeToolCall {
   readonly nativeItemId: string;
@@ -6762,7 +6763,7 @@ interface SavedClaudeSession {
     Record<string, ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>>
   >;
   readonly turn: ActiveClaudeTurnContext | null;
-  readonly live: Omit<ClaudeLiveQueryContext, "streamEnded" | "query" | "closed" | "stopExitWait">;
+  readonly live: Omit<ClaudeLiveQueryContext, "query" | "closed" | "stopExitWait">;
   readonly updates: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
   /** Buffered outcomes the subagents' cards already show. */
   readonly appliedOutcomes: ReadonlyArray<SDKMessage>;
@@ -15589,7 +15590,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             claudeCodeVersion: undefined,
             permissionMode: queryOptions.permissionMode,
             stopping: false,
-            streamEnded: false,
             exitCause: undefined,
             handedOffSubagents: new Set(),
             subagentsFromEarlierProcesses: new Set(
@@ -15615,7 +15615,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   query: querySession,
                   closed,
                   stopExitWait,
-                  streamEnded: false,
                   exitCause: undefined,
                 });
           // One step, so the replaced process cannot exit between the install and the handoff.
@@ -16787,8 +16786,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const buffered = [...(yield* Ref.get(wakeBuffers)).values()].flatMap(
             ({ messages }) => messages,
           );
-          const { streamEnded, ...savedLive } = live;
-          if (streamEnded) return { unsupported: "the process exited during handoff" };
+          // Pending steers point at this exact object. A live process has no exit flag to persist.
+          if (live.streamEnded) return { unsupported: "the process exited during handoff" };
           return ClaudeHandoff.saveGraph(
             {
               refs: Object.fromEntries(
@@ -16796,7 +16795,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
               collections: Object.fromEntries(savedCollections),
               turn,
-              live: savedLive,
+              live,
               updates,
               appliedOutcomes: buffered.filter((message) => appliedSubagentOutcomes.has(message)),
               arrivals: buffered.map((message) => ({
