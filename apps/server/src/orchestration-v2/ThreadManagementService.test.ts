@@ -37,6 +37,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { runOutcome } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { makeRestartAdmission, RestartAdmission } from "./RestartAdmission.ts";
@@ -717,10 +718,14 @@ it.effect.each([
   "unrelated",
   "silent wake",
   "silent delivery",
+  "silent grandchild",
   "legacy wake",
+  "overlapping legacy wake",
   "steered delivery",
   "command owner",
   "interrupted carrier",
+  "shared commands",
+  "two earlier owners",
   "question",
 ] as const)("a named wait only returns its own final report (%s)", (scenario) =>
   Effect.gen(function* () {
@@ -729,6 +734,7 @@ it.effect.each([
     const run = (ordinal: number, extra: object = {}) =>
       ({
         id: RunId.make("run:scoped:" + ordinal),
+        requestedAt: DateTime.makeUnsafe(ordinal * 1000),
         ordinal,
         status: "completed",
         startedAt: DateTime.makeUnsafe(ordinal * 1000),
@@ -736,36 +742,59 @@ it.effect.each([
         userMessageId: "message:" + ordinal,
         ...extra,
       }) as unknown as OrchestrationV2Run;
-    const first = run(1, scenario === "question" ? { status: "cancelled" } : {});
+    const legacy = scenario === "legacy wake" || scenario === "overlapping legacy wake";
+    const first = run(
+      1,
+      scenario === "question"
+        ? { status: "cancelled" }
+        : scenario === "silent grandchild"
+          ? { delegatedTaskId: "task:followup" }
+          : scenario === "overlapping legacy wake"
+            ? { completedAt: DateTime.makeUnsafe(3100) }
+            : {},
+    );
+    const restart =
+      scenario === "command owner" ||
+      scenario === "interrupted carrier" ||
+      scenario === "shared commands" ||
+      scenario === "two earlier owners";
+    const other = run(2);
     const second = run(
-      2,
-      scenario === "command owner" || scenario === "interrupted carrier"
+      3,
+      restart
         ? {
             ...(scenario === "interrupted carrier"
               ? { status: "cancelled", activeAttemptId: "attempt:2" }
               : {}),
             restartCancelledBackgroundWork: [
               { kind: "shell", label: "build", awaited: true, runId: first.id },
+              ...(scenario === "shared commands" || scenario === "two earlier owners"
+                ? [
+                    {
+                      kind: "shell",
+                      label: "test",
+                      awaited: true,
+                      runId: scenario === "shared commands" ? RunId.make("run:scoped:3") : other.id,
+                    },
+                  ]
+                : []),
             ],
           }
         : {},
     );
-    const third = run(
-      3,
-      scenario === "command owner" || scenario === "interrupted carrier"
-        ? { restartContinuationOfRunId: second.id }
-        : {},
-    );
-    const runs = [first, second, third];
+    const third = run(4, restart ? { restartContinuationOfRunId: second.id } : {});
+    let pending = scenario === "two earlier owners";
+    const runs = pending ? [first, other, second] : [first, second, third];
     const messages = runs.map(({ id, userMessageId }, i) => ({
       runId: id,
       id: scenario === "question" && i === 2 ? "async-answer:request:color" : userMessageId,
-      ...((scenario === "silent delivery" || scenario === "steered delivery") && i === 2
+      ...((scenario === "silent delivery" ||
+        scenario === "silent grandchild" ||
+        scenario === "steered delivery") &&
+      i === 2
         ? { delegatedCompletion: { parentRunId: first.id } }
         : {}),
-      ...(scenario === "legacy wake" && i === 2
-        ? { notification: { source: { kind: "command" } } }
-        : {}),
+      ...(legacy && i === 2 ? { notification: { source: { kind: "command" } } } : {}),
       ...(scenario === "silent wake" && i === 2
         ? { notification: { source: { kind: "system" }, sourceRunId: first.id } }
         : {}),
@@ -776,7 +805,9 @@ it.effect.each([
       Layer.provide(
         Layer.mock(Orchestrator.OrchestratorV2)({
           getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
+          restartContinuationPending: (source) =>
+            Effect.succeed(pending && source.id === second.id),
+          awaitRestartContinuation: () => Effect.never,
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: () => Stream.never,
           getThreadRecords: (_id, _fields, filter) =>
@@ -797,7 +828,7 @@ it.effect.each([
                   ),
               turnItems: filter?.turnItemRequestIds
                 ? [{ type: "user_input_request", requestId: "request:color", runId: first.id }]
-                : (scenario === "legacy wake" && filter?.turnItemRunIds?.includes(third.id)) ||
+                : (legacy && filter?.turnItemRunIds?.includes(third.id)) ||
                     filter?.turnItemRunIds?.includes(first.id)
                   ? [{ type: "assistant_message", text: "The build passed." }]
                   : [],
@@ -810,24 +841,58 @@ it.effect.each([
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
-    const reply = yield* service.waitForThread({
+    const wait = service.waitForThread({
       projectId,
       threadId,
       runId: first.id,
       untilDelegatedWorkSettled: true,
       timeoutMs: 1000,
     });
+    if (pending) {
+      const current = yield* wait.pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect((yield* Fiber.join(current)).timedOut).toBe(true);
+      pending = false;
+      runs.push({ ...third, status: "running", completedAt: null });
+      const active = yield* wait.pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect((yield* Fiber.join(active)).timedOut).toBe(true);
+      runs[runs.length - 1] = third;
+      // Only the latest command owner receives this shared report.
+      const owner = yield* service.waitForThread({
+        projectId,
+        threadId,
+        runId: other.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(owner.resultRun).toMatchObject({ id: third.id, status: "completed" });
+    }
+    const reply = yield* wait;
+    const unconfirmed = restart && scenario !== "command owner";
     expect(reply).toMatchObject({
       timedOut: false,
       run: { id: first.id },
       resultRun: {
+        status: unconfirmed ? "interrupted" : "completed",
         id:
           scenario === "command owner" || scenario === "question" || scenario === "steered delivery"
             ? third.id
             : first.id,
       },
     });
-    if (scenario === "command owner" || scenario === "interrupted carrier") {
+    if (legacy) {
+      // Unattributed provider replies can follow a sequential request, but not a competing one.
+      const latest = yield* service.waitForThread({
+        projectId,
+        threadId,
+        runId: second.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(latest.resultRun?.id).toBe(scenario === "legacy wake" ? third.id : second.id);
+    }
+    if (restart) {
       const carrier = yield* service.waitForThread({
         projectId,
         threadId,
@@ -835,7 +900,10 @@ it.effect.each([
         untilDelegatedWorkSettled: true,
         timeoutMs: 1000,
       });
-      const expected = scenario === "command owner" ? second.id : third.id;
+      expect(runOutcome(carrier.run!)).toBe("completed");
+      expect(runOutcome(carrier.resultRun!)).toBe("completed");
+      const expected =
+        scenario === "command owner" || scenario === "two earlier owners" ? second.id : third.id;
       expect(carrier).toMatchObject({
         timedOut: false,
         run: { id: expected },

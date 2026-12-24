@@ -4284,21 +4284,22 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
-    it.effect("gives a wake to the follow-up whose run started the work, not a later one", () =>
+    const checkWakeOwner = (sharedRestart: boolean) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const now = yield* DateTime.now;
-        const parentThreadId = ThreadId.make("thread:followup-wake-owner-parent");
-        const projectId = ProjectId.make("project:followup-wake-owner");
-        const parentRunId = RunId.make("run:followup-wake-owner-parent");
-        const rootNodeId = NodeId.make("node:followup-wake-owner-parent");
+        const prefix = sharedRestart ? "shared-recovery" : "followup-wake-owner";
+        const parentThreadId = ThreadId.make(`thread:${prefix}-parent`);
+        const projectId = ProjectId.make(`project:${prefix}`);
+        const parentRunId = RunId.make(`run:${prefix}-parent`);
+        const rootNodeId = NodeId.make(`node:${prefix}-parent`);
         yield* seedParentWithTerminalTask({
           threadId: parentThreadId,
           projectId,
           runId: parentRunId,
           rootNodeId,
-          taskId: NodeId.make("node:followup-wake-owner-seed"),
+          taskId: NodeId.make(`node:${prefix}-seed`),
           deliveryState: "acknowledged",
           now,
         });
@@ -4307,7 +4308,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           projectId,
           parentRunId,
           rootNodeId,
-          name: "followup-wake-owner-child",
+          name: `${prefix}-child`,
           completionWake: "always",
           continuationPending: false,
           runStatus: "completed",
@@ -4317,11 +4318,11 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         const parent = yield* orchestrator.getThreadProjection(parentThreadId);
         const childProviderThread = {
           ...parent.providerThreads[0]!,
-          id: ProviderThreadId.make("provider-thread:followup-wake-owner-child"),
+          id: ProviderThreadId.make(`provider-thread:${prefix}-child`),
           appThreadId: child.childThreadId,
         };
         const roster = (name: string, runId: RunId, tasks: ReadonlyArray<string>) => ({
-          id: EventId.make(`event:followup-wake-owner-roster-${name}`),
+          id: EventId.make(`event:${prefix}-roster-${name}`),
           type: "provider-thread.updated" as const,
           threadId: child.childThreadId,
           runId,
@@ -4339,12 +4340,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         });
         const send = (name: string, text: string) =>
           Effect.gen(function* () {
-            const messageId = MessageId.make(`message:followup-wake-owner-send-${name}`);
+            const messageId = MessageId.make(`message:${prefix}-send-${name}`);
             yield* orchestrator.dispatch({
               type: "message.dispatch",
               createdBy: "agent",
               creationSource: "mcp",
-              commandId: CommandId.make(`command:followup-wake-owner-send-${name}`),
+              commandId: CommandId.make(`command:${prefix}-send-${name}`),
               threadId: child.childThreadId,
               senderThreadId: parentThreadId,
               messageId,
@@ -4358,13 +4359,13 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           });
         const answerAndEnd = (name: string, run: OrchestrationV2Run, text: string) => [
           {
-            id: EventId.make(`event:followup-wake-owner-answer-${name}`),
+            id: EventId.make(`event:${prefix}-answer-${name}`),
             type: "message.updated" as const,
             threadId: child.childThreadId,
             runId: run.id,
             occurredAt: now,
             payload: {
-              id: MessageId.make(`message:followup-wake-owner-answer-${name}`),
+              id: MessageId.make(`message:${prefix}-answer-${name}`),
               threadId: child.childThreadId,
               runId: run.id,
               nodeId: null,
@@ -4379,7 +4380,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             },
           },
           {
-            id: EventId.make(`event:followup-wake-owner-completed-${name}`),
+            id: EventId.make(`event:${prefix}-completed-${name}`),
             type: "run.updated" as const,
             threadId: child.childThreadId,
             runId: run.id,
@@ -4391,15 +4392,82 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         // Follow-up A starts an awaited build, replies with a progress note and ends its turn.
         const runA = yield* send("a", "Start the build in the background and report when done.");
         yield* eventSink.write({
-          commandId: reconcileCommandId("followup-wake-owner-a-ended"),
+          commandId: reconcileCommandId(`${prefix}-a-ended`),
           events: [roster("a", runA.id, ["build"]), ...answerAndEnd("a", runA, "STARTED")],
         });
         yield* orchestrator.recoverDelegatedTasks;
 
         // Follow-up B answers while A's build still runs.
         const runB = yield* send("b", "Reply with exactly NOTED.");
+        if (sharedRestart) {
+          const commandId = reconcileCommandId("followup-work-lost");
+          yield* eventSink.writeWithEffects({
+            commandId,
+            events: [
+              roster("lost", runB.id, []),
+              ...answerAndEnd("b", runB, "ALSO STARTED"),
+              {
+                id: EventId.make("event:shared-restart-loss"),
+                type: "run.background-work-cancelled",
+                threadId: child.childThreadId,
+                runId: runB.id,
+                occurredAt: now,
+                payload: {
+                  runId: runB.id,
+                  restartCancelledBackgroundWork: [runA, runB].map((run) => ({
+                    kind: "shell" as const,
+                    label: "build",
+                    awaited: true as const,
+                    runId: run.id,
+                  })),
+                },
+              },
+            ],
+            effects: [
+              {
+                id: "effect:restart-continuation:" + runB.id,
+                commandId,
+                threadId: child.childThreadId,
+                request: { type: "provider-runtime.continue", sourceRunId: runB.id },
+              },
+            ],
+          });
+          const messageId = MessageId.make("message:shared-restart");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:shared-restart"),
+            threadId: child.childThreadId,
+            restartContinuationOfRunId: runB.id,
+            messageId,
+            text: "Resume both builds.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          const resumed = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
+            (run) => run.userMessageId === messageId,
+          )!;
+          assert.equal(resumed.delegatedTaskId, runB.delegatedTaskId);
+          const task = (run: OrchestrationV2Run) =>
+            orchestrator
+              .getThreadProjection(parentThreadId)
+              .pipe(
+                Effect.map((parent) => parent.subagents.find((t) => t.id === run.delegatedTaskId)!),
+              );
+          yield* orchestrator.recoverDelegatedTask(child.childThreadId, { sourceRunId: runB.id });
+          assert.isNull((yield* task(runA)).result);
+          yield* eventSink.write({
+            commandId: reconcileCommandId("followup-work-resumed"),
+            events: answerAndEnd("shared", resumed, "B DONE"),
+          });
+          yield* orchestrator.recoverDelegatedTask(child.childThreadId, { sourceRunId: runB.id });
+          assert.equal((yield* task(runA)).status, "interrupted");
+          assert.equal((yield* task(runB)).result, "B DONE");
+          return;
+        }
         yield* eventSink.write({
-          commandId: reconcileCommandId("followup-wake-owner-b-ended"),
+          commandId: reconcileCommandId(`${prefix}-b-ended`),
           events: [roster("b", runB.id, ["build"]), ...answerAndEnd("b", runB, "NOTED")],
         });
         yield* orchestrator.recoverDelegatedTasks;
@@ -4450,7 +4518,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         const followupA = childTasks.find((task) => task.id === runA.delegatedTaskId);
         assert.equal(followupA?.result, "FINAL REPORT: BUILD-DONE");
-      }),
+      });
+    it.effect("gives a wake to the follow-up whose run started the work, not a later one", () =>
+      checkWakeOwner(false),
+    );
+    it.effect("waits for shared recovery and reports an unconfirmed follow-up as interrupted", () =>
+      checkWakeOwner(true),
     );
 
     it.effect("waits for a run the follow-up's child queued on its own thread", () =>

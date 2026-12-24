@@ -273,6 +273,7 @@ export function delegatedTaskReportRuns(
     readonly messages: ReadonlyArray<MonitorNotice>;
   },
   run: OrchestrationV2Run,
+  sameTask = (candidate: OrchestrationV2Run) => candidate.delegatedTaskId === run.delegatedTaskId,
 ): ReadonlyArray<OrchestrationV2Run> {
   if (run.status !== "completed") return [];
   const monitorRuns = monitorUpdateRunIds(projection.messages, projection.runs);
@@ -287,8 +288,7 @@ export function delegatedTaskReportRuns(
     )
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : 1));
   const end = earlier.findIndex(
-    (candidate) =>
-      candidate.status !== "completed" || candidate.delegatedTaskId !== run.delegatedTaskId,
+    (candidate) => candidate.status !== "completed" || !sameTask(candidate),
   );
   return end === -1 ? earlier : earlier.slice(0, end);
 }

@@ -340,10 +340,20 @@ export function carriesAwaitedWorkOf(
 }
 
 export function runOutcome(
-  run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork">,
+  run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork"> & {
+    readonly id?: RunId;
+  },
 ): OrchestrationV2Run["status"] {
+  // A completed run can carry a restart note solely on behalf of earlier runs.
   return (run.status === "completed" || run.status === "cancelled") &&
-    (run.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
+    (run.restartCancelledBackgroundWork ?? []).some(
+      (work) =>
+        isAwaitedWork(work) &&
+        (run.status === "cancelled" ||
+          run.id === undefined ||
+          work.runId === undefined ||
+          work.runId === run.id),
+    )
     ? "interrupted"
     : run.status;
 }

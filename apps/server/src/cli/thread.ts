@@ -751,10 +751,12 @@ export const waitForRun = Effect.fn("cli.thread.waitForRun")(function* (
   let workOutlivedRun = false;
   while (true) {
     const waited = yield* waitSlice(WAIT_SLICE_MS, true);
-    // `resultRun` is the thread's latest finished run, whoever sent it.
     const result = waited.timedOut ? undefined : waited.resultRun;
     // A later run can submit the result the asked run owes, so read it again.
     const settled = waited.output === undefined ? outcome : { ...outcome, output: waited.output };
+    // A restart can leave this run's work unconfirmed after its own turn finished.
+    if (result?.runId === finalRunId && result.status === "interrupted")
+      return { ...settled, status: result.status };
     const after = yield* runsAfter(tools, threadId, finalRunId);
     if (after.sent) return settled;
     if (!waited.timedOut) {

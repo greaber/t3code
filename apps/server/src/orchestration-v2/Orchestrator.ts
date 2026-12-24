@@ -1112,6 +1112,37 @@ function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]
   );
 }
 
+// One restart turn can recover several follow-ups. Its own task receives the answer.
+// Older owners still wait through recovery, then need a report of their own.
+function followUpOutcome(
+  child: DelegatedChildControls,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  result: OrchestrationV2Run,
+): OrchestrationV2Run["status"] {
+  const status = runOutcome(result);
+  if (status !== "completed" || runs.length === 0) return status;
+  const ids = new Set(runs.map((run) => run.id));
+  let lost = false;
+  for (const source of child.runs) {
+    if (!carriesAwaitedWorkOf(source, (id) => ids.has(id)) || !runRanAfter(source, result))
+      continue;
+    lost = true;
+    const recovery = latestRestartContinuation(child.runs, source);
+    if (recovery === source) continue;
+    const group =
+      recovery.delegatedTaskId === undefined
+        ? [recovery]
+        : delegatedTaskRuns(child, recovery.delegatedTaskId);
+    const latest = delegatedTaskResultRun(group, child.messages) ?? recovery;
+    if (
+      delegatedTaskTerminalStatus(latest.status) === null ||
+      delegatedTaskAwaitsWork(group, child)
+    )
+      return "waiting";
+  }
+  return lost ? "interrupted" : status;
+}
+
 function delegatedTaskTerminalStatus(
   status: OrchestrationV2Run["status"],
 ): OrchestrationV2Subagent["status"] | null {
@@ -16301,7 +16332,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               options.task.cancelledRunId === undefined ? childControls.messages : [],
             );
       if (childRun === undefined) return;
-      let outcome = runOutcome(childRun);
+      let outcome =
+        options.task.cancelledRunId === undefined
+          ? followUpOutcome(childControls, taskRuns, childRun)
+          : runOutcome(childRun);
       let terminalStatus = delegatedTaskTerminalStatus(outcome);
       if (terminalStatus === null) {
         if (childRun.delegatedTaskId === undefined || childRun.id !== options.syncRunId) return;
@@ -18494,7 +18528,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const run = delegatedTaskResultRun(runs, child.messages);
         if (
           run === undefined ||
-          delegatedTaskTerminalStatus(run.status) === null ||
+          delegatedTaskTerminalStatus(followUpOutcome(child, runs, run)) === null ||
           delegatedTaskAwaitsWork(runs, child)
         )
           return true;

@@ -124,6 +124,7 @@ interface BoxThread {
   /** The reply of a run queued there behind the later one; once set, the thread settles on it. */
   readonly queuedReply: Ref.Ref<string | null>;
   readonly wakeRunId?: RunId;
+  readonly unconfirmed?: boolean;
   /** A run there restarted, which its continuation finished with this reply. */
   readonly restart: Ref.Ref<{ readonly of: RunId; readonly reply: string } | null>;
   /** The model the provider there reported running the task's run. */
@@ -370,8 +371,10 @@ const boxToolkitLayer = (thread: BoxThread) => {
             ...(queued
               ? {
                   resultRun: {
-                    id: latest(thread.wakeRunId ?? boxQueuedRunId),
-                    status: "completed",
+                    id: thread.unconfirmed
+                      ? boxLaterRunId
+                      : latest(thread.wakeRunId ?? boxQueuedRunId),
+                    status: thread.unconfirmed ? "interrupted" : "completed",
                   } as OrchestrationV2Run,
                 }
               : {}),
@@ -2598,16 +2601,22 @@ it.effect.each([
   // Concurrent sends may be recorded here in the opposite order they run there.
   { order: "recorded out of order", queuedFirst: true },
   { order: "answer from a wake on a peer with run-scoped waits", queuedFirst: false, scoped: true },
+  {
+    order: "shared recovery reports for another owner",
+    queuedFirst: false,
+    scoped: true,
+    unconfirmed: true,
+  },
 ])(
   "a follow-up there ends with its own reply, not one queued behind it ($order)",
-  ({ queuedFirst, scoped }) =>
+  ({ queuedFirst, scoped, unconfirmed = false }) =>
     Effect.scoped(
       Effect.gen(function* () {
         const thread = yield* makeBoxThread;
         const b = scoped
           ? yield* servePeer(
               descriptorOf("environment-box", "Box", { runScopedThreadWait: true }),
-              boxToolkitLayer({ ...thread, wakeRunId: RunId.make("run:box-wake") }),
+              boxToolkitLayer({ ...thread, wakeRunId: RunId.make("run:box-wake"), unconfirmed }),
             )
           : yield* serveBox(thread);
         const offers = yield* SubscriptionRef.make<
@@ -2645,7 +2654,7 @@ it.effect.each([
         const followUpId = (followUp.structuredContent as { taskId: NodeId }).taskId;
         expect((queued.structuredContent as { taskId?: NodeId }).taskId).toBeDefined();
 
-        // Old peers name the unrelated queued run. A capable peer names the review's final wake.
+        // A capable peer names the review's final wake or reports an unconfirmed interruption.
         yield* Ref.set(
           thread.laterReply,
           scoped ? "Waiting for review." : "The slow suite passes too.",
@@ -2656,8 +2665,8 @@ it.effect.each([
         );
         yield* Deferred.succeed(thread.laterFinished, undefined);
         expect(yield* taskResult(a, followUpId)).toMatchObject({
-          status: "completed",
-          result: "The slow suite passes too.",
+          status: unconfirmed ? "interrupted" : "completed",
+          result: unconfirmed ? "Waiting for review." : "The slow suite passes too.",
         });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),

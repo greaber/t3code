@@ -84,6 +84,7 @@ import {
   latestRestartContinuation,
   carriesAwaitedWorkOf,
   otherRestartReportOwners,
+  delegatedTaskRuns,
   neverStarted,
 } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
@@ -1275,6 +1276,11 @@ const make = Effect.gen(function* () {
       const runsById = new Map(all.runs.map((run) => [run.id, run]));
       const dropped = new Set<RunId>();
       const ownsKeptWork = (sourceId: RunId) => !dropped.has(owners.get(sourceId) ?? sourceId);
+      // A shared restart resumes work for each owner, but only one gets its report.
+      const waitOnly = new Set<RunId>();
+      const followed = (id: RunId) => runsById.has(id) && !dropped.has(id);
+      const resumesWork = (source: OrchestrationV2Run) => carriesAwaitedWorkOf(source, followed);
+      let competingPrompt = false;
       // Work an earlier run left open is that run's, unless the answering run continues it.
       if (input.runId !== undefined) {
         const continued = new Set<RunId>();
@@ -1286,12 +1292,23 @@ const make = Effect.gen(function* () {
           continued.add(ancestor);
         }
         for (const run of all.runs) {
-          if (run.ordinal < anchorRun.ordinal && !continued.has(run.id)) dropped.add(run.id);
+          if (run.ordinal >= anchorRun.ordinal || continued.has(run.id)) continue;
+          dropped.add(run.id);
+          if (
+            run.completedAt == null ||
+            DateTime.isGreaterThan(run.completedAt, anchorRun.requestedAt)
+          )
+            competingPrompt = true;
         }
       }
       for (const run of laterRuns) {
         if (run.restartContinuationOfRunId !== undefined) {
-          if (!ownsKeptWork(run.restartContinuationOfRunId)) dropped.add(run.id);
+          const id = run.restartContinuationOfRunId;
+          const source = runsById.get(id);
+          if (ownsKeptWork(id)) {
+            if (waitOnly.has(owners.get(id) ?? id)) waitOnly.add(run.id);
+          } else if (source && resumesWork(source)) waitOnly.add(run.id);
+          else dropped.add(run.id);
           continue;
         }
         const own = messagesByRun.get(run.id) ?? [];
@@ -1304,14 +1321,13 @@ const make = Effect.gen(function* () {
           const answeredRunId = answeredRunByMessageId.get(message.id);
           return answeredRunId === undefined ? [] : [answeredRunId];
         });
-        if (wakes.some((id) => runsById.has(id) && !dropped.has(id))) continue;
-        // A saved wake without an owner is ambiguous once another prompt shares the thread.
-        if (
-          dropped.size > 0 ||
-          wakes.length > 0 ||
-          own.some((message) => message.notification === undefined)
-        )
-          dropped.add(run.id);
+        if (wakes.some(followed)) {
+          if (wakes.every((id) => !followed(id) || waitOnly.has(id))) waitOnly.add(run.id);
+          continue;
+        }
+        // Preserve untagged provider replies only when no other request overlapped or followed.
+        if (own.some((message) => message.notification === undefined)) competingPrompt = true;
+        if (competingPrompt || wakes.length > 0) dropped.add(run.id);
       }
       const kept = (runId: RunId | null | undefined) => runId == null || !dropped.has(runId);
       const records = {
@@ -1358,7 +1374,16 @@ const make = Effect.gen(function* () {
       const reportingRun = Effect.fnUntraced(function* (last: OrchestrationV2Run) {
         if (last.status !== "completed" || !(yield* isWake(last)) || (yield* hasReport(last)))
           return last;
-        for (const earlier of delegatedTaskReportRuns(records, last)) {
+        // A grandchild's completion wakes the follow-up without its task ID.
+        const taskId = input.runId === undefined ? undefined : anchorRun.delegatedTaskId;
+        const taskRuns =
+          taskId === undefined
+            ? undefined
+            : new Set(delegatedTaskRuns(records, taskId).map((run) => run.id));
+        const sameTask = taskRuns?.has(last.id)
+          ? (candidate: OrchestrationV2Run) => taskRuns.has(candidate.id)
+          : undefined;
+        for (const earlier of delegatedTaskReportRuns(records, last, sameTask)) {
           if (yield* hasReport(earlier)) return earlier;
           if (!(yield* isWake(earlier))) break;
         }
@@ -1396,13 +1421,23 @@ const make = Effect.gen(function* () {
       const pending = yield* Effect.findFirst(
         all.runs.filter(
           (run) =>
-            ownsKeptWork(run.id) &&
-            (owners.has(run.id) || run.id === resultRun.id || runRanAfter(run, resultRun)),
+            resumesWork(run) ||
+            (ownsKeptWork(run.id) && (run.id === resultRun.id || runRanAfter(run, resultRun))),
         ),
         orchestrator.restartContinuationPending,
       );
-      if (Option.isSome(pending)) watchContinuation(pending.value);
-      return Option.isSome(pending) ? undefined : yield* reportingRun(resultRun);
+      if (Option.isSome(pending)) {
+        watchContinuation(pending.value);
+        return undefined;
+      }
+      const reported = yield* reportingRun(resultRun);
+      if (
+        waitOnly.has(reported.id) ||
+        all.runs.some((source) => runRanAfter(source, reported) && resumesWork(source))
+      ) {
+        return { ...run, status: "interrupted" as const };
+      }
+      return reported;
     });
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
