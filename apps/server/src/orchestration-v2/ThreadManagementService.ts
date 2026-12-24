@@ -83,6 +83,7 @@ import {
   cancelledBeforeStart,
   latestRestartContinuation,
   carriesAwaitedWorkOf,
+  otherRestartReportOwners,
   neverStarted,
 } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
@@ -1150,7 +1151,31 @@ const make = Effect.gen(function* () {
     };
     let anchorRun = selectedRun;
     let targetRunId = selectedRun.id;
-    const outcome = Effect.fnUntraced(function* (runs: ReadonlyArray<OrchestrationV2Run>) {
+    const reportOwners = Effect.fnUntraced(function* (runs: ReadonlyArray<OrchestrationV2Run>) {
+      const owners = new Map<RunId, RunId>();
+      if (!untilDelegatedWorkSettled || input.runId === undefined) return owners;
+      const carriers = runs.filter((run) => carriesAwaitedWorkOf(run, (id) => id !== run.id));
+      if (carriers.length === 0) return owners;
+      const { providerTurns } = yield* getProjectThreadRecords(input, ["providerTurns"], {
+        providerTurnAttemptIds: carriers.flatMap((run) =>
+          run.activeAttemptId == null ? [] : [run.activeAttemptId],
+        ),
+      });
+      const byId = new Map(runs.map((run) => [run.id, run]));
+      for (const source of carriers) {
+        let owner: OrchestrationV2Run | undefined;
+        for (const id of otherRestartReportOwners(source, providerTurns)) {
+          const run = byId.get(id);
+          if (run && (!owner || run.ordinal > owner.ordinal)) owner = run;
+        }
+        if (owner) owners.set(source.id, owner.id);
+      }
+      return owners;
+    });
+    const outcome = Effect.fnUntraced(function* (
+      runs: ReadonlyArray<OrchestrationV2Run>,
+      owners: ReadonlyMap<RunId, RunId>,
+    ) {
       const found = runs.find((candidate) => candidate.id === (input.runId ?? targetRunId));
       if (found === undefined) {
         return yield* new ThreadManagementRunNotFoundError({
@@ -1172,9 +1197,11 @@ const make = Effect.gen(function* () {
         anchorRun = current;
       }
       targetRunId = current.id;
-      const run = latestRestartContinuation(runs, current);
+      const run = latestRestartContinuation(runs, current, (source) => !owners.has(source.id));
       const pending =
-        isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run));
+        !owners.has(run.id) &&
+        isTerminalRunStatus(run.status) &&
+        (yield* orchestrator.restartContinuationPending(run));
       if (pending) watchContinuation(run);
       const owesOutput =
         input.untilOutput === true &&
@@ -1183,7 +1210,10 @@ const make = Effect.gen(function* () {
         run.output === undefined;
       return { run, settled: isTerminalRunStatus(run.status) && !pending && !owesOutput };
     });
-    const delegatedWorkResult = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+    const delegatedWorkResult = Effect.fnUntraced(function* (
+      run: OrchestrationV2Run,
+      owners: ReadonlyMap<RunId, RunId>,
+    ) {
       // A named run removed before it started has no work to wait for.
       if (input.runId !== undefined && neverStarted(run)) return run;
       const all = yield* getProjectThreadRecords(
@@ -1195,8 +1225,7 @@ const make = Effect.gen(function* () {
           runtimeRequestStatuses: ["pending"],
         },
       );
-      // Include only continuations, answers and wakes that belong to this run. Older peers
-      // omit the source on some notifications, so keep standalone wakes with unknown owners.
+      // Scope replies to the requested run's own continuations, answers and wakes.
       const laterRuns = all.runs
         .filter((run) => input.runId !== undefined && run.ordinal > anchorRun.ordinal)
         .toSorted((a, b) => a.ordinal - b.ordinal);
@@ -1245,8 +1274,7 @@ const make = Effect.gen(function* () {
       const messagesByRun = Map.groupBy(laterMessages, (message) => message.runId);
       const runsById = new Map(all.runs.map((run) => [run.id, run]));
       const dropped = new Set<RunId>();
-      const carriesKeptWork = (run: OrchestrationV2Run) =>
-        carriesAwaitedWorkOf(run, (runId) => !dropped.has(runId));
+      const ownsKeptWork = (sourceId: RunId) => !dropped.has(owners.get(sourceId) ?? sourceId);
       // Work an earlier run left open is that run's, unless the answering run continues it.
       if (input.runId !== undefined) {
         const continued = new Set<RunId>();
@@ -1263,12 +1291,7 @@ const make = Effect.gen(function* () {
       }
       for (const run of laterRuns) {
         if (run.restartContinuationOfRunId !== undefined) {
-          const source = runsById.get(run.restartContinuationOfRunId);
-          if (
-            dropped.has(run.restartContinuationOfRunId) &&
-            (source === undefined || !carriesKeptWork(source))
-          )
-            dropped.add(run.id);
+          if (!ownsKeptWork(run.restartContinuationOfRunId)) dropped.add(run.id);
           continue;
         }
         const own = messagesByRun.get(run.id) ?? [];
@@ -1281,8 +1304,13 @@ const make = Effect.gen(function* () {
           const answeredRunId = answeredRunByMessageId.get(message.id);
           return answeredRunId === undefined ? [] : [answeredRunId];
         });
-        if (wakes.some((parentRunId) => !dropped.has(parentRunId))) continue;
-        if (wakes.length > 0 || own.some((message) => message.notification === undefined))
+        if (wakes.some((id) => runsById.has(id) && !dropped.has(id))) continue;
+        // A saved wake without an owner is ambiguous once another prompt shares the thread.
+        if (
+          dropped.size > 0 ||
+          wakes.length > 0 ||
+          own.some((message) => message.notification === undefined)
+        )
           dropped.add(run.id);
       }
       const kept = (runId: RunId | null | undefined) => runId == null || !dropped.has(runId);
@@ -1307,7 +1335,13 @@ const make = Effect.gen(function* () {
               })).messages
             : (messagesByRun.get(run.id) ?? []);
         // A message steered into the wake asks something of it.
-        return own.length > 0 && own.every((message) => message.notification !== undefined);
+        return (
+          own.length > 0 &&
+          own.every(
+            (message) =>
+              message.notification !== undefined || message.delegatedCompletion !== undefined,
+          )
+        );
       });
       const hasReport = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
         if (run.output !== undefined) return true;
@@ -1353,17 +1387,17 @@ const make = Effect.gen(function* () {
         watchRunInterrupt(resultRun);
         return undefined;
       }
-      if (dropped.size === 0) {
+      if (dropped.size === 0 && owners.size === 0) {
         const pending = yield* orchestrator
           .delegatedTaskResultPending(input.threadId, undefined, watchContinuation)
           .pipe(Effect.mapError(loadError));
         return pending ? undefined : yield* reportingRun(resultRun);
       }
       const pending = yield* Effect.findFirst(
-        all.runs.filter((run) =>
-          dropped.has(run.id)
-            ? carriesKeptWork(run)
-            : run.id === resultRun.id || runRanAfter(run, resultRun),
+        all.runs.filter(
+          (run) =>
+            ownsKeptWork(run.id) &&
+            (owners.has(run.id) || run.id === resultRun.id || runRanAfter(run, resultRun)),
         ),
         orchestrator.restartContinuationPending,
       );
@@ -1373,11 +1407,12 @@ const make = Effect.gen(function* () {
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
     ) {
-      const current = yield* outcome(runs);
+      const owners = yield* reportOwners(runs);
+      const current = yield* outcome(runs, owners);
       if (!current.settled || !untilDelegatedWorkSettled) {
         return { ...current, resultRun: undefined };
       }
-      const resultRun = yield* delegatedWorkResult(current.run);
+      const resultRun = yield* delegatedWorkResult(current.run, owners);
       return { ...current, settled: resultRun !== undefined, resultRun };
     });
     const settledResult = (current: Effect.Success<ReturnType<typeof evaluate>>) => ({

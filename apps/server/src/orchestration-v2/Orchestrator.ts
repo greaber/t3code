@@ -64,6 +64,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
+  type RuntimeRequestId,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
@@ -169,7 +170,7 @@ import {
   delegatedTaskResultRun,
   delegatedTaskRuns,
   carriesAwaitedWorkOf,
-  isAwaitedWork,
+  otherRestartReportOwners,
   isRestartContinuationSource,
   isRestartNoteSource,
   restartContinuationBlocked,
@@ -7679,12 +7680,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     source: OrchestrationV2Run,
     providerTurns: OrchestrationV2ThreadProjection["providerTurns"],
   ) {
-    // A source cut mid-turn still owes its own report.
-    if (!isRestartNoteSource(source, providerTurns)) return source;
-    const runIds = (source.restartCancelledBackgroundWork ?? [])
-      .filter(isAwaitedWork)
-      .map((work) => work.runId ?? source.id);
-    if (runIds.length === 0 || runIds.includes(source.id)) return source;
+    const runIds = otherRestartReportOwners(source, providerTurns);
+    if (runIds.length === 0) return source;
     // The dispatch projection can omit older completed runs.
     const { runs } = yield* projectionStore.getThreadRecords(source.threadId, ["runs"], { runIds });
     return runs.toSorted((a, b) => b.ordinal - a.ordinal)[0] ?? source;
@@ -10863,9 +10860,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (run === undefined || run.delegatedTaskId !== undefined) return;
     // A wake continues the follow-up whose run started the held work, else the latest, while it
     // is open, as it continues the original task.
+    const sourceRunId = answeredRunId ?? command.notification?.sourceRunId;
     const latestFollowupId =
-      answeredRunId !== undefined
-        ? (yield* projectionStore.getRun(command.threadId, answeredRunId))?.delegatedTaskId
+      sourceRunId !== undefined
+        ? (yield* projectionStore.getRun(command.threadId, sourceRunId))?.delegatedTaskId
         : command.notification === undefined
           ? undefined
           : yield* Effect.gen(function* () {
@@ -15886,6 +15884,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     });
 
+  const recoveredQuestionOwners = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    questions: ReadonlyArray<OrchestrationV2RuntimeRequest>,
+  ) {
+    const { nodes } = yield* projectionStore.getThreadRecords(threadId, ["nodes"], {
+      nodeIds: questions.map((request) => request.nodeId),
+    });
+    const ownerByNode = new Map(nodes.map((node) => [node.id, node.runId]));
+    const owners = new Map<RuntimeRequestId, RunId>();
+    const missing: Array<RuntimeRequestId> = [];
+    for (const request of questions) {
+      const owner = ownerByNode.get(request.nodeId);
+      if (owner != null) owners.set(request.id, owner);
+      else missing.push(request.id);
+    }
+    if (missing.length > 0) {
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemRequestIds: missing,
+        turnItemTypes: ["user_input_request"],
+      });
+      for (const item of turnItems) {
+        if (item.type === "user_input_request" && item.runId !== null)
+          owners.set(item.requestId, item.runId);
+      }
+    }
+    return owners;
+  });
+
   const awaitsRecoveredQuestion = Effect.fnUntraced(function* (
     childThreadId: ThreadId,
     resultRun: OrchestrationV2Run,
@@ -15906,21 +15932,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     if (questions.length === 0) return false;
     if (yield* projectionStore.hasRunInterruptRequest(childThreadId, resultRun.id)) return false;
-    const { nodes } = yield* projectionStore.getThreadRecords(childThreadId, ["nodes"], {
-      nodeIds: questions.map((request) => request.nodeId),
-    });
-    if (nodes.some((node) => node.runId === resultRun.id)) return true;
-    // A recovered question may have a request item but no node in the projection.
-    const missing = questions.filter(
-      (request) => !nodes.some((node) => node.id === request.nodeId),
-    );
-    if (missing.length === 0) return false;
-    const { turnItems } = yield* projectionStore.getThreadRecords(childThreadId, ["turnItems"], {
-      turnItemRequestIds: missing.map((request) => request.id),
-      turnItemTypes: ["user_input_request"],
-      turnItemRunIds: [resultRun.id],
-    });
-    return turnItems.length > 0;
+    const owners = yield* recoveredQuestionOwners(childThreadId, questions);
+    return questions.some((request) => owners.get(request.id) === resultRun.id);
   });
 
   const childAwaitsReply = Effect.fnUntraced(function* (
@@ -16672,7 +16685,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         request.responseCapability.type === "message",
     );
     if (pendingQuestions.length === 0) return;
-    const { nodes } = yield* projectionStore.getThreadRecords(childThreadId, ["nodes"]);
+    const owners = yield* recoveredQuestionOwners(childThreadId, pendingQuestions);
     const resultRunIds = new Set<RunId>();
     let run: OrchestrationV2Run | undefined = resultRun;
     while (run !== undefined && !resultRunIds.has(run.id)) {
@@ -16685,12 +16698,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (yield* projectionStore.getRun(childThreadId, previousRunId)));
     }
     for (const request of pendingQuestions) {
-      if (
-        nodes.some(
-          (node) =>
-            node.id === request.nodeId && node.runId !== null && resultRunIds.has(node.runId),
-        )
-      ) {
+      const owner = owners.get(request.id);
+      if (owner !== undefined && resultRunIds.has(owner)) {
         yield* dispatchWithReceipt({
           type: "thread.user-input.dismiss",
           commandId: CommandId.make(`command:system:delegated-task-question:${request.id}`),

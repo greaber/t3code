@@ -515,12 +515,27 @@ export function continuationStartRetryDelayMs(
   return CONTINUATION_START_RETRY_DELAYS_MS[failedStarts - 1];
 }
 
+/** When a later, unrelated run carries the note, report for the latest owner of the
+ * lost work. A prompt cut mid-turn or awaiting its own work retains the report. */
+export function otherRestartReportOwners(
+  source: OrchestrationV2Run,
+  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
+) {
+  if (!isRestartNoteSource(source, providerTurns)) return [];
+  const ids = (source.restartCancelledBackgroundWork ?? [])
+    .filter(isAwaitedWork)
+    .map((work) => work.runId ?? source.id);
+  return ids.includes(source.id) ? [] : ids;
+}
+
 export function latestRestartContinuation(
   runs: ReadonlyArray<OrchestrationV2Run>,
   run: OrchestrationV2Run,
+  ownsReport?: (source: OrchestrationV2Run) => boolean,
 ): OrchestrationV2Run {
   let current = run;
   for (let hops = 0; hops < runs.length; hops++) {
+    if (ownsReport && !ownsReport(current)) break;
     const next = runs.find((candidate) => candidate.restartContinuationOfRunId === current.id);
     if (next === undefined) break;
     current = next;

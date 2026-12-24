@@ -12111,6 +12111,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       yield* harness.until(
         () => harness.continuationRequests.length === 1 && commands().length === 2,
       );
+      assert.equal(
+        harness.continuationRequests[0]?.notification?.sourceRunId,
+        RunId.make("run-attempt-command-completion-wake"),
+      );
       // Restart recovery reads this to keep the wake the restart cut.
       assert.deepEqual(commands(), [
         ["running", "always"],

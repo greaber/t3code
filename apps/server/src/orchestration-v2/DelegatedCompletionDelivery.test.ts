@@ -5192,6 +5192,20 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
               Stream.runDrain,
             );
             assert.isFalse(yield* orchestrator.delegatedTaskResultPending(child.childThreadId));
+            // Dismissal follows the parent's completion event under the child lock.
+            yield* eventSink.stream({ afterSequence, eventType: "runtime-request.updated" }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "runtime-request.updated" &&
+                  event.payload.id === requestId &&
+                  event.payload.status !== "pending",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+            const requests = (yield* orchestrator.getThreadProjection(child.childThreadId))
+              .runtimeRequests;
+            assert.isFalse(requests.some((r) => r.id === requestId && r.status === "pending"));
             return;
           }
           yield* orchestrator.dispatch({

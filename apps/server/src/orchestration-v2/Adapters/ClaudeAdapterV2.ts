@@ -6272,6 +6272,7 @@ interface ClaudeLiveQueryContext {
   readonly startedWithApiModelId: string;
   readonly promptCacheTtl: string | undefined;
   readonly closed: Deferred.Deferred<void, never>;
+  readonly stopExitWait: Deferred.Deferred<void>;
   lastTurn: ActiveClaudeTurnContext | null;
   // "early" echoes on the first frame; "acknowledged" confirms uuid acceptance, but resume turns can still precede the prompt.
   promptEchoMode: "unknown" | "acknowledged" | "early" | "result_only";
@@ -7530,13 +7531,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             { readonly messages: ReadonlyArray<SDKMessage>; readonly detail: string | null }
           >(),
         );
+        type WakeReport = BackgroundWorkReport & { readonly sourceRunId: RunId | undefined };
         // Wake results lack task ids and can follow queued prompts; retain reports for one user turn.
         // Keep report stamps atomic with turn changes.
         const wakeReportsByNativeThread = yield* Ref.make<{
           readonly userTurns: ReadonlyMap<string, number>;
           readonly reports: ReadonlyMap<
             string,
-            ReadonlyMap<string, { readonly report: BackgroundWorkReport; readonly turn: number }>
+            ReadonlyMap<string, { readonly report: WakeReport; readonly turn: number }>
           >;
         }>({ userTurns: new Map(), reports: new Map() });
         const backgroundedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
@@ -7544,11 +7546,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const nestedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         const isNestedSubagentTask = (taskId: string) =>
           Ref.get(nestedSubagentTaskIds).pipe(Effect.map((ids) => ids.has(taskId)));
-        const recordWakeReport = (
-          nativeThreadId: string,
-          taskId: string,
-          report: BackgroundWorkReport,
-        ) =>
+        const recordWakeReport = (nativeThreadId: string, taskId: string, report: WakeReport) =>
           Ref.update(wakeReportsByNativeThread, ({ userTurns, reports }) => ({
             userTurns,
             reports: new Map(reports).set(
@@ -7742,7 +7740,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const opaqueTaskWakeReport = Effect.fnUntraced(function* (
           nativeThreadId: string,
           message: Extract<SDKMessage, { readonly subtype: "task_notification" }>,
-        ): Effect.fn.Return<BackgroundWorkReport> {
+        ): Effect.fn.Return<WakeReport> {
           const task =
             rosterForNativeThread(
               yield* Ref.get(pendingBackgroundTasksByNativeThread),
@@ -7756,15 +7754,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           });
           const outcome = claudeTaskOutcome(message.status);
           const label = task?.description;
+          const sourceRunId = task?.runId;
           switch (task?.kind) {
             case "subagent":
-              return { kind: "subagent", label, outcome, childThreadId: task.childThreadId };
+              return {
+                kind: "subagent",
+                label,
+                outcome,
+                sourceRunId,
+                childThreadId: task.childThreadId,
+              };
             case "monitor":
             case "background_task":
-              return { kind: task.kind, label, outcome };
+              return { kind: task.kind, label, outcome, sourceRunId };
             case "command":
             case undefined:
-              return { kind: "command", label, outcome };
+              return { kind: "command", label, outcome, sourceRunId };
           }
         });
         // `end` is the offered wake's last frame once known: its result, or the last frame a user turn absorbed.
@@ -8094,6 +8099,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           if (!ownedLiveQuery) return;
           liveQuery.stopping = true;
+          yield* Deferred.succeed(liveQuery.stopExitWait, undefined);
           yield* liveQuery.query.close.pipe(
             Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
             Effect.ignore,
@@ -8408,7 +8414,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               return updated;
             });
-            yield* rememberOpaqueTasks(tasks);
+            const roster = rosterForNativeThread(
+              yield* Ref.get(pendingBackgroundTasksByNativeThread),
+              nativeThreadId,
+            );
+            yield* rememberOpaqueTasks([...roster.values()]);
             if (tasks.length > 0) {
               yield* markWakeEligibleOpaqueBackgroundTasks(
                 nativeThreadId,
@@ -11914,6 +11924,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   : undefined),
               outcome: claudeTaskOutcome(message.status),
               childThreadId: registered?.childThreadId,
+              sourceRunId: registered?.task.runId ?? undefined,
             });
           }
           if (message.type === "result") {
@@ -12011,11 +12022,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return;
           }
           const reports = yield* takeWakeReports(nativeThreadId);
-          const notification = backgroundWorkNotification(
-            monitorEvent
-              ? [{ kind: "monitor", outcome: "updated" }]
-              : [...(reports?.values() ?? [])].map((entry) => entry.report),
+          const completed = [...(reports?.values() ?? [])].map((entry) => entry.report);
+          let notification = backgroundWorkNotification(
+            monitorEvent ? [{ kind: "monitor", outcome: "updated" }] : completed,
           );
+          // Claude may combine completions from different turns into one wake.
+          const sourceRunId = completed[0]?.sourceRunId;
+          if (
+            notification &&
+            sourceRunId !== undefined &&
+            completed.every((report) => report.sourceRunId === sourceRunId)
+          ) {
+            notification = { ...notification, sourceRunId };
+          }
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12249,7 +12268,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const backgroundTaskLaunch = (
           activeContext: ActiveClaudeTurnContext | null,
           toolUseId: string | undefined,
-        ): Pick<OrchestrationV2PendingBackgroundTask, "command" | "itemId" | "sourceThreadId"> => {
+        ): Pick<
+          OrchestrationV2PendingBackgroundTask,
+          "command" | "itemId" | "sourceThreadId" | "runId"
+        > => {
           // A background subagent keeps launching shells after the root turn settles.
           const launch =
             toolUseId === undefined
@@ -12268,6 +12290,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               nativeItemId: launch.nativeItemId,
             }),
             sourceThreadId: launch.threadId,
+            ...(launch.runId === null ? {} : { runId: launch.runId }),
           };
         };
 
@@ -12737,6 +12760,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               plugin: focusedPlugin,
             });
             liveQuery.stopping = true;
+            yield* Deferred.succeed(liveQuery.stopExitWait, undefined);
             yield* finalizeActiveTurn({
               context,
               status: "failed",
@@ -13637,6 +13661,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   label: registered?.task.title ?? undefined,
                   outcome: claudeTaskOutcome(message.status),
                   childThreadId: registered?.childThreadId,
+                  sourceRunId: registered?.task.runId ?? undefined,
                 });
               }
             }
@@ -15387,7 +15412,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const closedExistingNativeThreadId = existing !== null ? existing.nativeThreadId : null;
           if (adopting === undefined) clearedNativeSessions.delete(nativeThreadId);
           if (existing !== null) {
-            if (!existing.streamEnded) existing.stopping = true;
+            if (!existing.streamEnded) {
+              existing.stopping = true;
+              yield* Deferred.succeed(existing.stopExitWait, undefined);
+            }
             yield* existing.query.close.pipe(Effect.ignore);
             if (existing.nativeThreadId !== nativeThreadId) {
               yield* clearWakeStateForNativeThread(existing.nativeThreadId);
@@ -15536,6 +15564,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
           querySessions.add(querySession);
           const closed = yield* Deferred.make<void, never>();
+          const stopExitWait = yield* Deferred.make<void>();
           const opened: ClaudeLiveQueryContext = {
             queryPolicy,
             nativeThreadId,
@@ -15549,6 +15578,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             startedWithApiModelId: compiledSelection.apiModelId,
             promptCacheTtl: queryOptions.env?.CLAUDE_CODE_PROMPT_CACHE_TTL,
             closed,
+            stopExitWait,
             lastTurn: null,
             promptEchoMode: "unknown",
             requestedPermissionMode: queryOptions.permissionMode,
@@ -15584,6 +15614,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : Object.assign(adopting.saved.live, {
                   query: querySession,
                   closed,
+                  stopExitWait,
                   streamEnded: false,
                   exitCause: undefined,
                 });
@@ -15739,13 +15770,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }
                 },
                 (finish) => {
-                  // Natural exit must wait for a buffered result. Stop already owns settlement and
-                  // needs the still-buffered workflow outcomes before the replay can continue.
-                  const turn = context.lastTurn;
-                  return context.stopping ||
-                    (turn && Ref.getUnsafe(interruptedTurns).has(turn.providerTurnId))
-                    ? finish
-                    : sdkMessageLock.withPermits(1)(finish);
+                  // Stop may arrive after exit while replay still holds the lock. Only race
+                  // the wait for replay. Settlement itself must run exactly once.
+                  return Effect.raceFirst(
+                    sdkMessageLock.withPermits(1)(Effect.void),
+                    Deferred.await(stopExitWait),
+                  ).pipe(Effect.andThen(finish));
                 },
               ),
             ),
@@ -16322,6 +16352,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               next.add(turnInput.providerTurnId);
               return next;
             });
+            yield* Deferred.succeed(existing.stopExitWait, undefined);
             const isClosed = Deferred.isDone(existing.closed).pipe(
               Effect.map((closed) => closed || existing.streamEnded),
             );
@@ -16629,6 +16660,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           existing.stopping = true;
+          yield* Deferred.succeed(existing.stopExitWait, undefined);
           yield* existing.query.close.pipe(Effect.ignore);
           const closed = yield* Deferred.await(existing.closed).pipe(
             Effect.timeoutOption("10 seconds"),

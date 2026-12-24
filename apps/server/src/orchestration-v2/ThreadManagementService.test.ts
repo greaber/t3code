@@ -713,94 +713,136 @@ it.effect(
     }),
 );
 
-it.effect.each(["unrelated", "silent wake", "command owner", "question"] as const)(
-  "a named wait only returns its own final report (%s)",
-  (scenario) =>
-    Effect.gen(function* () {
-      const projectId = ProjectId.make("project:scoped");
-      const threadId = ThreadId.make("thread:scoped");
-      const run = (ordinal: number, extra: object = {}) =>
-        ({
-          id: RunId.make("run:scoped:" + ordinal),
-          ordinal,
-          status: "completed",
-          startedAt: DateTime.makeUnsafe(ordinal * 1000),
-          completedAt: DateTime.makeUnsafe(ordinal * 1000 + 100),
-          userMessageId: "message:" + ordinal,
-          ...extra,
-        }) as unknown as OrchestrationV2Run;
-      const first = run(1, scenario === "question" ? { status: "cancelled" } : {});
-      const second = run(
-        2,
-        scenario === "command owner"
-          ? {
-              restartCancelledBackgroundWork: [
-                { kind: "shell", label: "build", awaited: true, runId: first.id },
-              ],
-            }
-          : {},
-      );
-      const third = run(
-        3,
-        scenario === "command owner" ? { restartContinuationOfRunId: second.id } : {},
-      );
-      const runs = [first, second, third];
-      const messages = runs.map(({ id, userMessageId }, i) => ({
-        runId: id,
-        id: scenario === "question" && i === 2 ? "async-answer:request:color" : userMessageId,
-        ...(scenario === "silent wake" && i === 2
-          ? { notification: { source: { kind: "system" }, sourceRunId: first.id } }
-          : {}),
-      }));
-      const layerTest = ThreadManagementService.layer.pipe(
-        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-        Layer.provide(
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            getThreadEventSequence: () => Effect.succeed(0),
-            restartContinuationPending: () => Effect.succeed(false),
-            delegatedTaskResultPending: () => Effect.succeed(false),
-            streamStoredEventsFrom: () => Stream.never,
-            getThreadRecords: (_id, _fields, filter) =>
-              Effect.succeed({
-                thread: { id: threadId, projectId, deletedAt: null },
-                runs,
-                providerThreads: [],
-                runtimeRequests: [],
-                subagents: [],
-                messages: filter?.monitorNotificationsOnly
-                  ? []
-                  : messages.filter(
-                      (m) => !filter?.messageRunIds || filter.messageRunIds.includes(m.runId),
-                    ),
-                turnItems: filter?.turnItemRequestIds
-                  ? [{ type: "user_input_request", requestId: "request:color", runId: first.id }]
-                  : filter?.turnItemRunIds?.includes(first.id)
-                    ? [{ type: "assistant_message", text: "The build passed." }]
-                    : [],
-              } as unknown as OrchestrationV2ThreadProjection),
-          }),
-        ),
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(layerReceiptsTest),
-      );
-      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
-        Effect.provide(layerTest),
-      );
-      const reply = yield* service.waitForThread({
+it.effect.each([
+  "unrelated",
+  "silent wake",
+  "silent delivery",
+  "legacy wake",
+  "steered delivery",
+  "command owner",
+  "interrupted carrier",
+  "question",
+] as const)("a named wait only returns its own final report (%s)", (scenario) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:scoped");
+    const threadId = ThreadId.make("thread:scoped");
+    const run = (ordinal: number, extra: object = {}) =>
+      ({
+        id: RunId.make("run:scoped:" + ordinal),
+        ordinal,
+        status: "completed",
+        startedAt: DateTime.makeUnsafe(ordinal * 1000),
+        completedAt: DateTime.makeUnsafe(ordinal * 1000 + 100),
+        userMessageId: "message:" + ordinal,
+        ...extra,
+      }) as unknown as OrchestrationV2Run;
+    const first = run(1, scenario === "question" ? { status: "cancelled" } : {});
+    const second = run(
+      2,
+      scenario === "command owner" || scenario === "interrupted carrier"
+        ? {
+            ...(scenario === "interrupted carrier"
+              ? { status: "cancelled", activeAttemptId: "attempt:2" }
+              : {}),
+            restartCancelledBackgroundWork: [
+              { kind: "shell", label: "build", awaited: true, runId: first.id },
+            ],
+          }
+        : {},
+    );
+    const third = run(
+      3,
+      scenario === "command owner" || scenario === "interrupted carrier"
+        ? { restartContinuationOfRunId: second.id }
+        : {},
+    );
+    const runs = [first, second, third];
+    const messages = runs.map(({ id, userMessageId }, i) => ({
+      runId: id,
+      id: scenario === "question" && i === 2 ? "async-answer:request:color" : userMessageId,
+      ...((scenario === "silent delivery" || scenario === "steered delivery") && i === 2
+        ? { delegatedCompletion: { parentRunId: first.id } }
+        : {}),
+      ...(scenario === "legacy wake" && i === 2
+        ? { notification: { source: { kind: "command" } } }
+        : {}),
+      ...(scenario === "silent wake" && i === 2
+        ? { notification: { source: { kind: "system" }, sourceRunId: first.id } }
+        : {}),
+    }));
+    if (scenario === "steered delivery") messages.push({ id: "message:steer", runId: third.id });
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: () => Stream.never,
+          getThreadRecords: (_id, _fields, filter) =>
+            Effect.succeed({
+              thread: { id: threadId, projectId, deletedAt: null },
+              runs,
+              providerThreads: [],
+              providerTurns:
+                scenario === "interrupted carrier"
+                  ? [{ runAttemptId: "attempt:2", status: "cancelled" }]
+                  : [],
+              runtimeRequests: [],
+              subagents: [],
+              messages: filter?.monitorNotificationsOnly
+                ? []
+                : messages.filter(
+                    (m) => !filter?.messageRunIds || filter.messageRunIds.includes(m.runId),
+                  ),
+              turnItems: filter?.turnItemRequestIds
+                ? [{ type: "user_input_request", requestId: "request:color", runId: first.id }]
+                : (scenario === "legacy wake" && filter?.turnItemRunIds?.includes(third.id)) ||
+                    filter?.turnItemRunIds?.includes(first.id)
+                  ? [{ type: "assistant_message", text: "The build passed." }]
+                  : [],
+            } as unknown as OrchestrationV2ThreadProjection),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const reply = yield* service.waitForThread({
+      projectId,
+      threadId,
+      runId: first.id,
+      untilDelegatedWorkSettled: true,
+      timeoutMs: 1000,
+    });
+    expect(reply).toMatchObject({
+      timedOut: false,
+      run: { id: first.id },
+      resultRun: {
+        id:
+          scenario === "command owner" || scenario === "question" || scenario === "steered delivery"
+            ? third.id
+            : first.id,
+      },
+    });
+    if (scenario === "command owner" || scenario === "interrupted carrier") {
+      const carrier = yield* service.waitForThread({
         projectId,
         threadId,
-        runId: first.id,
+        runId: second.id,
         untilDelegatedWorkSettled: true,
         timeoutMs: 1000,
       });
-      expect(reply).toMatchObject({
+      const expected = scenario === "command owner" ? second.id : third.id;
+      expect(carrier).toMatchObject({
         timedOut: false,
-        run: { id: first.id },
-        resultRun: {
-          id: scenario === "command owner" || scenario === "question" ? third.id : first.id,
-        },
+        run: { id: expected },
+        resultRun: { id: expected },
       });
-    }),
+    }
+  }),
 );
 
 it.effect("waitForThread settles delegated work on a thread rolled back past its only run", () =>
