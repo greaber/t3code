@@ -110,8 +110,8 @@ import type {
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
   delegatedTaskAwaitsWork,
-  delegatedTaskOwners,
   delegatedTaskResultRun,
+  delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -803,6 +803,33 @@ function pageIncludesTerminalTaskResult(input: {
     ) &&
     (notice === undefined || onPage((item) => item.itemId === notice.id))
   );
+}
+
+// A second helper's completion can steer into a wake. Both helpers wait for it,
+// but the message that started the wake identifies whose terminal outcome it reports.
+function terminalTaskOwner(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
+  run: OrchestrationV2Run,
+): NodeId | undefined {
+  if (run.delegatedTaskId !== undefined) return run.delegatedTaskId;
+  const parents = new Map(
+    projection.messages.flatMap((message) =>
+      message.delegatedCompletion === undefined
+        ? []
+        : [[message.id, message.delegatedCompletion.parentRunId] as const],
+    ),
+  );
+  const runs = new Map(projection.runs.map((candidate) => [candidate.id, candidate]));
+  const seen = new Set<RunId>();
+  let current: OrchestrationV2Run | undefined = run;
+  while (current !== undefined && !seen.has(current.id)) {
+    if (current.delegatedTaskId !== undefined) return current.delegatedTaskId;
+    seen.add(current.id);
+    const parent: RunId | undefined = parents.get(current.userMessageId);
+    if (parent === undefined) break;
+    current = runs.get(parent);
+  }
+  return undefined;
 }
 
 function latestTerminalResultRun(
@@ -1997,9 +2024,8 @@ const make = Effect.gen(function* () {
     const progress = delegatedTaskProgress(childControls, {
       unsettled: task.result === null && task.cancelledRunId === undefined,
     });
-    const owners = delegatedTaskOwners(childControls);
-    const runsFor = (id: NodeId) => childControls.runs.filter((run) => owners.get(run.id) === id);
-    const followupRuns = childRun?.delegatedTaskId === task.id ? runsFor(task.id) : undefined;
+    const followupRuns =
+      childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(childControls, task.id) : undefined;
     const taskResultRun =
       followupRuns === undefined
         ? progress.resultRun
@@ -2103,13 +2129,11 @@ const make = Effect.gen(function* () {
           null);
     const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
     // The latest terminal run on a reused thread can belong to a different helper.
-    const terminalOwner = terminalRun === undefined ? undefined : owners.get(terminalRun.id);
+    const terminalOwner = terminalRun?.restartCancelledBackgroundWork?.length
+      ? terminalTaskOwner(childControls, terminalRun)
+      : undefined;
     const terminalTaskRuns =
-      terminalOwner === undefined
-        ? undefined
-        : terminalOwner === task.id
-          ? followupRuns
-          : runsFor(terminalOwner);
+      terminalOwner === undefined ? undefined : delegatedTaskRuns(childControls, terminalOwner);
     const terminalStatus =
       terminalRun === undefined ? null : taskStatusForRun(terminalRun, terminalTaskRuns);
     const latestTerminalSummary = canExposeTaskRunResult(terminalRun)

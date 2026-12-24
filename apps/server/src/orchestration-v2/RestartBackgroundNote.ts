@@ -388,43 +388,38 @@ export function cancelledBeforeStart(
   return run.status === "cancelled" && neverStarted(run);
 }
 
-type DelegatedRunProjection = {
-  readonly runs: ReadonlyArray<OrchestrationV2Run>;
-  readonly messages: ReadonlyArray<
-    Pick<OrchestrationV2ConversationMessage, "runId" | "delegatedCompletion">
-  >;
-};
-
-/** A grandchild's completion wakes its parent in an untagged run, which can itself start children. */
-export function delegatedTaskOwners(
-  projection: DelegatedRunProjection,
-): ReadonlyMap<RunId, NodeId> {
-  const owners = new Map<RunId, NodeId>();
-  const untagged = new Set<RunId>();
-  for (const run of projection.runs) {
-    if (run.delegatedTaskId === undefined) untagged.add(run.id);
-    else owners.set(run.id, run.delegatedTaskId);
-  }
-  for (let grew = owners.size > 0; grew && untagged.size > 0;) {
+/** A follow-up task's runs: those tagged with it, and the untagged wakes for subagents they started. */
+export function delegatedTaskRuns(
+  projection: {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    readonly messages: ReadonlyArray<
+      Pick<OrchestrationV2ConversationMessage, "runId" | "delegatedCompletion">
+    >;
+  },
+  taskId: NodeId,
+): ReadonlyArray<OrchestrationV2Run> {
+  const owned = new Set(
+    projection.runs.filter((run) => run.delegatedTaskId === taskId).map((run) => run.id),
+  );
+  const untagged = new Set(
+    projection.runs.filter((run) => run.delegatedTaskId === undefined).map((run) => run.id),
+  );
+  for (let grew = owned.size > 0; grew;) {
     grew = false;
     for (const { runId, delegatedCompletion } of projection.messages) {
-      if (runId === null || !untagged.has(runId) || delegatedCompletion === undefined) continue;
-      const owner = owners.get(delegatedCompletion.parentRunId);
-      if (owner === undefined) continue;
-      owners.set(runId, owner);
-      untagged.delete(runId);
+      if (
+        runId === null ||
+        !untagged.has(runId) ||
+        owned.has(runId) ||
+        delegatedCompletion === undefined ||
+        !owned.has(delegatedCompletion.parentRunId)
+      )
+        continue;
+      owned.add(runId);
       grew = true;
     }
   }
-  return owners;
-}
-
-export function delegatedTaskRuns(
-  projection: DelegatedRunProjection,
-  taskId: NodeId,
-): ReadonlyArray<OrchestrationV2Run> {
-  const owners = delegatedTaskOwners(projection);
-  return projection.runs.filter((run) => owners.get(run.id) === taskId);
+  return projection.runs.filter((run) => owned.has(run.id));
 }
 
 /**
