@@ -110,8 +110,8 @@ import type {
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
   delegatedTaskAwaitsWork,
+  delegatedTaskOwners,
   delegatedTaskResultRun,
-  delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -1997,8 +1997,9 @@ const make = Effect.gen(function* () {
     const progress = delegatedTaskProgress(childControls, {
       unsettled: task.result === null && task.cancelledRunId === undefined,
     });
-    const followupRuns =
-      childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(childControls, task.id) : undefined;
+    const owners = delegatedTaskOwners(childControls);
+    const runsFor = (id: NodeId) => childControls.runs.filter((run) => owners.get(run.id) === id);
+    const followupRuns = childRun?.delegatedTaskId === task.id ? runsFor(task.id) : undefined;
     const taskResultRun =
       followupRuns === undefined
         ? progress.resultRun
@@ -2102,12 +2103,13 @@ const make = Effect.gen(function* () {
           null);
     const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
     // The latest terminal run on a reused thread can belong to a different helper.
+    const terminalOwner = terminalRun === undefined ? undefined : owners.get(terminalRun.id);
     const terminalTaskRuns =
-      terminalRun?.delegatedTaskId !== undefined && terminalRun.delegatedTaskId !== task.id
-        ? delegatedTaskRuns(childControls, terminalRun.delegatedTaskId)
-        : followupRuns?.some((run) => run.id === terminalRun?.id)
+      terminalOwner === undefined
+        ? undefined
+        : terminalOwner === task.id
           ? followupRuns
-          : undefined;
+          : runsFor(terminalOwner);
     const terminalStatus =
       terminalRun === undefined ? null : taskStatusForRun(terminalRun, terminalTaskRuns);
     const latestTerminalSummary = canExposeTaskRunResult(terminalRun)
