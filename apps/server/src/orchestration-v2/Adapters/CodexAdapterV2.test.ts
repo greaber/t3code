@@ -1515,6 +1515,7 @@ describe("CodexAdapterV2 session initialize", () => {
     parked?: unknown[],
     watchCommandStops?: CodexAdapterV2.CodexAdapterV2Options["watchCommandStops"],
     relay?: Pick<CodexHostConnection, "register" | "unregister">,
+    watchProgram?: Effect.Effect<Effect.Effect<boolean>>,
   ) =>
     Effect.gen(function* () {
       const driver = yield* CodexReplay.makeReplayDriver(
@@ -1539,6 +1540,7 @@ describe("CodexAdapterV2 session initialize", () => {
                 (client) =>
                   ({
                     ...client,
+                    ...(watchProgram && { watchProgram }),
                     ...(parked
                       ? {
                           intake,
@@ -1601,6 +1603,81 @@ describe("CodexAdapterV2 session initialize", () => {
         events: runtime.events,
       };
     });
+
+  it.effect("warns about an external Codex update without failing the running turn", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "native-update";
+      const nativeTurnId = "turn-update";
+      const ready = yield* Deferred.make<void>();
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "codex-updated",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ],
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        Effect.sync(() => {
+          Deferred.doneUnsafe(ready, Effect.void);
+          return Effect.succeed(true);
+        }),
+      );
+      const threadId = "thread-codex-updated";
+      const providerThread = yield* session.ensureThread(threadId);
+      yield* Deferred.await(ready);
+      const notices: string[] = [];
+      const finish = yield* session.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "turn_item.updated" && event.turnItem.type === "system_notice") {
+              assert.equal(event.turnItem.level, "warning");
+              notices.push(event.turnItem.title ?? "");
+            }
+          }),
+        ),
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* session.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: ThreadId.make(threadId),
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-update"),
+          text: "work",
+        }),
+      );
+      const terminal = Option.getOrThrow(yield* Fiber.join(finish));
+      assert.ok(terminal.type === "turn.terminal");
+      assert.equal(terminal.status, "completed");
+      assert.deepEqual(notices, ["Codex was updated outside T3 Code"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });

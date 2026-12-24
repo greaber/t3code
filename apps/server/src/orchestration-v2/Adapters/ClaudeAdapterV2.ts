@@ -6762,7 +6762,7 @@ interface SavedClaudeSession {
     Record<string, ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>>
   >;
   readonly turn: ActiveClaudeTurnContext | null;
-  readonly live: ClaudeLiveQueryContext;
+  readonly live: Omit<ClaudeLiveQueryContext, "streamEnded" | "query" | "closed" | "stopExitWait">;
   readonly updates: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
   /** Buffered outcomes the subagents' cards already show. */
   readonly appliedOutcomes: ReadonlyArray<SDKMessage>;
@@ -16787,6 +16787,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const buffered = [...(yield* Ref.get(wakeBuffers)).values()].flatMap(
             ({ messages }) => messages,
           );
+          const { streamEnded, ...savedLive } = live;
+          if (streamEnded) return { unsupported: "the process exited during handoff" };
           return ClaudeHandoff.saveGraph(
             {
               refs: Object.fromEntries(
@@ -16794,7 +16796,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
               collections: Object.fromEntries(savedCollections),
               turn,
-              live,
+              live: savedLive,
               updates,
               appliedOutcomes: buffered.filter((message) => appliedSubagentOutcomes.has(message)),
               arrivals: buffered.map((message) => ({

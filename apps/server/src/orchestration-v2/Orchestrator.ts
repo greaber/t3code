@@ -10810,6 +10810,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  // A grandchild's completion wakes its parent in a run without a task ID.
+  const sourceFollowup = Effect.fnUntraced(function* (threadId: ThreadId, sourceRunId: RunId) {
+    const seen = new Set<RunId>();
+    let runId: RunId | undefined = sourceRunId;
+    while (runId !== undefined && !seen.has(runId)) {
+      seen.add(runId);
+      const run = yield* projectionStore.getRun(threadId, runId);
+      if (!run || run.delegatedTaskId !== undefined) return run?.delegatedTaskId;
+      const message: OrchestrationV2ConversationMessage | undefined =
+        yield* projectionStore.getRunMessage(threadId, runId);
+      runId = message?.delegatedCompletion?.parentRunId;
+    }
+    return undefined;
+  });
+
   const recordSubagentFollowup = Effect.fnUntraced(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -10863,7 +10878,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const sourceRunId = answeredRunId ?? command.notification?.sourceRunId;
     const latestFollowupId =
       sourceRunId !== undefined
-        ? (yield* projectionStore.getRun(command.threadId, sourceRunId))?.delegatedTaskId
+        ? yield* sourceFollowup(command.threadId, sourceRunId)
         : command.notification === undefined
           ? undefined
           : yield* Effect.gen(function* () {
@@ -15888,26 +15903,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     questions: ReadonlyArray<OrchestrationV2RuntimeRequest>,
   ) {
-    const { nodes } = yield* projectionStore.getThreadRecords(threadId, ["nodes"], {
-      nodeIds: questions.map((request) => request.nodeId),
-    });
-    const ownerByNode = new Map(nodes.map((node) => [node.id, node.runId]));
-    const owners = new Map<RuntimeRequestId, RunId>();
-    const missing: Array<RuntimeRequestId> = [];
-    for (const request of questions) {
-      const owner = ownerByNode.get(request.nodeId);
-      if (owner != null) owners.set(request.id, owner);
-      else missing.push(request.id);
-    }
-    if (missing.length > 0) {
-      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
-        turnItemRequestIds: missing,
+    const { nodes, turnItems } = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["nodes", "turnItems"],
+      {
+        nodeIds: questions.map((request) => request.nodeId),
+        turnItemRequestIds: questions.map((request) => request.id),
         turnItemTypes: ["user_input_request"],
-      });
-      for (const item of turnItems) {
-        if (item.type === "user_input_request" && item.runId !== null)
-          owners.set(item.requestId, item.runId);
-      }
+      },
+    );
+    const ownerByNode = new Map(nodes.map((node) => [node.id, node.runId]));
+    const cards = new Map(
+      turnItems.flatMap((item) =>
+        item.type === "user_input_request" ? [[item.requestId, item] as const] : [],
+      ),
+    );
+    const owners = new Map<
+      RuntimeRequestId,
+      { readonly runId: RunId; readonly answerable: boolean }
+    >();
+    for (const request of questions) {
+      const card = cards.get(request.id);
+      // A request without an answer card still needs dismissal, but cannot hold a parent open.
+      const answerable =
+        card?.nodeId === request.nodeId &&
+        card.questions.length > 0 &&
+        card.questions.every((question) => question.question.trim().length > 0);
+      const runId = ownerByNode.get(request.nodeId) ?? card?.runId;
+      if (runId != null) owners.set(request.id, { runId, answerable });
     }
     return owners;
   });
@@ -15933,7 +15956,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (questions.length === 0) return false;
     if (yield* projectionStore.hasRunInterruptRequest(childThreadId, resultRun.id)) return false;
     const owners = yield* recoveredQuestionOwners(childThreadId, questions);
-    return questions.some((request) => owners.get(request.id) === resultRun.id);
+    return owners.values().some((owner) => owner.answerable && owner.runId === resultRun.id);
   });
 
   const childAwaitsReply = Effect.fnUntraced(function* (
@@ -16699,7 +16722,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     for (const request of pendingQuestions) {
       const owner = owners.get(request.id);
-      if (owner !== undefined && resultRunIds.has(owner)) {
+      if (owner !== undefined && resultRunIds.has(owner.runId)) {
         yield* dispatchWithReceipt({
           type: "thread.user-input.dismiss",
           commandId: CommandId.make(`command:system:delegated-task-question:${request.id}`),

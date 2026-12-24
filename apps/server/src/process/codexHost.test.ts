@@ -587,6 +587,7 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("Codex host", ()
       );
       const host = await test.open({ adopt: true });
       try {
+        expect(host.launcherPid).toBeUndefined();
         expect(await host.reserveRestart()).toBe(false);
         await host.cancelRestart();
       } finally {

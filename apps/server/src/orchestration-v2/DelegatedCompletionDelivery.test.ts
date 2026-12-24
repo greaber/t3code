@@ -3332,21 +3332,23 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         };
       });
 
-    it.effect("holds a follow-up open while the child's own subagent still runs", () =>
+    const followupGrandchild = (ending: "completed" | "recovered question") =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const now = yield* DateTime.now;
-        const parentThreadId = ThreadId.make("thread:followup-grandchild-parent");
-        const projectId = ProjectId.make("project:followup-grandchild");
-        const parentRunId = RunId.make("run:followup-grandchild-parent");
-        const rootNodeId = NodeId.make("node:followup-grandchild-parent");
+        const scope =
+          ending === "completed" ? "followup-grandchild" : "followup-grandchild-question";
+        const parentThreadId = ThreadId.make(`thread:${scope}-parent`);
+        const projectId = ProjectId.make(`project:${scope}`);
+        const parentRunId = RunId.make(`run:${scope}-parent`);
+        const rootNodeId = NodeId.make(`node:${scope}-parent`);
         yield* seedParentWithTerminalTask({
           threadId: parentThreadId,
           projectId,
           runId: parentRunId,
           rootNodeId,
-          taskId: NodeId.make("node:followup-grandchild-seed"),
+          taskId: NodeId.make(`node:${scope}-seed`),
           deliveryState: "acknowledged",
           now,
         });
@@ -3355,7 +3357,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           projectId,
           parentRunId,
           rootNodeId,
-          name: "followup-grandchild-child",
+          name: `${scope}-child`,
           completionWake: "always",
           continuationPending: false,
           runStatus: "completed",
@@ -3369,12 +3371,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           "completed",
         );
 
-        const followupMessageId = MessageId.make("message:followup-grandchild-send");
+        const followupMessageId = MessageId.make(`message:${scope}-send`);
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           createdBy: "agent",
           creationSource: "mcp",
-          commandId: CommandId.make("command:followup-grandchild-send"),
+          commandId: CommandId.make(`command:${scope}-send`),
           threadId: child.childThreadId,
           senderThreadId: parentThreadId,
           messageId: followupMessageId,
@@ -3388,18 +3390,18 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         assert.isDefined(followupRun.delegatedTaskId);
         const followupTaskId = followupRun.delegatedTaskId!;
 
-        const grandchildId = NodeId.make("node:followup-grandchild-grandchild");
+        const grandchildId = NodeId.make(`node:${scope}-grandchild`);
         const grandchild = {
           id: grandchildId,
           threadId: child.childThreadId,
           runId: followupRun.id,
-          parentNodeId: NodeId.make("node:followup-grandchild-child-root"),
+          parentNodeId: NodeId.make(`node:${scope}-child-root`),
           origin: "app_owned" as const,
           createdBy: "agent" as const,
           driver,
           providerInstanceId: modelSelection.instanceId,
           providerThreadId: null,
-          childThreadId: ThreadId.make("thread:followup-grandchild-grandchild"),
+          childThreadId: ThreadId.make(`thread:${scope}-grandchild`),
           nativeTaskRef: null,
           prompt: "Do the next step.",
           title: null,
@@ -3412,10 +3414,10 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           updatedAt: now,
         };
         yield* eventSink.write({
-          commandId: reconcileCommandId("followup-grandchild-turn-ended"),
+          commandId: reconcileCommandId(`${scope}-turn-ended`),
           events: [
             {
-              id: EventId.make("event:followup-grandchild-started"),
+              id: EventId.make(`event:${scope}-started`),
               type: "subagent.updated",
               threadId: child.childThreadId,
               runId: followupRun.id,
@@ -3426,7 +3428,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
               payload: grandchild,
             },
             {
-              id: EventId.make("event:followup-grandchild-run-completed"),
+              id: EventId.make(`event:${scope}-run-completed`),
               type: "run.updated",
               threadId: child.childThreadId,
               runId: followupRun.id,
@@ -3456,11 +3458,11 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         // Another turn in the child does not release the hold while the grandchild runs.
         for (const status of ["running", "completed"] as const) {
           yield* eventSink.write({
-            commandId: reconcileCommandId(`followup-grandchild-user-${status}`),
+            commandId: reconcileCommandId(`${scope}-user-${status}`),
             events: [
               runEvent({
                 threadId: child.childThreadId,
-                runId: RunId.make("run:followup-grandchild-user"),
+                runId: RunId.make(`run:${scope}-user`),
                 ordinal: followupRun.ordinal + 1,
                 status,
                 now,
@@ -3477,8 +3479,8 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         }
 
         // The grandchild's completion wakes the child in a run without a delegatedTaskId.
-        const wakeRunId = RunId.make("run:followup-grandchild-wake");
-        const wakeRun = (status: "running" | "completed") =>
+        const wakeRunId = RunId.make(`run:${scope}-wake`);
+        const wakeRun = (status: "running" | "completed" | "cancelled") =>
           runEvent({
             threadId: child.childThreadId,
             runId: wakeRunId,
@@ -3487,10 +3489,10 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             now,
           });
         yield* eventSink.write({
-          commandId: reconcileCommandId("followup-grandchild-settled"),
+          commandId: reconcileCommandId(`${scope}-settled`),
           events: [
             {
-              id: EventId.make("event:followup-grandchild-completed"),
+              id: EventId.make(`event:${scope}-completed`),
               type: "subagent.updated",
               threadId: child.childThreadId,
               runId: followupRun.id,
@@ -3507,7 +3509,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
               },
             },
             {
-              id: EventId.make("event:followup-grandchild-wake-message"),
+              id: EventId.make(`event:${scope}-wake-message`),
               type: "message.updated",
               threadId: child.childThreadId,
               runId: wakeRunId,
@@ -3541,17 +3543,37 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         assert.isNull(waking?.result ?? null, "the follow-up closed before the child's wake ended");
 
+        if (ending === "recovered question") {
+          const requestId = yield* seedRecoveredQuestion({ ...child, childRunId: wakeRunId }, now);
+          yield* eventSink.write({ events: [wakeRun("cancelled")] });
+          yield* orchestrator.recoverDelegatedTasks;
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make("command:answer-grandchild-question"),
+            threadId: child.childThreadId,
+            requestId,
+            answers: { color: "Blue" },
+          });
+          const answer = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
+            (candidate) => candidate.userMessageId === MessageId.make(`async-answer:${requestId}`),
+          );
+          assert.equal(answer?.delegatedTaskId, followupTaskId);
+          const after = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.isNull(after.subagents.find((task) => task.id === followupTaskId)?.result);
+          assert.lengthOf(after.subagents, waiting.subagents.length);
+          return;
+        }
         yield* eventSink.write({
-          commandId: reconcileCommandId("followup-grandchild-wake-finished"),
+          commandId: reconcileCommandId(`${scope}-wake-finished`),
           events: [
             {
-              id: EventId.make("event:followup-grandchild-wake-result"),
+              id: EventId.make(`event:${scope}-wake-result`),
               type: "message.updated",
               threadId: child.childThreadId,
               runId: wakeRunId,
               occurredAt: now,
               payload: {
-                id: MessageId.make("message:followup-grandchild-wake-result"),
+                id: MessageId.make(`message:${scope}-wake-result`),
                 threadId: child.childThreadId,
                 runId: wakeRunId,
                 nodeId: null,
@@ -3574,7 +3596,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         assert.equal(settled?.status, "completed");
         assert.equal(settled?.result, "The grandchild finished the next step.");
-      }),
+      });
+    it.effect("holds a follow-up open while the child's own subagent still runs", () =>
+      followupGrandchild("completed"),
+    );
+    it.effect("continues the same follow-up when a grandchild wake asks a recovered question", () =>
+      followupGrandchild("recovered question"),
     );
 
     it.effect.each(["woken", "cancelled"] as const)(
