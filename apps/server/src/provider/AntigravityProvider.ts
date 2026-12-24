@@ -668,7 +668,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       : storeSession;
     yield* rememberRuntimeModes(previousModes, supportedRuntimeModes);
     if (!accountChanged && (!before.draft.usageLimits || before.draft.usageLimits.unavailable)) {
-      yield* refreshUsage();
+      // Throttled: after a failed read, every new session would otherwise launch agy again.
+      yield* refreshUsage(true);
     }
   });
 

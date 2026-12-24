@@ -1263,6 +1263,32 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     }),
   );
 
+  it.effect("sessions started after a failed quota read wait out the interval", () =>
+    Effect.gen(function* () {
+      const reads = yield* Ref.make(0);
+      const failed = {
+        checkedAt: "2026-10-09T12:00:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      } satisfies ServerProviderUsageLimits;
+      const harness = yield* makeHarness({
+        probeUsage: Ref.update(reads, (count) => count + 1).pipe(Effect.as(failed)),
+      });
+      const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+      yield* harness.initialize;
+      expect((yield* published)?.usageLimits).toEqual(failed);
+      // A read is forked, so yield to let one start.
+      yield* harness.provider.onSessionStarted(started, "/workspace");
+      yield* harness.provider.onSessionStarted(started, "/other");
+      yield* Effect.yieldNow;
+      expect(yield* Ref.get(reads)).toBe(1);
+      yield* TestClock.adjust("5 minutes");
+      yield* harness.provider.onSessionStarted(started, "/workspace");
+      yield* Effect.yieldNow;
+      expect(yield* Ref.get(reads)).toBe(2);
+    }),
+  );
+
   it.effect("reports ready and starts sessions while one shared quota read is pending", () =>
     Effect.gen(function* () {
       const reads = yield* Ref.make(0);
