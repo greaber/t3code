@@ -107,6 +107,20 @@ describe("applyUsageLimitsUpdate", () => {
 });
 
 describe("resolveUsageLimitsAfterProbe", () => {
+  it("shows a failed read instead of a permission request the user has since granted", () => {
+    const failed = {
+      checkedAt: "2026-10-09T12:01:00.000Z",
+      windows: [],
+      unavailable: { reason: "probeFailed" as const },
+    };
+    const denied = {
+      checkedAt: "2026-10-09T12:00:00.000Z",
+      windows: [],
+      needsUsageAccess: true as const,
+    };
+    expect(resolveUsageLimitsAfterProbe({ published: denied, probed: failed })).toEqual(failed);
+  });
+
   it("uses read order for windows while taking metadata from the successful probe", () => {
     const live = {
       checkedAt: "2026-09-03T12:00:05.000Z",
