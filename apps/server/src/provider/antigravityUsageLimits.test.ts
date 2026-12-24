@@ -2,9 +2,14 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { TestClock } from "effect/testing";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
@@ -168,6 +173,25 @@ describe("Antigravity usage limits", () => {
         expect(result.windows).toEqual([]);
         expect(result.unavailable?.message).toContain("Sign in");
       }).pipe(Effect.scoped),
+    );
+
+    it.effect("stops an agy that ignores SIGTERM when a read is interrupted", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const usage = yield* probeWith({
+          script: `trap '' TERM; echo ready > "$(dirname "$0")/ready"; while :; do sleep 0.1; done`,
+        });
+        // Reading the pipe returns once agy has set its trap.
+        const ready = path.join(path.dirname(usage.profileDirectory), "ready");
+        yield* spawner.exitCode(ChildProcess.make("mkfifo", [ready]));
+        const read = yield* usage.probe.pipe(Effect.forkChild({ startImmediately: true }));
+        expect(yield* fs.readFileString(ready)).toBe("ready\n");
+        yield* Fiber.interrupt(read);
+        expect(Exit.isFailure(yield* Fiber.await(read))).toBe(true);
+      }).pipe(Effect.scoped, TestClock.withLive),
     );
 
     it.effect("requires sign-in without probing the user's home when no profile token exists", () =>

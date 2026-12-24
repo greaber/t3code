@@ -238,6 +238,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         extendEnv: false,
         shell: resolved.shell,
         stdin: "ignore",
+        // Interruption waits for the exit, so an agy that ignores SIGTERM would block sign-out.
+        forceKillAfter: "1 second",
       }),
     );
     const [stdout, stderr, exitCode] = yield* Effect.all(
