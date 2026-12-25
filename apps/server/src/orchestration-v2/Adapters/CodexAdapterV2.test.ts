@@ -2996,6 +2996,102 @@ describe("CodexAdapterV2 session initialize", () => {
     ),
   );
 
+  it.effect.each([
+    { method: "thread/resume", retry: false },
+    { method: "thread/resume", retry: true },
+    { method: "thread/fork", retry: false },
+    { method: "thread/fork", retry: true },
+  ] as const)(
+    "refreshes MCP tools when $method opens a session (retry=$retry)",
+    ({ method, retry }) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "tool-refresh-source";
+        const source = yield* openReplaySession(
+          makeCodexReplayTranscript({
+            scenario: "tool-refresh-source",
+            entries: replayPreamble(nativeThreadId).slice(0, 5),
+          }),
+        );
+        const providerThread = yield* source.ensureThread("thread-tool-refresh-source");
+        const init = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: "unused",
+          prompt: "unused",
+          version: "0.164.0",
+        });
+        const id = retry ? 3 : 2;
+        const transcript = makeCodexReplayTranscript({
+          scenario: "tool-refresh-load",
+          entries: [
+            ...(retry
+              ? [
+                  init[0]!,
+                  {
+                    type: "emit_inbound" as const,
+                    label: "initialize",
+                    frame: { id: 1, error: { code: -32603, message: "Codex is not ready." } },
+                  },
+                ]
+              : []),
+            ...init.slice(0, 2).map((entry) => withReplayRequestId(entry, id - 1)),
+            init[2]!,
+            {
+              type: "expect_outbound",
+              label: method,
+              frame: {
+                id,
+                method,
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  config: {
+                    ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                    "features.mcp_tool_list_changed": true,
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: method,
+              frame: {
+                id,
+                result: codexReplayThreadResult({
+                  nativeThreadId: method === "thread/fork" ? "tool-refresh-fork" : nativeThreadId,
+                  forkedFromId: method === "thread/fork" ? nativeThreadId : null,
+                }),
+              },
+            },
+          ],
+        });
+        // A failed initialization skips the config/read automatically inserted by the replay helper.
+        const session = yield* openReplaySession(
+          transcript,
+          undefined,
+          undefined,
+          retry ? [] : undefined,
+        );
+        assert.equal(session.initializeRequests(), 0);
+        if (method === "thread/resume") yield* session.runtime.resumeThread({ providerThread });
+        else
+          yield* session.runtime.forkThread({
+            sourceProviderThread: providerThread,
+            targetThreadId: ThreadId.make("thread-tool-refresh-fork"),
+          });
+        assert.equal(session.initializeRequests(), retry ? 2 : 1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // regression: #16260 one-shot initializers raced; a failed handshake must be retried
   it.effect("retries initialize after a failed handshake", () =>
     Effect.gen(function* () {
