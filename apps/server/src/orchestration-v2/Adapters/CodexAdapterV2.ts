@@ -67,7 +67,7 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
-import { parseSemver } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { TERMINAL_OUTPUT_TAIL_CHARS } from "@t3tools/shared/terminalOutput";
@@ -3014,14 +3014,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
             const parsedVersion = version ? parseSemver(version) : null;
-            if (parsedVersion) {
+            if (version && parsedVersion) {
               compactionKeepsAdditionalContext =
                 parsedVersion.major > 0 || parsedVersion.minor >= 171;
               // An older Codex with strict config can refuse the entire thread on an unknown flag.
-              supportsMcpToolRefresh =
-                parsedVersion.major > 0 ||
-                parsedVersion.minor > 164 ||
-                (parsedVersion.minor === 164 && parsedVersion.prerelease.length === 0);
+              supportsMcpToolRefresh = compareSemverVersions(version, "0.164.0") >= 0;
             }
             const advisory =
               version && adapterOptions.compatibility

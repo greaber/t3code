@@ -890,6 +890,53 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }),
     );
 
+    it.effect("discards a tail appended between opening a file and writing the replacement", () =>
+      Effect.gen(function* () {
+        const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const filePath = path.join(cwd, "notes.md");
+        yield* writeTextFile(cwd, "notes.md", "old");
+        const native = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        vi.mocked(NodeFSP.writeFile).mockImplementationOnce(async (file, contents, options) => {
+          await native.appendFile(filePath, " longer external edit");
+          await native.writeFile(file, contents, options);
+        });
+        yield* workspace.writeFile({ cwd, relativePath: "notes.md", contents: "replacement" });
+        expect(yield* Effect.promise(() => native.readFile(filePath, "utf8"))).toBe("replacement");
+      }),
+    );
+
+    it.effect("restores the original prefix when a file system refuses to truncate", () =>
+      Effect.gen(function* () {
+        const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const filePath = path.join(cwd, "notes.md");
+        const original = "the old contents";
+        yield* writeTextFile(cwd, "notes.md", original);
+        const native = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const denied = new Error("Cannot truncate");
+        vi.mocked(NodeFSP.writeFile).mockImplementationOnce(async (file, contents, options) => {
+          await native.writeFile(file, contents, options);
+          Object.defineProperty(file, "truncate", {
+            value: async () => {
+              throw denied;
+            },
+          });
+        });
+        const error = yield* Effect.flip(
+          workspace.writeFile({ cwd, relativePath: "notes.md", contents: "short" }),
+        );
+        expect(yield* Effect.promise(() => native.readFile(filePath, "utf8"))).toBe(original);
+        expect(error).toMatchObject({ operation: "write-file", cause: denied });
+      }),
+    );
+
     it.effect("lets a client leave while the disk hangs, and keeps the next save waiting", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;

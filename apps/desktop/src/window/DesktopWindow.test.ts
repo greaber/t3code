@@ -77,6 +77,7 @@ function makeFakeBrowserWindow() {
     id: 1,
     session: {
       setPermissionRequestHandler: vi.fn(),
+      flushStorageData: vi.fn(),
       availableSpellCheckerLanguages: ["en-GB", "en-US"],
       getSpellCheckerLanguages: vi.fn(() => ["en-US"]),
       setSpellCheckerLanguages: vi.fn(),
@@ -631,6 +632,10 @@ describe("DesktopWindow", () => {
           fake.windowListeners.get("ready-to-show")?.();
           fake.isDestroyed.mockReturnValue(true);
           fake.windowListeners.get("closed")?.();
+          assert.equal(
+            vi.mocked(fake.window.webContents.session.flushStorageData).mock.calls.length,
+            1,
+          );
           assert.isTrue(Option.isNone(yield* Ref.get(mainWindow)));
           if (activation === "after") {
             yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));

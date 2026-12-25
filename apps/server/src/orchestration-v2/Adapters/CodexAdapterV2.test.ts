@@ -800,6 +800,7 @@ function recordedPrompt(
 }
 
 function codexReplayPreamble(input: {
+  readonly version?: string;
   readonly refreshMcpTools?: boolean;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -839,7 +840,7 @@ function codexReplayPreamble(input: {
       frame: {
         id: 1,
         result: {
-          userAgent: "T3 Code/0.156.1",
+          userAgent: `T3 Code/${input.version ?? "0.156.1"}`,
           codexHome: "/tmp/codex-home",
           platformFamily: "unix",
           platformOs: "macos",
@@ -4941,6 +4942,36 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect.each([
+    ["0.163.9", false],
+    ["0.164.0-alpha.1", false],
+    ["0.164.0", true],
+    ["0.164.1-alpha.1", true],
+  ] as const)("gates MCP tool refresh on Codex %s", ([version, refreshMcpTools]) =>
+    Effect.gen(function* () {
+      const entries = codexReplayPreamble({
+        nativeThreadId: "tool-refresh",
+        nativeTurnId: "unused",
+        prompt: "unused",
+        version,
+        refreshMcpTools,
+      }).slice(0, 5);
+      yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({ scenario: "tool-refresh", entries }),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   // regression: #40756 removing a stdio MCP server from a loaded chat must not break its next turn
   it.effect("keeps a loaded thread usable after a stdio MCP server is removed", () =>
     Effect.gen(function* () {
@@ -7081,23 +7112,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         nativeThreadId,
         nativeTurnId,
         prompt: "work",
+        version: "0.171.0",
         refreshMcpTools: true,
-      }).map((entry) =>
-        entry.type === "emit_inbound" && entry.label === "initialize"
-          ? {
-              ...entry,
-              frame: {
-                id: 1,
-                result: {
-                  userAgent: "T3 Code/0.171.0",
-                  codexHome: "/tmp/codex-home",
-                  platformFamily: "unix",
-                  platformOs: "macos",
-                },
-              },
-            }
-          : entry,
-      );
+      });
       const transcript = makeCodexReplayTranscript({
         scenario: "kept-context",
         entries: [

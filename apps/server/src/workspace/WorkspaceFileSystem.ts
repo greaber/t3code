@@ -202,7 +202,7 @@ async function restoreStart(
   bytes: Buffer,
 ): Promise<void> {
   // Free any space consumed by the failed write before restoring overwritten bytes.
-  await handle.truncate(size);
+  if ((await handle.stat()).size > size) await handle.truncate(size);
   let offset = 0;
   while (offset < bytes.length) {
     const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, offset);
@@ -226,7 +226,8 @@ async function replaceContents(filePath: string, contents: string): Promise<void
     const overwritten = await readStart(handle, Math.min(size, length));
     try {
       await NodeFSP.writeFile(handle, contents);
-      if (size > length) await handle.truncate(length);
+      // Another writer may have extended the file since the initial stat.
+      await handle.truncate(length);
     } catch (error) {
       // A copy-on-write file system can need free space for this too.
       await restoreStart(handle, size, overwritten).catch((restoreError) => {
