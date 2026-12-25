@@ -1075,18 +1075,16 @@ export const make = Effect.gen(function* () {
     // Desktop IPC only answers the main window, so register it before its renderer can call in.
     yield* electronWindow.setMain(window);
     remoteRequestHeaderOwner = window;
-    const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(
-      window.webContents.session,
-      {
-        desktopOrigin: getDesktopOrigin(environment.isDevelopment),
-        mainWebContentsId: window.webContents.id,
-        clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
-        devServerOrigin: Option.getOrUndefined(
-          Option.map(environment.devServerUrl, (url) => url.origin),
-        ),
-        isDevelopment: environment.isDevelopment,
-      },
-    );
+    const mainSession = window.webContents.session;
+    const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(mainSession, {
+      desktopOrigin: getDesktopOrigin(environment.isDevelopment),
+      mainWebContentsId: window.webContents.id,
+      clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
+      devServerOrigin: Option.getOrUndefined(
+        Option.map(environment.devServerUrl, (url) => url.origin),
+      ),
+      isDevelopment: environment.isDevelopment,
+    });
     loadApplication();
     if (environment.isDevelopment) {
       window.webContents.openDevTools({ mode: "detach" });
@@ -1101,6 +1099,8 @@ export const make = Effect.gen(function* () {
         detachRemoteRequestHeaders();
       }
       void runPromise(electronWindow.clearMain(Option.some(window)));
+      // The renderer may close before its last draft flush reaches IPC.
+      mainSession.flushStorageData();
     });
 
     return Option.some(window);

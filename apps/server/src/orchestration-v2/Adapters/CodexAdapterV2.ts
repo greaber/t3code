@@ -67,7 +67,7 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
-import { parseSemver } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { TERMINAL_OUTPUT_TAIL_CHARS } from "@t3tools/shared/terminalOutput";
@@ -2187,6 +2187,7 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
 }
 
 function codexThreadRuntimeParams(input: {
+  readonly mcpToolRefresh: boolean;
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
@@ -2213,6 +2214,7 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.mcpToolRefresh ? { "features.mcp_tool_list_changed": true } : {}),
       ...(input.reasoningEffort === undefined
         ? {}
         : { model_reasoning_effort: input.reasoningEffort }),
@@ -2921,6 +2923,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const threadsAwaitingContextRestore = yield* Ref.make(new Set<string>());
         // Codex 0.171 began keeping additionalContext in the compacted history; restoring it there duplicates it.
         let compactionKeepsAdditionalContext = false;
+        let supportsMcpToolRefresh = false;
         // Older Codex drops client developer messages during compaction but only resends additionalContext
         // when it changes. Restore after turn/completed: items injected mid-turn make the turn sample again.
         const restoreAdditionalContext = Effect.fn("CodexAdapterV2.restoreAdditionalContext")(
@@ -3011,9 +3014,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
             const parsedVersion = version ? parseSemver(version) : null;
-            if (parsedVersion)
+            if (version && parsedVersion) {
               compactionKeepsAdditionalContext =
                 parsedVersion.major > 0 || parsedVersion.minor >= 171;
+              // An older Codex with strict config can refuse the entire thread on an unknown flag.
+              supportsMcpToolRefresh = compareSemverVersions(version, "0.164.0") >= 0;
+            }
             const advisory =
               version && adapterOptions.compatibility
                 ? yield* adapterOptions.compatibility(version)
@@ -9791,6 +9797,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* resumeNativeThread(threadId, stdioMcpServers, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
+                  mcpToolRefresh: supportsMcpToolRefresh,
                   threadId: turnInput.threadId,
                   mcpSession,
                   stdioMcpServers,
@@ -10209,6 +10216,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   resumeNativeThread(threadId, stdioMcpServers, {
                     excludeTurns: true,
                     ...codexThreadRuntimeParams({
+                      mcpToolRefresh: supportsMcpToolRefresh,
                       threadId: providerThread.appThreadId,
                       mcpSession,
                       stdioMcpServers,
@@ -10892,6 +10900,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 client
                   .request("thread/start", {
                     ...codexThreadRuntimeParams({
+                      mcpToolRefresh: supportsMcpToolRefresh,
                       threadId: threadInput.threadId,
                       mcpSession,
                       stdioMcpServers,
@@ -10941,9 +10950,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
+              // The best-effort config read can swallow a failed handshake. Retry before reading version flags.
+              yield* ensureInitialized;
               const resume = resumeNativeThread(nativeThreadId, stdioMcpServers, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
+                  mcpToolRefresh: supportsMcpToolRefresh,
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
                   stdioMcpServers,
@@ -10978,8 +10990,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 restartLoads.set(nativeThreadId, restartLoad);
               }
               goalUpdatesHeld.add(nativeThreadId);
-              const response = yield* ensureInitialized.pipe(
-                Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
+              const response = yield* (
+                appThreadId == null ? resume : reportingResume(appThreadId, resume)
+              ).pipe(
                 withAppServerDeadline("thread/resume"),
                 // Only an explicit rejection rules out a late goal turn from this load.
                 Effect.tapError((error) =>
@@ -12096,6 +12109,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* resumeNativeThread(threadId, stdioMcpServers, {
                   excludeTurns: true,
                   ...codexThreadRuntimeParams({
+                    mcpToolRefresh: supportsMcpToolRefresh,
                     threadId: threadInput.providerThread.appThreadId,
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     stdioMcpServers,
@@ -12144,11 +12158,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
+              yield* ensureInitialized;
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
                 ...codexThreadRuntimeParams({
+                  mcpToolRefresh: supportsMcpToolRefresh,
                   threadId: threadInput.targetThreadId,
                   mcpSession: yield* readMcpSession(threadInput.targetThreadId),
                   stdioMcpServers,
@@ -12160,19 +12176,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : { runtimePolicy: threadInput.runtimePolicy }),
                 }),
               });
-              const response = yield* ensureInitialized.pipe(
-                Effect.andThen(
-                  fork.pipe(
-                    Effect.catchTags({
-                      CodexAppServerRequestError: (cause) =>
-                        /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)
-                          ? client.raw
-                              .request("thread/unarchive", { threadId })
-                              .pipe(Effect.andThen(fork))
-                          : Effect.fail(cause),
-                    }),
-                  ),
-                ),
+              const response = yield* fork.pipe(
+                Effect.catchTags({
+                  CodexAppServerRequestError: (cause) =>
+                    /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)
+                      ? client.raw
+                          .request("thread/unarchive", { threadId })
+                          .pipe(Effect.andThen(fork))
+                      : Effect.fail(cause),
+                }),
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterForkThreadError({

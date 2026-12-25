@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -18,6 +19,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -30,6 +32,16 @@ import * as Stream from "effect/Stream";
 import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as WorkflowAgentThreads from "../workflows/WorkflowAgentThreads.ts";
+import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
+import { WorkflowForge, unavailable as unavailableForge } from "../workflows/WorkflowForge.ts";
+import * as ThreadIssueService from "./ThreadIssueService.ts";
+import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
@@ -1169,6 +1181,359 @@ it.effect("a run Stop reached cannot delegate or start a watch, even after it en
     }
     assert.deepEqual((yield* threadState(threadId)).watched, [4]);
   }).pipe(Effect.provide(layerTest)),
+);
+
+const restartBuild = (
+  legacy = false,
+  buildStatus: "failed" | "cancelled" | "completed" = "completed",
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:restart-build");
+    yield* createWatchingThread(threadId, 17);
+    const now = yield* DateTime.now;
+    const finish = (text: string) =>
+      Effect.gen(function* () {
+        yield* send(threadId, text, "start_immediately");
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        yield* projections.apply({
+          id: EventId.make("event:finished:" + text),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: {
+            ...run,
+            status: text === "build" ? buildStatus : "completed",
+            startedAt: now,
+            completedAt: now,
+            ...(legacy && text === "note"
+              ? {}
+              : { outputSchema: { type: "object", required: [text] } }),
+          },
+        });
+        return run;
+      });
+    const owner = yield* finish("build");
+    const later = yield* finish("note");
+    yield* projections.apply({
+      id: EventId.make("event:build-cut"),
+      type: "run.background-work-cancelled",
+      threadId,
+      runId: later.id,
+      occurredAt: now,
+      payload: {
+        runId: later.id,
+        restartCancelledBackgroundWork: [
+          { kind: "shell", label: "build", awaited: true, runId: owner.id },
+        ],
+      },
+    });
+    const resume = orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("restart-build"),
+      threadId,
+      messageId: MessageId.make("message:restart-build"),
+      text: "Resume the build",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+      restartContinuationOfRunId: later.id,
+    });
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const queueRestart = outbox.enqueue([
+      {
+        id: `effect:restart-continuation:${later.id}`,
+        commandId: CommandId.make("command:restart"),
+        threadId,
+        request: { type: "provider-runtime.continue", sourceRunId: later.id },
+      },
+    ]);
+    return {
+      orchestrator,
+      projections,
+      threads,
+      threadId,
+      now,
+      owner,
+      later,
+      resume,
+      queueRestart,
+    };
+  });
+
+it.effect("settling a note waits until an earlier build's restart is decided", () =>
+  Effect.gen(function* () {
+    const { orchestrator, threads, threadId, later, queueRestart } = yield* restartBuild();
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    yield* queueRestart;
+    yield* TestClock.adjust("1 second");
+    const settle = yield* threads
+      .settleAfterRun({
+        projectId: ProjectId.make("project:thread-stop"),
+        threadId,
+        runId: later.id,
+      })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+    const declined = yield* outbox.cancelUnsettled({
+      threadId,
+      effectTypes: ["provider-runtime.continue"],
+      reason: "Restart declined",
+    });
+    yield* outbox.signalCancellations(declined);
+    yield* Fiber.join(settle);
+    assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { pending: true, cancelOwner: true },
+  { pending: true, cancelOwner: false },
+  { pending: false, cancelOwner: true },
+  { pending: false, cancelOwner: false },
+])(
+  "a restarted build follows its own workflow step (pending=$pending, cancelOwner=$cancelOwner)",
+  ({ pending, cancelOwner }) =>
+    Effect.gen(function* () {
+      const { orchestrator, threads, threadId, owner, later, resume, queueRestart } =
+        yield* restartBuild();
+      if (pending) yield* queueRestart;
+      else yield* resume;
+      const result = yield* threads.interruptThread({
+        projectId: ProjectId.make("project:thread-stop"),
+        threadId,
+        commandId: CommandId.make("cancel-step"),
+        runId: cancelOwner ? owner.id : later.id,
+        followRestart: true,
+      });
+      assert.equal(result.type, cancelOwner ? "interrupt_requested" : "already_terminal");
+      if (result.type === "no_active_run") return assert.fail("Expected the targeted run");
+      if (pending) yield* resume;
+      const wait = (runId: typeof later.id) =>
+        threads.waitForThread({
+          projectId: ProjectId.make("project:thread-stop"),
+          threadId,
+          runId,
+          timeoutMs: 1,
+        });
+      const unrelated = yield* wait(later.id);
+      assert.isFalse(unrelated.timedOut);
+      assert.equal(unrelated.run?.id, later.id);
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const rerun = projection.runs.find((run) => run.restartContinuationOfRunId === later.id);
+      if (pending && cancelOwner) {
+        assert.isUndefined(rerun);
+        assert.equal(result.run.id, owner.id);
+      } else {
+        assert.deepEqual(rerun?.outputSchema, { type: "object", required: ["build"] });
+        assert.equal(result.run.id, cancelOwner ? rerun?.id : later.id);
+        assert.equal(rerun?.status, cancelOwner ? "interrupted" : "starting");
+        if (cancelOwner) {
+          const stopped = yield* wait(owner.id);
+          assert.isFalse(stopped.timedOut);
+          assert.equal(stopped.run?.id, rerun?.id);
+        }
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "workflow Stop catches a failed restart before its retry even after a queued run was cancelled",
+  () =>
+    Effect.gen(function* () {
+      const { orchestrator, projections, threads, threadId, now, owner, resume } =
+        yield* restartBuild();
+      yield* resume;
+      yield* send(threadId, "remove me", "queue_after_active");
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      const failed = runs.at(-2)!;
+      const queued = runs.at(-1)!;
+      assert.equal(queued.status, "queued");
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        threadId,
+        runId: queued.id,
+        commandId: CommandId.make("cancel-queued"),
+      });
+      yield* projections.apply({
+        id: EventId.make("event:failed-start"),
+        type: "run.updated",
+        threadId,
+        runId: failed.id,
+        occurredAt: now,
+        payload: { ...failed, status: "failed", completedAt: now },
+      });
+      const result = yield* threads.interruptThread({
+        projectId: ProjectId.make("project:thread-stop"),
+        threadId,
+        runId: owner.id,
+        commandId: CommandId.make("cancel-build-retry"),
+        followRestart: true,
+      });
+      assert.equal(result.type, "interrupt_requested");
+      assert.isTrue(yield* projections.hasRunInterruptRequest(threadId, failed.id));
+    }).pipe(Effect.provide(layerTest)),
+);
+
+const completedLegacyRestart = (status: "failed" | "cancelled" | "completed") =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, threads, threadId, now, owner, resume } =
+      yield* restartBuild(true, status);
+    yield* resume;
+    const { outputSchema: _, ...restart } = (yield* orchestrator.getThreadProjection(
+      threadId,
+    )).runs.at(-1)!;
+    yield* projections.apply({
+      id: EventId.make("event:legacy-restart-ended"),
+      type: "run.updated",
+      threadId,
+      runId: restart.id,
+      occurredAt: now,
+      payload: { ...restart, status: "completed", startedAt: now, completedAt: now },
+    });
+    return { threads, threadId, owner, restart };
+  });
+
+it.effect.each(["failed", "cancelled"] as const)(
+  "a local workflow stops waiting when a recovery cannot accept output for a %s turn",
+  (status) =>
+    Effect.gen(function* () {
+      const { threads, threadId, owner } = yield* completedLegacyRestart(status);
+      let waits = 0;
+      const dependencies = Layer.mergeAll(
+        Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          waitForThread(input) {
+            assert.isAtMost(++waits, 2, "repeated an already settled output wait");
+            assert.equal(input.runId, owner.id);
+            return threads.waitForThread(input);
+          },
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.mock(PeerMcpClient.PeerMcpClient)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("local")),
+        }),
+        Layer.succeed(WorkflowForge, unavailableForge),
+        NodeCrypto.layerDigest,
+      );
+      const agents = yield* Effect.provide(
+        WorkflowAgents,
+        Layer.provide(WorkflowAgentThreads.layer, dependencies),
+      );
+      const result = yield* agents.result(
+        { threadId, turnId: owner.id },
+        { quiet: Duration.minutes(5) },
+      );
+      assert.equal(waits, 2);
+      assert.equal(result.ending, "completed");
+      assert.isUndefined(result.output);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a workflow can keep waiting for a late output after a legacy restart ends", () =>
+  Effect.gen(function* () {
+    const { threads, threadId, owner, restart } = yield* completedLegacyRestart("completed");
+    const input = {
+      threadId,
+      projectId: ProjectId.make("project:thread-stop"),
+      runId: owner.id,
+      timeoutMs: 1000,
+    };
+    // WorkflowAgentThreads only waits again if the ended run still owes a result.
+    const ended = yield* threads.waitForThread(input);
+    assert.isFalse(ended.timedOut);
+    assert.isDefined(ended.run?.outputSchema);
+    assert.isUndefined(ended.run?.output);
+    assert.equal(ended.run?.id, restart.id);
+    const waitForOutput = threads.waitForThread({ ...input, untilOutput: true });
+    const quiet = yield* Effect.forkChild(waitForOutput);
+    yield* TestClock.adjust("1 second");
+    const unanswered = yield* Fiber.join(quiet);
+    assert.isTrue(unanswered.timedOut);
+    assert.equal(unanswered.run?.id, restart.id);
+    const owed = yield* Effect.forkChild(waitForOutput);
+    yield* TestClock.adjust(1);
+    yield* send(threadId, "build finished", "start_immediately");
+    const accepted = yield* threads.submitRunOutput({
+      threadId,
+      commandId: CommandId.make("command:late-result"),
+      json: '{"build":"passed"}',
+    });
+    assert.equal(accepted.runId, owner.id);
+    yield* TestClock.adjust("1 second");
+    const final = yield* Fiber.join(owed);
+    assert.isFalse(final.timedOut);
+    assert.deepEqual(final.run?.output?.value, { build: "passed" });
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([false, true])(
+  "workflow waits return an accepted restart result (legacy=%s)",
+  (legacy) =>
+    Effect.gen(function* () {
+      const { orchestrator, projections, threads, threadId, now, owner, resume } =
+        yield* restartBuild(legacy);
+      yield* resume;
+      const rerun = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+      const setRun = (status: "running" | "completed") =>
+        Effect.gen(function* () {
+          const latest = yield* projections.getRun(threadId, rerun.id);
+          assert.isDefined(latest);
+          // Older restarts inherited the unrelated note's lack of a schema.
+          const { outputSchema, ...rest } = latest!;
+          yield* projections.apply({
+            id: EventId.make("event:rerun-" + status),
+            type: "run.updated",
+            threadId,
+            runId: rerun.id,
+            occurredAt: now,
+            payload: {
+              ...rest,
+              ...(legacy || outputSchema === undefined ? {} : { outputSchema }),
+              status,
+              startedAt: now,
+              completedAt: status === "completed" ? now : null,
+            },
+          });
+        });
+      yield* setRun("running");
+      const accepted = yield* threads.submitRunOutput({
+        threadId,
+        commandId: CommandId.make("command:result"),
+        json: '{"build":"passed"}',
+      });
+      assert.equal(accepted.runId, legacy ? owner.id : rerun.id);
+      yield* setRun("completed");
+      const wait = {
+        threadId,
+        projectId: ProjectId.make("project:thread-stop"),
+        runId: owner.id,
+        timeoutMs: 1000,
+        untilOutput: true,
+      };
+      const ordinary = yield* threads.waitForThread(wait);
+      assert.deepEqual(ordinary.run?.output?.value, { build: "passed" });
+      assert.isFalse(ordinary.timedOut);
+      const combined = yield* Effect.forkChild(
+        threads.waitForThread({ ...wait, untilDelegatedWorkSettled: true }),
+      );
+      yield* TestClock.adjust("1 second");
+      const reply = yield* Fiber.join(combined);
+      assert.isFalse(reply.timedOut);
+      assert.equal(reply.run?.id, owner.id);
+      assert.equal(reply.resultRun?.id, rerun.id);
+      assert.deepEqual(reply.run?.output?.value, { build: "passed" });
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("thread.stop keeps a restart continuation of the stopped run from starting", () =>

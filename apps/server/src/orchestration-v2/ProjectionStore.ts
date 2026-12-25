@@ -428,6 +428,7 @@ export interface ProjectionRuntimeResponseContext {
 
 const PROMPT_NARROWING_BLOCKING_FILTERS = [
   "runIds",
+  "restartStopRunId",
   "runStatuses",
   "latestRunLimit",
   "turnItemRunId",
@@ -454,6 +455,8 @@ export interface ProjectionRecordFilter {
   readonly turnItemRunIds?: ReadonlyArray<RunId | null>;
   readonly turnItemNodeIds?: ReadonlyArray<NodeId>;
   readonly runIds?: ReadonlyArray<RunId>;
+  /** Named Stop needs its target, the live queue, latest run and pending restart sources. */
+  readonly restartStopRunId?: RunId;
   /** Without `includeLatestRun`, reads through a status index and sorts the matches, so keep it to statuses few runs hold. */
   readonly runStatuses?: ReadonlyArray<OrchestrationV2Run["status"]>;
   /** Keeps the thread's highest-ordinal run even when `runStatuses` excludes it. */
@@ -4397,11 +4400,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json
             FROM orchestration_v2_projection_runs
             WHERE ${threadColumn(
-              filter?.latestRunLimit === undefined && filter?.includeLatestExecutedRun !== true
+              filter?.latestRunLimit === undefined &&
+                filter?.includeLatestExecutedRun !== true &&
+                filter?.restartStopRunId === undefined
                 ? filter?.runIds
                 : [],
             )} = ${threadId}
               ${filter?.runIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.runIds)}))`}
+              ${
+                filter?.restartStopRunId === undefined
+                  ? sql``
+                  : sql`AND run_id IN (
+                SELECT ${filter.restartStopRunId}
+                UNION
+                SELECT run_id FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId}
+                  AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                UNION
+                SELECT run_id FROM (
+                  SELECT run_id FROM orchestration_v2_projection_runs
+                  -- A failed continuation may still be awaiting its retry effect. A queued
+                  -- message cancelled before starting cannot displace it (last executed index).
+                  WHERE thread_id = ${threadId} AND status <> 'queued'
+                    AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+                  ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC
+                  LIMIT 1
+                )
+                UNION
+                SELECT substr(effect_id, length('effect:restart-continuation:') + 1)
+                FROM orchestration_v2_effect_outbox
+                WHERE thread_id = ${threadId}
+                  AND status IN ('pending', 'running')
+                  AND effect_type = 'provider-runtime.continue'
+                  AND effect_id GLOB 'effect:restart-continuation:*'
+              )`
+              }
               ${
                 filter?.latestRunLimit !== undefined
                   ? sql`AND run_id IN (

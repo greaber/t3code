@@ -59,6 +59,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -81,7 +82,7 @@ import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimi
 import { projectTurnItemForDetail } from "./WireProjection.ts";
 import {
   cancelledBeforeStart,
-  latestRestartContinuation,
+  restartContinuations,
   carriesAwaitedWorkOf,
   otherRestartReportOwners,
   delegatedTaskRuns,
@@ -1154,7 +1155,7 @@ const make = Effect.gen(function* () {
     let targetRunId = selectedRun.id;
     const reportOwners = Effect.fnUntraced(function* (runs: ReadonlyArray<OrchestrationV2Run>) {
       const owners = new Map<RunId, RunId>();
-      if (!untilDelegatedWorkSettled || input.runId === undefined) return owners;
+      if (input.runId === undefined) return owners;
       const carriers = runs.filter((run) => carriesAwaitedWorkOf(run, (id) => id !== run.id));
       if (carriers.length === 0) return owners;
       const { providerTurns } = yield* getProjectThreadRecords(input, ["providerTurns"], {
@@ -1198,18 +1199,47 @@ const make = Effect.gen(function* () {
         anchorRun = current;
       }
       targetRunId = current.id;
-      const run = latestRestartContinuation(runs, current, (source) => !owners.has(source.id));
-      const pending =
-        !owners.has(run.id) &&
-        isTerminalRunStatus(run.status) &&
-        (yield* orchestrator.restartContinuationPending(run));
-      if (pending) watchContinuation(run);
+      const ownerOf = (id: RunId) => owners.get(id) ?? id;
+      const continuations = restartContinuations(runs, current, ownerOf);
+      const report = continuations.at(-1) ?? current;
+      const candidates =
+        owners.size === 0 ? [report] : runs.filter((source) => ownerOf(source.id) === report.id);
+      const pending = isTerminalRunStatus(report.status)
+        ? yield* Effect.findFirst(candidates, orchestrator.restartContinuationPending)
+        : Option.none();
+      if (Option.isSome(pending)) watchContinuation(pending.value);
+      // A shared restart can reply for an earlier run, but cannot replace its accepted result.
+      // Older restarts sometimes inherited the note's schema instead of the work owner's.
+      let direct = current;
+      let outputRun = current;
+      for (const next of continuations) {
+        if (next.restartContinuationOfRunId === direct.id) {
+          direct = next;
+          outputRun = next;
+        } else if (
+          outputRun.output === undefined &&
+          Equal.equals(outputRun.outputSchema, next.outputSchema)
+        ) {
+          outputRun = next;
+        }
+      }
       const owesOutput =
-        input.untilOutput === true &&
-        run.status === "completed" &&
-        run.outputSchema !== undefined &&
-        run.output === undefined;
-      return { run, settled: isTerminalRunStatus(run.status) && !pending && !owesOutput };
+        report.status === "completed" &&
+        outputRun.status === "completed" &&
+        outputRun.outputSchema !== undefined &&
+        outputRun.output === undefined;
+      // Only settled waits name the reply separately in resultRun.
+      const run = untilDelegatedWorkSettled ? direct : report;
+      return {
+        run:
+          run === outputRun
+            ? run
+            : { ...run, outputSchema: outputRun.outputSchema, output: outputRun.output },
+        settled:
+          isTerminalRunStatus(report.status) &&
+          Option.isNone(pending) &&
+          !(input.untilOutput === true && owesOutput),
+      };
     });
     const delegatedWorkResult = Effect.fnUntraced(function* (
       run: OrchestrationV2Run,
@@ -1439,8 +1469,24 @@ const make = Effect.gen(function* () {
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
     ) {
-      const owners = yield* reportOwners(runs);
-      const current = yield* outcome(runs, owners);
+      let owners = yield* reportOwners(runs);
+      let current = yield* outcome(runs, owners);
+      // A continuation can commit and leave the outbox between the run and pending reads.
+      // Recheck a possible restart before accepting a stale terminal result.
+      if (
+        current.settled &&
+        (owners.size > 0 ||
+          current.run.status === "cancelled" ||
+          current.run.restartCancelledBackgroundWork?.length ||
+          current.run.restartContinuationOfRunId !== undefined) &&
+        (yield* orchestrator
+          .getThreadEventSequence(input.threadId)
+          .pipe(Effect.mapError(loadError))) !== afterSequence
+      ) {
+        const updated = yield* getProjectThreadRecords(input, ["runs"]);
+        owners = yield* reportOwners(updated.runs);
+        current = yield* outcome(updated.runs, owners);
+      }
       if (!current.settled || !untilDelegatedWorkSettled) {
         return { ...current, resultRun: undefined };
       }
@@ -1526,6 +1572,9 @@ const make = Effect.gen(function* () {
     const requestedAt = yield* DateTime.now;
     const { run } = yield* waitForThread({ ...input, timeoutMs: SETTLE_AFTER_RUN_WAIT_MS });
     if (run?.status !== "completed") return;
+    // A named wait skips a restart for earlier work, but settling affects the whole thread.
+    if (yield* orchestrator.restartContinuationPending(run))
+      yield* orchestrator.awaitRestartContinuation(run);
     // A message steered into this run and read after the request supersedes it.
     const { turnItems } = yield* getProjectThreadRecords(input, ["turnItems"], {
       turnItemRunIds: [run.id],
@@ -1665,7 +1714,13 @@ const make = Effect.gen(function* () {
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(
     "ThreadManagementService.interruptThread",
   )(function* (input) {
-    const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
+    const target = yield* getProjectThreadRecords(
+      input,
+      ["runs"],
+      input.followRestart === true && input.runId !== undefined
+        ? { runIds: [input.runId] }
+        : undefined,
+    );
     const explicitRun =
       input.runId === undefined
         ? undefined

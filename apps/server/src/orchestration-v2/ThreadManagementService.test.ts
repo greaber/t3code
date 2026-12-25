@@ -1051,6 +1051,200 @@ it.effect("waitForThread waits for output only from a run that was asked for one
   }),
 );
 
+it.effect.each(["missing", "different", "same"] as const)(
+  "a legacy restart keeps the direct continuation's accepted result (note schema=%s)",
+  (schema) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:legacy-wait");
+      const threadId = ThreadId.make("thread:legacy-wait");
+      const run = (ordinal: number) => ({
+        id: RunId.make("run:legacy:" + ordinal),
+        userMessageId: MessageId.make("message:legacy:" + ordinal),
+        ordinal,
+        status: "completed",
+        startedAt: DateTime.makeUnsafe(ordinal * 1000),
+        completedAt: DateTime.makeUnsafe(ordinal * 1000 + 100),
+      });
+      const outputSchema = { type: "object", required: ["build"] };
+      const first = { ...run(1), status: "cancelled", outputSchema };
+      const build = {
+        ...run(2),
+        restartContinuationOfRunId: first.id,
+        outputSchema,
+        output: { value: { build: "passed" } },
+      };
+      const note = {
+        ...run(3),
+        outputSchema:
+          schema === "missing"
+            ? undefined
+            : schema === "same"
+              ? outputSchema
+              : { type: "object", required: ["note"] },
+        restartCancelledBackgroundWork: [
+          { kind: "shell", label: "build", awaited: true, runId: build.id },
+        ],
+      };
+      const report = {
+        ...run(4),
+        restartContinuationOfRunId: note.id,
+        outputSchema: note.outputSchema,
+        output:
+          schema === "missing"
+            ? undefined
+            : { value: schema === "same" ? { build: "different build" } : { note: "done" } },
+      };
+      const runs = [first, build, note, report];
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            restartContinuationPending: () => Effect.succeed(false),
+            streamStoredEventsFrom: () => Stream.never,
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs,
+                providerThreads: [],
+                providerTurns: [],
+                runtimeRequests: [],
+                subagents: [],
+                messages: runs.map((r) => ({ id: r.userMessageId, runId: r.id, role: "user" })),
+                turnItems: [{ type: "assistant_message", text: "Build report" }],
+              } as unknown as OrchestrationV2ThreadProjection),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+      if (schema === "different") {
+        const { output: _, ...unanswered } = build;
+        runs[1] = unanswered;
+        const ended = yield* service.waitForThread({
+          projectId,
+          threadId,
+          runId: first.id,
+          timeoutMs: 1000,
+        });
+        expect(ended.run).toMatchObject({ id: report.id, outputSchema });
+        expect(ended.run?.output).toBeUndefined();
+        runs[1] = build;
+      }
+      for (const untilDelegatedWorkSettled of [false, true]) {
+        const waiting = yield* Effect.forkChild(
+          service.waitForThread({
+            projectId,
+            threadId,
+            runId: first.id,
+            timeoutMs: 1000,
+            untilOutput: true,
+            untilDelegatedWorkSettled,
+          }),
+        );
+        yield* TestClock.adjust("1 second");
+        const waited = yield* Fiber.join(waiting);
+        expect(waited).toMatchObject({
+          timedOut: false,
+          run: {
+            id: untilDelegatedWorkSettled ? build.id : report.id,
+            outputSchema,
+            output: build.output,
+          },
+          ...(untilDelegatedWorkSettled ? { resultRun: { id: report.id } } : {}),
+        });
+      }
+      if (schema === "same") {
+        // A late wait can arrive after yet another restart carried by an unrelated note.
+        const { output: _, ...unanswered } = build;
+        runs[1] = unanswered;
+        const secondNote = {
+          ...run(5),
+          outputSchema: undefined,
+          restartCancelledBackgroundWork: [
+            { kind: "shell", label: "build", awaited: true, runId: report.id },
+          ],
+        };
+        const last = {
+          ...run(6),
+          restartContinuationOfRunId: secondNote.id,
+          outputSchema,
+          output: undefined,
+        };
+        runs.push(secondNote, last);
+        const ended = yield* service.waitForThread({
+          projectId,
+          threadId,
+          runId: first.id,
+          timeoutMs: 1000,
+        });
+        expect(ended.run?.id).toBe(last.id);
+        expect(ended.run?.output).toEqual(report.output);
+      }
+    }),
+);
+
+it.effect("a workflow wait sees a continuation committed during its pending check", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:restart-wait");
+    const threadId = ThreadId.make("thread:restart-wait");
+    const owner = { id: RunId.make("run:build"), ordinal: 1, status: "completed" };
+    const carrier = {
+      id: RunId.make("run:note"),
+      ordinal: 2,
+      status: "completed",
+      restartCancelledBackgroundWork: [
+        { kind: "shell", label: "build", awaited: true, runId: owner.id },
+      ],
+    };
+    const restart = {
+      id: RunId.make("run:resume"),
+      ordinal: 3,
+      status: "completed",
+      restartContinuationOfRunId: carrier.id,
+      output: { value: "done" },
+    };
+    let committed = false;
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(committed ? 1 : 0),
+          restartContinuationPending: (source) =>
+            Effect.sync(() => {
+              if (source.id === carrier.id) committed = true;
+              return false;
+            }),
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: { id: threadId, projectId, deletedAt: null },
+              providerTurns: [],
+              runs: committed ? [owner, carrier, restart] : [owner, carrier],
+            } as unknown as OrchestrationV2ThreadProjection),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const waited = yield* service.waitForThread({
+      threadId,
+      projectId,
+      runId: owner.id,
+      timeoutMs: 1000,
+    });
+    expect(waited).toMatchObject({
+      timedOut: false,
+      run: { id: restart.id, output: { value: "done" } },
+    });
+  }),
+);
+
 it.effect("waitForThread returns the cut run once its continuation is declined", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-declined");

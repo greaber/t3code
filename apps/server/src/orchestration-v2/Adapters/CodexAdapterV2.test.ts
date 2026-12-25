@@ -800,6 +800,8 @@ function recordedPrompt(
 }
 
 function codexReplayPreamble(input: {
+  readonly version?: string;
+  readonly refreshMcpTools?: boolean;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   readonly prompt: string;
@@ -838,7 +840,7 @@ function codexReplayPreamble(input: {
       frame: {
         id: 1,
         result: {
-          userAgent: "T3 Code/0.156.1",
+          userAgent: `T3 Code/${input.version ?? "0.156.1"}`,
           codexHome: "/tmp/codex-home",
           platformFamily: "unix",
           platformOs: "macos",
@@ -852,7 +854,12 @@ function codexReplayPreamble(input: {
       frame: {
         id: 2,
         method: "thread/start",
-        params: { config: CodexAdapterV2.CODEX_THREAD_CONFIG },
+        params: {
+          config: {
+            ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+            ...(input.refreshMcpTools ? { "features.mcp_tool_list_changed": true } : {}),
+          },
+        },
       },
     },
     {
@@ -2989,6 +2996,102 @@ describe("CodexAdapterV2 session initialize", () => {
     ),
   );
 
+  it.effect.each([
+    { method: "thread/resume", retry: false },
+    { method: "thread/resume", retry: true },
+    { method: "thread/fork", retry: false },
+    { method: "thread/fork", retry: true },
+  ] as const)(
+    "refreshes MCP tools when $method opens a session (retry=$retry)",
+    ({ method, retry }) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "tool-refresh-source";
+        const source = yield* openReplaySession(
+          makeCodexReplayTranscript({
+            scenario: "tool-refresh-source",
+            entries: replayPreamble(nativeThreadId).slice(0, 5),
+          }),
+        );
+        const providerThread = yield* source.ensureThread("thread-tool-refresh-source");
+        const init = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: "unused",
+          prompt: "unused",
+          version: "0.164.0",
+        });
+        const id = retry ? 3 : 2;
+        const transcript = makeCodexReplayTranscript({
+          scenario: "tool-refresh-load",
+          entries: [
+            ...(retry
+              ? [
+                  init[0]!,
+                  {
+                    type: "emit_inbound" as const,
+                    label: "initialize",
+                    frame: { id: 1, error: { code: -32603, message: "Codex is not ready." } },
+                  },
+                ]
+              : []),
+            ...init.slice(0, 2).map((entry) => withReplayRequestId(entry, id - 1)),
+            init[2]!,
+            {
+              type: "expect_outbound",
+              label: method,
+              frame: {
+                id,
+                method,
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  config: {
+                    ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                    "features.mcp_tool_list_changed": true,
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: method,
+              frame: {
+                id,
+                result: codexReplayThreadResult({
+                  nativeThreadId: method === "thread/fork" ? "tool-refresh-fork" : nativeThreadId,
+                  forkedFromId: method === "thread/fork" ? nativeThreadId : null,
+                }),
+              },
+            },
+          ],
+        });
+        // A failed initialization skips the config/read automatically inserted by the replay helper.
+        const session = yield* openReplaySession(
+          transcript,
+          undefined,
+          undefined,
+          retry ? [] : undefined,
+        );
+        assert.equal(session.initializeRequests(), 0);
+        if (method === "thread/resume") yield* session.runtime.resumeThread({ providerThread });
+        else
+          yield* session.runtime.forkThread({
+            sourceProviderThread: providerThread,
+            targetThreadId: ThreadId.make("thread-tool-refresh-fork"),
+          });
+        assert.equal(session.initializeRequests(), retry ? 2 : 1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // regression: #16260 one-shot initializers raced; a failed handshake must be retried
   it.effect("retries initialize after a failed handshake", () =>
     Effect.gen(function* () {
@@ -4935,6 +5038,36 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect.each([
+    ["0.163.9", false],
+    ["0.164.0-alpha.1", false],
+    ["0.164.0", true],
+    ["0.164.1-alpha.1", true],
+  ] as const)("gates MCP tool refresh on Codex %s", ([version, refreshMcpTools]) =>
+    Effect.gen(function* () {
+      const entries = codexReplayPreamble({
+        nativeThreadId: "tool-refresh",
+        nativeTurnId: "unused",
+        prompt: "unused",
+        version,
+        refreshMcpTools,
+      }).slice(0, 5);
+      yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({ scenario: "tool-refresh", entries }),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   // regression: #40756 removing a stdio MCP server from a loaded chat must not break its next turn
   it.effect("keeps a loaded thread usable after a stdio MCP server is removed", () =>
     Effect.gen(function* () {
@@ -5090,12 +5223,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           );
         });
 
+      assert.equal(loadedConfig["features.mcp_tool_list_changed"], true);
       yield* turn("attempt-1");
       configuredMcpServers = { alpha: { command: "python3" } };
       yield* turn("attempt-2");
 
       assert.equal(turnSeq, 2);
       assert.equal(loadedConfig["mcp_servers.alpha.env.T3CODE_THREAD_ID"], threadId);
+      assert.equal(loadedConfig["features.mcp_tool_list_changed"], true);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -7069,23 +7204,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         hasT3Mcp: true,
       });
-      const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }).map(
-        (entry) =>
-          entry.type === "emit_inbound" && entry.label === "initialize"
-            ? {
-                ...entry,
-                frame: {
-                  id: 1,
-                  result: {
-                    userAgent: "T3 Code/0.171.0",
-                    codexHome: "/tmp/codex-home",
-                    platformFamily: "unix",
-                    platformOs: "macos",
-                  },
-                },
-              }
-            : entry,
-      );
+      const entries = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId,
+        prompt: "work",
+        version: "0.171.0",
+        refreshMcpTools: true,
+      });
       const transcript = makeCodexReplayTranscript({
         scenario: "kept-context",
         entries: [
