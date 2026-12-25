@@ -2214,9 +2214,7 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
-      ...(input.mcpToolRefresh
-        ? { "features.mcp_tool_list_changed": true, suppress_unstable_features_warning: true }
-        : {}),
+      ...(input.mcpToolRefresh ? { "features.mcp_tool_list_changed": true } : {}),
       ...(input.reasoningEffort === undefined
         ? {}
         : { model_reasoning_effort: input.reasoningEffort }),

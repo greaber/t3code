@@ -856,9 +856,7 @@ function codexReplayPreamble(input: {
         params: {
           config: {
             ...CodexAdapterV2.CODEX_THREAD_CONFIG,
-            ...(input.refreshMcpTools
-              ? { "features.mcp_tool_list_changed": true, suppress_unstable_features_warning: true }
-              : {}),
+            ...(input.refreshMcpTools ? { "features.mcp_tool_list_changed": true } : {}),
           },
         },
       },

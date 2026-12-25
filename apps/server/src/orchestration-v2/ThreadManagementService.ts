@@ -1198,25 +1198,34 @@ const make = Effect.gen(function* () {
         anchorRun = current;
       }
       targetRunId = current.id;
-      // Settled waits attribute cross-run replies separately in delegatedWorkResult.
-      // An ordinary workflow wait follows the same owner as its schema and cancellation.
-      const ownerOf = (id: RunId) =>
-        !owners.has(id) ? id : untilDelegatedWorkSettled ? undefined : owners.get(id);
-      const run = latestRestartContinuation(runs, current, ownerOf);
+      const ownerOf = (id: RunId) => owners.get(id) ?? id;
+      const report = latestRestartContinuation(runs, current, ownerOf);
+      // A settled wait identifies a cross-run reply separately in resultRun. Its output still
+      // satisfies the request of the original run, just as it does for an ordinary wait.
+      const run =
+        untilDelegatedWorkSettled && owners.size > 0
+          ? latestRestartContinuation(runs, current, (id) => (owners.has(id) ? undefined : id))
+          : report;
       const candidates =
-        owners.size === 0 ? [run] : runs.filter((source) => ownerOf(source.id) === run.id);
-      const pending = isTerminalRunStatus(run.status)
+        owners.size === 0 ? [report] : runs.filter((source) => ownerOf(source.id) === report.id);
+      const pending = isTerminalRunStatus(report.status)
         ? yield* Effect.findFirst(candidates, orchestrator.restartContinuationPending)
         : Option.none();
       if (Option.isSome(pending)) watchContinuation(pending.value);
+      // Before continuations inherited the work owner's schema, a plain continuation could
+      // submit the result directly to that owner.
+      const outputRun = report.outputSchema === undefined ? current : report;
       const owesOutput =
         input.untilOutput === true &&
-        run.status === "completed" &&
-        run.outputSchema !== undefined &&
-        run.output === undefined;
+        report.status === "completed" &&
+        outputRun.outputSchema !== undefined &&
+        outputRun.output === undefined;
       return {
-        run,
-        settled: isTerminalRunStatus(run.status) && Option.isNone(pending) && !owesOutput,
+        run:
+          outputRun.output !== undefined && outputRun !== run
+            ? { ...run, output: outputRun.output }
+            : run,
+        settled: isTerminalRunStatus(report.status) && Option.isNone(pending) && !owesOutput,
       };
     });
     const delegatedWorkResult = Effect.fnUntraced(function* (
@@ -1447,8 +1456,24 @@ const make = Effect.gen(function* () {
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
     ) {
-      const owners = yield* reportOwners(runs);
-      const current = yield* outcome(runs, owners);
+      let owners = yield* reportOwners(runs);
+      let current = yield* outcome(runs, owners);
+      // A continuation can commit and leave the outbox between the run and pending reads.
+      // Recheck a possible restart before accepting a stale terminal result.
+      if (
+        current.settled &&
+        (owners.size > 0 ||
+          current.run.status === "cancelled" ||
+          current.run.restartCancelledBackgroundWork?.length ||
+          current.run.restartContinuationOfRunId !== undefined) &&
+        (yield* orchestrator
+          .getThreadEventSequence(input.threadId)
+          .pipe(Effect.mapError(loadError))) !== afterSequence
+      ) {
+        const updated = yield* getProjectThreadRecords(input, ["runs"]);
+        owners = yield* reportOwners(updated.runs);
+        current = yield* outcome(updated.runs, owners);
+      }
       if (!current.settled || !untilDelegatedWorkSettled) {
         return { ...current, resultRun: undefined };
       }

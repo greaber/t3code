@@ -1051,6 +1051,64 @@ it.effect("waitForThread waits for output only from a run that was asked for one
   }),
 );
 
+it.effect("a workflow wait sees a continuation committed during its pending check", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:restart-wait");
+    const threadId = ThreadId.make("thread:restart-wait");
+    const owner = { id: RunId.make("run:build"), ordinal: 1, status: "completed" };
+    const carrier = {
+      id: RunId.make("run:note"),
+      ordinal: 2,
+      status: "completed",
+      restartCancelledBackgroundWork: [
+        { kind: "shell", label: "build", awaited: true, runId: owner.id },
+      ],
+    };
+    const restart = {
+      id: RunId.make("run:resume"),
+      ordinal: 3,
+      status: "completed",
+      restartContinuationOfRunId: carrier.id,
+      output: { value: "done" },
+    };
+    let committed = false;
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(committed ? 1 : 0),
+          restartContinuationPending: (source) =>
+            Effect.sync(() => {
+              if (source.id === carrier.id) committed = true;
+              return false;
+            }),
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: { id: threadId, projectId, deletedAt: null },
+              providerTurns: [],
+              runs: committed ? [owner, carrier, restart] : [owner, carrier],
+            } as unknown as OrchestrationV2ThreadProjection),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const waited = yield* service.waitForThread({
+      threadId,
+      projectId,
+      runId: owner.id,
+      timeoutMs: 1000,
+    });
+    expect(waited).toMatchObject({
+      timedOut: false,
+      run: { id: restart.id, output: { value: "done" } },
+    });
+  }),
+);
+
 it.effect("waitForThread returns the cut run once its continuation is declined", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-declined");

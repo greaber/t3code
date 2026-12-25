@@ -4419,8 +4419,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 UNION
                 SELECT run_id FROM (
                   SELECT run_id FROM orchestration_v2_projection_runs
+                  -- A failed continuation may still be awaiting its retry effect. A queued
+                  -- message cancelled before starting cannot displace it (last executed index).
                   WHERE thread_id = ${threadId} AND status <> 'queued'
-                  ORDER BY ordinal DESC LIMIT 1
+                    AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+                  ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC
+                  LIMIT 1
                 )
                 UNION
                 SELECT substr(effect_id, length('effect:restart-continuation:') + 1)
