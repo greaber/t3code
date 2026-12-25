@@ -1228,8 +1228,53 @@ const restartBuild = (legacy = false) =>
       creationSource: "server",
       restartContinuationOfRunId: later.id,
     });
-    return { orchestrator, projections, threads, threadId, now, owner, later, resume };
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const queueRestart = outbox.enqueue([
+      {
+        id: `effect:restart-continuation:${later.id}`,
+        commandId: CommandId.make("command:restart"),
+        threadId,
+        request: { type: "provider-runtime.continue", sourceRunId: later.id },
+      },
+    ]);
+    return {
+      orchestrator,
+      projections,
+      threads,
+      threadId,
+      now,
+      owner,
+      later,
+      resume,
+      queueRestart,
+    };
   });
+
+it.effect("settling a note waits until an earlier build's restart is decided", () =>
+  Effect.gen(function* () {
+    const { orchestrator, threads, threadId, later, queueRestart } = yield* restartBuild();
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    yield* queueRestart;
+    yield* TestClock.adjust("1 second");
+    const settle = yield* threads
+      .settleAfterRun({
+        projectId: ProjectId.make("project:thread-stop"),
+        threadId,
+        runId: later.id,
+      })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+    const declined = yield* outbox.cancelUnsettled({
+      threadId,
+      effectTypes: ["provider-runtime.continue"],
+      reason: "Restart declined",
+    });
+    yield* outbox.signalCancellations(declined);
+    yield* Fiber.join(settle);
+    assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect.each([
   { pending: true, cancelOwner: true },
@@ -1240,22 +1285,10 @@ it.effect.each([
   "a restarted build follows its own workflow step (pending=$pending, cancelOwner=$cancelOwner)",
   ({ pending, cancelOwner }) =>
     Effect.gen(function* () {
-      const { orchestrator, threads, threadId, now, owner, later, resume } = yield* restartBuild();
-      const sql = yield* SqlClient.SqlClient;
-      if (pending) {
-        const at = DateTime.formatIso(now);
-        yield* sql`
-        INSERT INTO orchestration_v2_effect_outbox (
-          effect_id, command_id, thread_id, effect_type, payload_json, status,
-          attempt_count, available_at, created_at, updated_at
-        ) VALUES (
-          ${`effect:restart-continuation:${later.id}`}, 'command:restart', ${threadId},
-          'provider-runtime.continue',
-          ${encodeEffectRequest({ type: "provider-runtime.continue", sourceRunId: later.id })},
-          'pending', 0, ${at}, ${at}, ${at}
-        )
-      `;
-      } else yield* resume;
+      const { orchestrator, threads, threadId, owner, later, resume, queueRestart } =
+        yield* restartBuild();
+      if (pending) yield* queueRestart;
+      else yield* resume;
       const result = yield* threads.interruptThread({
         projectId: ProjectId.make("project:thread-stop"),
         threadId,

@@ -1559,6 +1559,9 @@ const make = Effect.gen(function* () {
     const requestedAt = yield* DateTime.now;
     const { run } = yield* waitForThread({ ...input, timeoutMs: SETTLE_AFTER_RUN_WAIT_MS });
     if (run?.status !== "completed") return;
+    // A named wait skips a restart for earlier work, but settling affects the whole thread.
+    if (yield* orchestrator.restartContinuationPending(run))
+      yield* orchestrator.awaitRestartContinuation(run);
     // A message steered into this run and read after the request supersedes it.
     const { turnItems } = yield* getProjectThreadRecords(input, ["turnItems"], {
       turnItemRunIds: [run.id],
