@@ -853,6 +853,43 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       }),
     );
 
+    it.effect.each(["autosave", "manual"] as const)(
+      "keeps the original bytes after a partial %s write and allows a retry",
+      (mode) =>
+        Effect.gen(function* () {
+          const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const before = "first line\nsecond line\n";
+          const original = "\uFEFF" + before;
+          const contents = "replacement text that grows the file\n";
+          const filePath = path.join(cwd, "notes.md");
+          yield* writeTextFile(cwd, "notes.md", original);
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+          const full = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+          vi.mocked(NodeFSP.writeFile).mockImplementationOnce(async (file, _text, options) => {
+            await native.writeFile(file, "partial", options);
+            throw full;
+          });
+          const save = workspace.writeFile({
+            cwd,
+            relativePath: "notes.md",
+            contents,
+            ...(mode === "autosave" ? { ifRevisions: [fileContentRevision(before)] } : {}),
+          });
+          const read = Effect.map(fs.readFile(filePath), (bytes) =>
+            Buffer.from(bytes).toString("utf8"),
+          );
+          expect(yield* Effect.flip(save)).toMatchObject({ operation: "write-file", cause: full });
+          expect(yield* read).toBe(original);
+          yield* save;
+          expect(yield* read).toBe("\uFEFF" + contents);
+        }),
+    );
+
     it.effect("lets a client leave while the disk hangs, and keeps the next save waiting", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;

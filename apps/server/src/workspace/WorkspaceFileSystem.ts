@@ -185,6 +185,64 @@ async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
   }
 }
 
+async function readStart(handle: NodeFSP.FileHandle, length: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await handle.read(buffer, offset, length - offset, offset);
+    if (bytesRead <= 0) throw new Error("File changed while preparing to save.");
+    offset += bytesRead;
+  }
+  return buffer;
+}
+
+async function restoreStart(
+  handle: NodeFSP.FileHandle,
+  size: number,
+  bytes: Buffer,
+): Promise<void> {
+  // Free any space consumed by the failed write before restoring overwritten bytes.
+  await handle.truncate(size);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, offset);
+    if (bytesWritten === 0) throw new Error("Could not restore file contents.");
+    offset += bytesWritten;
+  }
+}
+
+// An in-place save preserves hard links and permissions and can succeed on a full disk.
+async function replaceContents(filePath: string, contents: string): Promise<void> {
+  const handle = await NodeFSP.open(
+    filePath,
+    // No O_TRUNC: a write that fails partway has to leave the old text.
+    // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
+    NodeFS.constants.O_RDWR | NodeFS.constants.O_CREAT | (NodeFS.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const { size } = await handle.stat();
+    const length = Buffer.byteLength(contents);
+    // Back up exactly the bytes at risk from the same open file, including any BOM.
+    const overwritten = await readStart(handle, Math.min(size, length));
+    try {
+      await NodeFSP.writeFile(handle, contents);
+      if (size > length) await handle.truncate(length);
+    } catch (error) {
+      // A copy-on-write file system can need free space for this too.
+      await restoreStart(handle, size, overwritten).catch((restoreError) => {
+        throw new AggregateError(
+          [error, restoreError],
+          "The write failed and the old text could not be put back, so the file may hold part of the new text.",
+          { cause: error },
+        );
+      });
+      throw error;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -684,15 +742,7 @@ export const make = Effect.gen(function* () {
       ),
     );
     yield* Effect.tryPromise({
-      // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-      try: () =>
-        NodeFSP.writeFile(realTargetPath, contents, {
-          flag:
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_TRUNC |
-            (NodeFS.constants.O_NOFOLLOW ?? 0),
-        }),
+      try: () => replaceContents(realTargetPath, contents),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,

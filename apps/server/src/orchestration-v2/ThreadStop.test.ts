@@ -1171,6 +1171,121 @@ it.effect("a run Stop reached cannot delegate or start a watch, even after it en
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { pending: true, cancelOwner: true },
+  { pending: true, cancelOwner: false },
+  { pending: false, cancelOwner: true },
+  { pending: false, cancelOwner: false },
+])(
+  "a restarted build follows its own workflow step (pending=$pending, cancelOwner=$cancelOwner)",
+  ({ pending, cancelOwner }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:restart-build");
+      yield* createWatchingThread(threadId, 17);
+      const now = yield* DateTime.now;
+      const finish = (text: string) =>
+        Effect.gen(function* () {
+          yield* send(threadId, text, "start_immediately");
+          const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          yield* projections.apply({
+            id: EventId.make("event:finished:" + text),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...run,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+              outputSchema: { required: [text] },
+            },
+          });
+          return run;
+        });
+      const owner = yield* finish("build");
+      const later = yield* finish("note");
+      yield* projections.apply({
+        id: EventId.make("event:build-cut"),
+        type: "run.background-work-cancelled",
+        threadId,
+        runId: later.id,
+        occurredAt: now,
+        payload: {
+          runId: later.id,
+          restartCancelledBackgroundWork: [
+            { kind: "shell", label: "build", awaited: true, runId: owner.id },
+          ],
+        },
+      });
+      const resume = orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("restart-build"),
+        threadId,
+        messageId: MessageId.make("message:restart-build"),
+        text: "Resume the build",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+        restartContinuationOfRunId: later.id,
+      });
+      if (pending) {
+        const at = DateTime.formatIso(now);
+        yield* sql`
+        INSERT INTO orchestration_v2_effect_outbox (
+          effect_id, command_id, thread_id, effect_type, payload_json, status,
+          attempt_count, available_at, created_at, updated_at
+        ) VALUES (
+          ${`effect:restart-continuation:${later.id}`}, 'command:restart', ${threadId},
+          'provider-runtime.continue',
+          ${encodeEffectRequest({ type: "provider-runtime.continue", sourceRunId: later.id })},
+          'pending', 0, ${at}, ${at}, ${at}
+        )
+      `;
+      } else yield* resume;
+      const result = yield* threads.interruptThread({
+        projectId: ProjectId.make("project:thread-stop"),
+        threadId,
+        commandId: CommandId.make("cancel-step"),
+        runId: cancelOwner ? owner.id : later.id,
+        followRestart: true,
+      });
+      assert.equal(result.type, cancelOwner ? "interrupt_requested" : "already_terminal");
+      if (result.type === "no_active_run") return assert.fail("Expected the targeted run");
+      if (pending) yield* resume;
+      const wait = (runId: typeof later.id) =>
+        threads.waitForThread({
+          projectId: ProjectId.make("project:thread-stop"),
+          threadId,
+          runId,
+          timeoutMs: 1,
+        });
+      const unrelated = yield* wait(later.id);
+      assert.isFalse(unrelated.timedOut);
+      assert.equal(unrelated.run?.id, later.id);
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const rerun = projection.runs.find((run) => run.restartContinuationOfRunId === later.id);
+      if (pending && cancelOwner) {
+        assert.isUndefined(rerun);
+        assert.equal(result.run.id, owner.id);
+      } else {
+        assert.deepEqual(rerun?.outputSchema, { required: ["build"] });
+        assert.equal(result.run.id, cancelOwner ? rerun?.id : later.id);
+        assert.equal(rerun?.status, cancelOwner ? "interrupted" : "starting");
+        if (cancelOwner) {
+          const stopped = yield* wait(owner.id);
+          assert.isFalse(stopped.timedOut);
+          assert.equal(stopped.run?.id, rerun?.id);
+        }
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("thread.stop keeps a restart continuation of the stopped run from starting", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

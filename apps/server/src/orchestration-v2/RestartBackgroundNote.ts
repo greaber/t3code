@@ -539,12 +539,14 @@ export function otherRestartReportOwners(
 export function latestRestartContinuation(
   runs: ReadonlyArray<OrchestrationV2Run>,
   run: OrchestrationV2Run,
-  ownsReport?: (source: OrchestrationV2Run) => boolean,
+  ownerOf: (source: RunId) => RunId | undefined = (id) => id,
 ): OrchestrationV2Run {
   let current = run;
   for (let hops = 0; hops < runs.length; hops++) {
-    if (ownsReport && !ownsReport(current)) break;
-    const next = runs.find((candidate) => candidate.restartContinuationOfRunId === current.id);
+    const next = runs.find((candidate) => {
+      const source = candidate.restartContinuationOfRunId;
+      return source !== undefined && ownerOf(source) === current.id;
+    });
     if (next === undefined) break;
     current = next;
   }

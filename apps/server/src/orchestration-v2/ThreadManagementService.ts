@@ -1154,7 +1154,7 @@ const make = Effect.gen(function* () {
     let targetRunId = selectedRun.id;
     const reportOwners = Effect.fnUntraced(function* (runs: ReadonlyArray<OrchestrationV2Run>) {
       const owners = new Map<RunId, RunId>();
-      if (!untilDelegatedWorkSettled || input.runId === undefined) return owners;
+      if (input.runId === undefined) return owners;
       const carriers = runs.filter((run) => carriesAwaitedWorkOf(run, (id) => id !== run.id));
       if (carriers.length === 0) return owners;
       const { providerTurns } = yield* getProjectThreadRecords(input, ["providerTurns"], {
@@ -1198,18 +1198,26 @@ const make = Effect.gen(function* () {
         anchorRun = current;
       }
       targetRunId = current.id;
-      const run = latestRestartContinuation(runs, current, (source) => !owners.has(source.id));
-      const pending =
-        !owners.has(run.id) &&
-        isTerminalRunStatus(run.status) &&
-        (yield* orchestrator.restartContinuationPending(run));
-      if (pending) watchContinuation(run);
+      // Settled waits attribute cross-run replies separately in delegatedWorkResult.
+      // An ordinary workflow wait follows the same owner as its schema and cancellation.
+      const ownerOf = (id: RunId) =>
+        !owners.has(id) ? id : untilDelegatedWorkSettled ? undefined : owners.get(id);
+      const run = latestRestartContinuation(runs, current, ownerOf);
+      const candidates =
+        owners.size === 0 ? [run] : runs.filter((source) => ownerOf(source.id) === run.id);
+      const pending = isTerminalRunStatus(run.status)
+        ? yield* Effect.findFirst(candidates, orchestrator.restartContinuationPending)
+        : Option.none();
+      if (Option.isSome(pending)) watchContinuation(pending.value);
       const owesOutput =
         input.untilOutput === true &&
         run.status === "completed" &&
         run.outputSchema !== undefined &&
         run.output === undefined;
-      return { run, settled: isTerminalRunStatus(run.status) && !pending && !owesOutput };
+      return {
+        run,
+        settled: isTerminalRunStatus(run.status) && Option.isNone(pending) && !owesOutput,
+      };
     });
     const delegatedWorkResult = Effect.fnUntraced(function* (
       run: OrchestrationV2Run,
@@ -1665,7 +1673,13 @@ const make = Effect.gen(function* () {
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(
     "ThreadManagementService.interruptThread",
   )(function* (input) {
-    const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
+    const target = yield* getProjectThreadRecords(
+      input,
+      ["runs"],
+      input.followRestart === true && input.runId !== undefined
+        ? { runIds: [input.runId] }
+        : undefined,
+    );
     const explicitRun =
       input.runId === undefined
         ? undefined

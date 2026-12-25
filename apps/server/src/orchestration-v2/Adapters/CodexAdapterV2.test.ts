@@ -800,6 +800,7 @@ function recordedPrompt(
 }
 
 function codexReplayPreamble(input: {
+  readonly refreshMcpTools?: boolean;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   readonly prompt: string;
@@ -852,7 +853,14 @@ function codexReplayPreamble(input: {
       frame: {
         id: 2,
         method: "thread/start",
-        params: { config: CodexAdapterV2.CODEX_THREAD_CONFIG },
+        params: {
+          config: {
+            ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+            ...(input.refreshMcpTools
+              ? { "features.mcp_tool_list_changed": true, suppress_unstable_features_warning: true }
+              : {}),
+          },
+        },
       },
     },
     {
@@ -5090,12 +5098,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           );
         });
 
+      assert.equal(loadedConfig["features.mcp_tool_list_changed"], true);
       yield* turn("attempt-1");
       configuredMcpServers = { alpha: { command: "python3" } };
       yield* turn("attempt-2");
 
       assert.equal(turnSeq, 2);
       assert.equal(loadedConfig["mcp_servers.alpha.env.T3CODE_THREAD_ID"], threadId);
+      assert.equal(loadedConfig["features.mcp_tool_list_changed"], true);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -7069,22 +7079,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         hasT3Mcp: true,
       });
-      const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }).map(
-        (entry) =>
-          entry.type === "emit_inbound" && entry.label === "initialize"
-            ? {
-                ...entry,
-                frame: {
-                  id: 1,
-                  result: {
-                    userAgent: "T3 Code/0.171.0",
-                    codexHome: "/tmp/codex-home",
-                    platformFamily: "unix",
-                    platformOs: "macos",
-                  },
+      const entries = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId,
+        prompt: "work",
+        refreshMcpTools: true,
+      }).map((entry) =>
+        entry.type === "emit_inbound" && entry.label === "initialize"
+          ? {
+              ...entry,
+              frame: {
+                id: 1,
+                result: {
+                  userAgent: "T3 Code/0.171.0",
+                  codexHome: "/tmp/codex-home",
+                  platformFamily: "unix",
+                  platformOs: "macos",
                 },
-              }
-            : entry,
+              },
+            }
+          : entry,
       );
       const transcript = makeCodexReplayTranscript({
         scenario: "kept-context",
