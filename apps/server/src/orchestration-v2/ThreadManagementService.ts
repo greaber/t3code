@@ -59,6 +59,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1206,26 +1207,28 @@ const make = Effect.gen(function* () {
         ? yield* Effect.findFirst(candidates, orchestrator.restartContinuationPending)
         : Option.none();
       if (Option.isSome(pending)) watchContinuation(pending.value);
-      // Older restarts without a schema submit to the completed owner. While it still
-      // owes output, workflows need that owner's id and schema to start their second wait.
-      const outputRun = report.outputSchema === undefined ? current : report;
+      // A restart can reply for an earlier run, but cannot replace its accepted result.
+      // Older restarts sometimes inherited the note's schema instead of the work owner's.
+      const direct =
+        owners.size === 0
+          ? report
+          : latestRestartContinuation(runs, current, (id) => (owners.has(id) ? undefined : id));
+      const outputRun =
+        direct.output === undefined && Equal.equals(direct.outputSchema, report.outputSchema)
+          ? report
+          : direct;
       const owesOutput =
         report.status === "completed" &&
         outputRun.status === "completed" &&
         outputRun.outputSchema !== undefined &&
         outputRun.output === undefined;
-      // Settled waits identify a cross-run reply separately in resultRun.
-      const run =
-        untilDelegatedWorkSettled && owners.size > 0
-          ? latestRestartContinuation(runs, current, (id) => (owners.has(id) ? undefined : id))
-          : owesOutput
-            ? outputRun
-            : report;
+      // Settled waits name the reply separately. Workflows re-use the returned id to await output.
+      const run = untilDelegatedWorkSettled ? direct : owesOutput ? outputRun : report;
       return {
         run:
-          outputRun.output !== undefined && outputRun !== run
-            ? { ...run, output: outputRun.output }
-            : run,
+          run === outputRun
+            ? run
+            : { ...run, outputSchema: outputRun.outputSchema, output: outputRun.output },
         settled:
           isTerminalRunStatus(report.status) &&
           Option.isNone(pending) &&
