@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -18,6 +19,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -30,6 +32,16 @@ import * as Stream from "effect/Stream";
 import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as WorkflowAgentThreads from "../workflows/WorkflowAgentThreads.ts";
+import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
+import { WorkflowForge, unavailable as unavailableForge } from "../workflows/WorkflowForge.ts";
+import * as ThreadIssueService from "./ThreadIssueService.ts";
+import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
@@ -1171,7 +1183,10 @@ it.effect("a run Stop reached cannot delegate or start a watch, even after it en
   }).pipe(Effect.provide(layerTest)),
 );
 
-const restartBuild = (legacy = false) =>
+const restartBuild = (
+  legacy = false,
+  buildStatus: "failed" | "cancelled" | "completed" = "completed",
+) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -1191,7 +1206,7 @@ const restartBuild = (legacy = false) =>
           occurredAt: now,
           payload: {
             ...run,
-            status: "completed",
+            status: text === "build" ? buildStatus : "completed",
             startedAt: now,
             completedAt: now,
             ...(legacy && text === "note"
@@ -1365,10 +1380,10 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("a workflow can keep waiting for a late output after a legacy restart ends", () =>
+const completedLegacyRestart = (status: "failed" | "cancelled" | "completed") =>
   Effect.gen(function* () {
     const { orchestrator, projections, threads, threadId, now, owner, resume } =
-      yield* restartBuild(true);
+      yield* restartBuild(true, status);
     yield* resume;
     const { outputSchema: _, ...restart } = (yield* orchestrator.getThreadProjection(
       threadId,
@@ -1381,6 +1396,53 @@ it.effect("a workflow can keep waiting for a late output after a legacy restart 
       occurredAt: now,
       payload: { ...restart, status: "completed", startedAt: now, completedAt: now },
     });
+    return { threads, threadId, owner, restart };
+  });
+
+it.effect.each(["failed", "cancelled"] as const)(
+  "a local workflow stops waiting when a recovery cannot accept output for a %s turn",
+  (status) =>
+    Effect.gen(function* () {
+      const { threads, threadId, owner } = yield* completedLegacyRestart(status);
+      let waits = 0;
+      const dependencies = Layer.mergeAll(
+        Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          waitForThread(input) {
+            assert.isAtMost(++waits, 2, "repeated an already settled output wait");
+            assert.equal(input.runId, owner.id);
+            return threads.waitForThread(input);
+          },
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.mock(PeerMcpClient.PeerMcpClient)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("local")),
+        }),
+        Layer.succeed(WorkflowForge, unavailableForge),
+        NodeCrypto.layerDigest,
+      );
+      const agents = yield* Effect.provide(
+        WorkflowAgents,
+        Layer.provide(WorkflowAgentThreads.layer, dependencies),
+      );
+      const result = yield* agents.result(
+        { threadId, turnId: owner.id },
+        { quiet: Duration.minutes(5) },
+      );
+      assert.equal(waits, 2);
+      assert.equal(result.ending, "completed");
+      assert.isUndefined(result.output);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a workflow can keep waiting for a late output after a legacy restart ends", () =>
+  Effect.gen(function* () {
+    const { threads, threadId, owner, restart } = yield* completedLegacyRestart("completed");
     const input = {
       threadId,
       projectId: ProjectId.make("project:thread-stop"),

@@ -279,7 +279,7 @@ const make = Effect.gen(function* () {
             .pipe(Effect.mapError(failed("Could not wait for the turn's result")));
           if (owed.run === null) break;
           run = owed.run;
-          if (!owed.timedOut) continue;
+          if (!owed.timedOut) break;
           // Quiet is counted from the thread's last turn, so one under way is waited out first.
           const latest = yield* threads
             .waitForThread({
