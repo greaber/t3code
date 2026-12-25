@@ -1200,32 +1200,36 @@ const make = Effect.gen(function* () {
       targetRunId = current.id;
       const ownerOf = (id: RunId) => owners.get(id) ?? id;
       const report = latestRestartContinuation(runs, current, ownerOf);
-      // A settled wait identifies a cross-run reply separately in resultRun. Its output still
-      // satisfies the request of the original run, just as it does for an ordinary wait.
-      const run =
-        untilDelegatedWorkSettled && owners.size > 0
-          ? latestRestartContinuation(runs, current, (id) => (owners.has(id) ? undefined : id))
-          : report;
       const candidates =
         owners.size === 0 ? [report] : runs.filter((source) => ownerOf(source.id) === report.id);
       const pending = isTerminalRunStatus(report.status)
         ? yield* Effect.findFirst(candidates, orchestrator.restartContinuationPending)
         : Option.none();
       if (Option.isSome(pending)) watchContinuation(pending.value);
-      // Before continuations inherited the work owner's schema, a plain continuation could
-      // submit the result directly to that owner.
+      // Older restarts without a schema submit to the completed owner. While it still
+      // owes output, workflows need that owner's id and schema to start their second wait.
       const outputRun = report.outputSchema === undefined ? current : report;
       const owesOutput =
-        input.untilOutput === true &&
         report.status === "completed" &&
+        outputRun.status === "completed" &&
         outputRun.outputSchema !== undefined &&
         outputRun.output === undefined;
+      // Settled waits identify a cross-run reply separately in resultRun.
+      const run =
+        untilDelegatedWorkSettled && owners.size > 0
+          ? latestRestartContinuation(runs, current, (id) => (owners.has(id) ? undefined : id))
+          : owesOutput
+            ? outputRun
+            : report;
       return {
         run:
           outputRun.output !== undefined && outputRun !== run
             ? { ...run, output: outputRun.output }
             : run,
-        settled: isTerminalRunStatus(report.status) && Option.isNone(pending) && !owesOutput,
+        settled:
+          isTerminalRunStatus(report.status) &&
+          Option.isNone(pending) &&
+          !(input.untilOutput === true && owesOutput),
       };
     });
     const delegatedWorkResult = Effect.fnUntraced(function* (

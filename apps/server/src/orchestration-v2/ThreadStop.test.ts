@@ -1365,6 +1365,55 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a workflow can keep waiting for a late output after a legacy restart ends", () =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, threads, threadId, now, owner, resume } =
+      yield* restartBuild(true);
+    yield* resume;
+    const { outputSchema: _, ...restart } = (yield* orchestrator.getThreadProjection(
+      threadId,
+    )).runs.at(-1)!;
+    yield* projections.apply({
+      id: EventId.make("event:legacy-restart-ended"),
+      type: "run.updated",
+      threadId,
+      runId: restart.id,
+      occurredAt: now,
+      payload: { ...restart, status: "completed", startedAt: now, completedAt: now },
+    });
+    const input = {
+      threadId,
+      projectId: ProjectId.make("project:thread-stop"),
+      runId: owner.id,
+      timeoutMs: 1000,
+    };
+    // WorkflowAgentThreads only waits again if the ended run still owes a result.
+    const ended = yield* threads.waitForThread(input);
+    assert.isFalse(ended.timedOut);
+    assert.isDefined(ended.run?.outputSchema);
+    assert.isUndefined(ended.run?.output);
+    const owed = yield* Effect.forkChild(
+      threads.waitForThread({
+        ...input,
+        runId: ended.run!.id,
+        untilOutput: true,
+      }),
+    );
+    yield* TestClock.adjust(1);
+    yield* send(threadId, "build finished", "start_immediately");
+    const accepted = yield* threads.submitRunOutput({
+      threadId,
+      commandId: CommandId.make("command:late-result"),
+      json: '{"build":"passed"}',
+    });
+    assert.equal(accepted.runId, owner.id);
+    yield* TestClock.adjust("1 second");
+    const final = yield* Fiber.join(owed);
+    assert.isFalse(final.timedOut);
+    assert.deepEqual(final.run?.output?.value, { build: "passed" });
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect.each([false, true])(
   "workflow waits return an accepted restart result (legacy=%s)",
   (legacy) =>
