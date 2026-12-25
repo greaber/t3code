@@ -257,25 +257,25 @@ export const make = Effect.gen(function* () {
     options?: { readonly quiet?: Duration.Duration | undefined },
   ): Effect.fn.Return<AgentResult, WorkflowAgentError> {
     const ended = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
-    /** Keep the reporting run with its output. A restart can change which turn replied. */
+    // Keep waiting on the original request even when a restart replies on its behalf.
     const owed = Effect.fn("WorkflowAgentLinks.owed")(function* (
-      turnId: string,
+      replyId: string,
       quiet: Duration.Duration,
     ) {
       let left = Duration.toMillis(quiet);
       // The newest turn already seen to end without the result, so quiet is not restarted by it.
-      let counted = turnId;
+      let counted = replyId;
       while (true) {
         const piece = Math.min(left, Duration.toMillis(WAIT_PIECE));
         const waited = yield* call(environment, "t3_thread_wait", OrchestratorMcpThreadWaitResult, {
           threadId: turn.threadId,
-          runId: turnId,
+          runId: turn.turnId,
           untilOutput: true,
           timeoutMs: piece,
         });
         if (waited.output !== undefined) return waited;
         // An environment that does not know `untilOutput` answers at once: nothing to wait on.
-        if (!waited.timedOut) return undefined;
+        if (!waited.timedOut) return waited;
         left -= piece;
         if (left > 0) continue;
         const read = yield* call(environment, "t3_thread_read", OrchestratorMcpThreadReadResult, {
@@ -284,7 +284,7 @@ export const make = Effect.gen(function* () {
           runLimit: 1,
         });
         const latest = read.recentRuns[0];
-        if (latest === undefined || latest.runId === counted) return undefined;
+        if (latest === undefined || latest.runId === counted) return waited;
         // Quiet is counted from the thread's last turn: one under way, or one not yet counted.
         if (ended.has(latest.status)) counted = latest.runId;
         left = Duration.toMillis(quiet);
@@ -314,7 +314,7 @@ export const make = Effect.gen(function* () {
         const completed =
           waited.output !== undefined || options?.quiet === undefined
             ? waited
-            : ((yield* owed(turnId, options.quiet)) ?? waited);
+            : yield* owed(turnId, options.quiet);
         return {
           ending: "completed",
           detail: "",

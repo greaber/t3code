@@ -271,7 +271,8 @@ const make = Effect.gen(function* () {
             .waitForThread({
               projectId: shell.projectId,
               threadId,
-              runId: run.id,
+              // A restart may reply on behalf of the turn that requested the output.
+              runId: turn.turnId as RunId,
               untilOutput: true,
               timeoutMs: Duration.toMillis(quiet),
             })

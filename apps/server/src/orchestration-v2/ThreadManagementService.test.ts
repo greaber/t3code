@@ -1130,7 +1130,7 @@ it.effect.each(["missing", "different", "same"] as const)(
           runId: first.id,
           timeoutMs: 1000,
         });
-        expect(ended.run).toMatchObject({ id: build.id, outputSchema });
+        expect(ended.run).toMatchObject({ id: report.id, outputSchema });
         expect(ended.run?.output).toBeUndefined();
         runs[1] = build;
       }
@@ -1156,6 +1156,33 @@ it.effect.each(["missing", "different", "same"] as const)(
           },
           ...(untilDelegatedWorkSettled ? { resultRun: { id: report.id } } : {}),
         });
+      }
+      if (schema === "same") {
+        // A late wait can arrive after yet another restart carried by an unrelated note.
+        const { output: _, ...unanswered } = build;
+        runs[1] = unanswered;
+        const secondNote = {
+          ...run(5),
+          outputSchema: undefined,
+          restartCancelledBackgroundWork: [
+            { kind: "shell", label: "build", awaited: true, runId: report.id },
+          ],
+        };
+        const last = {
+          ...run(6),
+          restartContinuationOfRunId: secondNote.id,
+          outputSchema,
+          output: undefined,
+        };
+        runs.push(secondNote, last);
+        const ended = yield* service.waitForThread({
+          projectId,
+          threadId,
+          runId: first.id,
+          timeoutMs: 1000,
+        });
+        expect(ended.run?.id).toBe(last.id);
+        expect(ended.run?.output).toEqual(report.output);
       }
     }),
 );

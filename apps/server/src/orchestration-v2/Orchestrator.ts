@@ -174,7 +174,7 @@ import {
   isRestartContinuationSource,
   isRestartNoteSource,
   restartContinuationBlocked,
-  latestRestartContinuation,
+  restartContinuations,
   runOutcome,
 } from "./RestartBackgroundNote.ts";
 import {
@@ -1128,8 +1128,8 @@ function followUpOutcome(
     if (!carriesAwaitedWorkOf(source, (id) => ids.has(id)) || !runRanAfter(source, result))
       continue;
     lost = true;
-    const recovery = latestRestartContinuation(child.runs, source);
-    if (recovery === source) continue;
+    const recovery = restartContinuations(child.runs, source).at(-1);
+    if (recovery === undefined) continue;
     const group =
       recovery.delegatedTaskId === undefined
         ? [recovery]

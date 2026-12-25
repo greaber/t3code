@@ -467,6 +467,42 @@ it.effect("a late linked result uses the reply from the restart that reported it
   }),
 );
 
+it.effect("a quiet linked workflow waits on its request but reads the recovery reply", () =>
+  Effect.gen(function* () {
+    const recovery = { ...waited, runId: "turn-3" };
+    const recent = { recentRuns: [{ runId: "turn-3", status: "completed" }], items: [] };
+    const there = peer({
+      t3_thread_wait: [
+        { ...recovery, timedOut: false },
+        { ...recovery, timedOut: true },
+      ],
+      t3_thread_read: [
+        recent,
+        recent,
+        page([
+          assistant(1, "turn-1", "Waiting for the build."),
+          assistant(2, "turn-3", "The build never finished."),
+        ]),
+      ],
+    });
+    const result = yield* Effect.provide(
+      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b", {
+          quiet: Duration.seconds(10),
+        }),
+      ),
+      there.layer,
+    );
+    assert.equal(result.reply, "The build never finished.");
+    assert.isUndefined(result.output);
+    const waits = there.calls.filter((call) => call.tool === "t3_thread_wait");
+    assert.deepStrictEqual(
+      waits.map((call) => call.arguments.runId),
+      ["turn-1", "turn-1"],
+    );
+  }),
+);
+
 it.effect("a thread that stays quiet gives the turn back without a result", () =>
   Effect.gen(function* () {
     const there = peer({

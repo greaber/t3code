@@ -1392,13 +1392,14 @@ it.effect("a workflow can keep waiting for a late output after a legacy restart 
     assert.isFalse(ended.timedOut);
     assert.isDefined(ended.run?.outputSchema);
     assert.isUndefined(ended.run?.output);
-    const owed = yield* Effect.forkChild(
-      threads.waitForThread({
-        ...input,
-        runId: ended.run!.id,
-        untilOutput: true,
-      }),
-    );
+    assert.equal(ended.run?.id, restart.id);
+    const waitForOutput = threads.waitForThread({ ...input, untilOutput: true });
+    const quiet = yield* Effect.forkChild(waitForOutput);
+    yield* TestClock.adjust("1 second");
+    const unanswered = yield* Fiber.join(quiet);
+    assert.isTrue(unanswered.timedOut);
+    assert.equal(unanswered.run?.id, restart.id);
+    const owed = yield* Effect.forkChild(waitForOutput);
     yield* TestClock.adjust(1);
     yield* send(threadId, "build finished", "start_immediately");
     const accepted = yield* threads.submitRunOutput({

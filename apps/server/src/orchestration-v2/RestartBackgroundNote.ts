@@ -536,11 +536,12 @@ export function otherRestartReportOwners(
   return ids.includes(source.id) ? [] : ids;
 }
 
-export function latestRestartContinuation(
+export function restartContinuations(
   runs: ReadonlyArray<OrchestrationV2Run>,
   run: OrchestrationV2Run,
-  ownerOf: (source: RunId) => RunId | undefined = (id) => id,
-): OrchestrationV2Run {
+  ownerOf: (source: RunId) => RunId = (id) => id,
+): OrchestrationV2Run[] {
+  const continuations: OrchestrationV2Run[] = [];
   let current = run;
   for (let hops = 0; hops < runs.length; hops++) {
     const next = runs.find((candidate) => {
@@ -548,9 +549,10 @@ export function latestRestartContinuation(
       return source !== undefined && ownerOf(source) === current.id;
     });
     if (next === undefined) break;
+    continuations.push(next);
     current = next;
   }
-  return current;
+  return continuations;
 }
 
 export function isRestartContinuationSource(

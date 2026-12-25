@@ -82,7 +82,7 @@ import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimi
 import { projectTurnItemForDetail } from "./WireProjection.ts";
 import {
   cancelledBeforeStart,
-  latestRestartContinuation,
+  restartContinuations,
   carriesAwaitedWorkOf,
   otherRestartReportOwners,
   delegatedTaskRuns,
@@ -1200,30 +1200,36 @@ const make = Effect.gen(function* () {
       }
       targetRunId = current.id;
       const ownerOf = (id: RunId) => owners.get(id) ?? id;
-      const report = latestRestartContinuation(runs, current, ownerOf);
+      const continuations = restartContinuations(runs, current, ownerOf);
+      const report = continuations.at(-1) ?? current;
       const candidates =
         owners.size === 0 ? [report] : runs.filter((source) => ownerOf(source.id) === report.id);
       const pending = isTerminalRunStatus(report.status)
         ? yield* Effect.findFirst(candidates, orchestrator.restartContinuationPending)
         : Option.none();
       if (Option.isSome(pending)) watchContinuation(pending.value);
-      // A restart can reply for an earlier run, but cannot replace its accepted result.
+      // A shared restart can reply for an earlier run, but cannot replace its accepted result.
       // Older restarts sometimes inherited the note's schema instead of the work owner's.
-      const direct =
-        owners.size === 0
-          ? report
-          : latestRestartContinuation(runs, current, (id) => (owners.has(id) ? undefined : id));
-      const outputRun =
-        direct.output === undefined && Equal.equals(direct.outputSchema, report.outputSchema)
-          ? report
-          : direct;
+      let direct = current;
+      let outputRun = current;
+      for (const next of continuations) {
+        if (next.restartContinuationOfRunId === direct.id) {
+          direct = next;
+          outputRun = next;
+        } else if (
+          outputRun.output === undefined &&
+          Equal.equals(outputRun.outputSchema, next.outputSchema)
+        ) {
+          outputRun = next;
+        }
+      }
       const owesOutput =
         report.status === "completed" &&
         outputRun.status === "completed" &&
         outputRun.outputSchema !== undefined &&
         outputRun.output === undefined;
-      // Settled waits name the reply separately. Workflows re-use the returned id to await output.
-      const run = untilDelegatedWorkSettled ? direct : owesOutput ? outputRun : report;
+      // Only settled waits name the reply separately in resultRun.
+      const run = untilDelegatedWorkSettled ? direct : report;
       return {
         run:
           run === outputRun
