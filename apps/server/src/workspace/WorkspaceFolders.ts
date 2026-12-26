@@ -87,6 +87,7 @@ const threadSlot = Semaphore.makeUnsafe(1);
 const scanSlot = Context.Reference<Semaphore.Semaphore>("t3/workspace/WorkspaceFolders/scanSlot", {
   defaultValue: () => backgroundSlot,
 });
+export const withThreadFolderScan = Effect.provideService(scanSlot, threadSlot);
 const probe = <A, E, R>(read: Effect.Effect<A, E, R>) =>
   Effect.flatMap(scanSlot, (slot) =>
     Effect.acquireUseRelease(
@@ -571,69 +572,61 @@ const make = Effect.gen(function* () {
 
   const forThread: WorkspaceFolders["Service"]["forThread"] = Effect.fn(
     "WorkspaceFolders.forThread",
-  )(
-    function* (input) {
-      if (input.worktreePath !== null) {
-        const taskFolder = yield* taskFolders
-          .findContaining(input.worktreePath)
-          .pipe(
-            Effect.mapError(
-              (cause) => new WorkspaceFoldersError({ operation: "list", detail: cause.detail }),
-            ),
-          );
-        return taskFolder === null
-          ? EMPTY_WORKSPACE
-          : yield* forTaskFolder(input.worktreePath, taskFolder);
-      }
-      const project = yield* readProject(input.projectId);
-      const tracked = yield* foldersOf(project);
-      if (tracked.length === 0) return EMPTY_WORKSPACE;
-      const folders = (yield* classifyAll(tracked)).flatMap((folder) =>
-        folder.state === "missing"
-          ? []
-          : [{ name: folder.name, path: folder.path, isGitRepository: folder.state === "git" }],
-      );
-      const projectRoot = yield* realPath(project.workspaceRoot);
-      // Both spellings are granted: agents are told the stored path, sandboxes check the real one.
-      const outside = yield* Effect.forEach(
-        folders,
-        (folder) =>
-          realPath(folder.path).pipe(
-            Effect.map((real) =>
-              isWithinRoot(path, real, projectRoot) ? [] : [folder.path, real],
-            ),
+  )(function* (input) {
+    if (input.worktreePath !== null) {
+      const taskFolder = yield* taskFolders
+        .findContaining(input.worktreePath)
+        .pipe(
+          Effect.mapError(
+            (cause) => new WorkspaceFoldersError({ operation: "list", detail: cause.detail }),
           ),
-        { concurrency: DETECTION_CONCURRENCY },
-      );
-      return { folders, extraRoots: [...new Set(outside.flat())] };
-    },
-    Effect.provideService(scanSlot, threadSlot),
-  );
+        );
+      return taskFolder === null
+        ? EMPTY_WORKSPACE
+        : yield* forTaskFolder(input.worktreePath, taskFolder);
+    }
+    const project = yield* readProject(input.projectId);
+    const tracked = yield* foldersOf(project);
+    if (tracked.length === 0) return EMPTY_WORKSPACE;
+    const folders = (yield* classifyAll(tracked)).flatMap((folder) =>
+      folder.state === "missing"
+        ? []
+        : [{ name: folder.name, path: folder.path, isGitRepository: folder.state === "git" }],
+    );
+    const projectRoot = yield* realPath(project.workspaceRoot);
+    // Both spellings are granted: agents are told the stored path, sandboxes check the real one.
+    const outside = yield* Effect.forEach(
+      folders,
+      (folder) =>
+        realPath(folder.path).pipe(
+          Effect.map((real) => (isWithinRoot(path, real, projectRoot) ? [] : [folder.path, real])),
+        ),
+      { concurrency: DETECTION_CONCURRENCY },
+    );
+    return { folders, extraRoots: [...new Set(outside.flat())] };
+  }, withThreadFolderScan);
 
   const submodules: WorkspaceFolders["Service"]["submodules"] = Effect.fn(
     "WorkspaceFolders.submodules",
-  )(
-    function* (input) {
-      // A worktree can outlive its project record; its submodules are then named by where they are.
-      const projectRoot = yield* readProject(input.projectId).pipe(
-        Effect.map((project) => path.resolve(project.workspaceRoot)),
-        Effect.option,
-      );
-      const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
-      const root = own ?? Option.getOrNull(projectRoot);
-      if (root === null) return [];
-      const identity = Option.getOrElse(projectRoot, () => root);
-      return yield* submodulesOf([
-        { path: root, identity },
-        ...input.folders.flatMap((folder) =>
-          folder.isGitRepository
-            ? [{ path: folder.path, identity: folder.repositoryPath ?? folder.path }]
-            : [],
-        ),
-      ]);
-    },
-    Effect.provideService(scanSlot, threadSlot),
-  );
+  )(function* (input) {
+    // A worktree can outlive its project record; its submodules are then named by where they are.
+    const projectRoot = yield* readProject(input.projectId).pipe(
+      Effect.map((project) => path.resolve(project.workspaceRoot)),
+      Effect.option,
+    );
+    const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
+    const root = own ?? Option.getOrNull(projectRoot);
+    if (root === null) return [];
+    const identity = Option.getOrElse(projectRoot, () => root);
+    return yield* submodulesOf([
+      { path: root, identity },
+      ...input.folders.flatMap((folder) =>
+        folder.isGitRepository
+          ? [{ path: folder.path, identity: folder.repositoryPath ?? folder.path }]
+          : [],
+      ),
+    ]);
+  }, withThreadFolderScan);
 
   const list: WorkspaceFolders["Service"]["list"] = Effect.fn("WorkspaceFolders.list")(
     function* (input) {
