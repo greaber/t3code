@@ -40,6 +40,7 @@ import {
   ProjectId,
   type PullRequestCheck,
   type PullRequestDetail,
+  type PullRequestDispatchedRun,
   type PullRequestComment,
   PullRequestOperationError,
   type PullRequestWatchUntil,
@@ -98,6 +99,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
@@ -8708,6 +8710,290 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }
     return { threadId, key, watch, snapshotSyncedAt };
   });
+
+  const manualRunWatch = Effect.fnUntraced(function* (name: string) {
+    const engine = yield* Orchestrator.OrchestratorV2;
+    const { threadId, key } = yield* createWatchedThread(name);
+    const detail = watchedPullRequestDetail({
+      projectId: ProjectId.make(`${threadId}-project`),
+      number: key.number,
+      at: "2026-10-02T12:00:00.000Z",
+    });
+    const data = {
+      merged: false,
+      summaryFailed: false,
+      listingFailed: false,
+      staleListing: false,
+      detailFailed: false,
+      omitSummaryHead: false,
+    };
+    const runs = new Map<string, PullRequestDispatchedRun>();
+    const put = (id: number, status: PullRequestDispatchedRun["status"], headSha = "earlier") => {
+      const url = `https://github.com/pingdotgg/t3code/actions/runs/${id}`;
+      runs.set(url, { url, headSha, name: "suite", attempt: 1, status });
+      return url;
+    };
+    const headRuns = () => [...runs.values()].filter((run) => run.headSha === detail.headSha);
+    const { headSha, ...summary } = detail;
+    const host = Layer.mergeAll(
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.mock(PullRequestService.PullRequestService)({
+        addressedProject: () => Effect.undefined,
+        watchFingerprint: () =>
+          Effect.succeed({ status: data.merged ? "merged" : "open", remarks: "" }),
+        invalidate: () => Effect.void,
+        summary: () =>
+          data.summaryFailed
+            ? Effect.fail(new PullRequestOperationError({ operation: "summary", detail: "Down." }))
+            : Effect.succeed({
+                ...summary,
+                ...(!data.omitSummaryHead && headSha && { headSha }),
+                state: data.merged ? ("merged" as const) : ("open" as const),
+              }),
+        detail: () =>
+          data.detailFailed
+            ? Effect.fail(new PullRequestOperationError({ operation: "detail", detail: "Down." }))
+            : Effect.succeed({
+                ...detail,
+                checks: [],
+                dispatchedRuns: headRuns(),
+                ...(data.merged && { state: "merged" as const, mergedAt: detail.updatedAt }),
+              }),
+        activity: () =>
+          Effect.succeed({
+            comments: [],
+            commentCount: 0,
+            commentsTruncated: false,
+            reviewThreads: [],
+            commits: [],
+          }),
+        dispatchedRuns: ({ headSha: sha }) =>
+          data.listingFailed
+            ? Effect.fail(
+                new PullRequestOperationError({ operation: "dispatchedRuns", detail: "Down." }),
+              )
+            : Effect.succeed(
+                sha !== headSha
+                  ? []
+                  : data.staleListing
+                    ? headRuns().map((run) => ({ ...run, status: "pending" as const }))
+                    : headRuns(),
+              ),
+        dispatchedRun: ({ url }) => Effect.succeed(runs.get(url)!),
+      }),
+    );
+    const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+    const service = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+      Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
+    );
+    const target = { url: detail.url };
+    const sweep = TestClock.adjust("2 minutes").pipe(Effect.andThen(reactor.sweep));
+    return {
+      data,
+      put,
+      headSha: headSha!,
+      sweep,
+      engine,
+      key,
+      threadId,
+      current: Effect.map(
+        engine.getThreadShell(threadId),
+        (thread) => thread!.pullRequests![0]!.watch,
+      ),
+      register: (runUrl: string) =>
+        service.setWatching({ threadId, target, watching: true, runUrl }),
+      stop: service.setWatching({ threadId, target, watching: false }),
+      results: (url: string) =>
+        Effect.map(engine.getThreadRecords(threadId, ["messages"]), ({ messages }) =>
+          messages.filter((message) => message.text.includes(url)),
+        ),
+      merge: Effect.sync(() => {
+        data.merged = true;
+      }).pipe(Effect.andThen(sweep)),
+    };
+  });
+
+  it.effect.each(["before", "after"] as const)(
+    "follows a manual run first registered by URL after a push, %s merge",
+    (when) =>
+      Effect.gen(function* () {
+        const fixture = yield* manualRunWatch(`late-registration-${when}`);
+        const { engine, key, threadId, current, put, register, sweep, merge } = fixture;
+        // The first watch read already sees the follow-up commit. Only the agent knows the run.
+        const url = put(1, "pending");
+        yield* sweep;
+        if (when === "after") {
+          yield* merge;
+          assert.isUndefined(yield* current);
+        }
+        const before = yield* current;
+        for (const result of [yield* register(url), yield* register(url)]) {
+          assert.isTrue(result.watching);
+          assert.deepEqual(result.trackedRuns, [{ url, attempt: 1 }]);
+        }
+        if (before) {
+          const late = yield* engine
+            .dispatch({
+              type: "thread.pull-request-watch.sync",
+              commandId: CommandId.make("old-read"),
+              threadId,
+              ...key,
+              startedAt: before.startedAt,
+              watch: before,
+            })
+            .pipe(Effect.flip);
+          assert.equal(late._tag, "OrchestratorDispatchError");
+          yield* merge;
+        }
+        assert.isDefined((yield* current)?.endedAt);
+        put(1, "failure");
+        // A repeat registration must leave the already owed result to its one wake.
+        assert.isUndefined((yield* register(url)).finishedRun);
+        yield* sweep;
+        yield* sweep;
+        assert.isUndefined(yield* current);
+        const results = yield* fixture.results(url);
+        assert.lengthOf(results, 1);
+        assert.include(results[0]!.text, "suite: failure (on an earlier commit)");
+      }),
+  );
+
+  it.effect.each(["none", "listing", "detail", "unknown head"] as const)(
+    "keeps the final commit's runs alongside an earlier URL after merge (failure: %s)",
+    (failure) =>
+      Effect.gen(function* () {
+        const { data, put, stop, headSha, register, sweep, current, results } =
+          yield* manualRunWatch(`head-discovery-${failure}`);
+        yield* stop;
+        data.merged = true;
+        data.listingFailed = failure === "listing";
+        data.detailFailed = failure === "detail" || failure === "unknown head";
+        data.omitSummaryHead = failure === "unknown head";
+        const earlier = put(1, "pending");
+        const onHead = put(2, "pending", headSha);
+        const watched = yield* register(earlier);
+        if (failure === "listing" || data.omitSummaryHead) {
+          assert.isTrue(watched.runsUnread);
+          assert.isTrue((yield* current)?.runsUnlisted);
+          data.detailFailed = data.listingFailed = false;
+          yield* sweep;
+        } else {
+          assert.sameMembers(
+            watched.trackedRuns.map((run) => run.url),
+            [onHead, earlier],
+          );
+        }
+        put(2, "success", headSha);
+        yield* sweep;
+        assert.lengthOf(yield* results(onHead), 1);
+        assert.isDefined(yield* current);
+        put(1, "failure");
+        yield* sweep;
+        assert.lengthOf(yield* results(earlier), 1);
+        assert.isUndefined(yield* current);
+      }),
+  );
+
+  it.effect("a stale pending listing cannot start a watch for a completed run", () =>
+    Effect.gen(function* () {
+      const { data, put, headSha, register, stop } = yield* manualRunWatch("stale-list");
+      yield* stop;
+      data.merged = data.staleListing = true;
+      const url = put(1, "success", headSha);
+      const result = yield* register(url);
+      assert.equal(result.finishedRun?.url, url);
+      assert.isFalse(result.watching);
+      assert.isEmpty(result.trackedRuns);
+    }),
+  );
+
+  it.effect.each(["unread summary", "finished run", "pending run", "recovered listing"] as const)(
+    "keeps the merge sweep's outstanding results when registering a URL (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { data, put, headSha, register, sweep, merge, current, results } =
+          yield* manualRunWatch(`merge-retry-${scenario}`);
+        yield* sweep;
+        const other = put(2, "pending", headSha);
+        data.listingFailed = true;
+        yield* merge;
+        assert.isTrue((yield* current)?.runsUnlisted);
+        data.summaryFailed = scenario === "unread summary";
+        data.listingFailed = scenario !== "recovered listing";
+        put(2, "failure", headSha);
+        const fast = scenario === "finished run";
+        const url = fast ? put(1, "success", headSha) : put(1, "pending");
+        const result = yield* register(url);
+        if (fast) assert.equal(result.finishedRun?.url, url);
+        else assert.deepEqual(result.trackedRuns, [{ url, attempt: 1 }]);
+        data.summaryFailed = data.listingFailed = false;
+        yield* sweep;
+        assert.isEmpty(yield* results(url));
+        assert.lengthOf(yield* results(other), 1);
+      }),
+  );
+
+  it.effect("registration before the first successful merge scan keeps older failures quiet", () =>
+    Effect.gen(function* () {
+      const { data, put, headSha, register, sweep, merge, current, results } =
+        yield* manualRunWatch("merge-first-read");
+      const historical = put(2, "failure", headSha);
+      data.listingFailed = true;
+      yield* merge;
+      assert.isTrue((yield* current)?.runsUnlisted);
+      const earlier = put(1, "pending");
+      yield* register(earlier);
+      data.listingFailed = false;
+      put(1, "success");
+      yield* sweep;
+      assert.isEmpty(yield* results(historical));
+      assert.lengthOf(yield* results(earlier), 1);
+    }),
+  );
+
+  it.effect("a failed listing when adding another URL never replays old failures", () =>
+    Effect.gen(function* () {
+      const { data, stop, put, headSha, register, sweep, results } =
+        yield* manualRunWatch("adding-after-merge");
+      yield* stop;
+      data.merged = true;
+      const historical = put(3, "failure", headSha);
+      const a = put(1, "pending");
+      yield* register(a);
+      data.listingFailed = true;
+      const b = put(2, "pending");
+      assert.sameMembers(
+        (yield* register(b)).trackedRuns.map((run) => run.url),
+        [a, b],
+      );
+      data.listingFailed = false;
+      put(2, "success");
+      yield* sweep;
+      assert.lengthOf(yield* results(b), 1);
+      assert.isEmpty(yield* results(historical));
+    }),
+  );
+
+  it.effect("reports each result once across a stop or a fast head run between sweeps", () =>
+    Effect.gen(function* () {
+      const { stop, put, headSha, register, sweep, results } = yield* manualRunWatch("stop-resume");
+      yield* sweep;
+      const fast = put(2, "success", headSha);
+      assert.equal((yield* register(fast)).finishedRun?.url, fast);
+      yield* sweep;
+      assert.isEmpty(yield* results(fast));
+      const earlier = put(1, "pending");
+      yield* register(earlier);
+      yield* stop;
+      put(1, "failure");
+      const resumed = yield* register(earlier);
+      assert.isUndefined(resumed.finishedRun);
+      assert.deepEqual(resumed.trackedRuns, [{ url: earlier, attempt: 1 }]);
+      yield* sweep;
+      assert.lengthOf(yield* results(earlier), 1);
+    }),
+  );
 
   it.effect.each([
     "unwatch",

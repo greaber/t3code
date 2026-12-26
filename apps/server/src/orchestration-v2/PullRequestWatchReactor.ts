@@ -142,7 +142,8 @@ interface HeldWake {
   readonly reason?: WatchEndReason;
 }
 
-const watchKey = ({ thread, watch }: WatchTarget) => `${thread.id} ${watch.startedAt}`;
+const watchKey = ({ thread, watch }: WatchTarget) =>
+  `${thread.id} ${watch.startedAt} ${watch.runRevision ?? 0}`;
 
 type WatchEndReason =
   | "merged"
@@ -255,6 +256,7 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.mergeQueueRemovalId === right.mergeQueueRemovalId &&
     left.wakes === right.wakes &&
     left.awaitingBaseline === right.awaitingBaseline &&
+    left.awaitingRunBaseline === right.awaitingRunBaseline &&
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
     dispatchedRunsKey(left) === dispatchedRunsKey(right) &&
@@ -662,7 +664,18 @@ export const make = Effect.gen(function* () {
     group: WatchGroup,
     ending: (Ending & Partial<Pick<PullRequestDetail, "headSha">>) | null,
   ) {
-    const headShaOf = ({ watch }: WatchTarget) => ending?.headSha ?? watch.headSha;
+    const missingHead = group.targets.some(
+      ({ watch }) => watch.runsUnlisted && watch.headSha === null,
+    );
+    const recovered =
+      missingHead && !ending?.headSha
+        ? yield* pullRequests.detail({ ...referenceOf(group), allowStale: false }).pipe(
+            Effect.map((detail) => (detail.state === "open" ? null : detail.headSha)),
+            Effect.orElseSucceed(() => null),
+          )
+        : null;
+    const headShaOf = ({ watch }: WatchTarget) =>
+      ending?.headSha ?? watch.headSha ?? recovered ?? null;
     // The last open read can predate a run started just before the merge.
     const lists = new Map<string, ReadonlyArray<PullRequestDispatchedRun> | null>();
     const isDue = ({ watch }: WatchTarget) =>
@@ -674,7 +687,7 @@ export const make = Effect.gen(function* () {
     }
     const listedFor = (target: WatchTarget) => {
       const headSha = headShaOf(target);
-      if (headSha === null) return [];
+      if (headSha === null) return target.watch.runsUnlisted ? null : [];
       return isDue(target) ? lists.get(headSha) : undefined;
     };
     const leftOut = (target: WatchTarget) =>

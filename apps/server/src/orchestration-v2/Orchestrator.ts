@@ -46,6 +46,7 @@ import {
   type ThreadPullRequestLink,
   type ThreadPullRequestWatch,
   type PullRequestWatchUntil,
+  type WatchedWorkflowRun,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
@@ -105,7 +106,11 @@ import {
   turnItemsSinceContextBoundary,
 } from "./contextBoundary.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
-import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
+import {
+  combinePullRequestWatchWakes,
+  type PullRequestWatchWake,
+  workflowRunKey,
+} from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
@@ -993,16 +998,46 @@ function withFinalPullRequestWatch(
   return { ...link, endedWatch };
 }
 
-function followingEndedRuns(
+function followingRuns(
   watch: ThreadPullRequestWatch,
-  { headSha, runs }: NonNullable<PullRequestWatchCommand["endedRuns"]>,
+  { run, endedRuns }: PullRequestWatchCommand,
   now: string,
 ): ThreadPullRequestWatch {
-  return {
+  if (!run && !endedRuns) return watch;
+  const known = new Map(watch.dispatchedRuns?.map((entry) => [workflowRunKey(entry.url), entry]));
+  let changed = false;
+  const add = ({ url, attempt }: WatchedWorkflowRun, explicit: boolean, owed = true) => {
+    const key = workflowRunKey(url);
+    const seen = known.get(key);
+    if (seen && seen.attempt > attempt) return;
+    if (seen?.attempt === attempt && (!seen.owed || !explicit || (seen.explicit && owed))) return;
+    known.set(key, { url, attempt, owed, ...(explicit && { explicit: true }) });
+    changed = true;
+  };
+  if (run) add(run, true, run.owed);
+  for (const pending of endedRuns?.runs ?? []) add(pending, false);
+  if (
+    !changed &&
+    (!endedRuns ||
+      (watch.endedAt &&
+        watch.headSha === endedRuns.headSha &&
+        (!endedRuns.unlisted || watch.runsUnlisted)))
+  )
+    return watch;
+  // Only the reactor can finish an outstanding merge scan. Registration reads pending runs
+  // only, so they cannot settle results owed through the merge or change that scan's baseline.
+  const baseline =
+    watch.dispatchedRuns === undefined || (endedRuns?.unlisted && !watch.runsUnlisted);
+  const next = {
     ...watch,
-    // A read already in flight does not know these runs, so its answer must not land.
-    startedAt: now,
-    resultsSince: watch.resultsSince ?? watch.startedAt,
+    ...(baseline && { awaitingRunBaseline: true as const }),
+    dispatchedRuns: [...known.values()],
+    runRevision: (watch.runRevision ?? 0) + 1,
+  };
+  if (!endedRuns) return next;
+  const { headSha } = endedRuns;
+  return {
+    ...next,
     ...(headSha !== watch.headSha && {
       headSha,
       failedChecks: [],
@@ -1010,12 +1045,9 @@ function followingEndedRuns(
       passedChecks: [],
       conflicting: false,
     }),
+    ...(endedRuns.unlisted && { runsUnlisted: true }),
     endedAt: watch.endedAt ?? now,
     checksPending: false,
-    dispatchedRuns: [
-      ...(watch.dispatchedRuns ?? []).filter((known) => !runs.some((run) => run.url === known.url)),
-      ...runs.map((run) => ({ ...run, owed: true })),
-    ],
   };
 }
 
@@ -4629,7 +4661,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pullRequestSnapshotEndsWatch(link?.snapshot ?? null, entry.startedAt),
       );
       if (
-        entries.some(({ entry, link }) => link?.watch?.startedAt !== entry.startedAt) ||
+        entries.some(({ entry, link }) => {
+          const next = entry.watch ?? entry.endedWatch;
+          return (
+            link?.watch?.startedAt !== entry.startedAt ||
+            (next !== undefined && link.watch.runRevision !== next.runRevision)
+          );
+        }) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
         (entries.length > 1 && outdated.some(Boolean))
@@ -5862,6 +5900,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         : "all",
                       ...(existing.endedWatch?.dispatchedRuns !== undefined && {
                         dispatchedRuns: existing.endedWatch.dispatchedRuns,
+                        ...(existing.endedWatch.awaitingRunBaseline && {
+                          awaitingRunBaseline: true as const,
+                        }),
                       }),
                       ...(existing.endedWatch?.owedChecks !== undefined && {
                         owedChecks: existing.endedWatch.owedChecks,
@@ -5893,9 +5934,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     command.until,
                   );
           const watch =
-            endedRuns === undefined || started === undefined
-              ? started
-              : followingEndedRuns(started, endedRuns, startedAt);
+            command.type === "thread.pull-request.watch" && started !== undefined
+              ? followingRuns(started, command, startedAt)
+              : started;
           const final =
             command.type === "thread.pull-request-watch.sync" && watch === undefined
               ? command.endedWatch

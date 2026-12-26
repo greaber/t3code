@@ -9,6 +9,7 @@ import {
   type PullRequestActionInput,
   type PullRequestDiffResult,
   type PullRequestSubmitReviewInput,
+  type PullRequestSummary,
   type PullRequestActivity,
   type PullRequestListInput,
   type PullRequestDetail,
@@ -26,6 +27,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, type Tool } from "effect/ai";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -36,6 +38,7 @@ import {
   type PullRequestTestThread,
   v2PullRequestThread,
 } from "../../../orchestration-v2/testkit/pullRequestFixtures.ts";
+import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
 import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
@@ -47,11 +50,16 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import { listThreadPullRequests } from "./handlers.ts";
 import * as PullRequestsHandlers from "./handlers.ts";
-import { CHILD_PULL_REQUEST_REPORT_NEXT, PullRequestsToolkit } from "./tools.ts";
+import {
+  CHILD_PULL_REQUEST_REPORT_NEXT,
+  PullRequestsToolkit,
+  WatchPullRequestResult,
+} from "./tools.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
 
+const decodeWatchResult = Schema.decodeEffect(WatchPullRequestResult);
 const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
 const invocation = (
@@ -148,6 +156,7 @@ function makeLink(
 }
 
 interface HarnessOptions {
+  readonly peerWatch?: WatchPullRequestResult;
   readonly forge?: boolean;
   readonly thread?: PullRequestTestThread | null;
   readonly project?: OrchestrationProjectShell | null;
@@ -186,7 +195,9 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       return { sequence: 1, storedEvents: [] };
     });
   const layerDependencies = Layer.mergeAll(
-    Layer.mock(PullRequestWatchService.PullRequestWatchService)({}),
+    Layer.mock(PeerForwarding.PeerForwarding)({
+      call: () => Effect.succeed(options.peerWatch as never),
+    }),
     Layer.mock(ProjectService.ProjectService)({
       getShell: () => Effect.succeed(Option.fromNullishOr(project)),
       listShells: () => Effect.succeed(options.projects ?? (project ? [project] : [])),
@@ -228,11 +239,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     ServerSettings.layerTest({}, options.managedPolicy),
     McpToolAccessTestkit.liveThreadsLayer,
   );
+  const services = PullRequestWatchService.layer.pipe(Layer.provideMerge(layerDependencies));
   const toolkit = yield* PullRequestsToolkit.pipe(
     Effect.provide(
-      McpToolAccess.HandlersLayer.layer(PullRequestsHandlers.layer).pipe(
-        Layer.provide(layerDependencies),
-      ),
+      McpToolAccess.HandlersLayer.layer(PullRequestsHandlers.layer).pipe(Layer.provide(services)),
     ),
   );
   const call = <Name extends keyof typeof PullRequestsToolkit.tools>(
@@ -250,12 +260,74 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
         ...invocation(capabilities),
         ...(options.forge === undefined ? {} : { forge: options.forge }),
       }),
-      Effect.provide(layerDependencies),
+      Effect.provide(services),
     );
   return { commands, guideRequests, call };
 });
 
 describe("pull request toolkit handlers", () => {
+  it.effect(
+    "reports a finished run by URL through the watch tool and rejects a different repository",
+    () =>
+      Effect.gen(function* () {
+        const url = "https://github.com/t3tools/t3code/pull/42";
+        const runUrl = "https://github.com/t3tools/t3code/actions/runs/99";
+        const harness = yield* makeHarness({
+          pullRequests: {
+            dispatchedRun: (input) =>
+              Effect.succeed({
+                url: input.url,
+                name: "suite",
+                status: "failure",
+                attempt: 2,
+                headSha: "earlier",
+              }),
+            summary: () => Effect.succeed({ state: "merged" } as PullRequestSummary),
+            detail: () =>
+              Effect.succeed({ state: "merged", headSha: "later" } as PullRequestDetail),
+            dispatchedRuns: () => Effect.succeed([]),
+          },
+        });
+        const result = yield* harness.call("watch_pull_request", { url, runUrl });
+        expect(result).toMatchObject({
+          watching: false,
+          trackedRuns: [],
+          finishedRun: { url: runUrl, attempt: 2 },
+        });
+        expect(result.next).toBeUndefined();
+        const error = yield* harness
+          .call("watch_pull_request", {
+            url,
+            runUrl: runUrl.replace("t3tools", "other"),
+          })
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({ _tag: "PullRequestForgeError" });
+        expect(yield* Ref.get(harness.commands)).toEqual([]);
+      }),
+  );
+
+  it.effect("accepts older peers' PR watches without implying they followed a run URL", () =>
+    Effect.gen(function* () {
+      const url = "https://github.com/t3tools/t3code/pull/42";
+      const peerWatch = yield* decodeWatchResult({
+        url,
+        repository: "t3tools/t3code",
+        host: "github.com",
+        number: 42,
+        watching: true,
+        wasWatching: false,
+      });
+      const harness = yield* makeHarness({ peerWatch });
+      const target = { url, environmentId: EnvironmentId.make("old-server"), threadId: THREAD_ID };
+      expect(yield* harness.call("watch_pull_request", target)).toEqual(peerWatch);
+      const result = yield* harness.call("watch_pull_request", {
+        ...target,
+        runUrl: "https://github.com/t3tools/t3code/actions/runs/99",
+      });
+      expect(result.next).toContain("did not confirm");
+    }),
+  );
+
   it.effect("refuses a credential without the pull-requests capability", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
@@ -614,6 +686,33 @@ describe("pull request toolkit handlers", () => {
 });
 
 describe("listThreadPullRequests", () => {
+  it("shows which workflow runs a watch still owes, including earlier commits", () => {
+    const link = makeLink(1);
+    const url = "https://github.com/t3tools/t3code/actions/runs/17";
+    const { pullRequests } = listThreadPullRequests({
+      pullRequests: [
+        makeLink(1, {
+          watch: {
+            startedAt: link.linkedAt,
+            headSha: "later",
+            passed: true,
+            passedChecks: [],
+            failedChecks: [],
+            remarksThrough: link.linkedAt,
+            remarkIds: [],
+            conflicting: false,
+            wakes: 0,
+            dispatchedRuns: [
+              { url, attempt: 2, owed: true, explicit: true },
+              { url: url + "1", attempt: 1, owed: false },
+            ],
+          },
+        }),
+      ],
+    });
+    expect(pullRequests[0]?.trackedRuns).toEqual([{ url, attempt: 2 }]);
+  });
+
   it("reports a native stack position for each member", () => {
     const stack = {
       kind: "native" as const,

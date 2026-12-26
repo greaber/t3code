@@ -70,6 +70,7 @@ import {
   PullRequestProjectNotFoundError,
   PullRequestsToolkit,
   type ThreadPullRequestEntry,
+  type WatchPullRequestResult,
   alreadyEndedWatchNext,
   endedWatchFollowsRunsNext,
   endedWatchRunsUnreadNext,
@@ -203,6 +204,7 @@ function entryOf(
     url: link.url,
     source: link.source,
     watching: link.watch !== undefined,
+    ...(link.watch && { trackedRuns: PullRequestWatchService.trackedRuns(link.watch) }),
     state: link.snapshot?.state ?? null,
     title: link.snapshot?.title ?? null,
     headBranch: link.snapshot?.headBranch ?? null,
@@ -417,31 +419,34 @@ const make = Effect.gen(function* () {
 
   // The domain service owns the registration span.
   const setWatching = Effect.fnUntraced(function* (
-    input: PullRequestTargetInput & { readonly until?: PullRequestWatchUntil | undefined },
+    input: PullRequestTargetInput & {
+      readonly until?: PullRequestWatchUntil | undefined;
+      readonly runUrl?: string | undefined;
+    },
     watching: boolean,
   ) {
     const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
     const threadId = input.threadId ?? scope.thread?.threadId;
     if (threadId === undefined) return yield* new PullRequestThreadRequiredError();
     return yield* watches
-      .setWatching({ threadId, target: input, watching, until: input.until })
+      .setWatching({ threadId, target: input, watching, until: input.until, runUrl: input.runUrl })
       .pipe(
-        Effect.map(({ runsUnread, ...result }) =>
-          result.state !== undefined
-            ? {
-                ...result,
-                next:
-                  runsUnread === true
-                    ? endedWatchRunsUnreadNext(result.state)
-                    : result.watching
-                      ? endedWatchFollowsRunsNext(result.state)
-                      : alreadyEndedWatchNext(result.state),
-              }
-            : result.checksState === "passing"
+        Effect.map(({ runsUnread, ...result }) => {
+          if (result.state === undefined) {
+            return result.checksState === "passing"
               ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
-              : result,
-        ),
+              : result;
+          }
+          if (result.finishedRun && !result.watching && !runsUnread) return result;
+          const next = runsUnread
+            ? endedWatchRunsUnreadNext(result.state)
+            : result.watching
+              ? endedWatchFollowsRunsNext(result.state)
+              : alreadyEndedWatchNext(result.state);
+          return { ...result, next };
+        }),
         Effect.catchTags({
+          PullRequestOperationError: (error) => Effect.fail(forgeFailure(error)),
           PullRequestWatchThreadNotFoundError: (error) =>
             threadNotFound(engine, scope, error.threadId, error.message),
         }),
@@ -994,7 +999,18 @@ const make = Effect.gen(function* () {
         Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
       ),
     ),
-    watch_pull_request: writesThread((input) => setWatching(input, true)),
+    watch_pull_request: McpToolAccess.afterForwarding(
+      writesThread((input) => setWatching(input, true)),
+      (input, _environmentId, result: WatchPullRequestResult) =>
+        Effect.succeed(
+          input.runUrl && result.trackedRuns === undefined
+            ? {
+                ...result,
+                next: "The linked environment did not confirm this run. Update it before relying on runUrl.",
+              }
+            : result,
+        ),
+    ),
     unwatch_pull_request: writesThread((input) => setWatching(input, false)),
     write_pull_request_guides: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {

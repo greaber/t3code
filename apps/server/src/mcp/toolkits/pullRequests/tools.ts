@@ -7,6 +7,7 @@ import {
   PullRequestCheck,
   PullRequestCommentKind,
   PullRequestChecksState,
+  PullRequestDispatchedRun,
   PullRequestInvolvement,
   PullRequestListState,
   PullRequestMergeability,
@@ -20,6 +21,7 @@ import {
   PullRequestVisibility,
   PullRequestWatchUntil,
   ThreadPullRequestLinkSource,
+  WatchedWorkflowRun,
   TrimmedNonEmptyString,
   ThreadId,
 } from "@t3tools/contracts";
@@ -264,18 +266,16 @@ export const WatchPullRequestResult = Schema.Struct({
   ...PullRequestIdentity,
   watching: Schema.Boolean,
   wasWatching: Schema.Boolean,
-  state: Schema.optional(
-    Schema.Literals(["merged", "closed"]).annotate({
-      description: "The PR already ended, so nothing was watched.",
-    }),
-  ),
+  trackedRuns: Schema.optional(Schema.Array(WatchedWorkflowRun)),
+  finishedRun: Schema.optional(PullRequestDispatchedRun),
+  state: Schema.optional(Schema.Literals(["merged", "closed"])),
   checksState: Schema.optional(PullRequestChecksState),
   next: Schema.optional(Schema.String),
 });
 export type WatchPullRequestResult = typeof WatchPullRequestResult.Type;
 
 export const alreadyEndedWatchNext = (state: "merged" | "closed") =>
-  `This PR is already ${state}, so there is nothing to watch. Continue any remaining authorized work or report the result.`;
+  `This PR is ${state}. No unfinished manual runs found on the final commit. For an earlier run, pass runUrl.`;
 
 export const endedWatchFollowsRunsNext = (state: "merged" | "closed") =>
   `This PR is already ${state}. The watch stays on only for its unfinished workflow runs and wakes you as each finishes.`;
@@ -290,6 +290,7 @@ export const ThreadPullRequestEntry = Schema.Struct({
   ...PullRequestIdentity,
   source: ThreadPullRequestLinkSource,
   watching: Schema.Boolean,
+  trackedRuns: Schema.optional(Schema.Array(WatchedWorkflowRun)),
   state: Schema.NullOr(PullRequestState),
   title: Schema.NullOr(Schema.String),
   headBranch: Schema.NullOr(Schema.String),
@@ -405,17 +406,18 @@ const ListThreadPullRequestsTool = Tool.make("list_thread_pull_requests", {
 
 const WatchPullRequestInput = Schema.Struct({
   ...PullRequestTargetInput.fields,
+  runUrl: Schema.optional(TrimmedNonEmptyString),
   until: Schema.optional(
     PullRequestWatchUntil.annotate({
       description:
-        'How long this thread stays working. Omit to keep the current value; a new watch starts at "checks". "checks": until checks finish, for a PR you hand to the user. "merged": until it merges, closes or is unwatched, when you act on it yourself, such as merging after approval.',
+        "Keeps thread working through checks (handoff, default) or until merge/close (you act, e.g. merge after approval). Omit to keep current.",
     }),
   ),
 });
 
 const WatchPullRequestTool = Tool.make("watch_pull_request", {
   description:
-    "Watch a PR for this thread, linking it if needed. T3 wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Workflow runs started by hand wake you as each finishes, even after a merge; on a merged PR, only unfinished ones. Handle old comments first; only new ones wake you. End your turn only when waiting for a future event. An active watch persists across wakes. A wake is not a merge decision. Check readiness yourself.",
+    "Link and watch a PR across wakes. Wakes on failed checks, required checks passing, new comments/reviews, conflicts and merge/close unless via your CLI. Handle old comments first. Pass runUrl for each GitHub Actions run you await, even after a push or merge. Only manual runs on the head are discovered automatically. Each trackedRuns entry wakes you when done, even after merge. On ended PRs only unfinished runs count. Check merge readiness yourself. End your turn only to wait.",
   parameters: WatchPullRequestInput,
   success: WatchPullRequestResult,
   failure: PullRequestToolError,
