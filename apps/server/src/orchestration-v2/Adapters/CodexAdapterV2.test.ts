@@ -9033,36 +9033,37 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     });
 
   it.effect(
-    "samples distinct plain and defensive cyberPolicy reprompt variants without immediate repeat",
+    "leads with defensive-safe-scope and rotates distinct cyberPolicy reprompt variants without immediate repeat",
     () =>
       Effect.gen(function* () {
-        const defensiveTerms = /\b(defensive|exploit\w*|attack\w*)\b/i;
         const variantIds = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.map((v) => v.id);
         assert.equal(new Set(variantIds).size, variantIds.length);
-        assert.isAtLeast(variantIds.length, 5);
+        assert.equal(variantIds.length, 3);
+        assert.equal(variantIds[0], "defensive-safe-scope");
         for (const variant of CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS) {
           assert.isAbove(variant.text.trim().length, 0);
         }
-        const plainVariants = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter(
-          (variant) => !defensiveTerms.test(variant.text),
-        );
-        const defensiveVariants = CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter(
-          (variant) => defensiveTerms.test(variant.text),
-        );
-        assert.isAtLeast(plainVariants.length, 2);
-        assert.isAtLeast(defensiveVariants.length, 2);
 
         const firstBurst = yield* predictCyberPolicyRepromptBurst(101, variantIds.length);
+        assert.equal(firstBurst[0]?.id, "defensive-safe-scope");
         assert.deepEqual(new Set(firstBurst.map((v) => v.id)), new Set(variantIds));
 
-        const seenFirstChoices = new Set<string>();
-        for (let seed = 1; seed <= 30; seed++) {
+        for (let seed = 1; seed <= 20; seed++) {
           const picked = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt([]).pipe(
             Random.withSeed(seed),
           );
-          seenFirstChoices.add(picked.id);
+          assert.equal(picked.id, "defensive-safe-scope");
         }
-        assert.isAtLeast(seenFirstChoices.size, 3);
+
+        const seenSecondChoices = new Set<string>();
+        for (let seed = 1; seed <= 30; seed++) {
+          const picked = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt([
+            "defensive-safe-scope",
+          ]).pipe(Random.withSeed(seed));
+          assert.notEqual(picked.id, "defensive-safe-scope");
+          seenSecondChoices.add(picked.id);
+        }
+        assert.equal(seenSecondChoices.size, 2);
 
         const afterExhaust = yield* CodexAdapterV2.selectCodexCyberPolicyReprompt(variantIds).pipe(
           Random.withSeed(7),
@@ -9519,7 +9520,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       }
       if (retries >= 2) {
         const sentPrompts = starts.slice(1).map((start) => start.input?.[0]?.text);
-        assert.equal(new Set(sentPrompts).size, retries);
+        assert.equal(
+          new Set(sentPrompts).size,
+          Math.min(retries, CodexAdapterV2.CODEX_CYBER_POLICY_REPROMPT_VARIANTS.length),
+        );
+        for (let index = 1; index < sentPrompts.length; index++) {
+          assert.notEqual(sentPrompts[index], sentPrompts[index - 1]);
+        }
       }
       if (outcome === "exhaust" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "cyberPolicy");
@@ -9531,7 +9538,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(terminal.failure.code, "cyberPolicy");
         assert.isNotTrue(terminal.failure.retryable);
         assert.equal(terminal.retry?.attempt, 2);
-        assert.equal(terminal.retry?.maxAttempts, 5);
+        assert.equal(terminal.retry?.maxAttempts, 2);
+        const retryItems = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "error"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.equal(retryItems.at(-1)?.retry?.attempt, 2);
+        assert.equal(retryItems.at(-1)?.retry?.maxAttempts, 2);
       }
       if (outcome === "start-fails-second" && terminal?.status === "failed") {
         assert.equal(terminal.failure.code, "cyberPolicy");

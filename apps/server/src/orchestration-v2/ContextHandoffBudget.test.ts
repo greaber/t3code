@@ -2,6 +2,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { assert, describe, it } from "@effect/vitest";
 import {
   ContextHandoffId,
+  NodeId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -164,6 +165,63 @@ describe("handoff budget", () => {
         streaming: false,
       }),
     );
+    const dynamicTool = historicalMessage({
+      ...base,
+      status: "completed",
+      type: "dynamic_tool",
+      toolName: "t3-code.pull_request_create",
+      title: "Create pull request",
+      input: { title: "Fix race", body: "x".repeat(700) },
+      output: { number: 1608, url: "https://github.com/greaber/syq/pull/1608" },
+    });
+    assert.equal(dynamicTool?.role, "assistant");
+    assert.equal(dynamicTool?.kind, "dynamic_tool");
+    assert.include(dynamicTool!.text, "Tool: t3-code.pull_request_create");
+    assert.include(dynamicTool!.text, "Title: Create pull request");
+    assert.include(dynamicTool!.text, "[truncated]");
+    assert.include(dynamicTool!.text, "1608");
+
+    const omittedTool = historicalMessage({
+      ...base,
+      status: "completed",
+      type: "dynamic_tool",
+      toolName: "t3-code.pull_request_read",
+      input: {},
+      outputOmitted: true,
+    });
+    assert.equal(omittedTool?.text, "Tool: t3-code.pull_request_read\nOutput: [omitted]");
+
+    const subagent = historicalMessage({
+      ...base,
+      status: "completed",
+      type: "subagent",
+      subagentId: NodeId.make("node:subagent-1"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: ThreadId.make("thread:child-1"),
+      title: "Review PR #1608",
+      prompt: "Check for regressions.",
+      result: "LGTM with one minor note.",
+    });
+    assert.equal(subagent?.kind, "subagent");
+    assert.include(subagent!.text, "Subagent: Review PR #1608");
+    assert.include(subagent!.text, "Child thread: thread:child-1");
+    assert.include(subagent!.text, "Prompt: Check for regressions.");
+    assert.include(subagent!.text, "Result: LGTM with one minor note.");
+
+    const webSearch = historicalMessage({
+      ...base,
+      status: "completed",
+      type: "web_search",
+      title: "Search docs",
+      patterns: ["openat O_NOFOLLOW linux"],
+      results: [{ title: "open(2)", url: "https://man7.org/linux/man-pages/man2/open.2.html" }],
+    });
+    assert.equal(webSearch?.kind, "web_search");
+    assert.include(webSearch!.text, "Web search: Search docs");
+    assert.include(webSearch!.text, "Queries: openat O_NOFOLLOW linux");
+    assert.include(webSearch!.text, "open(2) (https://man7.org/linux/man-pages/man2/open.2.html)");
     assert.equal(historyResponseItems([command!], "Activity")[1]?.type, "message");
   });
 

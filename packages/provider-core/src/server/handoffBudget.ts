@@ -155,6 +155,33 @@ export function handoffBudget(input: {
 }
 
 export const HANDOFF_COMMAND_OUTPUT_CHARS = 2_000;
+const HANDOFF_TOOL_INPUT_CHARS = 600;
+const HANDOFF_TOOL_OUTPUT_CHARS = 2_000;
+
+function truncateHandoffHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const end = maxChars;
+  const last = text.charCodeAt(end - 1);
+  const safeEnd = last >= 0xd800 && last <= 0xdbff ? end - 1 : end;
+  return `${text.slice(0, safeEnd)}\n[truncated]`;
+}
+
+function formatHandoffValue(value: unknown, maxChars: number): string | null {
+  if (value === null || value === undefined) return null;
+  let text: string;
+  if (typeof value === "string") {
+    text = value.trim();
+  } else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+    if (text === "{}" || text === "[]") return null;
+  }
+  if (text === "") return null;
+  return truncateHandoffHead(text, maxChars);
+}
 
 // Keep handed-off command evidence small so it cannot crowd out conversation; verdicts are at the tail.
 export function limitCommandOutput(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
@@ -203,6 +230,55 @@ export function historicalMessage(
     case "proposed_plan":
       text = item.markdown;
       break;
+    case "dynamic_tool": {
+      const name = item.toolName ?? item.title ?? "unknown";
+      const lines = [`Tool: ${name}`];
+      if (item.title && item.title !== name) {
+        lines.push(`Title: ${truncateHandoffHead(item.title, HANDOFF_TOOL_INPUT_CHARS)}`);
+      }
+      const inputSummary = formatHandoffValue(item.input, HANDOFF_TOOL_INPUT_CHARS);
+      if (inputSummary !== null) lines.push(`Input: ${inputSummary}`);
+      const outputSummary = formatHandoffValue(item.output, HANDOFF_TOOL_OUTPUT_CHARS);
+      if (outputSummary !== null) lines.push(`Output: ${outputSummary}`);
+      else if (item.outputOmitted) lines.push("Output: [omitted]");
+      text = lines.join("\n");
+      break;
+    }
+    case "subagent": {
+      const label = item.title ?? item.subagentId;
+      const lines = [`Subagent: ${truncateHandoffHead(label, HANDOFF_TOOL_INPUT_CHARS)}`];
+      if (item.childThreadId !== null) lines.push(`Child thread: ${item.childThreadId}`);
+      const promptSummary = formatHandoffValue(item.prompt, HANDOFF_TOOL_INPUT_CHARS);
+      if (promptSummary !== null) lines.push(`Prompt: ${promptSummary}`);
+      const resultSummary = formatHandoffValue(item.result, HANDOFF_TOOL_OUTPUT_CHARS);
+      if (resultSummary !== null) lines.push(`Result: ${resultSummary}`);
+      else if (item.resultOmitted) lines.push("Result: [omitted]");
+      text = lines.join("\n");
+      break;
+    }
+    case "web_search": {
+      const lines = [`Web search: ${item.title ?? "search"}`];
+      if (item.patterns?.length) {
+        lines.push(
+          `Queries: ${truncateHandoffHead(item.patterns.join("; "), HANDOFF_TOOL_INPUT_CHARS)}`,
+        );
+      }
+      if (item.results?.length) {
+        const rendered = item.results
+          .map((result) =>
+            result.title && result.url
+              ? `${result.title} (${result.url})`
+              : (result.title ?? result.url ?? ""),
+          )
+          .filter(Boolean)
+          .join("; ");
+        if (rendered !== "") {
+          lines.push(`Results: ${truncateHandoffHead(rendered, HANDOFF_TOOL_OUTPUT_CHARS)}`);
+        }
+      }
+      text = lines.join("\n");
+      break;
+    }
     default:
       return null;
   }

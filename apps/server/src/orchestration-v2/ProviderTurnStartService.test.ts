@@ -4503,7 +4503,8 @@ effectIt.effect(
           failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
         });
 
-      // 1) Accepted steer in the current run declines automatic replay.
+      // 1) Text-only accepted steer recovers and preserves the steer as superseding instructions;
+      //    a steer carrying attachments still declines automatic replay.
       const steerCase = makeRecoveryHarness();
       yield* steerCase.harness.start;
       const steerProj = steerCase.harness.projection();
@@ -4536,31 +4537,81 @@ effectIt.effect(
           },
         ],
       });
-      expect(yield* callRecovery(steerCase.getCaptured())).toBeUndefined();
-      expect(steerCase.startedTurns).toHaveLength(0);
+      const steerResult = yield* callRecovery(steerCase.getCaptured());
+      expect(steerResult?.started).toBe(true);
+      expect(steerCase.startedTurns).toHaveLength(1);
+      expect(steerCase.startedTurns[0]?.message.text).toContain("Review PR #42.");
+      expect(steerCase.startedTurns[0]?.message.text).toContain(
+        "Additional mid-run user instructions received during this run",
+      );
+      expect(steerCase.startedTurns[0]?.message.text).toContain("Do not touch the billing module.");
 
-      // 2) Dynamic tool call in the current run declines automatic replay.
-      const toolCase = makeRecoveryHarness();
-      yield* toolCase.harness.start;
-      const toolProj = toolCase.harness.projection();
-      toolCase.harness.setProjection({
-        ...toolProj,
+      const steerWithAttachmentCase = makeRecoveryHarness();
+      yield* steerWithAttachmentCase.harness.start;
+      const steerAttachmentProj = steerWithAttachmentCase.harness.projection();
+      steerWithAttachmentCase.harness.setProjection({
+        ...steerAttachmentProj,
         turnItems: [
-          ...toolProj.turnItems,
+          ...steerAttachmentProj.turnItems,
           {
-            id: TurnItemId.make("item:dynamic-tool"),
-            threadId: toolProj.thread.id,
-            runId: toolProj.runs[0]!.id,
-            nodeId: toolProj.runs[0]!.rootNodeId,
-            providerThreadId: toolProj.providerThreads[0]!.id,
+            id: TurnItemId.make("item:accepted-steer-attachment"),
+            threadId: steerAttachmentProj.thread.id,
+            runId: steerAttachmentProj.runs[0]!.id,
+            nodeId: steerAttachmentProj.runs[0]!.rootNodeId,
+            providerThreadId: steerAttachmentProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 50,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg:steer-attachment"),
+            text: "See attached screenshot.",
+            inputIntent: "steer",
+            attachments: [
+              {
+                type: "image",
+                id: "att-1",
+                name: "screen.png",
+                mimeType: "image/png",
+                sizeBytes: 128,
+              },
+            ],
+          },
+        ],
+      });
+      expect(yield* callRecovery(steerWithAttachmentCase.getCaptured())).toBeUndefined();
+      expect(steerWithAttachmentCase.startedTurns).toHaveLength(0);
+
+      // 2) In-flight dynamic tool or active subagent declines automatic replay;
+      //    completed tools/subagents/web_search recover with a non-evictable executed-actions ledger.
+      const inFlightToolCase = makeRecoveryHarness();
+      yield* inFlightToolCase.harness.start;
+      const inFlightToolProj = inFlightToolCase.harness.projection();
+      inFlightToolCase.harness.setProjection({
+        ...inFlightToolProj,
+        turnItems: [
+          ...inFlightToolProj.turnItems,
+          {
+            id: TurnItemId.make("item:in-flight-dynamic-tool"),
+            threadId: inFlightToolProj.thread.id,
+            runId: inFlightToolProj.runs[0]!.id,
+            nodeId: inFlightToolProj.runs[0]!.rootNodeId,
+            providerThreadId: inFlightToolProj.providerThreads[0]!.id,
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
             ordinal: 51,
-            status: "completed",
+            status: "running",
             title: "delegate_task",
             startedAt: now,
-            completedAt: now,
+            completedAt: null,
             updatedAt: now,
             type: "dynamic_tool",
             toolName: "delegate_task",
@@ -4568,8 +4619,177 @@ effectIt.effect(
           },
         ],
       });
-      expect(yield* callRecovery(toolCase.getCaptured())).toBeUndefined();
-      expect(toolCase.startedTurns).toHaveLength(0);
+      expect(yield* callRecovery(inFlightToolCase.getCaptured())).toBeUndefined();
+      expect(inFlightToolCase.startedTurns).toHaveLength(0);
+
+      const activeSubagentCase = makeRecoveryHarness();
+      yield* activeSubagentCase.harness.start;
+      const activeSubagentProj = activeSubagentCase.harness.projection();
+      activeSubagentCase.harness.setProjection({
+        ...activeSubagentProj,
+        subagents: [
+          {
+            id: NodeId.make("node:active-subagent"),
+            threadId: activeSubagentProj.thread.id,
+            runId: activeSubagentProj.runs[0]!.id,
+            parentNodeId: activeSubagentProj.runs[0]!.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: instanceId,
+            providerThreadId: activeSubagentProj.providerThreads[0]!.id,
+            childThreadId: ThreadId.make("thread:active-child"),
+            nativeTaskRef: null,
+            prompt: "Review PR #42.",
+            title: "Review PR #42",
+            model: "claude-opus-5-6",
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        ],
+      });
+      expect(yield* callRecovery(activeSubagentCase.getCaptured())).toBeUndefined();
+      expect(activeSubagentCase.startedTurns).toHaveLength(0);
+
+      const completedWorkCase = makeRecoveryHarness();
+      yield* completedWorkCase.harness.start;
+      const completedWorkProj = completedWorkCase.harness.projection();
+      const completedSubagentId = NodeId.make("node:completed-subagent");
+      const completedChildThreadId = ThreadId.make("thread:completed-child");
+      completedWorkCase.harness.setProjection({
+        ...completedWorkProj,
+        subagents: [
+          {
+            id: completedSubagentId,
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            parentNodeId: completedWorkProj.runs[0]!.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: instanceId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            childThreadId: completedChildThreadId,
+            nativeTaskRef: null,
+            prompt: "Review callback race fix.",
+            title: "Review PR #1608",
+            model: "claude-opus-5-6",
+            status: "completed",
+            result: "Approved after verifying fd pinning.",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        ],
+        turnItems: [
+          ...completedWorkProj.turnItems,
+          {
+            id: TurnItemId.make("item:read-only-pr-read"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 51,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code.pull_request_read",
+            input: { number: 1608 },
+            output: { state: "open" },
+          },
+          {
+            id: TurnItemId.make("item:web-search"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 52,
+            status: "completed",
+            title: "Check openat docs",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "web_search",
+            patterns: ["openat O_NOFOLLOW"],
+          },
+          {
+            id: TurnItemId.make("item:side-effect-pr-create"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 53,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code.pull_request_create",
+            input: { title: "Fix callback race" },
+            output: { number: 1608, url: "https://github.com/greaber/syq/pull/1608" },
+          },
+          {
+            id: TurnItemId.make("item:completed-subagent-item"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 54,
+            status: "completed",
+            title: "Review PR #1608",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "subagent",
+            subagentId: completedSubagentId,
+            origin: "app_owned",
+            driver,
+            providerInstanceId: instanceId,
+            childThreadId: completedChildThreadId,
+            prompt: "",
+            result: null,
+          },
+        ],
+      });
+      const completedWorkResult = yield* callRecovery(completedWorkCase.getCaptured());
+      expect(completedWorkResult?.started).toBe(true);
+      expect(completedWorkCase.startedTurns).toHaveLength(1);
+      const completedPrompt = completedWorkCase.startedTurns[0]!.message.text;
+      expect(completedPrompt).toContain("Already executed earlier in this run");
+      expect(completedPrompt).toContain("Tool t3-code.pull_request_create (completed)");
+      expect(completedPrompt).toContain("1608");
+      expect(completedPrompt).toContain(
+        `Subagent "Review PR #1608" (completed, child thread ${completedChildThreadId})`,
+      );
+      expect(completedPrompt).not.toContain("Tool t3-code.pull_request_read");
+      const preparedHandoffInput =
+        completedWorkCase.harness.prepareProviderHandoff.mock.calls.at(-1)?.[0];
+      const hydratedSubagent = preparedHandoffInput?.items.find(
+        (item: { readonly type: string }) => item.type === "subagent",
+      );
+      expect(hydratedSubagent).toMatchObject({
+        prompt: "Review callback race fix.",
+        result: "Approved after verifying fd pinning.",
+      });
 
       // 3) freshContext scheduled run does not leak prior thread history into recovery handoff.
       const freshCase = makeRecoveryHarness({ freshContext: true });
