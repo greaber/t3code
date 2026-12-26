@@ -1021,17 +1021,16 @@ function followingRuns(
     (!endedRuns ||
       (watch.endedAt &&
         watch.headSha === endedRuns.headSha &&
-        !!watch.runsUnlisted === !!endedRuns.unlisted))
+        (!endedRuns.unlisted || watch.runsUnlisted)))
   )
     return watch;
-  const { awaitingRunBaseline, runsUnlisted: _, ...rest } = watch;
-  // A watch started after merge only owes unfinished runs. A retry of that registration's
-  // listing must not announce old failures, even when adding to an existing watch.
+  // Only the reactor can finish an outstanding merge scan. Registration reads pending runs
+  // only, so they cannot settle results owed through the merge or change that scan's baseline.
   const baseline = endedRuns
-    ? endedRuns.unlisted
-    : awaitingRunBaseline || watch.dispatchedRuns === undefined;
+    ? endedRuns.unlisted && !watch.runsUnlisted
+    : watch.dispatchedRuns === undefined;
   const next = {
-    ...rest,
+    ...watch,
     ...(baseline && { awaitingRunBaseline: true as const }),
     dispatchedRuns: [...known.values()],
     runRevision: (watch.runRevision ?? 0) + 1,

@@ -235,11 +235,19 @@ const make = Effect.gen(function* () {
             .dispatchedRuns({ ...reference, headSha })
             .pipe(Effect.orElseSucceed(() => undefined))
         : [];
-      const runs = (listed ?? []).flatMap(({ status, url, attempt }) =>
-        status === "pending" ? [{ url, attempt }] : [],
-      );
+      const runs = (listed ?? []).flatMap(({ status, url, attempt }) => {
+        if (status !== "pending") return [];
+        // The list can lag the single-run read. A newer attempt is still pending.
+        if (
+          finishedRun &&
+          workflowRunKey(finishedRun.url) === workflowRunKey(url) &&
+          attempt <= finishedRun.attempt
+        )
+          return [];
+        return [{ url, attempt }];
+      });
       const runsUnread = unread || !listed;
-      if (run?.owed || runs.length > 0) {
+      if ((run && (run.owed || wasWatching)) || runs.length > 0) {
         yield* setWatch({
           endedRuns: { headSha: headSha ?? null, runs, ...(runsUnread && { unlisted: true }) },
         });

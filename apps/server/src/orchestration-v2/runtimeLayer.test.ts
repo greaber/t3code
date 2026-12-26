@@ -8721,7 +8721,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     });
     const data = {
       merged: false,
+      summaryFailed: false,
       listingFailed: false,
+      staleListing: false,
       detailFailed: false,
       omitSummaryHead: false,
     };
@@ -8742,11 +8744,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           Effect.succeed({ status: data.merged ? "merged" : "open", remarks: "" }),
         invalidate: () => Effect.void,
         summary: () =>
-          Effect.succeed({
-            ...summary,
-            ...(!data.omitSummaryHead && headSha && { headSha }),
-            state: data.merged ? ("merged" as const) : ("open" as const),
-          }),
+          data.summaryFailed
+            ? Effect.fail(new PullRequestOperationError({ operation: "summary", detail: "Down." }))
+            : Effect.succeed({
+                ...summary,
+                ...(!data.omitSummaryHead && headSha && { headSha }),
+                state: data.merged ? ("merged" as const) : ("open" as const),
+              }),
         detail: () =>
           data.detailFailed
             ? Effect.fail(new PullRequestOperationError({ operation: "detail", detail: "Down." }))
@@ -8769,7 +8773,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             ? Effect.fail(
                 new PullRequestOperationError({ operation: "dispatchedRuns", detail: "Down." }),
               )
-            : Effect.succeed(sha === headSha ? headRuns() : []),
+            : Effect.succeed(
+                sha !== headSha
+                  ? []
+                  : data.staleListing
+                    ? headRuns().map((run) => ({ ...run, status: "pending" as const }))
+                    : headRuns(),
+              ),
         dispatchedRun: ({ url }) => Effect.succeed(runs.get(url)!),
       }),
     );
@@ -8882,6 +8892,45 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* sweep;
         assert.lengthOf(yield* results(earlier), 1);
         assert.isUndefined(yield* current);
+      }),
+  );
+
+  it.effect("a stale pending listing cannot start a watch for a completed run", () =>
+    Effect.gen(function* () {
+      const { data, put, headSha, register, stop } = yield* manualRunWatch("stale-list");
+      yield* stop;
+      data.merged = data.staleListing = true;
+      const url = put(1, "success", headSha);
+      const result = yield* register(url);
+      assert.equal(result.finishedRun?.url, url);
+      assert.isFalse(result.watching);
+      assert.isEmpty(result.trackedRuns);
+    }),
+  );
+
+  it.effect.each(["unread summary", "finished run", "pending run", "recovered listing"] as const)(
+    "keeps the merge sweep's outstanding results when registering a URL (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { data, put, headSha, register, sweep, merge, current, results } =
+          yield* manualRunWatch(`merge-retry-${scenario}`);
+        yield* sweep;
+        const other = put(2, "pending", headSha);
+        data.listingFailed = true;
+        yield* merge;
+        assert.isTrue((yield* current)?.runsUnlisted);
+        data.summaryFailed = scenario === "unread summary";
+        data.listingFailed = scenario !== "recovered listing";
+        put(2, "failure", headSha);
+        const fast = scenario === "finished run";
+        const url = fast ? put(1, "success", headSha) : put(1, "pending");
+        const result = yield* register(url);
+        if (fast) assert.equal(result.finishedRun?.url, url);
+        else assert.deepEqual(result.trackedRuns, [{ url, attempt: 1 }]);
+        data.summaryFailed = data.listingFailed = false;
+        yield* sweep;
+        assert.isEmpty(yield* results(url));
+        assert.lengthOf(yield* results(other), 1);
       }),
   );
 
