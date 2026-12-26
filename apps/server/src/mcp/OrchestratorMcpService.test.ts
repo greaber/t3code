@@ -452,6 +452,7 @@ describe("OrchestratorMcpService", () => {
           const carried = yield* service.taskStatus(scope, taskId);
           assert.equal(carried.latestTerminalRunId, continuationRunId);
           if (carrier === taskId) assert.equal(carried.status, expected);
+          else assert.equal(carried.status, "interrupted");
           assert.equal(carried.latestTerminalStatus, expected);
         }
 

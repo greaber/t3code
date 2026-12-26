@@ -3333,7 +3333,13 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       });
 
     const followupGrandchild = (
-      ending: "completed" | "silent" | "declined" | "recovered question",
+      ending:
+        | "completed"
+        | "silent"
+        | "declined"
+        | "recovered question"
+        | "cancel question"
+        | "nested restart",
     ) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3567,6 +3573,82 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         assert.isNull(waking?.result ?? null, "the follow-up closed before the child's wake ended");
 
+        if (ending === "nested restart") {
+          const laterId = RunId.make(`run:${scope}-later`);
+          const commandId = reconcileCommandId("grandchild-restart");
+          yield* eventSink.writeWithEffects({
+            commandId,
+            events: [
+              wakeRun("completed"),
+              runEvent({
+                threadId: child.childThreadId,
+                runId: laterId,
+                ordinal: followupRun.ordinal + 3,
+                status: "completed",
+                now,
+              }),
+              {
+                id: EventId.make("event:grandchild-lost"),
+                type: "run.background-work-cancelled",
+                threadId: child.childThreadId,
+                runId: laterId,
+                occurredAt: now,
+                payload: {
+                  runId: laterId,
+                  restartCancelledBackgroundWork: [
+                    { kind: "shell", label: "test", awaited: true, runId: wakeRunId },
+                  ],
+                },
+              },
+            ],
+            effects: [
+              {
+                id: "effect:restart-continuation:" + laterId,
+                commandId,
+                threadId: child.childThreadId,
+                request: { type: "provider-runtime.continue", sourceRunId: laterId },
+              },
+            ],
+          });
+          const messageId = MessageId.make("message:grandchild-restart");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:grandchild-restart"),
+            threadId: child.childThreadId,
+            restartContinuationOfRunId: laterId,
+            messageId,
+            text: "Resume the build.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          const recovery = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
+            (run) => run.userMessageId === messageId,
+          );
+          assert.isDefined(recovery);
+          yield* eventSink.write({
+            events: [
+              report(recovery.id),
+              {
+                id: EventId.make("event:grandchild-recovery-ended"),
+                type: "run.updated",
+                threadId: child.childThreadId,
+                runId: recovery.id,
+                occurredAt: now,
+                payload: { ...recovery, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.recoverDelegatedTask(child.childThreadId, { sourceRunId: laterId });
+          const after = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+            (task) => task.id === followupTaskId,
+          );
+          assert.equal(after?.status, "completed");
+          assert.equal(after?.result, "The grandchild finished the next step.");
+          assert.equal(recovery.delegatedTaskId, followupTaskId);
+          return;
+        }
         if (ending === "declined") {
           yield* eventSink.write({
             commandId: reconcileCommandId("grandchild-second-command-cut"),
@@ -3595,10 +3677,40 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           );
           return;
         }
-        if (ending === "recovered question") {
+        if (ending === "recovered question" || ending === "cancel question") {
           const requestId = yield* seedRecoveredQuestion({ ...child, childRunId: wakeRunId }, now);
           yield* eventSink.write({ events: [wakeRun("cancelled")] });
           yield* orchestrator.recoverDelegatedTasks;
+          if (ending === "cancel question") {
+            yield* eventSink.write({
+              events: [
+                runEvent({
+                  threadId: child.childThreadId,
+                  runId: RunId.make(`run:${scope}-later`),
+                  ordinal: followupRun.ordinal + 3,
+                  status: "completed",
+                  now,
+                }),
+              ],
+            });
+            yield* orchestrator.cancelDelegatedTask({
+              parentThreadId,
+              taskId: followupTaskId,
+              command: {
+                type: "thread.stop",
+                commandId: CommandId.make("command:cancel-grandchild-question"),
+                threadId: child.childThreadId,
+                stopDelegatedTasks: false,
+              },
+              stopDescendants: () => Effect.void,
+            });
+            const after = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+              (task) => task.id === followupTaskId,
+            );
+            assert.equal(after?.status, "cancelled");
+            assert.equal(after?.cancelledRunId, wakeRunId);
+            return;
+          }
           yield* orchestrator.dispatch({
             type: "runtime-request.respond",
             commandId: CommandId.make("command:answer-grandchild-question"),
@@ -3638,6 +3750,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
     );
     it.effect("continues the same follow-up when a grandchild wake asks a recovered question", () =>
       followupGrandchild("recovered question"),
+    );
+    it.effect("cancels the recovered question on a follow-up's grandchild wake", () =>
+      followupGrandchild("cancel question"),
+    );
+    it.effect("gives a restart report back to the follow-up that started the grandchild", () =>
+      followupGrandchild("nested restart"),
     );
 
     it.effect.each(["woken", "cancelled"] as const)(

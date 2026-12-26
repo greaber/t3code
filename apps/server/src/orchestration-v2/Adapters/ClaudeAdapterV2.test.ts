@@ -27725,6 +27725,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
           yield* Deferred.succeed(releaseDigest, undefined);
           yield* Fiber.join(replay);
+          yield* TestClock.adjust(0);
+          assert.deepEqual(
+            harness.terminalEvents().map((event) => event.status),
+            ["completed", "interrupted"],
+          );
           const second = harness.events
             .flatMap((event) =>
               event.type === "subagent.updated" &&
