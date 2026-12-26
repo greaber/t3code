@@ -16607,7 +16607,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (completionPlan.offer && completionPlan.parentRun !== undefined) {
         yield* offerDelegatedCompletionDelivery(parentThreadId, completionPlan.parentRun.id);
       }
-      if (cancelled) return childRun;
+      // A cancelled wake can be untagged or followed by a newer turn. Only this task
+      // knows which recovered question its cancellation settled.
+      if (cancelled) yield* dismissRecoveredQuestions(childControls, childRun);
     },
   );
 
@@ -16667,15 +16669,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (cancelled ? cancelAwaitsWork : progress.state !== "result_available")
       )
         continue;
-      const cancelledRun = yield* finalizeAppOwnedSubagentTask(childControls, {
+      yield* finalizeAppOwnedSubagentTask(childControls, {
         ...options,
         task,
         ...(progress.resultRun === undefined ? {} : { resultRun: progress.resultRun }),
       });
-      // A newer turn can be the thread's result while the cancelled task still owns a question.
-      if (cancelledRun !== undefined && cancelledRun.id !== progress.resultRun?.id) {
-        yield* dismissRecoveredQuestions(childControls, cancelledRun);
-      }
     }
 
     // Only the run a cancelled task settled from ends with it. The row read above has no
@@ -18720,8 +18718,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               child.thread.forkedFrom.nodeId === input.taskId &&
               progress !== undefined &&
               progress.state !== "result_available"
-            : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
-              delegatedTaskAwaitsWork(followUpRuns, child));
+            : delegatedTaskTerminalStatus(followUpOutcome(child, followUpRuns, followUpRun)) ===
+                null || delegatedTaskAwaitsWork(followUpRuns, child));
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
