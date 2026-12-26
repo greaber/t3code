@@ -15661,6 +15661,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   // task-notification result; just the Monitor's end sends a task_notification frame.
   it.effect.each([
     { monitorWake: "ends with its own result", laterWake: "is stopped during replay" },
+    { monitorWake: "ends with its own result", laterWake: "follows a rejected Stop" },
     { monitorWake: "ends with its own result", laterWake: "ends with its own result" },
     { monitorWake: "ends with its own result", laterWake: "is absorbed by a user turn" },
     { monitorWake: "is absorbed by a user turn", laterWake: "is absorbed by a user turn" },
@@ -15671,6 +15672,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const absorbed = laterWake === "is absorbed by a user turn";
         const monitorWakeAbsorbed = monitorWake === "is absorbed by a user turn";
         const stop = laterWake === "is stopped during replay";
+        const reused = laterWake === "follows a rejected Stop";
         const checking = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
         const harness = yield* stop
@@ -15685,10 +15687,45 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 callMcpTool: () => Effect.die("unexpected MCP tool call"),
               },
             })
-          : makeWakeHarness;
+          : reused
+            ? makeWakeHarnessWithOptions({
+                interrupt: Effect.fail(
+                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                    method: "interrupt",
+                    cause: new Error("interrupt rejected"),
+                  }),
+                ),
+              })
+            : makeWakeHarness;
         const now = yield* DateTime.now;
         const taskId = "bi5kfx7xp";
         const toolUseId = "toolu_monitor_events";
+        let settled = 1;
+        if (reused) {
+          const attemptId = RunAttemptId.make("attempt-rejected-stop");
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId,
+              text: "First turn.",
+              attachments: [],
+            }),
+          );
+          yield* Effect.flip(
+            harness.runtime.interruptTurn({
+              providerThread: harness.providerThread,
+              providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeTurnId: `turn:${attemptId}`,
+              }),
+            }),
+          );
+          yield* harness.offerAndWait(turnOneResult);
+          yield* harness.awaitTerminal(1);
+          settled++;
+        }
 
         yield* harness.runtime.startTurn(
           makeClaudeTestTurnInput({
@@ -15696,6 +15733,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             providerThread: harness.providerThread,
             now,
             attemptId: RunAttemptId.make("attempt-claude-monitor-event"),
+            providerTurnOrdinal: settled,
             text: "Watch the mutation run and report each survivor.",
             attachments: [],
           }),
@@ -15756,7 +15794,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ]) {
           yield* Queue.offer(harness.sdkMessages, frame);
         }
-        yield* harness.awaitTerminal(1);
+        yield* harness.awaitTerminal(settled);
 
         yield* harness.offerAndWait(wakeTurnInit);
         yield* harness.offerAndWait(
@@ -15773,7 +15811,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           { source: { kind: "monitor" }, outcome: "updated" },
         );
 
-        let settled = 1;
         // Claude folds a prompt into the wake turn it already opened, so one result ends both.
         const absorbWithUserTurn = Effect.fnUntraced(function* (result: SDKMessage) {
           settled += 1;
@@ -15861,11 +15898,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ["completed", "interrupted"],
           );
           assert.lengthOf(harness.continuationRequests, 1);
+          assert.isFalse(yield* harness.hasPendingBackgroundWork);
           return;
         }
         yield* replay;
         yield* harness.awaitTerminal(settled + 1);
         assert.notInclude(assistantTexts(), "Scheduled answer.");
+        if (reused) assert.lengthOf(harness.continuationRequests, 2);
         yield* harness.awaitContinuation(2);
         // With no result of its own in the buffer, the later wake reads as another Monitor event.
         assert.equal(
@@ -27667,25 +27706,31 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect.each(["live", "exited", "interrupt rejected"] as const)(
+  const replayInterrupts = [
+    "live",
+    "exited",
+    "interrupt rejected",
+    "interrupt rejected without result",
+  ] as const;
+  it.effect.each(replayInterrupts)(
     "preserves buffered workflow outcomes when interrupted during replay (%s)",
     (state) =>
       Effect.gen(function* () {
         const digestStarted = yield* Deferred.make<void>();
         const releaseDigest = yield* Deferred.make<void>();
         let pauseDigest = false;
+        const rejected = state.startsWith("interrupt rejected");
         yield* Effect.gen(function* () {
           const harness = yield* makeWorkflowHarnessWithOptions({
             close: Queue.shutdown,
-            interrupt:
-              state === "interrupt rejected"
-                ? Effect.fail(
-                    new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
-                      method: "interrupt",
-                      cause: new Error("interrupt rejected"),
-                    }),
-                  )
-                : Effect.void,
+            interrupt: rejected
+              ? Effect.fail(
+                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                    method: "interrupt",
+                    cause: new Error("interrupt rejected"),
+                  }),
+                )
+              : Effect.void,
           });
           const secondTaskId = "task-workflow-buffered-completion";
           const secondToolUseId = "toolu-workflow-buffered-completion";
@@ -27721,6 +27766,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               tool_use_id: secondToolUseId,
             }),
           );
+          if (state === "interrupt rejected without result")
+            yield* harness.offerAndWait(wakeTaskStarted);
           yield* harness.offerAndWait(
             makeResultFrame({
               uuid: "00000000-0000-4000-8000-000000003103",
@@ -27745,6 +27792,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               tool_use_id: secondToolUseId,
             }),
           );
+          if (state === "interrupt rejected without result")
+            yield* harness.offerAndWait(wakeNotification);
           if (state === "interrupt rejected") {
             yield* harness.offerAndWait(
               makeResultFrame({ uuid: "00000000-0000-4000-8000-000000003106", result: "Done." }),
@@ -27777,7 +27826,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               nativeTurnId: `turn:${continuationInput.attemptId}`,
             }),
           });
-          if (state === "interrupt rejected") yield* Effect.flip(interrupt);
+          if (rejected) yield* Effect.flip(interrupt);
           else yield* interrupt;
           yield* Deferred.succeed(releaseDigest, undefined);
           yield* Fiber.join(replay);

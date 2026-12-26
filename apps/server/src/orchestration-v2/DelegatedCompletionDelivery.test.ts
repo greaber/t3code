@@ -3699,6 +3699,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
                   }),
                 ],
               });
+            const afterSequence = yield* eventSink.latestSequence();
             yield* orchestrator.cancelDelegatedTask({
               parentThreadId,
               taskId: followupTaskId,
@@ -3715,6 +3716,20 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             );
             assert.equal(after?.status, "cancelled");
             assert.equal(after?.cancelledRunId, wakeRunId);
+            // Recovery stops visiting the helper as soon as its result is committed.
+            const first = yield* eventSink.stream({ afterSequence }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  (event.type === "runtime-request.updated" &&
+                    event.payload.id === requestId &&
+                    event.payload.status === "resolved") ||
+                  (event.type === "subagent.updated" &&
+                    event.payload.id === followupTaskId &&
+                    event.payload.result !== null),
+              ),
+              Stream.runHead,
+            );
+            assert.equal(Option.getOrThrow(first).event.type, "runtime-request.updated");
             const stopped = yield* orchestrator.getThreadProjection(child.childThreadId);
             const request = stopped.runtimeRequests.find((row) => row.id === requestId);
             assert.equal(request?.status, "resolved");

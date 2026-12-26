@@ -16601,15 +16601,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: resultTransfer,
         },
       ];
+      // Only this task knows which untagged wake it cancelled. Recovery skips settled
+      // tasks, so close its questions while the cancellation is still recoverable.
+      if (cancelled) yield* dismissRecoveredQuestions(childControls, childRun);
       yield* writeSystemEvents(completionEvents, [], { updateDelegatedCompletionOnly: true });
       yield* releaseFinishedDelegateSessions(childThreadId, childRun.id, task.id);
 
       if (completionPlan.offer && completionPlan.parentRun !== undefined) {
         yield* offerDelegatedCompletionDelivery(parentThreadId, completionPlan.parentRun.id);
       }
-      // A cancelled wake can be untagged or followed by a newer turn. Only this task
-      // knows which recovered question its cancellation settled.
-      if (cancelled) yield* dismissRecoveredQuestions(childControls, childRun);
     },
   );
 
@@ -16744,10 +16744,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: childThreadId,
           requestId: request.id,
         }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to dismiss task question", {
-              requestId: request.id,
-              cause,
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              const latest = yield* projectionStore.getRuntimeRequest(childThreadId, request.id);
+              if (latest?.status === "pending") return yield* error;
             }),
           ),
         );
