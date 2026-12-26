@@ -76,7 +76,7 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
   it.effect("a cancelled scan stops waiting while its blocked file read keeps a slot", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const twoStarted = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       let reads = 0;
       const scan = WorkspaceFolders.discoverFolders("/blocked").pipe(
@@ -84,7 +84,7 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
           ...fs,
           readFileString: () =>
             Effect.gen(function* () {
-              if (++reads === 2) yield* Deferred.succeed(twoStarted, undefined);
+              if (++reads === 1) yield* Deferred.succeed(started, undefined);
               yield* Deferred.await(release);
               return "{}";
             }),
@@ -94,18 +94,31 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         }),
       );
       const first = yield* Effect.forkChild(scan);
-      const second = yield* Effect.forkChild(scan);
-      yield* Deferred.await(twoStarted);
+      yield* Deferred.await(started);
+      const turnRead = yield* Deferred.make<void>();
+      const workspace = yield* WorkspaceFolders.WorkspaceFolders.pipe(
+        Effect.provide(layerFor({ workspaceRoot: "/unrelated", trackedFolders: [] })),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: () => Deferred.succeed(turnRead, undefined).pipe(Effect.as("{}")),
+          readDirectory: () => Effect.succeed([]),
+          realPath: (path) => Effect.succeed(path),
+          exists: () => Effect.succeed(false),
+        }),
+      );
+      const turn = yield* Effect.forkChild(workspace.forThread({ projectId, worktreePath: null }));
       const stopped = yield* Effect.forkChild(Fiber.interrupt(first));
       const queued = yield* Effect.forkChild(scan);
       yield* TestClock.adjust("1 second");
       const stoppedBeforeRelease = stopped.pollUnsafe();
+      const unrelatedTurn = yield* Deferred.isDone(turnRead);
       const startedBeforeRelease = reads;
       yield* Deferred.succeed(release, undefined);
-      yield* Fiber.interrupt(second);
       yield* Fiber.join(queued);
+      yield* Fiber.join(turn);
+      assert.isTrue(unrelatedTurn);
       assert.isDefined(stoppedBeforeRelease);
-      assert.equal(startedBeforeRelease, 2);
+      assert.equal(startedBeforeRelease, 1);
     }),
   );
 
@@ -130,7 +143,7 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
           method,
           pathOrDescriptor: target,
         });
-      const twoBlocked = yield* Deferred.make<void>();
+      const blocked = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       let inFlight = 0;
       let peak = 0;
@@ -145,7 +158,7 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
               ? Effect.gen(function* () {
                   inFlight += 1;
                   peak = Math.max(peak, inFlight);
-                  if (inFlight === 2) yield* Deferred.succeed(twoBlocked, undefined);
+                  if (inFlight === 1) yield* Deferred.succeed(blocked, undefined);
                   yield* Deferred.await(release);
                   inFlight -= 1;
                   return yield* denied("readDirectory", directory);
@@ -154,14 +167,14 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         }),
         Effect.forkChild,
       );
-      yield* Deferred.await(twoBlocked);
+      yield* Deferred.await(blocked);
       yield* Deferred.succeed(release, undefined);
       const found = yield* Fiber.join(discovery);
       assert.deepEqual(
         found.map((entry) => entry.path),
         [path.join(home, "code", "api")],
       );
-      assert.equal(peak, 2);
+      assert.equal(peak, 1);
     }),
   );
 

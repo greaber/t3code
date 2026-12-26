@@ -569,6 +569,7 @@ export const WS_METHODS = {
   vcsRemoveWorktree: "vcs.removeWorktree",
   vcsCreateRef: "vcs.createRef",
   vcsSwitchRef: "vcs.switchRef",
+  vcsSwitchThreadToProject: "vcs.switchThreadToProject",
   vcsInit: "vcs.init",
 
   gitRunStackedAction: "git.runStackedAction",
@@ -2076,6 +2077,19 @@ const WsVcsSwitchRefRpc = Rpc.make(WS_METHODS.vcsSwitchRef, {
   error: Schema.Union([GitCommandError, EnvironmentAuthorizationError]),
 });
 
+// Separate method so an older server cannot silently perform just the Git half of a move.
+const WsVcsSwitchThreadToProjectRpc = Rpc.make(WS_METHODS.vcsSwitchThreadToProject, {
+  payload: Schema.Struct({
+    ...VcsSwitchRefInput.fields,
+    threadId: ThreadId,
+    projectId: ProjectId,
+    expectedBranch: Schema.NullOr(Schema.String),
+    expectedWorktreePath: TrimmedNonEmptyString,
+  }),
+  success: VcsSwitchRefResult,
+  error: Schema.Union([GitCommandError, EnvironmentAuthorizationError]),
+});
+
 const WsVcsInitRpc = Rpc.make(WS_METHODS.vcsInit, {
   payload: VcsInitInput,
   error: Schema.Union([VcsError, EnvironmentAuthorizationError]),
@@ -2866,6 +2880,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsVcsRemoveWorktreeRpc,
   WsVcsCreateRefRpc,
   WsVcsSwitchRefRpc,
+  WsVcsSwitchThreadToProjectRpc,
   WsVcsInitRpc,
   WsReviewGetBranchCommitsRpc,
   WsReviewGetDiffPreviewRpc,

@@ -142,6 +142,9 @@ export class GitWorkflowService extends Context.Service<
     ) => Effect.Effect<VcsCreateRefResult, GitCommandError>;
     readonly switchRef: (
       input: VcsSwitchRefInput,
+      withThreadMove?: (
+        checkout: Effect.Effect<VcsSwitchRefResult, GitCommandError>,
+      ) => Effect.Effect<VcsSwitchRefResult, GitCommandError>,
     ) => Effect.Effect<VcsSwitchRefResult, GitCommandError>;
     readonly renameBranch: (input: {
       readonly exactName?: boolean;
@@ -541,10 +544,15 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
-    switchRef: Effect.fn("GitWorkflowService.switchRef")(function (input) {
+    switchRef: Effect.fn("GitWorkflowService.switchRef")(function (input, withThreadMove) {
+      const checkout = Effect.scoped(git.switchRef(input));
       return ensureGitCommand("GitWorkflowService.switchRef", input.cwd).pipe(
         Effect.flatMap((handle) =>
-          withCheckoutLease(handle.repository.rootPath, Effect.scoped(git.switchRef(input))),
+          // As in PR preparation, take the checkout lease before the thread lock.
+          withCheckoutLease(
+            handle.repository.rootPath,
+            withThreadMove ? withThreadMove(checkout) : checkout,
+          ),
         ),
       );
     }),

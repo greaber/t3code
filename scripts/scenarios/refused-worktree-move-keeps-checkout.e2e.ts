@@ -38,17 +38,21 @@ test(
         if (typeof data !== "string") return send.call(this, data);
         const wire = JSON.parse(data);
         for (const request of [wire].flat()) {
-          if (request.tag !== "orchestration.dispatchCommand") continue;
-          if (request.payload.type === "provider-session.detach") {
+          const command = request.tag === "orchestration.dispatchCommand";
+          if (command && request.payload.type === "provider-session.detach") {
             document.documentElement.dataset.detached = "yes";
           }
           if (
-            request.payload.type !== "thread.metadata.update" ||
-            request.payload.branch !== "main"
+            request.tag !== "vcs.switchThreadToProject" &&
+            !(
+              command &&
+              request.payload.type === "thread.metadata.update" &&
+              request.payload.branch === "main"
+            )
           )
             continue;
-          // Force a real refusal on this started thread without depending on a live provider.
-          request.payload.expectedEmpty = true;
+          // Simulate another client having changed the thread since the picker opened.
+          request.payload.expectedBranch = "stale-branch";
           this.addEventListener("message", (event) => {
             for (const reply of [JSON.parse(String(event.data))].flat()) {
               if (

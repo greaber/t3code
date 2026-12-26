@@ -815,6 +815,50 @@ it.effect("requires task permission before attaching a prepared worktree to a th
   }),
 );
 
+it.effect.each([
+  [AuthSourceControlWriteScope, AuthOrchestrationOperateScope],
+  [AuthOrchestrationOperateScope, AuthSourceControlWriteScope],
+] as const)(
+  "requires both permissions to switch a branch and move the thread with only %s",
+  ([held, required]) =>
+    Effect.gen(function* () {
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RPC_REQUIRED_SCOPES,
+            typeof WS_METHODS.vcsSwitchThreadToProject
+          > => tag !== WS_METHODS.vcsSwitchThreadToProject,
+        ),
+      );
+      let handled = false;
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.vcsSwitchThreadToProject, () =>
+              Effect.sync(() => {
+                handled = true;
+              }).pipe(Effect.andThen(Effect.never)),
+            ),
+            RpcAuthorization.layer([held]),
+          ),
+        ),
+      );
+      expect(
+        yield* client[WS_METHODS.vcsSwitchThreadToProject]({
+          cwd: "/repo",
+          refName: "main",
+          projectId: ProjectId.make("project"),
+          expectedWorktreePath: "/worktree",
+          expectedBranch: "pear",
+          threadId: ThreadId.make("thread"),
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: required });
+      expect(handled).toBe(false);
+    }),
+);
+
 describe("thread context authorization", () => {
   const group = WsRpcGroup.omit(
     ...[...WsRpcGroup.requests.keys()].filter(

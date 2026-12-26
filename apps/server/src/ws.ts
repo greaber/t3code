@@ -3792,6 +3792,63 @@ export const layerWsRpc = (
             Effect.andThen(gitWorkflow.switchRef(input)),
             Effect.tap(() => vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)),
           ),
+        [WS_METHODS.vcsSwitchThreadToProject]: Effect.fn("ws.vcsSwitchThreadToProject")(
+          function* (input) {
+            const operation = "GitWorkflowService.switchThreadToProject";
+            const failure = (detail: string) =>
+              new GitCommandError({
+                operation,
+                command: "git checkout",
+                cwd: input.cwd,
+                detail,
+              });
+            yield* startup.awaitCommandReady.pipe(
+              Effect.mapError(() => failure("The server is not ready to switch worktrees.")),
+            );
+            const commandId = yield* serverCommandId("switch-thread-to-project");
+            const guard = assertCheckoutIdle(operation, input.cwd).pipe(
+              Effect.provideService(ProjectService.ProjectService, projectService),
+              Effect.provideService(
+                ThreadManagementService.ThreadManagementService,
+                threadManagement,
+              ),
+              Effect.provideService(GitWorkflowService.GitWorkflowService, gitWorkflow),
+            );
+            return yield* gitWorkflow
+              .switchRef(input, (checkout) =>
+                orchestrationEngine
+                  .moveThreadToProject({
+                    ...input,
+                    commandId,
+                    checkout: Effect.gen(function* () {
+                      const project = yield* projectStore
+                        .get(input.projectId)
+                        .pipe(
+                          Effect.mapError(() => failure("Could not read the thread's project.")),
+                        );
+                      if (Option.isNone(project) || project.value.workspaceRoot !== input.cwd) {
+                        return yield* failure(
+                          "The project checkout changed. Choose the branch again.",
+                        );
+                      }
+                      yield* guard;
+                      return yield* checkout;
+                    }),
+                  })
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      cause._tag === "GitCommandError"
+                        ? cause
+                        : failure(
+                            userFacingDispatchErrorMessage(cause) ??
+                              "Could not move the thread to the project.",
+                          ),
+                    ),
+                  ),
+              )
+              .pipe(Effect.tap(() => vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)));
+          },
+        ),
         [WS_METHODS.vcsInit]: (input) =>
           vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),

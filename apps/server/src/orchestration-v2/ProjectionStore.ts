@@ -960,6 +960,9 @@ export interface ProjectionStoreV2Shape {
       readonly exclude?: ReadonlyArray<string>;
     },
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  readonly getNextRecoveryThreadIds: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly getUnreadableThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
@@ -5670,6 +5673,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ORDER BY updated_at ASC, thread_id ASC
         `;
         return rows.map((row) => ThreadId.make(row.thread_id));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    // Runtime recovery picks the first non-deleted binding per session. A newer build may have
+    // written that thread in a format we cannot read, without changing its siblings.
+    const getNextRecoveryThreadIds = Effect.fn("ProjectionStore.getNextRecoveryThreadIds")(
+      function* (threadId: ThreadId) {
+        const rows = yield* sql<{ readonly thread_id: string | null }>`
+          SELECT DISTINCT (
+            SELECT sibling.thread_id
+            FROM orchestration_v2_projection_provider_session_bindings AS sibling
+            JOIN orchestration_v2_projection_threads AS threads ON threads.thread_id = sibling.thread_id
+            WHERE sibling.provider_session_id = binding.provider_session_id
+              AND sibling.thread_id > binding.thread_id AND threads.deleted_at IS NULL
+            ORDER BY sibling.thread_id LIMIT 1
+          ) AS thread_id
+          FROM orchestration_v2_projection_provider_session_bindings AS binding
+          JOIN orchestration_v2_projection_provider_sessions AS session
+            ON session.provider_session_id = binding.provider_session_id
+          WHERE binding.thread_id = ${threadId} AND session.status <> 'stopped'
+        `;
+        return rows.flatMap((row) =>
+          row.thread_id === null ? [] : [ThreadId.make(row.thread_id)],
+        );
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -10867,6 +10895,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getHostedSessionIds: readOnReader(getHostedSessionIds),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
+      getNextRecoveryThreadIds: readOnReader(getNextRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),

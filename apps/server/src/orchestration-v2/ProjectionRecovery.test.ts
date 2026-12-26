@@ -210,6 +210,52 @@ it.effect.each(["startup", "shutdown"] as const)(
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
+it.effect("recovers an idle shared session through a readable binding after a decode failure", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const first = yield* createThread("shared-a");
+    const second = yield* createThread("shared-b");
+    const readable = yield* createThread("shared-c");
+    const providerSessionId = ProviderSessionId.make("session:recovery:shared");
+    for (const threadId of [first, second, readable]) {
+      yield* projections.apply({
+        id: EventId.make(`event:${threadId}:session`),
+        type: "provider-session.attached",
+        threadId,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: providerSessionId,
+          driver,
+          providerInstanceId,
+          status: "ready",
+          cwd: "/workspace",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+    }
+
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.settledOverride', 'from-a-newer-build')
+      WHERE thread_id IN (${first}, ${second})
+    `;
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), [first]);
+    assert.equal((yield* recovery.reconcile("startup")).stoppedSessions, 1);
+    const state = yield* projections.getThreadRecords(readable, ["providerSessions"]);
+    assert.equal(state.providerSessions[0]?.status, "stopped");
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
+  }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
 it.effect("startup keeps other usage limits when one limited thread cannot be decoded", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

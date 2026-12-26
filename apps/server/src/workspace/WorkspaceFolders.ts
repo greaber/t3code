@@ -80,14 +80,20 @@ export class WorkspaceFolders extends Context.Service<
 >()("t3/workspace/WorkspaceFolders") {}
 
 const DETECTION_CONCURRENCY = 8;
-// Protected folders can hold an OS read open after the caller disconnects. Share two of
-// libuv's four workers across scans, separately from icon reads so other turns can start.
-const scanPermits = Semaphore.makeUnsafe(2);
+// Reserve one of the two scan slots for turn startup. The other can be stuck behind a
+// background scan of a protected folder. Icons use a third worker, leaving one free.
+const backgroundSlot = Semaphore.makeUnsafe(1);
+const threadSlot = Semaphore.makeUnsafe(1);
+const scanSlot = Context.Reference<Semaphore.Semaphore>("t3/workspace/WorkspaceFolders/scanSlot", {
+  defaultValue: () => backgroundSlot,
+});
 const probe = <A, E, R>(read: Effect.Effect<A, E, R>) =>
-  Effect.acquireUseRelease(
-    Effect.forkDetach(scanPermits.withPermit(Effect.uninterruptible(read))),
-    Fiber.join,
-    (fiber) => Effect.sync(() => fiber.interruptUnsafe()),
+  Effect.flatMap(scanSlot, (slot) =>
+    Effect.acquireUseRelease(
+      Effect.forkDetach(slot.withPermit(Effect.uninterruptible(read))),
+      Fiber.join,
+      (fiber) => Effect.sync(() => fiber.interruptUnsafe()),
+    ),
   );
 // What `ProjectTrackedFolder.name` allows.
 const FOLDER_NAME_MAX = 128;
@@ -565,61 +571,69 @@ const make = Effect.gen(function* () {
 
   const forThread: WorkspaceFolders["Service"]["forThread"] = Effect.fn(
     "WorkspaceFolders.forThread",
-  )(function* (input) {
-    if (input.worktreePath !== null) {
-      const taskFolder = yield* taskFolders
-        .findContaining(input.worktreePath)
-        .pipe(
-          Effect.mapError(
-            (cause) => new WorkspaceFoldersError({ operation: "list", detail: cause.detail }),
+  )(
+    function* (input) {
+      if (input.worktreePath !== null) {
+        const taskFolder = yield* taskFolders
+          .findContaining(input.worktreePath)
+          .pipe(
+            Effect.mapError(
+              (cause) => new WorkspaceFoldersError({ operation: "list", detail: cause.detail }),
+            ),
+          );
+        return taskFolder === null
+          ? EMPTY_WORKSPACE
+          : yield* forTaskFolder(input.worktreePath, taskFolder);
+      }
+      const project = yield* readProject(input.projectId);
+      const tracked = yield* foldersOf(project);
+      if (tracked.length === 0) return EMPTY_WORKSPACE;
+      const folders = (yield* classifyAll(tracked)).flatMap((folder) =>
+        folder.state === "missing"
+          ? []
+          : [{ name: folder.name, path: folder.path, isGitRepository: folder.state === "git" }],
+      );
+      const projectRoot = yield* realPath(project.workspaceRoot);
+      // Both spellings are granted: agents are told the stored path, sandboxes check the real one.
+      const outside = yield* Effect.forEach(
+        folders,
+        (folder) =>
+          realPath(folder.path).pipe(
+            Effect.map((real) =>
+              isWithinRoot(path, real, projectRoot) ? [] : [folder.path, real],
+            ),
           ),
-        );
-      return taskFolder === null
-        ? EMPTY_WORKSPACE
-        : yield* forTaskFolder(input.worktreePath, taskFolder);
-    }
-    const project = yield* readProject(input.projectId);
-    const tracked = yield* foldersOf(project);
-    if (tracked.length === 0) return EMPTY_WORKSPACE;
-    const folders = (yield* classifyAll(tracked)).flatMap((folder) =>
-      folder.state === "missing"
-        ? []
-        : [{ name: folder.name, path: folder.path, isGitRepository: folder.state === "git" }],
-    );
-    const projectRoot = yield* realPath(project.workspaceRoot);
-    // Both spellings are granted: agents are told the stored path, sandboxes check the real one.
-    const outside = yield* Effect.forEach(
-      folders,
-      (folder) =>
-        realPath(folder.path).pipe(
-          Effect.map((real) => (isWithinRoot(path, real, projectRoot) ? [] : [folder.path, real])),
-        ),
-      { concurrency: DETECTION_CONCURRENCY },
-    );
-    return { folders, extraRoots: [...new Set(outside.flat())] };
-  });
+        { concurrency: DETECTION_CONCURRENCY },
+      );
+      return { folders, extraRoots: [...new Set(outside.flat())] };
+    },
+    Effect.provideService(scanSlot, threadSlot),
+  );
 
   const submodules: WorkspaceFolders["Service"]["submodules"] = Effect.fn(
     "WorkspaceFolders.submodules",
-  )(function* (input) {
-    // A worktree can outlive its project record; its submodules are then named by where they are.
-    const projectRoot = yield* readProject(input.projectId).pipe(
-      Effect.map((project) => path.resolve(project.workspaceRoot)),
-      Effect.option,
-    );
-    const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
-    const root = own ?? Option.getOrNull(projectRoot);
-    if (root === null) return [];
-    const identity = Option.getOrElse(projectRoot, () => root);
-    return yield* submodulesOf([
-      { path: root, identity },
-      ...input.folders.flatMap((folder) =>
-        folder.isGitRepository
-          ? [{ path: folder.path, identity: folder.repositoryPath ?? folder.path }]
-          : [],
-      ),
-    ]);
-  });
+  )(
+    function* (input) {
+      // A worktree can outlive its project record; its submodules are then named by where they are.
+      const projectRoot = yield* readProject(input.projectId).pipe(
+        Effect.map((project) => path.resolve(project.workspaceRoot)),
+        Effect.option,
+      );
+      const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
+      const root = own ?? Option.getOrNull(projectRoot);
+      if (root === null) return [];
+      const identity = Option.getOrElse(projectRoot, () => root);
+      return yield* submodulesOf([
+        { path: root, identity },
+        ...input.folders.flatMap((folder) =>
+          folder.isGitRepository
+            ? [{ path: folder.path, identity: folder.repositoryPath ?? folder.path }]
+            : [],
+        ),
+      ]);
+    },
+    Effect.provideService(scanSlot, threadSlot),
+  );
 
   const list: WorkspaceFolders["Service"]["list"] = Effect.fn("WorkspaceFolders.list")(
     function* (input) {

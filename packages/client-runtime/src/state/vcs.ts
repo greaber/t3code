@@ -415,6 +415,13 @@ export function createVcsEnvironmentAtoms<R, E>(
       concurrency: vcsCommandConcurrency,
       onSettled: invalidateRefs,
     }),
+    switchThreadToProject: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:switch-thread-to-project",
+      tag: WS_METHODS.vcsSwitchThreadToProject,
+      scheduler: vcsCommandScheduler,
+      concurrency: vcsCommandConcurrency,
+      onSettled: invalidateRefs,
+    }),
     init: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:init",
       tag: WS_METHODS.vcsInit,

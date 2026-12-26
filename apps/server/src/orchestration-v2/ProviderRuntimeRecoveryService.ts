@@ -1775,7 +1775,7 @@ export const make = Effect.gen(function* () {
     failedHandoff?: readonly HandoffTurn[],
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    const threadIds = failedHandoff
+    const candidates = failedHandoff
       ? handedThreadIds(failedHandoff)
       : yield* projections
           .getRecoveryThreadIds("runtime")
@@ -1792,13 +1792,17 @@ export const make = Effect.gen(function* () {
     const stoppedThisPass = new Map<string, RecoverySession>(
       failedHandoff?.map((turn) => [turn.sessionId, turn.session] as const),
     );
+    const threadIds = [...candidates];
+    const scheduled = new Set(threadIds);
     const grouped = trigger === "shutdown" && threadIds.length > 1;
     const groupSize = grouped ? 32 : 1;
-    for (let offset = 0; offset < threadIds.length; offset += groupSize) {
+    for (let offset = 0; offset < threadIds.length;) {
+      const group = threadIds.slice(offset, offset + groupSize);
+      offset += group.length;
       const cancelledEffectIds: string[] = [];
       // Read and decide on the writer so shared sessions see earlier updates in this group.
       const reconcileGroup = Effect.gen(function* () {
-        for (const threadId of threadIds.slice(offset, offset + groupSize)) {
+        for (const threadId of group) {
           if (kept.has(threadId)) continue;
           const reconciled = yield* Effect.gen(function* () {
             const projection = yield* projections.getRuntimeRecoveryProjection(threadId).pipe(
@@ -1840,7 +1844,25 @@ export const make = Effect.gen(function* () {
                 }).pipe(Effect.as(undefined)),
             ),
           );
-          if (!reconciled) continue;
+          if (!reconciled) {
+            if (failedHandoff) continue;
+            const siblings = yield* projections.getNextRecoveryThreadIds(threadId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId,
+                    cause,
+                  }),
+              ),
+            );
+            for (const sibling of siblings) {
+              if (scheduled.has(sibling)) continue;
+              scheduled.add(sibling);
+              threadIds.push(sibling);
+            }
+            continue;
+          }
           const { projection, result } = reconciled;
           for (const session of projection.providerSessions) {
             if (session.status !== "stopped" && session.status !== "error") {
