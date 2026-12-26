@@ -101,6 +101,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -949,10 +950,9 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
-  readonly getHostedSessionIds: () => Effect.Effect<
-    ReadonlyArray<ProviderSessionId>,
-    ProjectionStoreV2Error
-  >;
+  readonly getHostedSessionIds: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ProviderSessionId>, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
@@ -5274,13 +5274,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
         const rows = yield* sql<{
+          readonly thread_id: string;
           readonly payload_json: string;
           readonly run_id: string;
           readonly completed_at: string | null;
           readonly failure_payload_json: string;
           readonly last_error: string | null;
         }>`
-          SELECT t.payload_json, r.run_id, r.completed_at,
+          SELECT t.thread_id, t.payload_json, r.run_id, r.completed_at,
             item.payload_json AS failure_payload_json,
             (
               SELECT json_extract(session.payload_json, '$.lastError')
@@ -5372,8 +5373,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         `;
         const candidates: Array<ProjectionLimitRecoveryCandidate> = [];
         for (const row of rows) {
-          const thread = yield* decodeThreadPayload(row.payload_json);
-          const item = yield* decodeTurnItemPayload(row.failure_payload_json);
+          const decoded = yield* Effect.all([
+            decodeThreadPayload(row.payload_json),
+            decodeTurnItemPayload(row.failure_payload_json),
+          ]).pipe(Effect.option);
+          if (Option.isNone(decoded)) {
+            yield* Effect.logWarning("Skipped an unreadable thread during usage-limit recovery", {
+              threadId: row.thread_id,
+            });
+            continue;
+          }
+          const [thread, item] = decoded.value;
           const summary = threadErrorSummary(
             item.type === "error" ? item.failure : null,
             row.last_error,
@@ -5431,10 +5441,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     // A replacement may have recorded the session as stopped and then exited before retiring
     // the host. Include stopped sessions even when no thread is eligible for recovery anymore.
     const getHostedSessionIds = Effect.fn("ProjectionStore.getHostedSessionIds")(
-      function* () {
+      function* (threadId?: ThreadId) {
         const rows = yield* sql<{ provider_session_id: string }>`
           SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions
           WHERE driver IN ('codex', 'claudeAgent')
+          ${
+            threadId === undefined
+              ? sql``
+              : sql`AND provider_session_id IN (
+            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+            WHERE thread_id = ${threadId}
+          )`
+          }
         `;
         return rows.map((row) => ProviderSessionId.make(row.provider_session_id));
       },

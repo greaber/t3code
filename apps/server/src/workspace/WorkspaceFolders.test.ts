@@ -1,3 +1,6 @@
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, type ProjectTrackedFolder } from "@t3tools/contracts";
@@ -11,6 +14,11 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import * as WorkspaceFolders from "./WorkspaceFolders.ts";
+
+const isWithin = (path: Path.Path, root: string, target: string) => {
+  const relative = path.relative(root, target);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+};
 
 const projectId = ProjectId.make("project:workspace-folders");
 
@@ -64,6 +72,62 @@ it("matches reopened submodule sections by their decoded, case-sensitive names",
 });
 
 it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
+  // A headless macOS service waits about 5 s in open() for each TCC-protected folder in `~`, then
+  // gets EPERM. Each wait holds one of libuv's 4 threads, which every other fs call queues behind.
+  it.effect("does not hold every libuv thread on folders whose listing stalls", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* makeTempDir;
+      const protectedFolders = ["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"];
+      for (const name of protectedFolders) {
+        yield* fs.makeDirectory(path.join(home, name));
+      }
+      yield* fs.makeDirectory(path.join(home, "code", "api", ".git"), { recursive: true });
+      const isProtected = (target: string) =>
+        protectedFolders.some((name) => isWithin(path, path.join(home, name), target));
+      const denied = (method: string, target: string) =>
+        PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method,
+          pathOrDescriptor: target,
+        });
+      const twoBlocked = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let inFlight = 0;
+      let peak = 0;
+      const discovery = yield* WorkspaceFolders.discoverFolders(home).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          exists: (target) => (isProtected(target) ? Effect.succeed(false) : fs.exists(target)),
+          stat: (target) =>
+            isProtected(target) ? Effect.fail(denied("stat", target)) : fs.stat(target),
+          readDirectory: (directory) =>
+            isProtected(directory)
+              ? Effect.gen(function* () {
+                  inFlight += 1;
+                  peak = Math.max(peak, inFlight);
+                  if (inFlight === 2) yield* Deferred.succeed(twoBlocked, undefined);
+                  yield* Deferred.await(release);
+                  inFlight -= 1;
+                  return yield* denied("readDirectory", directory);
+                })
+              : fs.readDirectory(directory),
+        }),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(twoBlocked);
+      yield* Deferred.succeed(release, undefined);
+      const found = yield* Fiber.join(discovery);
+      assert.deepEqual(
+        found.map((entry) => entry.path),
+        [path.join(home, "code", "api")],
+      );
+      assert.equal(peak, 2);
+    }),
+  );
+
   it.effect("scans child repositories and the folders a code-workspace file lists", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

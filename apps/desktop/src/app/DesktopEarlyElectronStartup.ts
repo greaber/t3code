@@ -122,20 +122,31 @@ const hasBrokenColorManager = (readHyprctlVersionJson: () => string): boolean =>
   }
 };
 
-export function resolveLinuxDisableFeaturesSwitch(input: {
+export function resolveDisableFeaturesSwitch(input: {
+  readonly platform: NodeJS.Platform;
   readonly env: NodeJS.ProcessEnv;
   readonly ozonePlatform: string | null;
   readonly enableFeatures: string | null;
   readonly disableFeatures: string | null;
   readonly readHyprctlVersionJson: () => string;
 }): string | null {
-  if (input.ozonePlatform !== "wayland" || !isHyprlandSession(input.env)) return null;
-  if (featureListNames(input.enableFeatures).includes(WAYLAND_COLOR_MANAGER_FEATURE)) return null;
-  if (featureListNames(input.disableFeatures).includes(WAYLAND_COLOR_MANAGER_FEATURE)) return null;
-  if (!hasBrokenColorManager(input.readHyprctlVersionJson)) return null;
-  return input.disableFeatures === null
-    ? WAYLAND_COLOR_MANAGER_FEATURE
-    : `${input.disableFeatures},${WAYLAND_COLOR_MANAGER_FEATURE}`;
+  const explicit = [
+    ...featureListNames(input.enableFeatures),
+    ...featureListNames(input.disableFeatures),
+  ];
+  // Chromium can leave the system microphone turned down even after dictation ends.
+  const inputVolume = "WebRtcAllowInputVolumeAdjustment";
+  const additions = explicit.includes(inputVolume) ? [] : [inputVolume];
+  if (
+    input.platform === "linux" &&
+    input.ozonePlatform === "wayland" &&
+    isHyprlandSession(input.env) &&
+    !explicit.includes(WAYLAND_COLOR_MANAGER_FEATURE) &&
+    hasBrokenColorManager(input.readHyprctlVersionJson)
+  )
+    additions.push(WAYLAND_COLOR_MANAGER_FEATURE);
+  if (additions.length === 0) return null;
+  return [input.disableFeatures, ...additions].filter(Boolean).join(",");
 }
 
 export function resolveEarlyLinuxElectronOptions(

@@ -23,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
@@ -78,6 +79,11 @@ export class WorkspaceFolders extends Context.Service<
 >()("t3/workspace/WorkspaceFolders") {}
 
 const DETECTION_CONCURRENCY = 8;
+// Protected folders can hold an OS read open after the caller disconnects. Share two of
+// libuv's four workers across scans, separately from icon reads so other turns can start.
+const scanPermits = Semaphore.makeUnsafe(2);
+const probe = <A, E, R>(read: Effect.Effect<A, E, R>) =>
+  scanPermits.withPermit(Effect.uninterruptible(read));
 // What `ProjectTrackedFolder.name` allows.
 const FOLDER_NAME_MAX = 128;
 const boundedName = (name: string) => {
@@ -163,11 +169,11 @@ const folderProbes = Effect.gen(function* () {
   const path = yield* Path.Path;
 
   const exists = (target: string) =>
-    fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false));
+    probe(fileSystem.exists(target)).pipe(Effect.orElseSucceed(() => false));
 
   // Sandboxes and containment checks work on what a path resolves to, not on a symlink's name.
   const realPath = (target: string) =>
-    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+    probe(fileSystem.realPath(target)).pipe(Effect.orElseSucceed(() => target));
 
   // A repository is a folder with its own `.git`; a folder deeper inside one is plain files.
   // Untraced: it runs once per folder inside the calling operation's span.
@@ -180,13 +186,13 @@ const folderProbes = Effect.gen(function* () {
 
   // A linked worktree and a submodule keep `.git` as a file; both follow another repository.
   const ownsHistory = (folder: string) =>
-    fileSystem.stat(path.join(folder, ".git")).pipe(
+    probe(fileSystem.stat(path.join(folder, ".git"))).pipe(
       Effect.map((info) => info.type === "Directory"),
       Effect.orElseSucceed(() => false),
     );
 
   const childFolders = (folder: string) =>
-    fileSystem.readDirectory(folder).pipe(
+    probe(fileSystem.readDirectory(folder)).pipe(
       Effect.orElseSucceed((): ReadonlyArray<string> => []),
       Effect.map((names) =>
         names
@@ -205,9 +211,10 @@ const readCodeWorkspaceFolders = Effect.fn("WorkspaceFolders.readCodeWorkspaceFo
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const document = yield* fileSystem
-    .readFileString(path.join(root, fileName))
-    .pipe(Effect.flatMap(decodeCodeWorkspace), Effect.option);
+  const document = yield* probe(fileSystem.readFileString(path.join(root, fileName))).pipe(
+    Effect.flatMap(decodeCodeWorkspace),
+    Effect.option,
+  );
   if (Option.isNone(document)) return null;
   return (document.value.folders ?? []).flatMap((folder) => {
     const folderPath = folder.path;
@@ -240,13 +247,11 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   const root = path.resolve(
     expandHomePath(input.workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
   );
-  const names = (yield* fileSystem
-    .readDirectory(root)
-    .pipe(
-      Effect.mapError(
-        () => new WorkspaceFoldersError({ operation: "scan", detail: `Could not read ${root}.` }),
-      ),
-    )).toSorted();
+  const names = (yield* probe(fileSystem.readDirectory(root)).pipe(
+    Effect.mapError(
+      () => new WorkspaceFoldersError({ operation: "scan", detail: `Could not read ${root}.` }),
+    ),
+  )).toSorted();
   const codeWorkspaceFile = names.find((name) => name.endsWith(CODE_WORKSPACE_EXTENSION)) ?? null;
   const listed =
     codeWorkspaceFile === null ? null : yield* readCodeWorkspaceFolders(root, codeWorkspaceFile);
@@ -273,9 +278,9 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   );
   const submodules = new Set(
     parseGitmodulesPaths(
-      yield* fileSystem
-        .readFileString(path.join(root, ".gitmodules"))
-        .pipe(Effect.orElseSucceed(() => "")),
+      yield* probe(fileSystem.readFileString(path.join(root, ".gitmodules"))).pipe(
+        Effect.orElseSucceed(() => ""),
+      ),
     ),
   );
   const realRoot = yield* realPath(root);
@@ -333,9 +338,9 @@ export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* 
   const root = path.resolve(expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory));
   const ignored = (
     parseT3ProjectFile(
-      yield* fileSystem
-        .readFileString(path.join(root, T3_PROJECT_FILE_NAME))
-        .pipe(Effect.orElseSucceed(() => "")),
+      yield* probe(fileSystem.readFileString(path.join(root, T3_PROJECT_FILE_NAME))).pipe(
+        Effect.orElseSucceed(() => ""),
+      ),
     )?.ignoreRepositories ?? []
   ).map((entry) => path.resolve(root, entry));
   // Everything the scan could find would be dropped, so skip the walk.
@@ -451,7 +456,7 @@ const make = Effect.gen(function* () {
     root: { readonly path: string; readonly identity: string },
     budget: { left: number; readonly visited: Set<string> },
   ): Effect.Effect<ReadonlyArray<ThreadFolder>> =>
-    fileSystem.readFileString(path.join(root.path, ".gitmodules")).pipe(
+    probe(fileSystem.readFileString(path.join(root.path, ".gitmodules"))).pipe(
       Effect.orElseSucceed(() => ""),
       Effect.flatMap((text) =>
         Effect.forEach(
