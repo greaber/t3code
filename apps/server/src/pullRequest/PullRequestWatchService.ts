@@ -153,7 +153,7 @@ const make = Effect.gen(function* () {
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;
     const reference = { projectId: thread.projectId, ...target };
-    let pending: WatchedWorkflowRun | undefined;
+    let run: (WatchedWorkflowRun & { readonly owed: boolean }) | undefined;
     let finishedRun: PullRequestDispatchedRun | undefined;
     if (watching && input.runUrl !== undefined) {
       const url = workflowRunUrl(target, input.runUrl);
@@ -167,14 +167,14 @@ const make = Effect.gen(function* () {
       const requested = yield* pullRequests.dispatchedRun({ ...reference, url });
       // If the watch already owes this result, leave delivery to the reactor, even if the run
       // finished between sweeps. Returning it here too would report the same result twice.
-      const owed = before?.watch?.dispatchedRuns?.some(
-        (run) => run.owed && workflowRunKey(run.url) === workflowRunKey(url),
-      );
-      if (requested.status === "pending" || owed) {
-        pending = { url: requested.url, attempt: requested.attempt };
-      } else {
-        finishedRun = requested;
-      }
+      const previous = before?.watch ?? before?.endedWatch;
+      const owed =
+        requested.status === "pending" ||
+        previous?.dispatchedRuns?.some(
+          (seen) => seen.owed && workflowRunKey(seen.url) === workflowRunKey(url),
+        ) === true;
+      run = { url: requested.url, attempt: requested.attempt, owed };
+      if (!owed) finishedRun = requested;
     }
     const result = (watch: ThreadPullRequestWatch | undefined) => ({
       ...target,
@@ -197,7 +197,7 @@ const make = Effect.gen(function* () {
             repository: target.repository,
             number: target.number,
             watching,
-            ...(pending && { run: pending }),
+            ...(run && { run }),
             ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
             ...extra,
           }),
@@ -209,38 +209,39 @@ const make = Effect.gen(function* () {
         ),
       );
     // A watch on an ended PR has only its unfinished runs left to report.
-    const alreadyEnded = Effect.fnUntraced(function* (state: "merged" | "closed") {
-      const read = pullRequests.detail({ ...reference, allowStale: false });
-      const ended = yield* read.pipe(
-        // A detail cached before the PR ended can miss its last push.
-        Effect.filterOrElse(
-          (detail) => detail.state !== "open",
-          () => pullRequests.invalidate({ reference }).pipe(Effect.andThen(read)),
-        ),
-        Effect.orElseSucceed(() => undefined),
+    const alreadyEnded = Effect.fnUntraced(function* (
+      state: "merged" | "closed",
+      summaryHead?: string,
+    ) {
+      const previous = before?.watch ?? before?.endedWatch;
+      let headSha = summaryHead;
+      let unread = false;
+      if (!headSha) {
+        const read = pullRequests.detail({ ...reference, allowStale: false });
+        const ended = yield* read.pipe(
+          // A detail cached before the PR ended can miss its last push.
+          Effect.filterOrElse(
+            (detail) => detail.state !== "open",
+            () => pullRequests.invalidate({ reference }).pipe(Effect.andThen(read)),
+          ),
+          Effect.orElseSucceed(() => undefined),
+        );
+        headSha =
+          ended?.headSha ?? (previous?.endedAt ? (previous.headSha ?? undefined) : undefined);
+        unread = !ended && !headSha;
+      }
+      const listed = headSha
+        ? yield* pullRequests
+            .dispatchedRuns({ ...reference, headSha })
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : [];
+      const runs = (listed ?? []).flatMap(({ status, url, attempt }) =>
+        status === "pending" ? [{ url, attempt }] : [],
       );
-      const headSha =
-        ended?.headSha ?? before?.watch?.headSha ?? before?.endedWatch?.headSha ?? null;
-      const listed = !ended?.headSha
-        ? []
-        : yield* pullRequests
-            .dispatchedRuns({ ...reference, headSha: ended.headSha })
-            .pipe(Effect.orElseSucceed(() => undefined));
-      const runs = (listed ?? []).flatMap(({ status, url, attempt }) => {
-        if (status !== "pending") return [];
-        // The list can trail a direct read of the same attempt.
-        if (
-          finishedRun &&
-          attempt <= finishedRun.attempt &&
-          workflowRunKey(url) === workflowRunKey(finishedRun.url)
-        )
-          return [];
-        return [{ url, attempt }];
-      });
-      const runsUnread = !ended || !listed;
-      if (pending || runs.length > 0) {
+      const runsUnread = unread || !listed;
+      if (run?.owed || runs.length > 0) {
         yield* setWatch({
-          endedRuns: { headSha, runs, ...(ended?.headSha && !listed && { unlisted: true }) },
+          endedRuns: { headSha: headSha ?? null, runs, ...(runsUnread && { unlisted: true }) },
         });
       }
       return {
@@ -278,10 +279,10 @@ const make = Effect.gen(function* () {
           }),
         );
       if (read?.state === "merged" || read?.state === "closed") {
-        return yield* alreadyEnded(read.state);
+        return yield* alreadyEnded(read.state, read.headSha);
       }
       if (read === undefined && before?.watch?.endedAt !== undefined) {
-        if (pending) yield* setWatch({ endedRuns: { headSha: before.watch.headSha, runs: [] } });
+        if (run) yield* setWatch({ endedRuns: { headSha: before.watch.headSha, runs: [] } });
         return result(watchedLink(yield* requireThread(thread.id))?.watch);
       }
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";

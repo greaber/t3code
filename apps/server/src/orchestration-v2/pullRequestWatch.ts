@@ -109,7 +109,7 @@ function evaluateDispatchedRuns(input: {
   const known = watch.dispatchedRuns;
   const next = new Map(
     (known ?? [])
-      .filter((run) => run.owed || !headMoved)
+      .filter((run) => run.owed || run.explicit || !headMoved)
       .map((run) => [workflowRunKey(run.url), run]),
   );
   for (const url of followed.gone) next.delete(workflowRunKey(url));

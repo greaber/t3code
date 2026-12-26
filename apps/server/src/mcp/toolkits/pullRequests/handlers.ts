@@ -437,7 +437,7 @@ const make = Effect.gen(function* () {
               ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
               : result;
           }
-          if (result.finishedRun && !result.watching) return result;
+          if (result.finishedRun && !result.watching && !runsUnread) return result;
           const next = runsUnread
             ? endedWatchRunsUnreadNext(result.state)
             : result.watching

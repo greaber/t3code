@@ -46,6 +46,7 @@ import {
   type ThreadPullRequestLink,
   type ThreadPullRequestWatch,
   type PullRequestWatchUntil,
+  type WatchedWorkflowRun,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
@@ -1004,29 +1005,34 @@ function followingRuns(
 ): ThreadPullRequestWatch {
   if (!run && !endedRuns) return watch;
   const known = new Map(watch.dispatchedRuns?.map((entry) => [workflowRunKey(entry.url), entry]));
-  let added = false;
-  const add = (requested: NonNullable<PullRequestWatchCommand["run"]>, explicit: boolean) => {
-    const key = workflowRunKey(requested.url);
+  let changed = false;
+  const add = ({ url, attempt }: WatchedWorkflowRun, explicit: boolean, owed = true) => {
+    const key = workflowRunKey(url);
     const seen = known.get(key);
-    if (
-      seen &&
-      (seen.attempt > requested.attempt ||
-        (seen.attempt === requested.attempt && (!seen.owed || !explicit || seen.explicit)))
-    )
-      return;
-    added = true;
-    known.set(key, { ...requested, owed: true, ...(explicit && { explicit: true }) });
+    if (seen && seen.attempt > attempt) return;
+    if (seen?.attempt === attempt && (!seen.owed || !explicit || (seen.explicit && owed))) return;
+    known.set(key, { url, attempt, owed, ...(explicit && { explicit: true }) });
+    changed = true;
   };
+  if (run) add(run, true, run.owed);
   for (const pending of endedRuns?.runs ?? []) add(pending, false);
-  if (run) add(run, true);
-  if (!added && (!endedRuns || (watch.endedAt && watch.headSha === endedRuns.headSha)))
+  if (
+    !changed &&
+    (!endedRuns ||
+      (watch.endedAt &&
+        watch.headSha === endedRuns.headSha &&
+        !!watch.runsUnlisted === !!endedRuns.unlisted))
+  )
     return watch;
+  const { awaitingRunBaseline, runsUnlisted: _, ...rest } = watch;
+  // A watch started after merge only owes unfinished runs. A retry of that registration's
+  // listing must not announce old failures, even when adding to an existing watch.
+  const baseline = endedRuns
+    ? endedRuns.unlisted
+    : awaitingRunBaseline || watch.dispatchedRuns === undefined;
   const next = {
-    ...watch,
-    ...(watch.dispatchedRuns === undefined &&
-      (!endedRuns || endedRuns.unlisted) && {
-        awaitingRunBaseline: true as const,
-      }),
+    ...rest,
+    ...(baseline && { awaitingRunBaseline: true as const }),
     dispatchedRuns: [...known.values()],
     runRevision: (watch.runRevision ?? 0) + 1,
   };

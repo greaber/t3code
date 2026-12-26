@@ -3810,7 +3810,7 @@ export const OrchestrationV2Command = Schema.Union([
     /** Whether CI was pending with no failure yet when the watch started, so any failure is news. */
     checksPending: Schema.optional(Schema.Boolean),
     /** A run requested by URL, possibly on an earlier commit. */
-    run: Schema.optional(WatchedWorkflowRun),
+    run: Schema.optional(Schema.Struct({ ...WatchedWorkflowRun.fields, owed: Schema.Boolean })),
     /** On a merged or closed PR, the unfinished runs to follow; the watch follows nothing else. */
     endedRuns: Schema.optional(
       Schema.Struct({
