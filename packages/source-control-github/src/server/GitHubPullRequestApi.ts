@@ -615,6 +615,14 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly headSha: string;
     }) => Effect.Effect<GitHubHeadWorkflowRuns, GitHubPullRequestApiError>;
 
+    /** The latest runs started by hand on a branch of the repository, whatever their commit. */
+    readonly listBranchDispatchedRuns: (input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly host: string;
+      readonly headBranch: string;
+    }) => Effect.Effect<ReadonlyArray<PullRequestDispatchedRun>, GitHubPullRequestApiError>;
+
     readonly getWorkflowRun: (input: {
       readonly cwd: string;
       readonly repository: string;
@@ -2260,6 +2268,20 @@ export const make = Effect.gen(function* () {
         decode: decodeHeadWorkflowRunsJson,
       });
     }),
+
+    listBranchDispatchedRuns: Effect.fn("GitHubPullRequestApi.listBranchDispatchedRuns")(
+      function (input) {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        // Read with every detail a watch reads, so revalidate it.
+        return revalidatedRestRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "listBranchDispatchedRuns",
+          path: `repos/${owner}/${name}/actions/runs?event=workflow_dispatch&branch=${encodeURIComponent(input.headBranch)}&per_page=100`,
+          decode: decodeHeadWorkflowRunsJson,
+        }).pipe(Effect.map((runs) => runs.dispatched));
+      },
+    ),
 
     getWorkflowRun: Effect.fn("GitHubPullRequestApi.getWorkflowRun")(function (input) {
       const { owner, name } = parseRepositorySelector(input.repository);

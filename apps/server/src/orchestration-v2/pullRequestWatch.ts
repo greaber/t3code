@@ -75,6 +75,15 @@ export interface FollowedRuns {
   readonly gone: ReadonlyArray<string>;
 }
 
+/** The head's branch, unless a fork has it: the repository's own branch of that name is unrelated. */
+export const ownHeadBranch = (
+  detail: Partial<Pick<PullRequestDetail, "headBranch" | "headRepositoryNameWithOwner">>,
+  repository: string,
+): string | undefined =>
+  detail.headRepositoryNameWithOwner?.toLowerCase() === repository.toLowerCase()
+    ? detail.headBranch
+    : undefined;
+
 export function owedRunsLeftOut(
   watch: ThreadPullRequestWatch,
   detail: Pick<PullRequestDetail, "dispatchedRuns">,
@@ -103,27 +112,38 @@ function evaluateDispatchedRuns(input: {
   );
   for (const url of followed.gone) next.delete(url);
   const finished: Array<FinishedRun> = [];
+  const isOnHead = (run: PullRequestDispatchedRun) =>
+    run.headSha === null || headSha === null || run.headSha === headSha;
   for (const found of [...(listed ?? []), ...followed.runs]) {
-    const onHead = found.headSha === null || headSha === null || found.headSha === headSha;
+    const onHead = isOnHead(found);
     const run = { ...found, onHead };
     const { url, attempt } = run;
     const seen = next.get(url);
     if (seen !== undefined && attempt < seen.attempt) continue;
     const pending = run.status === "pending";
+    const finishedUnread =
+      known === undefined &&
+      run.finishedAt !== undefined &&
+      Date.parse(run.finishedAt) >= Date.parse(watch.startedAt);
+    // An earlier commit's finished run was told before, or was over when the watch started.
+    if (seen === undefined && !onHead && !pending && !finishedUnread) continue;
     const owed =
       seen?.attempt === attempt
         ? seen.owed
         : pending ||
           known !== undefined ||
           headMoved ||
-          // Finished before the first read is old news, unless the watch owed it by name before it
-          // followed runs.
+          finishedUnread ||
+          // Finished before the watch started is old news, unless the watch owed it by name before
+          // it followed runs.
           watch.owedChecks?.includes(run.name) === true;
     next.set(url, { url, attempt, owed: owed && pending });
     // The agent moved on to the new head's run of the same workflow. Any other cancellation is
     // news, as when the run hit its time limit.
     const replaced =
-      run.status === "cancelled" && !onHead && listed?.some((other) => other.name === run.name);
+      run.status === "cancelled" &&
+      !onHead &&
+      listed?.some((other) => other.name === run.name && isOnHead(other));
     if (owed && !pending && !replaced) finished.push(run);
   }
   return {
@@ -159,7 +179,7 @@ export function evaluateEndedPullRequestWatch(
   watch: ThreadPullRequestWatch,
   read: {
     readonly headSha: string | null;
-    /** The head's runs; null when the list failed, undefined when it was not due. */
+    /** The pull request's runs; null when the list failed, undefined when it was not due. */
     readonly listed: ReadonlyArray<PullRequestDispatchedRun> | null | undefined;
     readonly followed: FollowedRuns;
   },

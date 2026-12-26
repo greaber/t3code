@@ -54,6 +54,7 @@ import {
   evaluatePullRequestWatch,
   type FollowedRuns,
   owedRunsLeftOut,
+  ownHeadBranch,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
@@ -660,8 +661,14 @@ export const make = Effect.gen(function* () {
   /** Tells how the pull request ended and keeps its watch on for the runs still owed. */
   const finished = Effect.fnUntraced(function* (
     group: WatchGroup,
-    ending: (Ending & Partial<Pick<PullRequestDetail, "headSha">>) | null,
+    ending:
+      | (Ending &
+          Partial<
+            Pick<PullRequestDetail, "headSha" | "headBranch" | "headRepositoryNameWithOwner">
+          >)
+      | null,
   ) {
+    const headBranch = ending ? ownHeadBranch(ending, referenceOf(group).repository) : undefined;
     const headShaOf = ({ watch }: WatchTarget) => ending?.headSha ?? watch.headSha;
     // The last open read can predate a run started just before the merge.
     const lists = new Map<string, ReadonlyArray<PullRequestDispatchedRun> | null>();
@@ -670,7 +677,7 @@ export const make = Effect.gen(function* () {
     for (const target of group.targets) {
       const headSha = headShaOf(target);
       if (!isDue(target) || headSha === null || lists.has(headSha)) continue;
-      lists.set(headSha, yield* listEndedRuns(group, headSha));
+      lists.set(headSha, yield* listRuns(group, { headSha, headBranch }));
     }
     const listedFor = (target: WatchTarget) => {
       const headSha = headShaOf(target);
@@ -775,9 +782,12 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const listEndedRuns = (group: WatchGroup, headSha: string) =>
+  const listRuns = (
+    group: WatchGroup,
+    of: { readonly headSha?: string; readonly headBranch: string | undefined },
+  ) =>
     pullRequests
-      .dispatchedRuns({ ...referenceOf(group), headSha })
+      .dispatchedRuns({ ...referenceOf(group), ...of })
       .pipe(
         Effect.catchCause((cause) =>
           (providerFailureReason(cause) === "rate-limited"
@@ -902,7 +912,7 @@ export const make = Effect.gen(function* () {
     readFailures.delete(group.key);
     // A failed recovery record keeps the old watch, so a later read retries the notice.
     group = { ...group, targets: yield* Effect.forEach(group.targets, recordReadableAgain) };
-    const detail = detailRead.value;
+    let detail = detailRead.value;
     for (const target of group.targets) {
       const life = lifeOf(target);
       const headSha = detail.headSha ?? life.headSha;
@@ -945,7 +955,19 @@ export const make = Effect.gen(function* () {
           fingerprint === null ? QUIET_REREAD_MS : FINGERPRINT_REREAD_MS,
         )
       : null;
-    // An owed run leaves the head's list on a push, and a read can miss one.
+    // A suite is often started once and then followed by a push, so it is on an earlier commit.
+    const headRuns = detail.dispatchedRuns;
+    const headBranch = ownHeadBranch(detail, reference.repository);
+    const branchRuns =
+      headRuns == null || headBranch === undefined ? [] : yield* listRuns(group, { headBranch });
+    if (headRuns != null && branchRuns !== null) {
+      const listed = new Set(headRuns.map((run) => run.url));
+      detail = {
+        ...detail,
+        dispatchedRuns: [...headRuns, ...branchRuns.filter((run) => !listed.has(run.url))],
+      };
+    }
+    // An owed run can still be missing: a read can fail, and lists are limited.
     const leftOut = (target: WatchTarget) => owedRunsLeftOut(target.watch, detail);
     const followed = yield* readRuns(group, new Set(group.targets.flatMap(leftOut)));
     const reports = new Map(
@@ -971,6 +993,7 @@ export const make = Effect.gen(function* () {
         detail.checks.some((check) => check.status === "pending") ||
         // A failed list may hide a new run, and the fingerprint already counts it.
         detail.dispatchedRuns === null ||
+        branchRuns === null ||
         // Nothing the fingerprint covers says when an owed run finishes.
         [...reports.values()].some((report) => report.runsWaiting > 0),
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),

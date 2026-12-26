@@ -234,6 +234,7 @@ const RawWorkflowRunSchema = Schema.Struct({
   event: Schema.optional(Schema.NullOr(Schema.String)),
   run_attempt: Schema.optional(Schema.NullOr(Schema.Int)),
   head_sha: Schema.optional(Schema.NullOr(Schema.String)),
+  updated_at: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const RawWorkflowRunsSchema = Schema.Struct({ workflow_runs: Schema.Array(RawWorkflowRunSchema) });
 
@@ -1221,6 +1222,7 @@ const toDispatchedRun = (
   url,
   attempt: Math.max(1, run.run_attempt ?? 1),
   headSha: trimmed(run.head_sha),
+  ...(run.status === "completed" && run.updated_at ? { finishedAt: run.updated_at } : {}),
 });
 
 export const decodeWorkflowRunJson = (raw: string, url: string) =>

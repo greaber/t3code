@@ -3302,6 +3302,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   it.effect("lists the head's unfinished workflow runs, and every one started by hand", () =>
     Effect.gen(function* () {
       const url = (id: number) => `https://github.com/acme/web/actions/runs/${id}`;
+      const finishedAt = "2026-10-02T12:00:00Z";
       const unfinished = ["queued", "in_progress", "completed", "action_required", null].map(
         (status, index) => ({ id: index, name: `${status}`, html_url: null, status }),
       );
@@ -3315,6 +3316,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         html_url: url(run.id),
         head_sha: "abc123",
         event: "workflow_dispatch",
+        updated_at: "2026-10-02T12:00:00Z",
       }));
       mockedExecute.mockImplementation(() =>
         Effect.succeed(output(encodeJson({ workflow_runs: [...unfinished, ...dispatched] }))),
@@ -3339,10 +3341,35 @@ layer("GitHubPullRequestApi.layer", (it) => {
         ],
         dispatched: [
           { name: "ci", status: "pending", url: url(10), attempt: 2, headSha: "abc123" },
-          { name: "ci", status: "success", url: url(11), attempt: 1, headSha: "abc123" },
-          { name: "ci", status: "failure", url: url(12), attempt: 1, headSha: "abc123" },
+          {
+            name: "ci",
+            status: "success",
+            url: url(11),
+            attempt: 1,
+            headSha: "abc123",
+            finishedAt,
+          },
+          {
+            name: "ci",
+            status: "failure",
+            url: url(12),
+            attempt: 1,
+            headSha: "abc123",
+            finishedAt,
+          },
         ],
       });
+
+      const onBranch = yield* cli.listBranchDispatchedRuns({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        headBranch: "feat/page",
+      });
+      expect(restCallsTo("actions/runs?")[1]?.path).toBe(
+        "repos/acme/web/actions/runs?event=workflow_dispatch&branch=feat%2Fpage&per_page=100",
+      );
+      expect(onBranch).toEqual(runs.dispatched);
     }),
   );
 

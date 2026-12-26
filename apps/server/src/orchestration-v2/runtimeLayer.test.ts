@@ -6118,6 +6118,103 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect.each([
+    { label: "past the merge", mergedFirst: false },
+    { label: "when the pull request merged before the first read", mergedFirst: true },
+  ])("follows a run started before a push, $label", ({ mergedFirst }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`runtime-pull-request-watch-earlier-${mergedFirst}`);
+      const projectId = ProjectId.make(`pr-watch-earlier-project-${mergedFirst}`);
+      const id = (step: string) => CommandId.make(`pr-watch-earlier-${mergedFirst}-${step}`);
+      yield* seedProject({
+        projectId,
+        title: "Watch earlier",
+        workspaceRoot: "/workspace/watch-earlier",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: id("create"),
+        threadId,
+        projectId,
+        title: "Watch earlier",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 44 };
+      const watch = {
+        type: "thread.pull-request.watch" as const,
+        threadId,
+        ...key,
+        watching: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/44", source: "agent" as const },
+      };
+      yield* orchestrator.dispatch({ ...watch, commandId: id("watch") });
+      let merged = mergedFirst;
+      let status: "pending" | "failure" = "pending";
+      const suite = () => ({
+        name: "suite",
+        url: "https://github.com/pingdotgg/t3code/actions/runs/44",
+        attempt: 1,
+        headSha: "earlier",
+        status,
+      });
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(PullRequestService.PullRequestService)({
+          detail: () =>
+            Effect.sync(() => ({
+              ...watchedPullRequestDetail({
+                projectId,
+                number: 44,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: "head44",
+              headBranch: "fix",
+              headRepositoryNameWithOwner: key.repository,
+              checks: [],
+              ...(merged
+                ? { state: "merged" as const, mergedAt: "2026-10-02T12:00:00.000Z" }
+                : { dispatchedRuns: [] }),
+            })),
+          dispatchedRuns: ({ headBranch }) =>
+            Effect.sync(() => (headBranch === "fix" ? [suite()] : [])),
+          dispatchedRun: () => Effect.sync(suite),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+        }),
+      );
+      const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+      const sweep = TestClock.adjust("2 minutes").pipe(Effect.andThen(reactor.sweep));
+      yield* reactor.sweep;
+      merged = true;
+      yield* sweep;
+      status = "failure";
+      yield* sweep;
+      const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+      const wakes = messages.filter((message) => message.notification !== undefined);
+      assert.deepEqual(
+        wakes.map((message) => message.notification?.summary),
+        ["#44: merged", "#44: workflow runs finished, stopped watching"],
+      );
+      assert.include(wakes[1]!.text, "suite: failure (on an earlier commit)");
+    }),
+  );
+
   it.effect("keeps the source thread idle if its watched pull request merges after a move", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
