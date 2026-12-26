@@ -139,6 +139,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
       Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt, owed: Schema.Boolean }),
     ),
   ),
+  /** A run on an earlier commit that ended before this is old news. */
+  runsSince: Schema.optional(IsoDateTime),
   /** When the PR merged or closed. The watch stays on after that only for the runs it owes. */
   endedAt: Schema.optional(IsoDateTime),
   /** On an `endedWatch` someone stopped: the results it queued are no longer wanted. */

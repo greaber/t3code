@@ -15,7 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
-import { ownHeadBranch } from "../orchestration-v2/pullRequestWatch.ts";
+import { ownHeadBranch, withoutLaterRuns } from "../orchestration-v2/pullRequestWatch.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   resolveTarget,
@@ -163,7 +163,7 @@ const make = Effect.gen(function* () {
           return pullRequests.dispatchedRuns({ ...reference, headSha, headBranch }).pipe(
             Effect.map((runs) => ({
               headSha,
-              runs: runs
+              runs: withoutLaterRuns(runs, detail)
                 .filter((run) => run.status === "pending")
                 .map(({ url, attempt }) => ({ url, attempt })),
             })),

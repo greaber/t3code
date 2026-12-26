@@ -6119,14 +6119,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each([
-    { label: "past the merge", mergedFirst: false },
-    { label: "when the pull request merged before the first read", mergedFirst: true },
-  ])("follows a run started before a push, $label", ({ mergedFirst }) =>
+    { label: "past the merge", mergedFirst: false, failures: 0 },
+    { label: "when the pull request merged before the first read", mergedFirst: true, failures: 0 },
+    { label: "when its list then fails once", mergedFirst: true, failures: 1 },
+  ])("follows a run started before a push, $label", ({ mergedFirst, failures }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const threadId = ThreadId.make(`runtime-pull-request-watch-earlier-${mergedFirst}`);
-      const projectId = ProjectId.make(`pr-watch-earlier-project-${mergedFirst}`);
-      const id = (step: string) => CommandId.make(`pr-watch-earlier-${mergedFirst}-${step}`);
+      const threadId = ThreadId.make(
+        `runtime-pull-request-watch-earlier-${mergedFirst}-${failures}`,
+      );
+      const projectId = ProjectId.make(`pr-watch-earlier-project-${mergedFirst}-${failures}`);
+      const id = (step: string) =>
+        CommandId.make(`pr-watch-earlier-${mergedFirst}-${failures}-${step}`);
       yield* seedProject({
         projectId,
         title: "Watch earlier",
@@ -6158,6 +6162,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       };
       yield* orchestrator.dispatch({ ...watch, commandId: id("watch") });
       let merged = mergedFirst;
+      let failing = failures;
       let status: "pending" | "failure" = "pending";
       const suite = () => ({
         name: "suite",
@@ -6186,7 +6191,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 : { dispatchedRuns: [] }),
             })),
           dispatchedRuns: ({ headBranch }) =>
-            Effect.sync(() => (headBranch === "fix" ? [suite()] : [])),
+            Effect.suspend(() =>
+              failing-- > 0
+                ? Effect.die("down")
+                : Effect.succeed(headBranch === "fix" ? [suite()] : []),
+            ),
           dispatchedRun: () => Effect.sync(suite),
           activity: () =>
             Effect.succeed({

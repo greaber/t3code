@@ -3302,6 +3302,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   it.effect("lists the head's unfinished workflow runs, and every one started by hand", () =>
     Effect.gen(function* () {
       const url = (id: number) => `https://github.com/acme/web/actions/runs/${id}`;
+      const createdAt = "2026-10-02T11:00:00Z";
       const finishedAt = "2026-10-02T12:00:00Z";
       const unfinished = ["queued", "in_progress", "completed", "action_required", null].map(
         (status, index) => ({ id: index, name: `${status}`, html_url: null, status }),
@@ -3316,7 +3317,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
         html_url: url(run.id),
         head_sha: "abc123",
         event: "workflow_dispatch",
-        updated_at: "2026-10-02T12:00:00Z",
+        created_at: createdAt,
+        updated_at: finishedAt,
       }));
       mockedExecute.mockImplementation(() =>
         Effect.succeed(output(encodeJson({ workflow_runs: [...unfinished, ...dispatched] }))),
@@ -3340,13 +3342,14 @@ layer("GitHubPullRequestApi.layer", (it) => {
           { pullRequestNumbers: [], id: 10, name: "ci", url: url(10) },
         ],
         dispatched: [
-          { name: "ci", status: "pending", url: url(10), attempt: 2, headSha: "abc123" },
+          { name: "ci", status: "pending", url: url(10), attempt: 2, headSha: "abc123", createdAt },
           {
             name: "ci",
             status: "success",
             url: url(11),
             attempt: 1,
             headSha: "abc123",
+            createdAt,
             finishedAt,
           },
           {
@@ -3355,6 +3358,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
             url: url(12),
             attempt: 1,
             headSha: "abc123",
+            createdAt,
             finishedAt,
           },
         ],

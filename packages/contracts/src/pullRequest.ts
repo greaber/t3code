@@ -133,6 +133,7 @@ export const PullRequestDispatchedRun = Schema.Struct({
   /** Rises when the same run is run again. */
   attempt: PositiveInt,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
+  createdAt: Schema.optional(IsoDateTime),
   finishedAt: Schema.optional(IsoDateTime),
 });
 export type PullRequestDispatchedRun = typeof PullRequestDispatchedRun.Type;
