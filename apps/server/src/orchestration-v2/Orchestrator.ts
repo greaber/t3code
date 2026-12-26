@@ -5886,6 +5886,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ...(previous && {
                         resultsSince: previous.resultsSince ?? previous.startedAt,
                       }),
+                      runsSince: startedAt,
                       remarksThrough: startedAt,
                       remarkIds: [],
                       wakes: 0,

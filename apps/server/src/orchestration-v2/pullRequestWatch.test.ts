@@ -11,13 +11,17 @@ import {
   evaluateEndedPullRequestWatch,
   evaluatePullRequestWatch as evaluate,
   owedRunsLeftOut,
+  ownHeadBranch,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
+  withoutLaterRuns,
 } from "./pullRequestWatch.ts";
 
 // These cases read the head once or at one moment, so the no-checks notice never comes due.
 const evaluatePullRequestWatch = (
-  ...args: Parameters<typeof evaluate> extends [...infer Head, number, unknown?] ? Head : never
+  ...args: Parameters<typeof evaluate> extends [...infer Head, number, unknown?, unknown?]
+    ? Head
+    : never
 ) => evaluate(...args, 0);
 
 const STARTED = "2026-10-02T12:00:00.000Z";
@@ -32,6 +36,7 @@ const watch = (overrides: Partial<ThreadPullRequestWatch> = {}): ThreadPullReque
   remarkIds: [],
   conflicting: false,
   wakes: 0,
+  runsSince: STARTED,
   ...overrides,
 });
 
@@ -725,17 +730,21 @@ describe("evaluatePullRequestWatch", () => {
       ...check("gate", status),
       required: true,
     });
-    type Read = Partial<Detail> & { readonly followed?: Parameters<typeof evaluate>[4] };
+    type Read = Partial<Detail> & {
+      readonly followed?: Parameters<typeof evaluate>[4];
+      readonly complete?: boolean;
+    };
     /** Each read's news in turn, from one watch. */
     const follow = (reads: ReadonlyArray<Read>, started = watch()) => {
       let current = started;
-      const told = reads.map(({ followed, ...read }) => {
+      const told = reads.map(({ followed, complete, ...read }) => {
         const report = evaluate(
           current,
           detail({ checks: [gate("success")], ...read }),
           noRemarks,
-          0,
+          Date.parse("2026-10-02T13:00:00.000Z"),
           followed,
+          complete,
         );
         current = report.next;
         return report.changes.flatMap((change) =>
@@ -868,9 +877,100 @@ describe("evaluatePullRequestWatch", () => {
     it("takes runs that finished before its first read as old news, but not a new head's", () => {
       const { told } = follow([
         { dispatchedRuns: [dispatchedRun(1, "failure")] },
-        { headSha: "bbbbbbbbbb", dispatchedRuns: [dispatchedRun(2, "failure")] },
+        { headSha: "bbbbbbbbbb", dispatchedRuns: [dispatchedRun(2, "failure", 1, "bbbbbbbbbb")] },
       ]);
       assert.deepEqual(told, [["checks-passed"], ["checks-passed", "suite 2 failure"]]);
+    });
+
+    const ended = (id: number, finishedAt: string, headSha?: string) => ({
+      ...dispatchedRun(id, "failure", 1, headSha),
+      finishedAt,
+    });
+
+    it("tells runs on earlier commits once, unless they ended before it started", () => {
+      const before = "2026-10-02T11:59:59Z";
+      const since = "2026-10-02T12:01:00Z";
+      const next = { headSha: "bbbbbbbbbb" };
+      const old = [ended(1, before), ended(2, since), ended(3, since, next.headSha)];
+      const all = [...old, ended(4, since), ended(5, since)];
+      const { told, last } = follow([
+        { ...next, dispatchedRuns: [...old, dispatchedRun(4, "pending")] },
+        // Suite 5 was started and ended between two reads.
+        { ...next, dispatchedRuns: all },
+        // Neither a push, nor a list that lacks them for a while, brings any up again.
+        { headSha: "cccccccccc", dispatchedRuns: [], complete: false },
+        { headSha: "dddddddddd", dispatchedRuns: null },
+        { headSha: "eeeeeeeeee", dispatchedRuns: all },
+      ]);
+      assert.deepEqual(told, [
+        ["checks-passed", "suite 2 failure", "suite 3 failure"],
+        ["suite 4 failure", "suite 5 failure"],
+        ["checks-passed"],
+        ["checks-passed"],
+        ["checks-passed"],
+      ]);
+      assert.isFalse(waits(last));
+      // What the host no longer lists need not be kept.
+      const gone = follow([{ headSha: "ffffffffff", dispatchedRuns: [] }], last);
+      assert.deepEqual(gone.last.dispatchedRuns, []);
+    });
+
+    it("tells what ended before the first read of a watch started again", () => {
+      const again = watch({ startedAt: "2026-10-02T12:30:00.500Z", dispatchedRuns: [] });
+      const { told } = follow(
+        [
+          {
+            headSha: "bbbbbbbbbb",
+            dispatchedRuns: [ended(1, "2026-10-02T12:29:59Z"), ended(2, "2026-10-02T12:30:00Z")],
+          },
+        ],
+        { ...again, runsSince: again.startedAt },
+      );
+      assert.deepEqual(told, [["checks-passed", "suite 2 failure"]]);
+    });
+
+    it("does not repeat to a watch saved earlier what it may have told", () => {
+      const { runsSince: _, ...saved } = watch({ headSha: "bbbbbbbbbb", dispatchedRuns: [] });
+      const old = ended(1, "2026-10-02T12:30:00Z");
+      const { told, last } = follow([{ headSha: "bbbbbbbbbb", dispatchedRuns: [old] }], saved);
+      assert.deepEqual(told, [["checks-passed"]]);
+      assert.equal(last.runsSince, "2026-10-02T13:00:00.000Z");
+    });
+
+    it("leaves out what started on the branch after the pull request ended", () => {
+      const at = (id: number, createdAt: string, headSha?: string) => ({
+        ...dispatchedRun(id, "pending", 1, headSha),
+        createdAt,
+      });
+      const runs = [
+        at(1, "2026-10-02T11:00:00Z", "older"),
+        at(2, "2026-10-02T13:00:00Z", "later"),
+        at(3, "2026-10-02T13:00:00Z", "head"),
+      ];
+      const names = (mergedAt: string | null, closedAt: string | null) =>
+        withoutLaterRuns(runs, { headSha: "head", mergedAt, closedAt }).map((each) => each.name);
+      assert.deepEqual(names("2026-10-02T12:00:00Z", null), ["suite 1", "suite 3"]);
+      assert.deepEqual(names(null, "2026-10-02T12:00:00Z"), ["suite 1", "suite 3"]);
+      assert.lengthOf(names(null, null), 3);
+    });
+
+    it("tells a cancellation unless the head itself has the workflow again", () => {
+      const again = { ...dispatchedRun(2, "pending"), name: "suite 1" };
+      const pushed = { headSha: "bbbbbbbbbb", dispatchedRuns: [again] };
+      const { told } = follow([
+        { dispatchedRuns: [dispatchedRun(1, "pending"), again] },
+        { ...pushed, followed: { runs: [dispatchedRun(1, "cancelled")], gone: [] } },
+      ]);
+      assert.deepEqual(told, [["checks-passed"], ["checks-passed", "suite 1 cancelled"]]);
+    });
+
+    it("leaves out a branch that a fork has, whose name can be another one here", () => {
+      const headBranch = "fix";
+      const own = { headBranch, headRepositoryNameWithOwner: "Acme/web" };
+      assert.equal(ownHeadBranch(own, "acme/web"), headBranch);
+      const fork = { headBranch, headRepositoryNameWithOwner: "someone/web" };
+      assert.isUndefined(ownHeadBranch(fork, "acme/web"));
+      assert.isUndefined(ownHeadBranch({ headBranch }, "acme/web"));
     });
 
     it("tells what a watch saved before it followed runs still owed", () => {
@@ -1732,7 +1832,7 @@ describe("pullRequestWatchEndMessage", () => {
     ) =>
       evaluateEndedPullRequestWatch(
         current,
-        { headSha: "aaaaaaaaaa", listed, followed: { runs, gone: [] } },
+        { headSha: "aaaaaaaaaa", listed, complete: true, followed: { runs, gone: [] } },
         now,
       );
 

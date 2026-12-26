@@ -774,9 +774,21 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(fail("runAction"))),
 
-    listDispatchedRuns: (input) =>
-      cli.listHeadWorkflowRuns(input).pipe(
-        Effect.map((runs) => runs.dispatched),
+    listDispatchedRuns: ({ headSha, headBranch, ...repository }) =>
+      Effect.all(
+        [
+          headSha === undefined
+            ? Effect.succeed([])
+            : cli
+                .listHeadWorkflowRuns({ ...repository, headSha })
+                .pipe(Effect.map((runs) => runs.dispatched)),
+          headBranch === undefined
+            ? Effect.succeed([])
+            : cli.listBranchDispatchedRuns({ ...repository, headBranch }),
+        ],
+        { concurrency: 2 },
+      ).pipe(
+        Effect.map((lists) => [...new Map(lists.flat().map((run) => [run.url, run])).values()]),
         Effect.mapError(fail("listDispatchedRuns")),
         // Without access to Actions there is nothing to follow.
         Effect.catchIf(
