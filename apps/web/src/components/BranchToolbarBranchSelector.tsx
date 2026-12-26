@@ -4,6 +4,7 @@ import { ComposerContextLabel } from "./ComposerContextLabel";
 import { useRightPanelStore } from "../rightPanelStore";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  type AtomCommandResult,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
@@ -134,15 +135,13 @@ export function BranchToolbarBranchSelector({
   const composerFloatingLayerProps = useComposerMenuProps();
   const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
-  const stopThreadSession = useAtomCommand(threadEnvironment.stopSession, "thread session stop");
-  const updateThreadMetadata = useAtomCommand(
-    threadEnvironment.updateMetadata,
-    "thread metadata update",
-  );
-  const updateEmptyThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
+  const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
   const switchRef = useAtomCommand(vcsEnvironment.switchRef, {
+    reportFailure: false,
+  });
+  const switchThreadToProject = useAtomCommand(vcsEnvironment.switchThreadToProject, {
     reportFailure: false,
   });
   const readRefs = useAtomCommand(vcsEnvironment.readRefs, {
@@ -194,13 +193,23 @@ export function BranchToolbarBranchSelector({
 
   const readLatestThreadState = () =>
     readThreadShell(threadRef) ??
-    serverThread ?? { runtime: null, worktreePath: activeWorktreePath };
+    serverThread ?? { runtime: null, branch: activeThreadBranch, worktreePath: activeWorktreePath };
+
+  const reportSwitchFailure = (result: AtomCommandResult<unknown, unknown>) => {
+    if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: gt("Failed to switch ref."),
+        description: toBranchActionErrorMessage(squashAtomCommandFailure(result)),
+      }),
+    );
+  };
 
   const setThreadBranch = (
     branch: string | null,
     worktreePath: string | null,
     automatic = false,
-    onMetadataFailure?: () => void,
   ) => {
     if (
       !activeThreadId ||
@@ -222,26 +231,20 @@ export function BranchToolbarBranchSelector({
       );
       return false;
     }
-    if (latest.runtime && worktreePath !== latest.worktreePath) {
-      void stopThreadSession({
-        environmentId,
-        input: { threadId: activeThreadId },
-      });
-    }
     if (hasServerThread) {
-      void (automatic ? updateEmptyThreadMetadata : updateThreadMetadata)({
+      void updateThreadMetadata({
         environmentId,
         input: {
           threadId: activeThreadId,
           branch,
-          worktreePath,
+          // WorktreeBranchSync may already have saved the new branch before Git replied.
+          // This is a label for that checkout, never a request to move the thread back.
+          expectedWorktreePath: worktreePath,
           ...(automatic ? { expectedEmpty: true } : {}),
         },
       }).then((result) => {
-        if (result._tag !== "Success") onMetadataFailure?.();
+        if (!automatic) reportSwitchFailure(result);
       });
-    }
-    if (hasServerThread) {
       onActiveThreadBranchOverrideChange?.(branch);
       return true;
     }
@@ -496,7 +499,14 @@ export function BranchToolbarBranchSelector({
   };
 
   const selectBranch = async (listedRef: VcsRef) => {
-    if (!canUpdateThreadBranch || !branchCwd || !activeProjectCwd || isBranchActionPending) return;
+    if (
+      !canUpdateThreadBranch ||
+      !branchCwd ||
+      !activeProject ||
+      !activeProjectCwd ||
+      isBranchActionPending
+    )
+      return;
     const isCurrentPick = beginBranchPick();
 
     let latest = readLatestThreadState();
@@ -537,7 +547,21 @@ export function BranchToolbarBranchSelector({
       selectionTarget.reuseExistingWorktree &&
       !(selectionTarget.staysInActiveCheckout && canWriteSourceControl)
     ) {
-      setThreadBranch(refName.name, selectionTarget.nextWorktreePath);
+      if (hasServerThread && !selectionTarget.staysInActiveCheckout) {
+        reportSwitchFailure(
+          await updateThreadMetadata({
+            environmentId,
+            input: {
+              threadId,
+              branch: refName.name,
+              worktreePath: selectionTarget.nextWorktreePath,
+              expectedBranch: latest.branch,
+            },
+          }),
+        );
+      } else {
+        setThreadBranch(refName.name, selectionTarget.nextWorktreePath);
+      }
       return;
     }
 
@@ -550,36 +574,39 @@ export function BranchToolbarBranchSelector({
       setOptimisticBranch(selectedBranchName);
       const checkoutKey = pickerCheckoutKey(environmentId, selectionTarget.checkoutCwd);
       pickerCheckouts.set(checkoutKey, null);
-      const checkoutResult = await switchRef({
-        environmentId,
-        input: {
-          cwd: selectionTarget.checkoutCwd,
-          refName: refName.name,
-        },
-      });
+      const movesThread =
+        hasServerThread && selectionTarget.nextWorktreePath !== latest.worktreePath;
+      const input = { cwd: selectionTarget.checkoutCwd, refName: refName.name };
+      // Only a default branch without an existing checkout needs both Git and a move.
+      const checkoutResult =
+        movesThread && latest.worktreePath !== null
+          ? await switchThreadToProject({
+              environmentId,
+              input: {
+                ...input,
+                threadId,
+                projectId: activeProject.id,
+                expectedWorktreePath: latest.worktreePath,
+                expectedBranch: latest.branch,
+              },
+            })
+          : await switchRef({ environmentId, input });
       if (checkoutResult._tag === "Success") {
         const nextBranchName = refName.isRemote
           ? (checkoutResult.value.refName ?? selectedBranchName)
           : selectedBranchName;
         pickerCheckouts.set(checkoutKey, nextBranchName);
         const movesCheckout = selectionTarget.checkoutCwd !== branchCwd;
-        let hold: BranchHold | null = null;
+        // The move saved this branch, and saving it again could undo a later pick.
         const applied =
-          (hasServerThread || isCurrentPick()) &&
-          setThreadBranch(
-            nextBranchName,
-            selectionTarget.nextWorktreePath,
-            false,
-            // A failed move leaves the thread in its old checkout, which never had the new branch.
-            movesCheckout
-              ? () => setBranchHold((current) => (current === hold ? null : current))
-              : undefined,
-          );
+          movesThread ||
+          ((hasServerThread || isCurrentPick()) &&
+            setThreadBranch(nextBranchName, selectionTarget.nextWorktreePath));
         if (applied) {
-          hold = {
+          setBranchHold({
             branch: nextBranchName,
             environmentId,
-            // The thread keeps its old checkout until the metadata update moves it to the new one.
+            // The checkout reply can arrive before the thread's move reaches the event stream.
             checkouts: [
               { cwd: branchCwd, replaces: canonicalActiveBranch },
               ...(movesCheckout
@@ -591,23 +618,14 @@ export function BranchToolbarBranchSelector({
                   ]
                 : []),
             ],
-          };
-          setBranchHold(hold);
+          });
         }
         setOptimisticBranch(applied ? nextBranchName : previousBranch);
         return;
       }
       pickerCheckouts.delete(checkoutKey);
       setOptimisticBranch(previousBranch);
-      if (!isAtomCommandInterrupted(checkoutResult)) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: gt("Failed to switch ref."),
-            description: toBranchActionErrorMessage(squashAtomCommandFailure(checkoutResult)),
-          }),
-        );
-      }
+      reportSwitchFailure(checkoutResult);
     });
   };
 

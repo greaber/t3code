@@ -5,6 +5,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Schema from "effect/Schema";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
@@ -25,6 +26,8 @@ import * as Recovery from "./ProviderRuntimeRecoveryService.ts";
 import { makeRestartAdmission } from "./RestartAdmission.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderTurnStartServiceV2 } from "./ProviderTurnStartService.ts";
+
+const unreadableProjection = Schema.decodeUnknownEffect(Schema.Never)(null);
 
 function running(id: string, overrides: Record<string, unknown> = {}) {
   const threadId = ThreadId.make(id);
@@ -145,7 +148,7 @@ describe("planned provider handoff", () => {
       assert.isUndefined(handoffTurn(running("a", change)));
   });
 
-  function setup(pendingControl = false) {
+  function setup(pendingControl = false, unreadableSession?: string) {
     const projections = [running("a"), running("b")];
     const parkForRestart = vi.fn((turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
       Effect.succeed(turns.length > 0),
@@ -162,9 +165,26 @@ describe("planned provider handoff", () => {
           Layer.succeed(HostProcess.Platform, "linux"),
           Layer.succeed(HostProcess.Environment, { T3CODE_DURABLE_CODEX: "1" }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getRecoveryThreadIds: () => Effect.succeed(projections.map((p) => p.thread.id)),
+            getRecoveryThreadIds: () =>
+              Effect.succeed([
+                ...projections.map((p) => p.thread.id),
+                ...(unreadableSession ? [ThreadId.make("unreadable")] : []),
+              ]),
+            getHostedSessionIds: (id) =>
+              Effect.succeed(
+                id === "unreadable" && unreadableSession
+                  ? [ProviderSessionId.make(unreadableSession)]
+                  : [],
+              ),
             getRuntimeRecoveryProjection: (id) =>
-              Effect.succeed(id === "a" ? running("a") : running("b")),
+              id === "unreadable"
+                ? unreadableProjection.pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProjectionStore.ProjectionStoreReadError({ threadId: id, cause }),
+                    ),
+                  )
+                : Effect.succeed(id === "a" ? running("a") : running("b")),
             getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>() =>
               Effect.succeed({ turnItems: [] } as unknown as ProjectionStore.ProjectionRecords<K>),
           }),
@@ -206,6 +226,18 @@ describe("planned provider handoff", () => {
       assert.equal(parkForRestart.mock.calls.length, 0);
     }).pipe(Effect.provide(service));
   });
+  it.effect.each(["shared-session", "unrelated"])(
+    "an unreadable thread only blocks its own session (%s)",
+    (session) => {
+      const { service, parkForRestart } = setup(false, session);
+      return Effect.gen(function* () {
+        const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+        assert.isDefined(recovery.parkForUpdate);
+        yield* recovery.parkForUpdate;
+        assert.equal(parkForRestart.mock.calls.length, session === "shared-session" ? 0 : 1);
+      }).pipe(Effect.provide(service));
+    },
+  );
   it.effect("reserves before recovery and only reattaches after launcher commit", () => {
     const { service, rejoin } = setup();
     return Effect.gen(function* () {

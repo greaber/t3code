@@ -81,6 +81,20 @@ export class ProviderRuntimeRecoveryError extends Schema.TaggedError<ProviderRun
 
 const isProviderRuntimeRecoveryError = Schema.is(ProviderRuntimeRecoveryError);
 
+const isProjectionReadError = Schema.is(
+  Schema.Union([
+    ProjectionStore.ProjectionStoreReadError,
+    ProjectionStore.ProjectionStoreSetupError,
+  ]),
+);
+
+function isUnreadableProjection(cause: unknown): boolean {
+  while (isProjectionReadError(cause)) {
+    cause = cause.cause;
+  }
+  return Schema.isSchemaError(cause);
+}
+
 const MAX_RESENDS = 3;
 
 export interface RestartQuestion {
@@ -467,12 +481,30 @@ export const make = Effect.gen(function* () {
     return { projection, turns, sessionId: turn.sessionId };
   });
   /** `preserving` also finds sessions that keep their own subagents and work between turns. */
-  const findCandidates = Effect.fnUntraced(function* (preserving: boolean) {
+  const findCandidates = Effect.fnUntraced(function* (
+    preserving: boolean,
+    phase?: "startup" | "shutdown",
+  ) {
     if (!outbox.hasPendingProviderControl) return;
     const groups = new Map<HandoffTurn["sessionId"], HandoffTurn[]>();
     const blocked = new Set<HandoffTurn["sessionId"]>();
     for (const id of yield* projections.getRecoveryThreadIds("restart-continuations")) {
-      const { projection, turns, sessionId } = yield* readThreadWork(id, preserving);
+      const work = yield* readThreadWork(id, preserving).pipe(
+        Effect.catchIf(
+          (cause) => phase !== undefined && isUnreadableProjection(cause),
+          () => Effect.undefined,
+        ),
+      );
+      if (!work) {
+        yield* Effect.logWarning("Skipped an unreadable thread during provider handoff", {
+          threadId: id,
+          phase,
+        });
+        // A shared host must move as a unit. Bindings are readable without decoding the thread.
+        for (const session of yield* projections.getHostedSessionIds(id)) blocked.add(session);
+        continue;
+      }
+      const { projection, turns, sessionId } = work;
       if (sessionId === undefined) {
         if (nonterminalRuns(projection).length > 0)
           for (const session of projection.providerSessions) blocked.add(session.id);
@@ -785,7 +817,7 @@ export const make = Effect.gen(function* () {
   const collectHandoffs = Effect.fn("ProviderRuntimeRecoveryService.collectHandoffs")(
     function* (phase: "startup" | "shutdown") {
       if (!(durable || durableClaude) || !manager?.hasParkedSession || !starter?.rejoin) return;
-      const groups = yield* findCandidates(durableClaude);
+      const groups = yield* findCandidates(durableClaude, phase);
       if (!groups) return;
       const { hasParkedSession } = manager;
       const reserve = Effect.fnUntraced(function* (
@@ -1743,7 +1775,7 @@ export const make = Effect.gen(function* () {
     failedHandoff?: readonly HandoffTurn[],
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    const threadIds = failedHandoff
+    const candidates = failedHandoff
       ? handedThreadIds(failedHandoff)
       : yield* projections
           .getRecoveryThreadIds("runtime")
@@ -1760,42 +1792,78 @@ export const make = Effect.gen(function* () {
     const stoppedThisPass = new Map<string, RecoverySession>(
       failedHandoff?.map((turn) => [turn.sessionId, turn.session] as const),
     );
+    const threadIds = [...candidates];
+    const scheduled = new Set(threadIds);
     const grouped = trigger === "shutdown" && threadIds.length > 1;
     const groupSize = grouped ? 32 : 1;
-    for (let offset = 0; offset < threadIds.length; offset += groupSize) {
+    for (let offset = 0; offset < threadIds.length;) {
+      const group = threadIds.slice(offset, offset + groupSize);
+      offset += group.length;
       const cancelledEffectIds: string[] = [];
       // Read and decide on the writer so shared sessions see earlier updates in this group.
       const reconcileGroup = Effect.gen(function* () {
-        for (const threadId of threadIds.slice(offset, offset + groupSize)) {
+        for (const threadId of group) {
           if (kept.has(threadId)) continue;
-          const projection = yield* projections.getRuntimeRecoveryProjection(threadId).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
+          const reconciled = yield* Effect.gen(function* () {
+            const projection = yield* projections.getRuntimeRecoveryProjection(threadId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId,
+                    cause,
+                  }),
+              ),
+            );
+            const enabled =
+              !failedHandoff?.some(
+                (turn) => turn.threadId === threadId && turn.requests.length > 0,
+              ) &&
+              continueAfterRestart !== null &&
+              resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
+                .continueThreadsAfterServerUpdate;
+            const result = yield* reconcileProjection(
+              {
+                ...projection,
+                providerSessions: projection.providerSessions.filter(
+                  (session) => !preserved.has(session.id),
+                ),
+              },
+              trigger,
+              enabled,
+              stoppedThisPass,
+            );
+            return { projection, result };
+          }).pipe(
+            Effect.catchIf(
+              (error) =>
+                error.operation === "read-projections" && isUnreadableProjection(error.cause),
+              () =>
+                Effect.logWarning("Skipped an unreadable thread during runtime recovery", {
                   threadId,
-                  cause,
-                }),
+                }).pipe(Effect.as(undefined)),
             ),
           );
-          const enabled =
-            !failedHandoff?.some(
-              (turn) => turn.threadId === threadId && turn.requests.length > 0,
-            ) &&
-            continueAfterRestart !== null &&
-            resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
-              .continueThreadsAfterServerUpdate;
-          const result = yield* reconcileProjection(
-            {
-              ...projection,
-              providerSessions: projection.providerSessions.filter(
-                (session) => !preserved.has(session.id),
+          if (!reconciled) {
+            if (failedHandoff) continue;
+            const siblings = yield* projections.getNextRecoveryThreadIds(threadId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId,
+                    cause,
+                  }),
               ),
-            },
-            trigger,
-            enabled,
-            stoppedThisPass,
-          );
+            );
+            for (const sibling of siblings) {
+              if (scheduled.has(sibling)) continue;
+              scheduled.add(sibling);
+              threadIds.push(sibling);
+            }
+            continue;
+          }
+          const { projection, result } = reconciled;
           for (const session of projection.providerSessions) {
             if (session.status !== "stopped" && session.status !== "error") {
               stoppedThisPass.set(session.id, session);

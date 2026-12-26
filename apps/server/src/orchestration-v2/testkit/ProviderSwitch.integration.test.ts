@@ -5020,6 +5020,88 @@ describe("orchestration v2 provider switching", () => {
           projection.providerSessions.map((candidate) => [candidate.id, candidate.status]),
           [[session!.id, "ready"]],
         );
+
+        if (change !== "worktree") return;
+        const move = {
+          threadId,
+          projectId: projection.thread.projectId,
+          expectedWorktreePath: cwd,
+          expectedBranch: projection.thread.branch,
+        };
+        const refused = yield* orchestrator
+          .moveThreadToProject({
+            ...move,
+            commandId: CommandId.make("command:worktree:busy"),
+            checkout: Effect.die("a busy session must prevent Git from running"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused._tag, "OrchestratorDispatchError");
+        yield* Ref.set(backgroundWork, false);
+        const failed = yield* orchestrator
+          .moveThreadToProject({
+            ...move,
+            commandId: CommandId.make("command:worktree:dirty"),
+            checkout: Effect.fail("local edits" as const),
+          })
+          .pipe(Effect.flip);
+        assert.equal(failed, "local edits");
+
+        // A provider can report new background work during Git even while intake is locked.
+        const lateWork = yield* orchestrator
+          .moveThreadToProject({
+            ...move,
+            commandId: CommandId.make("command:worktree:late-work"),
+            checkout: Ref.set(backgroundWork, true).pipe(Effect.as({ refName: "main" })),
+          })
+          .pipe(Effect.flip);
+        assert.equal(lateWork._tag, "OrchestratorDispatchError");
+        yield* Ref.set(backgroundWork, false);
+        const unchanged = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(unchanged.thread.worktreePath, cwd);
+        assert.deepEqual(unchanged.providerSessions, projection.providerSessions);
+
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const switching = yield* Effect.forkChild(
+          orchestrator.moveThreadToProject({
+            ...move,
+            commandId: CommandId.make("command:worktree:checkout"),
+            checkout: Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as({ refName: "local-main" }),
+            ),
+          }),
+        );
+        yield* Deferred.await(started);
+        const send = yield* Effect.forkChild(
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:worktree:concurrent-send"),
+            threadId,
+            messageId: MessageId.make("message:worktree:concurrent-send"),
+            text: "After checkout",
+            attachments: [],
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            dispatchMode: { type: "start_immediately" },
+          }),
+          { startImmediately: true },
+        );
+        // The socket disconnects after Git starts, while another client is sending a turn.
+        switching.interruptUnsafe();
+        const during = yield* orchestrator.getThreadProjection(threadId);
+        const sentEarly = send.pollUnsafe();
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.await(switching);
+        const sent = yield* Fiber.join(send);
+        assert.equal(during.thread.worktreePath, cwd);
+        assert.isUndefined(sentEarly);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.thread.worktreePath, null);
+        assert.equal(after.thread.branch, "local-main");
+        assert.equal(after.runs.length, projection.runs.length + 1);
+        assert.isAbove(sent.sequence, 0);
       }).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(

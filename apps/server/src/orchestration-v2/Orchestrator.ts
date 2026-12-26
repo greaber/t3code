@@ -495,6 +495,14 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+  readonly moveThreadToProject: <E>(input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly projectId: ProjectId;
+    readonly expectedWorktreePath: string;
+    readonly expectedBranch: string | null;
+    readonly checkout: Effect.Effect<{ readonly refName: string | null }, E>;
+  }) => Effect.Effect<{ readonly refName: string | null }, E | OrchestratorV2Error>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -17972,6 +17980,60 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   };
 
+  const moveThreadToProject: OrchestratorV2Shape["moveThreadToProject"] = Effect.fn(
+    "Orchestrator.moveThreadToProject",
+  )(function (input) {
+    const { threadId, commandId, expectedBranch } = input;
+    const command = {
+      type: "thread.metadata.update",
+      commandId,
+      threadId,
+      expectedBranch,
+      worktreePath: null,
+    } as const;
+    const move = Effect.gen(function* () {
+      const { thread, runs } = yield* projectionStore
+        .getThreadRecords(threadId, ["runs"])
+        .pipe(mapDispatchError(command));
+      if (
+        thread.projectId !== input.projectId ||
+        thread.worktreePath !== input.expectedWorktreePath
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId,
+          commandType: command.type,
+          cause: "The thread changed workspaces before checkout.",
+        });
+      }
+      if (runs.some(isLiveRun)) {
+        return yield* new OrchestratorDispatchError({
+          commandId,
+          commandType: command.type,
+          cause: "Stop the current turn to switch worktrees.",
+        });
+      }
+      // Decide without committing so a busy session protects the shared checkout. Do not pass
+      // expectedWorktreePath to dispatch: it signals a handoff allowed to end its own turn.
+      yield* dispatchOnce(command, [], undefined);
+      // The client can disappear during Git. Keep intake closed through the commit, using Git's
+      // actual local name (a remote ref may already be tracked under a different name).
+      return yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const result = yield* input.checkout;
+          yield* dispatchCommandWithReceipt({ ...command, branch: result.refName });
+          return result;
+        }),
+      );
+    });
+    return threadDispatch.withLock(
+      threadId,
+      effectOutbox.restartAdmission?.track(
+        move,
+        Effect.failSync(() => new OrchestratorRestartPendingError({ commandId })),
+      ) ?? move,
+    );
+  });
+
   // Follow-up intake and Stop serialize on the parent before taking the child lock.
   const withSubagentParentLock = <A, E, R>(threadId: ThreadId, dispatch: Effect.Effect<A, E, R>) =>
     appOwnedSubagentParentThreadId(threadId).pipe(
@@ -18782,6 +18844,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    moveThreadToProject,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,

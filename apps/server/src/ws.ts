@@ -3792,6 +3792,98 @@ export const layerWsRpc = (
             Effect.andThen(gitWorkflow.switchRef(input)),
             Effect.tap(() => vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)),
           ),
+        [WS_METHODS.vcsSwitchThreadToProject]: Effect.fn("ws.vcsSwitchThreadToProject")(
+          function* (input) {
+            const operation = "GitWorkflowService.switchThreadToProject";
+            const failure = (detail: string) =>
+              new GitCommandError({
+                operation,
+                command: "git checkout",
+                cwd: input.cwd,
+                detail,
+              });
+            yield* startup.awaitCommandReady.pipe(
+              Effect.mapError(() => failure("The server is not ready to switch worktrees.")),
+            );
+            const commandId = yield* serverCommandId("switch-thread-to-project");
+            let checkoutStarted = false;
+            const guard = assertCheckoutIdle(operation, input.cwd).pipe(
+              Effect.provideService(ProjectService.ProjectService, projectService),
+              Effect.provideService(
+                ThreadManagementService.ThreadManagementService,
+                threadManagement,
+              ),
+              Effect.provideService(GitWorkflowService.GitWorkflowService, gitWorkflow),
+            );
+            return yield* gitWorkflow
+              .switchRef(input, (checkout) =>
+                orchestrationEngine
+                  .moveThreadToProject({
+                    ...input,
+                    commandId,
+                    checkout: Effect.gen(function* () {
+                      const project = yield* projectStore
+                        .get(input.projectId)
+                        .pipe(
+                          Effect.mapError(() => failure("Could not read the thread's project.")),
+                        );
+                      if (Option.isNone(project) || project.value.workspaceRoot !== input.cwd) {
+                        return yield* failure(
+                          "The project checkout changed. Choose the branch again.",
+                        );
+                      }
+                      yield* guard;
+                      checkoutStarted = true;
+                      return yield* checkout;
+                    }),
+                  })
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      cause._tag === "GitCommandError"
+                        ? cause
+                        : failure(
+                            userFacingDispatchErrorMessage(cause) ??
+                              "Could not move the thread to the project.",
+                          ),
+                    ),
+                    // A hook can fail after HEAD moves, or the session can become busy during Git.
+                    // Read HEAD under the checkout lease. Switching back could overwrite new work.
+                    Effect.catch((error) =>
+                      !checkoutStarted
+                        ? Effect.fail(error)
+                        : gitWorkflow.currentBranch(input.cwd).pipe(
+                            Effect.match({
+                              onFailure: () => "The project checkout may have changed.",
+                              onSuccess: (branch) =>
+                                branch === null
+                                  ? "The project checkout is not on a branch."
+                                  : `Project checkout is on ${branch}.`,
+                            }),
+                            Effect.flatMap((status) =>
+                              Effect.fail(
+                                new GitCommandError({
+                                  ...error,
+                                  detail: `${status} ${error.detail}`,
+                                }),
+                              ),
+                            ),
+                          ),
+                    ),
+                  ),
+              )
+              .pipe(
+                Effect.onExit((exit) => {
+                  if (!checkoutStarted) return Effect.void;
+                  // A full refresh can auto-pull into a checkout whose move just failed.
+                  if (exit._tag === "Failure")
+                    return vcsStatusBroadcaster
+                      .refreshLocalStatus(input.cwd)
+                      .pipe(Effect.ignoreCause({ log: true }));
+                  return vcsStatusBroadcaster.refreshAfterCheckout(input.cwd);
+                }),
+              );
+          },
+        ),
         [WS_METHODS.vcsInit]: (input) =>
           vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),

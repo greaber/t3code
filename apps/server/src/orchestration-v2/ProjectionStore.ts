@@ -101,6 +101,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -949,16 +950,18 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
-  readonly getHostedSessionIds: () => Effect.Effect<
-    ReadonlyArray<ProviderSessionId>,
-    ProjectionStoreV2Error
-  >;
+  readonly getHostedSessionIds: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ProviderSessionId>, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
       readonly include?: ReadonlyArray<string>;
       readonly exclude?: ReadonlyArray<string>;
     },
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  readonly getNextRecoveryThreadIds: (
+    threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly getUnreadableThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
@@ -5274,13 +5277,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
         const rows = yield* sql<{
+          readonly thread_id: string;
           readonly payload_json: string;
           readonly run_id: string;
           readonly completed_at: string | null;
           readonly failure_payload_json: string;
           readonly last_error: string | null;
         }>`
-          SELECT t.payload_json, r.run_id, r.completed_at,
+          SELECT t.thread_id, t.payload_json, r.run_id, r.completed_at,
             item.payload_json AS failure_payload_json,
             (
               SELECT json_extract(session.payload_json, '$.lastError')
@@ -5372,8 +5376,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         `;
         const candidates: Array<ProjectionLimitRecoveryCandidate> = [];
         for (const row of rows) {
-          const thread = yield* decodeThreadPayload(row.payload_json);
-          const item = yield* decodeTurnItemPayload(row.failure_payload_json);
+          const decoded = yield* Effect.all([
+            decodeThreadPayload(row.payload_json),
+            decodeTurnItemPayload(row.failure_payload_json),
+          ]).pipe(Effect.option);
+          if (Option.isNone(decoded)) {
+            yield* Effect.logWarning("Skipped an unreadable thread during usage-limit recovery", {
+              threadId: row.thread_id,
+            });
+            continue;
+          }
+          const [thread, item] = decoded.value;
           const summary = threadErrorSummary(
             item.type === "error" ? item.failure : null,
             row.last_error,
@@ -5431,10 +5444,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     // A replacement may have recorded the session as stopped and then exited before retiring
     // the host. Include stopped sessions even when no thread is eligible for recovery anymore.
     const getHostedSessionIds = Effect.fn("ProjectionStore.getHostedSessionIds")(
-      function* () {
+      function* (threadId?: ThreadId) {
         const rows = yield* sql<{ provider_session_id: string }>`
           SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions
           WHERE driver IN ('codex', 'claudeAgent')
+          ${
+            threadId === undefined
+              ? sql``
+              : sql`AND provider_session_id IN (
+            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+            WHERE thread_id = ${threadId}
+          )`
+          }
         `;
         return rows.map((row) => ProviderSessionId.make(row.provider_session_id));
       },
@@ -5652,6 +5673,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ORDER BY updated_at ASC, thread_id ASC
         `;
         return rows.map((row) => ThreadId.make(row.thread_id));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    // Runtime recovery picks the first non-deleted binding per session. A newer build may have
+    // written that thread in a format we cannot read, without changing its siblings.
+    const getNextRecoveryThreadIds = Effect.fn("ProjectionStore.getNextRecoveryThreadIds")(
+      function* (threadId: ThreadId) {
+        const rows = yield* sql<{ readonly thread_id: string | null }>`
+          SELECT DISTINCT (
+            SELECT sibling.thread_id
+            FROM orchestration_v2_projection_provider_session_bindings AS sibling
+            JOIN orchestration_v2_projection_threads AS threads ON threads.thread_id = sibling.thread_id
+            WHERE sibling.provider_session_id = binding.provider_session_id
+              AND sibling.thread_id > binding.thread_id AND threads.deleted_at IS NULL
+            ORDER BY sibling.thread_id LIMIT 1
+          ) AS thread_id
+          FROM orchestration_v2_projection_provider_session_bindings AS binding
+          JOIN orchestration_v2_projection_provider_sessions AS session
+            ON session.provider_session_id = binding.provider_session_id
+          WHERE binding.thread_id = ${threadId} AND session.status <> 'stopped'
+        `;
+        return rows.flatMap((row) =>
+          row.thread_id === null ? [] : [ThreadId.make(row.thread_id)],
+        );
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -10849,6 +10895,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getHostedSessionIds: readOnReader(getHostedSessionIds),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
+      getNextRecoveryThreadIds: readOnReader(getNextRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),

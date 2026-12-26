@@ -50,6 +50,7 @@ import {
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
+  updateThreadMetadata,
 } from "./commands.ts";
 
 const layerTestRandom = Layer.succeed(
@@ -167,6 +168,51 @@ describe("V2 environment commands", () => {
       expect(commands).toEqual([
         { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
         { type: "queue.resume", commandId: "resume-queue", threadId },
+      ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each([{ worktreePath: "/checkout/feature" }, { worktreePath: null }])(
+    "saving a branch tolerates the server syncing it first in checkout $worktreePath",
+    ({ worktreePath }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        yield* updateThreadMetadata({
+          threadId: v2ThreadId,
+          commandId: CommandId.make("save-branch"),
+          branch: "feature",
+          expectedWorktreePath: worktreePath,
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(commands).toEqual([
+          {
+            type: "thread.metadata.update",
+            commandId: "save-branch",
+            threadId: v2ThreadId,
+            branch: "feature",
+            expectedWorktreePath: worktreePath,
+          },
+        ]);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("a failed checkout can only move the thread back from the branch it picked", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      yield* updateThreadMetadata({
+        threadId: v2ThreadId,
+        expectedBranch: "main",
+        branch: "feature",
+        worktreePath: "/checkout/feature",
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(commands).toMatchObject([
+        {
+          type: "thread.metadata.update",
+          branch: "feature",
+          expectedBranch: "main",
+          worktreePath: "/checkout/feature",
+        },
       ]);
     }).pipe(Effect.provide(layerTestRandom)),
   );

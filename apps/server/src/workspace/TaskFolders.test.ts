@@ -31,6 +31,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
+import { discoverFolders } from "./WorkspaceFolders.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
@@ -153,6 +154,35 @@ const withState = <A, E>(
   const state: TaskFoldersTestState = { workspaceRoot: "/unset", trackedFolders: [], thread: null };
   return test(state).pipe(Effect.provide(layerFor(state, policy)), Effect.scoped);
 };
+
+it.effect("plans a new worktree while a cancelled background scan still holds its read", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      state.workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-worktree-plan-" });
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const scan = yield* discoverFolders("/blocked").pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as("{}"),
+            ),
+        }),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      yield* Fiber.interrupt(scan);
+      const plan = yield* taskFolders
+        .plan({ projectId })
+        .pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+      assert.isNull(plan);
+    }),
+  ),
+);
 
 it.live("lays a plain wrapper out as links around its repositories' worktrees", () =>
   withState((state) =>

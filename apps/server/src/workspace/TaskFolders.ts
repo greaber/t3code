@@ -56,7 +56,7 @@ import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
-import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
+import { projectFolders, parseGitmodulesPaths, withThreadFolderScan } from "./WorkspaceFolders.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
@@ -635,7 +635,7 @@ const make = Effect.gen(function* () {
     const project = yield* readProject("plan", input.projectId);
     const projectRoot = path.resolve(project.workspaceRoot);
     const classified = yield* Effect.forEach(
-      yield* trackedFolders(project),
+      yield* trackedFolders(project).pipe(withThreadFolderScan),
       (folder) => {
         const folderPath = path.resolve(folder.path);
         return Effect.all([isRepository(folderPath), isSubmodule(folderPath)]).pipe(
@@ -1899,7 +1899,9 @@ const make = Effect.gen(function* () {
     } else if (!(yield* exists(taskFolder.projectPath))) {
       const project = yield* readProject("create", taskFolder.projectId);
       const tracked = yield* Effect.filter(
-        (yield* trackedFolders(project)).map((folder) => path.resolve(folder.path)),
+        (yield* trackedFolders(project).pipe(withThreadFolderScan)).map((folder) =>
+          path.resolve(folder.path),
+        ),
         isRepository,
       );
       // A recorded repository the project no longer tracks still gets its worktree, never a link.

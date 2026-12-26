@@ -5,7 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   restoreEarlyLinuxDeviceScaleFactor,
   resolveEarlyLinuxPasswordStorePreference,
-  resolveLinuxDisableFeaturesSwitch,
+  resolveDisableFeaturesSwitch,
 } from "./DesktopEarlyElectronStartup.ts";
 
 describe("DesktopEarlyElectronStartup", () => {
@@ -52,7 +52,7 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "auto");
   });
 
-  describe("resolveLinuxDisableFeaturesSwitch", () => {
+  describe("resolveDisableFeaturesSwitch", () => {
     const hyprland = { XDG_CURRENT_DESKTOP: "Hyprland", XDG_SESSION_TYPE: "wayland" };
     const releaseCommits: Record<string, string> = {
       "0.48.0": "5ee35f914f921e5696030698e74fb5566a804768",
@@ -71,6 +71,7 @@ describe("DesktopEarlyElectronStartup", () => {
           ...overrides,
         });
     const brokenHyprland = {
+      platform: "linux" as const,
       env: hyprland,
       ozonePlatform: "wayland",
       enableFeatures: null,
@@ -78,13 +79,38 @@ describe("DesktopEarlyElectronStartup", () => {
       readHyprctlVersionJson: hyprctlVersion("0.48.1"),
     };
 
+    it.each(["darwin", "win32", "linux"] as const)(
+      "keeps the system input level unchanged on %s",
+      (platform) => {
+        const session = {
+          ...brokenHyprland,
+          platform,
+          ozonePlatform: null,
+          disableFeatures: "Foo",
+        };
+        assert.equal(resolveDisableFeaturesSwitch(session), "Foo,WebRtcAllowInputVolumeAdjustment");
+        assert.isNull(
+          resolveDisableFeaturesSwitch({
+            ...session,
+            enableFeatures: "WebRtcAllowInputVolumeAdjustment",
+          }),
+        );
+        assert.isNull(
+          resolveDisableFeaturesSwitch({
+            ...session,
+            disableFeatures: "Foo,WebRtcAllowInputVolumeAdjustment",
+          }),
+        );
+      },
+    );
+
     it.each(["0.48.0", "0.50.1"])("disables the color manager on Hyprland %s", (version) => {
       assert.equal(
-        resolveLinuxDisableFeaturesSwitch({
+        resolveDisableFeaturesSwitch({
           ...brokenHyprland,
           readHyprctlVersionJson: hyprctlVersion(version),
         }),
-        "WaylandWpColorManagerV1",
+        "WebRtcAllowInputVolumeAdjustment,WaylandWpColorManagerV1",
       );
     });
 
@@ -96,8 +122,8 @@ describe("DesktopEarlyElectronStartup", () => {
       },
     ])("detects Hyprland via $label", ({ env }) => {
       assert.equal(
-        resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, env }),
-        "WaylandWpColorManagerV1",
+        resolveDisableFeaturesSwitch({ ...brokenHyprland, env }),
+        "WebRtcAllowInputVolumeAdjustment,WaylandWpColorManagerV1",
       );
     });
 
@@ -120,12 +146,13 @@ describe("DesktopEarlyElectronStartup", () => {
         enableFeatures: "*WaylandWpColorManagerV1<Study.Group:mode/strict",
       },
     ])("skips the Hyprland probe for $label", (overrides) => {
-      assert.isNull(
-        resolveLinuxDisableFeaturesSwitch({
+      assert.equal(
+        resolveDisableFeaturesSwitch({
           ...brokenHyprland,
           ...overrides,
           readHyprctlVersionJson: () => assert.fail("hyprctl should not run"),
         }),
+        [overrides.disableFeatures, "WebRtcAllowInputVolumeAdjustment"].filter(Boolean).join(","),
       );
     });
   });
