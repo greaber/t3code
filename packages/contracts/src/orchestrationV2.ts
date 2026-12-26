@@ -3816,6 +3816,7 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Struct({
         headSha: Schema.NullOr(TrimmedNonEmptyString),
         runs: Schema.Array(WatchedWorkflowRun),
+        unlisted: Schema.optional(Schema.Literal(true)),
       }),
     ),
     link: Schema.optional(

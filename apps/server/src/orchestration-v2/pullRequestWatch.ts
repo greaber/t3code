@@ -125,7 +125,8 @@ function evaluateDispatchedRuns(input: {
       seen?.attempt === attempt
         ? seen.owed
         : pending ||
-          (known !== undefined && !(watch.awaitingBaseline === "all" && watch.headSha === null)) ||
+          seen !== undefined ||
+          (known !== undefined && !watch.awaitingRunBaseline) ||
           headMoved ||
           // Finished before the first read is old news, unless the watch owed it by name before it
           // followed runs.
@@ -202,7 +203,7 @@ export function evaluateEndedPullRequestWatch(
   const readUrls = new Set([...(listed ?? []), ...read.followed.runs].map((run) => run.url));
   const allRead = (next ?? []).every((run) => !run.owed || readUrls.has(run.url));
   const expired = waiting > 0 && age >= (allRead ? ENDED_RUNS_LIMIT_MS : 2 * ENDED_RUNS_LIMIT_MS);
-  const { runsUnlisted: _, ...rest } = watch;
+  const { runsUnlisted: _, awaitingRunBaseline, ...rest } = watch;
   return {
     next: {
       ...rest,
@@ -214,6 +215,7 @@ export function evaluateEndedPullRequestWatch(
       checksPending: false,
       ...(next !== undefined && { dispatchedRuns: next }),
       ...(runsUnlisted && { runsUnlisted }),
+      ...(awaitingRunBaseline && listed === null && { awaitingRunBaseline }),
     },
     change,
     waiting,
@@ -280,7 +282,8 @@ export function evaluatePullRequestWatch(
   // A watch saved before it followed runs owes them by name. A name the checks lack may be such a
   // run, so it stays owed until a list succeeds and counts for nothing else.
   const unlisted =
-    detail.dispatchedRuns !== undefined && watch.dispatchedRuns === undefined
+    detail.dispatchedRuns !== undefined &&
+    (watch.dispatchedRuns === undefined || watch.awaitingRunBaseline)
       ? owedChecks.filter((name) => !checks.some((check) => check.name === name))
       : [];
   const owedBefore = owedChecks.filter((name) => !unlisted.includes(name));
@@ -512,6 +515,7 @@ export function evaluatePullRequestWatch(
       checksAwaitedSince,
       checksPending,
       ...(dispatched.next !== undefined && { dispatchedRuns: dispatched.next }),
+      ...(watch.awaitingRunBaseline && headRuns === null && { awaitingRunBaseline: true }),
       ...(watch.until !== undefined && { until: watch.until }),
     },
     runsWaiting: dispatched.waiting,

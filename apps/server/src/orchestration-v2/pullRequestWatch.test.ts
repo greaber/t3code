@@ -835,10 +835,12 @@ describe("evaluatePullRequestWatch", () => {
     it("reports an explicitly requested cancellation without replaying unrelated results", () => {
       const current = watch({
         awaitingBaseline: "all",
+        awaitingRunBaseline: true,
         dispatchedRuns: [{ url: run(1), attempt: 1, owed: true, explicit: true }],
       });
       const { told } = follow(
         [
+          { dispatchedRuns: null },
           {
             dispatchedRuns: [{ ...dispatchedRun(2, "success"), name: "suite 1" }],
             followed: { runs: [dispatchedRun(1, "cancelled", 1, "earlier")], gone: [] },
@@ -846,7 +848,22 @@ describe("evaluatePullRequestWatch", () => {
         ],
         current,
       );
-      assert.deepEqual(told, [["suite 1 cancelled"]]);
+      assert.deepEqual(told, [[], ["suite 1 cancelled"]]);
+    });
+
+    it("reports a newer attempt that finished before the first successful listing", () => {
+      const current = watch({
+        awaitingRunBaseline: true,
+        dispatchedRuns: [{ url: run(1), attempt: 1, owed: true, explicit: true }],
+      });
+      const { told } = follow(
+        [{ dispatchedRuns: [dispatchedRun(1, "failure", 2), dispatchedRun(2, "success")] }],
+        current,
+      );
+      assert.deepEqual(
+        told.flat().filter((item) => item.includes("suite")),
+        ["suite 1 failure"],
+      );
     });
 
     it("knows a run's commit even when the head's list leaves the run out", () => {

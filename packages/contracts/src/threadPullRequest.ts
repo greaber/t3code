@@ -148,6 +148,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
       }),
     ),
   ),
+  /** Explicit URLs are known before the first successful list of runs on the head. */
+  awaitingRunBaseline: Schema.optional(Schema.Literal(true)),
   /** Reject reads started before a run was added without invalidating queued PR notifications. */
   runRevision: Schema.optional(PositiveInt),
   /** When the PR merged or closed. The watch stays on after that only for the runs it owes. */

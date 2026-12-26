@@ -1023,6 +1023,10 @@ function followingRuns(
     return watch;
   const next = {
     ...watch,
+    ...(watch.dispatchedRuns === undefined &&
+      (!endedRuns || endedRuns.unlisted) && {
+        awaitingRunBaseline: true as const,
+      }),
     dispatchedRuns: [...known.values()],
     runRevision: (watch.runRevision ?? 0) + 1,
   };
@@ -1037,6 +1041,7 @@ function followingRuns(
       passedChecks: [],
       conflicting: false,
     }),
+    ...(endedRuns.unlisted && { runsUnlisted: true }),
     endedAt: watch.endedAt ?? now,
     checksPending: false,
   };
@@ -5890,9 +5895,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         ? existing.endedWatch.awaitingBaseline
                         : "all",
                       ...(existing.endedWatch?.dispatchedRuns !== undefined && {
-                        dispatchedRuns: existing.endedWatch.dispatchedRuns.filter(
-                          (run) => !existing.endedWatch?.stopped || !run.owed,
-                        ),
+                        dispatchedRuns: existing.endedWatch.dispatchedRuns,
+                        ...(existing.endedWatch.awaitingRunBaseline && {
+                          awaitingRunBaseline: true as const,
+                        }),
                       }),
                       ...(existing.endedWatch?.owedChecks !== undefined && {
                         owedChecks: existing.endedWatch.owedChecks,

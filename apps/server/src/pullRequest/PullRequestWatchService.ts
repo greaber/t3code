@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { workflowRunKey } from "../orchestration-v2/pullRequestWatch.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   resolveTarget,
@@ -152,7 +153,8 @@ const make = Effect.gen(function* () {
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;
     const reference = { projectId: thread.projectId, ...target };
-    let requested: PullRequestDispatchedRun | undefined;
+    let pending: WatchedWorkflowRun | undefined;
+    let finishedRun: PullRequestDispatchedRun | undefined;
     if (watching && input.runUrl !== undefined) {
       const url = workflowRunUrl(target, input.runUrl);
       if (url === null) {
@@ -162,18 +164,24 @@ const make = Effect.gen(function* () {
             "Pass a GitHub Actions run URL from the PR's repository, ending in /actions/runs/<id>.",
         });
       }
-      requested = yield* pullRequests.dispatchedRun({ ...reference, url });
+      const requested = yield* pullRequests.dispatchedRun({ ...reference, url });
+      // If the watch already owes this result, leave delivery to the reactor, even if the run
+      // finished between sweeps. Returning it here too would report the same result twice.
+      const owed = before?.watch?.dispatchedRuns?.some(
+        (run) => run.owed && workflowRunKey(run.url) === workflowRunKey(url),
+      );
+      if (requested.status === "pending" || owed) {
+        pending = { url: requested.url, attempt: requested.attempt };
+      } else {
+        finishedRun = requested;
+      }
     }
-    const pending =
-      requested?.status === "pending"
-        ? { url: requested.url, attempt: requested.attempt }
-        : undefined;
     const result = (watch: ThreadPullRequestWatch | undefined) => ({
       ...target,
       watching: watch !== undefined,
       wasWatching,
       trackedRuns: trackedRuns(watch),
-      ...(requested && !pending && { finishedRun: requested }),
+      ...(finishedRun && { finishedRun }),
     });
     const setWatch = (
       extra: Partial<Extract<OrchestrationV2Command, { type: "thread.pull-request.watch" }>>,
@@ -212,29 +220,44 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => undefined),
       );
       const headSha = ended?.headSha ?? before?.watch?.headSha ?? null;
-      const listed =
-        requested || !ended?.headSha
-          ? []
-          : yield* pullRequests
-              .dispatchedRuns({ ...reference, headSha: ended.headSha })
-              .pipe(Effect.orElseSucceed(() => undefined));
-      const runs = (listed ?? []).flatMap(({ status, url, attempt }) =>
-        status === "pending" ? [{ url, attempt }] : [],
-      );
-      if (pending || runs.length > 0) yield* setWatch({ endedRuns: { headSha, runs } });
+      const listed = !ended?.headSha
+        ? []
+        : yield* pullRequests
+            .dispatchedRuns({ ...reference, headSha: ended.headSha })
+            .pipe(Effect.orElseSucceed(() => undefined));
+      const runs = (listed ?? []).flatMap(({ status, url, attempt }) => {
+        if (status !== "pending") return [];
+        // The list can trail a direct read of the same attempt.
+        if (
+          finishedRun &&
+          attempt <= finishedRun.attempt &&
+          workflowRunKey(url) === workflowRunKey(finishedRun.url)
+        )
+          return [];
+        return [{ url, attempt }];
+      });
+      const runsUnread = !ended || !listed;
+      if (pending || runs.length > 0) {
+        yield* setWatch({
+          endedRuns: { headSha, runs, ...(ended?.headSha && !listed && { unlisted: true }) },
+        });
+      }
       return {
         ...result(watchedLink(yield* requireThread(thread.id))?.watch),
         state,
-        ...(!requested && (!ended || !listed) && { runsUnread: true }),
+        ...(runsUnread && { runsUnread }),
       };
     });
-    // A closed snapshot still gets a read below, since the PR may have reopened.
-    if (watching && before?.snapshot?.state === "merged") return yield* alreadyEnded("merged");
+    // A snapshot can precede the watch's merge pass. Let that pass deliver the merge and
+    // scan the final head when an agent adds a run. A closed PR may have reopened.
+    const active = wasWatching && before.watch?.endedAt === undefined;
+    if (watching && before?.snapshot?.state === "merged" && !(active && input.runUrl))
+      return yield* alreadyEnded("merged");
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
     // A watch that outlived its PR says nothing about whether the PR reopened.
-    if (watching && (!wasWatching || before.watch?.endedAt !== undefined)) {
+    if (watching && !active) {
       const read = yield* pullRequests
         .summary(
           {

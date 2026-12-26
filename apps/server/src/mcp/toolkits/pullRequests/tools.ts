@@ -417,7 +417,7 @@ const WatchPullRequestInput = Schema.Struct({
 
 const WatchPullRequestTool = Tool.make("watch_pull_request", {
   description:
-    "Link and watch a PR across wakes. Wakes on failed checks, required checks passing, new comments/reviews, conflicts and merge/close unless via your CLI. Handle old comments first. Pass runUrl for each GitHub Actions run you start, even after a push or merge. Only manual runs on the head are discovered automatically. Each trackedRuns entry wakes you when done, even after merge. On ended PRs only unfinished runs count. Check merge readiness yourself. End your turn only to wait.",
+    "Link and watch a PR across wakes. Wakes on failed checks, required checks passing, new comments/reviews, conflicts and merge/close unless via your CLI. Handle old comments first. Pass runUrl for each GitHub Actions run you await, even after a push or merge. Only manual runs on the head are discovered automatically. Each trackedRuns entry wakes you when done, even after merge. On ended PRs only unfinished runs count. Check merge readiness yourself. End your turn only to wait.",
   parameters: WatchPullRequestInput,
   success: WatchPullRequestResult,
   failure: PullRequestToolError,

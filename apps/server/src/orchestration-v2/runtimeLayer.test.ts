@@ -8710,113 +8710,158 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     return { threadId, key, watch, snapshotSyncedAt };
   });
 
-  it.effect.each(["before", "after"] as const)(
-    "follows a manual run first registered by URL after a push, %s merge",
-    (when) =>
-      Effect.gen(function* () {
-        const engine = yield* Orchestrator.OrchestratorV2;
-        const { threadId, key } = yield* createWatchedThread(`late-registration-${when}`);
-        const url = "https://github.com/pingdotgg/t3code/actions/runs/4321";
-        const detail = watchedPullRequestDetail({
-          projectId: ProjectId.make(`${threadId}-project`),
-          number: key.number,
-          at: "2026-10-02T12:00:00.000Z",
-        });
-        let merged = false;
-        let finished = false;
-        const host = Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          Layer.mock(PullRequestService.PullRequestService)({
-            addressedProject: () => Effect.undefined,
-            watchFingerprint: () =>
-              Effect.succeed({ status: merged ? "merged" : "open", remarks: "" }),
-            invalidate: () => Effect.void,
-            summary: () =>
-              Effect.succeed({
-                ...detail,
-                state: merged ? ("merged" as const) : ("open" as const),
-              }),
-            detail: () =>
-              Effect.succeed({
-                ...detail,
-                checks: [],
-                dispatchedRuns: [],
-                ...(merged && { state: "merged" as const, mergedAt: detail.updatedAt }),
-              }),
-            activity: () =>
-              Effect.succeed({
-                comments: [],
-                commentCount: 0,
-                commentsTruncated: false,
-                reviewThreads: [],
-                commits: [],
-              }),
-            dispatchedRuns: () => Effect.succeed([]),
-            dispatchedRun: (input) =>
-              Effect.succeed({
-                name: "suite",
-                url: input.url,
-                headSha: "earlier",
-                attempt: 1,
-                status: finished ? ("failure" as const) : ("pending" as const),
-              }),
-          }),
-        );
-        const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
-        const service = yield* PullRequestWatchService.PullRequestWatchService.pipe(
-          Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
-        );
-        const current = Effect.map(
-          engine.getThreadShell(threadId),
-          (thread) => thread!.pullRequests![0]!.watch,
-        );
-        const sweep = TestClock.adjust("2 minutes").pipe(Effect.andThen(reactor.sweep));
-        // The first watch read already sees the follow-up commit. Only the agent knows the run.
-        yield* reactor.sweep;
-        const merge = Effect.gen(function* () {
-          merged = true;
-          yield* sweep;
-        });
-        if (when === "after") {
-          yield* merge;
-          assert.isUndefined(yield* current);
-        }
-        const before = yield* current;
-        const register = service.setWatching({
-          threadId,
-          watching: true,
-          target: { url: detail.url },
-          runUrl: url,
-        });
-        for (const result of [yield* register, yield* register]) {
-          assert.isTrue(result.watching);
-          assert.deepEqual(result.trackedRuns, [{ url, attempt: 1 }]);
-        }
-        if (before) {
-          const late = yield* engine
-            .dispatch({
-              type: "thread.pull-request-watch.sync",
-              commandId: CommandId.make("old-read"),
-              threadId,
-              ...key,
-              startedAt: before.startedAt,
-              watch: before,
-            })
-            .pipe(Effect.flip);
-          assert.equal(late._tag, "OrchestratorDispatchError");
-          yield* merge;
-        }
-        assert.isDefined((yield* current)?.endedAt);
-        finished = true;
+  it.effect.each([
+    "before merge",
+    "after merge",
+    "after merge with another run",
+    "after merge with a failed listing",
+  ] as const)("follows a manual run first registered by URL after a push, %s", (when) =>
+    Effect.gen(function* () {
+      const engine = yield* Orchestrator.OrchestratorV2;
+      const { threadId, key } = yield* createWatchedThread(`late-registration-${when}`);
+      const url = "https://github.com/pingdotgg/t3code/actions/runs/4321";
+      const detail = watchedPullRequestDetail({
+        projectId: ProjectId.make(`${threadId}-project`),
+        number: key.number,
+        at: "2026-10-02T12:00:00.000Z",
+      });
+      const other = {
+        url: "https://github.com/pingdotgg/t3code/actions/runs/4322",
+        name: "docs",
+        attempt: 2,
+        headSha: detail.headSha ?? null,
+      };
+      let otherPending = false;
+      let listingFailed = false;
+      let merged = false;
+      let finished = false;
+      const host = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(PullRequestService.PullRequestService)({
+          addressedProject: () => Effect.undefined,
+          watchFingerprint: () =>
+            Effect.succeed({ status: merged ? "merged" : "open", remarks: "" }),
+          invalidate: () => Effect.void,
+          summary: () =>
+            Effect.succeed({
+              ...detail,
+              state: merged ? ("merged" as const) : ("open" as const),
+            }),
+          detail: () =>
+            Effect.succeed({
+              ...detail,
+              checks: [],
+              dispatchedRuns: [],
+              ...(merged && { state: "merged" as const, mergedAt: detail.updatedAt }),
+            }),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+          dispatchedRuns: () =>
+            listingFailed
+              ? Effect.fail(
+                  new PullRequestOperationError({ operation: "dispatchedRuns", detail: "Down." }),
+                )
+              : Effect.succeed(otherPending ? [{ ...other, status: "pending" as const }] : []),
+          dispatchedRun: (input) =>
+            Effect.succeed(
+              input.url === other.url
+                ? { ...other, status: otherPending ? ("pending" as const) : ("success" as const) }
+                : {
+                    name: "suite",
+                    url: input.url,
+                    headSha: "earlier",
+                    attempt: 1,
+                    status: finished ? ("failure" as const) : ("pending" as const),
+                  },
+            ),
+        }),
+      );
+      const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+      const service = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+        Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
+      );
+      const current = Effect.map(
+        engine.getThreadShell(threadId),
+        (thread) => thread!.pullRequests![0]!.watch,
+      );
+      const sweep = TestClock.adjust("2 minutes").pipe(Effect.andThen(reactor.sweep));
+      // The first watch read already sees the follow-up commit. Only the agent knows the run.
+      yield* reactor.sweep;
+      const merge = Effect.gen(function* () {
+        merged = true;
         yield* sweep;
-        yield* sweep;
+      });
+      if (when !== "before merge") {
+        yield* merge;
         assert.isUndefined(yield* current);
+        listingFailed = when === "after merge with a failed listing";
+        otherPending = listingFailed || when === "after merge with another run";
+      }
+      const before = yield* current;
+      const register = service.setWatching({
+        threadId,
+        watching: true,
+        target: { url: detail.url },
+        runUrl: url,
+      });
+      for (const result of [yield* register, yield* register]) {
+        assert.isTrue(result.watching);
+        assert.sameDeepMembers(
+          [...result.trackedRuns],
+          [
+            { url, attempt: 1 },
+            ...(otherPending && !listingFailed ? [{ url: other.url, attempt: 2 }] : []),
+          ],
+        );
+      }
+      if (before) {
+        const late = yield* engine
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make("old-read"),
+            threadId,
+            ...key,
+            startedAt: before.startedAt,
+            watch: before,
+          })
+          .pipe(Effect.flip);
+        assert.equal(late._tag, "OrchestratorDispatchError");
+        yield* merge;
+      }
+      assert.isDefined((yield* current)?.endedAt);
+      if (listingFailed) {
+        assert.isTrue((yield* current)?.runsUnlisted);
+        listingFailed = false;
+        yield* sweep;
+      }
+      if (otherPending) {
+        otherPending = false;
+        yield* sweep;
+        assert.isDefined(yield* current);
         const { messages } = yield* engine.getThreadRecords(threadId, ["messages"]);
-        const results = messages.filter((message) => message.text.includes(url));
-        assert.lengthOf(results, 1);
-        assert.include(results[0]!.text, "suite: failure (on an earlier commit)");
-      }),
+        assert.lengthOf(
+          messages.filter((message) => message.text.includes(other.url)),
+          1,
+        );
+      }
+      finished = true;
+      // A repeat registration must leave the already owed result to its one wake.
+      assert.isUndefined((yield* register).finishedRun);
+      yield* sweep;
+      yield* sweep;
+      assert.isUndefined(yield* current);
+      const { messages } = yield* engine.getThreadRecords(threadId, ["messages"]);
+      const results = messages.filter((message) => message.text.includes(url));
+      assert.lengthOf(results, 1);
+      assert.include(results[0]!.text, "suite: failure (on an earlier commit)");
+    }),
   );
 
   it.effect.each([
