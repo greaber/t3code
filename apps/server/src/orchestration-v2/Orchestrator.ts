@@ -174,7 +174,8 @@ import {
   isRestartContinuationSource,
   isRestartNoteSource,
   restartContinuationBlocked,
-  restartContinuations,
+  followUpOutcome,
+  delegatedTaskTerminalStatus,
   runOutcome,
 } from "./RestartBackgroundNote.ts";
 import {
@@ -1118,58 +1119,6 @@ function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]
     status === "cancelled" ||
     status === "interrupted"
   );
-}
-
-// One restart turn can recover several follow-ups. Its own task receives the answer.
-// Older owners still wait through recovery, then need a report of their own.
-function followUpOutcome(
-  child: DelegatedChildControls,
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  result: OrchestrationV2Run,
-): OrchestrationV2Run["status"] {
-  if (runs.length === 0) return runOutcome(result, () => true);
-  const ids = new Set(runs.map((run) => run.id));
-  const status = runOutcome(result, (id) => ids.has(id));
-  if (status !== "completed") return status;
-  let lost = false;
-  for (const source of child.runs) {
-    if (!carriesAwaitedWorkOf(source, (id) => ids.has(id)) || !runRanAfter(source, result))
-      continue;
-    lost = true;
-    const recovery = restartContinuations(child.runs, source).at(-1);
-    if (recovery === undefined) continue;
-    const group =
-      recovery.delegatedTaskId === undefined
-        ? [recovery]
-        : delegatedTaskRuns(child, recovery.delegatedTaskId);
-    const latest = delegatedTaskResultRun(group, child.messages) ?? recovery;
-    if (
-      delegatedTaskTerminalStatus(latest.status) === null ||
-      delegatedTaskAwaitsWork(group, child)
-    )
-      return "waiting";
-  }
-  return lost ? "interrupted" : status;
-}
-
-function delegatedTaskTerminalStatus(
-  status: OrchestrationV2Run["status"],
-): OrchestrationV2Subagent["status"] | null {
-  switch (status) {
-    case "completed":
-    case "failed":
-    case "cancelled":
-    case "interrupted":
-      return status;
-    case "rolled_back":
-      return "cancelled";
-    case "preparing":
-    case "queued":
-    case "starting":
-    case "running":
-    case "waiting":
-      return null;
-  }
 }
 
 /**
@@ -7974,7 +7923,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const taskOwnerRun =
       restartOwner ??
       (command.senderThreadId === command.threadId ? projection.runs.find(isActiveRun) : undefined);
-    const continuedTaskId = taskOwnerRun?.delegatedTaskId;
+    const continuedTaskId =
+      taskOwnerRun?.delegatedTaskId ??
+      (restartOwner !== undefined && projection.thread.lineage.relationshipToParent === "subagent"
+        ? yield* sourceFollowup(command.threadId, restartOwner.id).pipe(mapDispatchError(command))
+        : undefined);
 
     if (projection.thread.settledOverride !== null) {
       const now = yield* DateTime.now;
@@ -18734,9 +18687,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             { messageRoles: ["user"], runtimeRequestStatuses: ["pending"] },
           )
           .pipe(mapDispatchError(command));
-        const followUpRun = child.runs
-          .filter((run) => run.delegatedTaskId === input.taskId)
-          .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+        const followUpRuns = delegatedTaskRuns(child, input.taskId);
+        const followUpRun = delegatedTaskResultRun(followUpRuns, child.messages);
         const progress = followUpRun === undefined ? progressAfterTurn(child) : undefined;
         const awaitingRun = followUpRun ?? progress?.resultRun;
         const unsettled =
@@ -18756,7 +18708,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               progress !== undefined &&
               progress.state !== "result_available"
             : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
-              delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child));
+              delegatedTaskAwaitsWork(followUpRuns, child));
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
@@ -18773,9 +18725,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 { messageRoles: ["user"] },
               )
               .pipe(mapDispatchError(command));
-            const followUpRun = child.runs
-              .filter((run) => run.delegatedTaskId === input.taskId)
-              .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+            const followUpRun = delegatedTaskResultRun(delegatedTaskRuns(child, input.taskId), []);
             const activeRun = child.runs
               .filter(isLiveRun)
               .toSorted((a, b) => b.ordinal - a.ordinal)[0];

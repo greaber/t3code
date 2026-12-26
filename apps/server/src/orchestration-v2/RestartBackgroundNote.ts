@@ -12,6 +12,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -298,22 +299,24 @@ export function isRestartNoteSource(
   source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
 ): boolean {
-  return isNoteSource(source, (attemptId) =>
-    providerTurns.some((turn) => turn.runAttemptId === attemptId && turn.status === "cancelled"),
+  return isNoteSource(source, (status) =>
+    providerTurns.some(
+      (turn) => turn.runAttemptId === source.activeAttemptId && turn.status === status,
+    ),
   );
 }
 
 function isNoteSource(
   source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
-  attemptCancelled: (attemptId: OrchestrationV2Run["activeAttemptId"]) => boolean,
+  hasTurn: (status: "completed" | "cancelled") => boolean,
 ): boolean {
   return (
-    // Failed and interrupted turns never continue; recovery-cancelled waiting runs still qualify.
+    (source.restartCancelledBackgroundWork?.length ?? 0) > 0 &&
+    // A restart can cancel a waiting run or cut a new prompt before its first provider turn.
     (source.status === "completed" ||
       source.status === "waiting" ||
-      source.status === "cancelled") &&
-    (source.restartCancelledBackgroundWork?.length ?? 0) > 0 &&
-    !attemptCancelled(source.activeAttemptId)
+      (source.status === "cancelled" && source.activeAttemptId !== null && hasTurn("completed"))) &&
+    !hasTurn("cancelled")
   );
 }
 
@@ -475,6 +478,61 @@ export function delegatedTaskResultRun(
   return executing ?? awaited.find((run) => run.status === "queued") ?? awaited[0] ?? taskRuns[0];
 }
 
+// One restart turn can recover several follow-ups. Its own task receives the answer.
+// Older owners still wait through recovery, then need a report of their own.
+export function followUpOutcome(
+  child: Pick<
+    OrchestrationV2ThreadProjection,
+    "runs" | "messages" | "subagents" | "providerThreads"
+  >,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  result: OrchestrationV2Run,
+): OrchestrationV2Run["status"] {
+  if (runs.length === 0) return runOutcome(result, () => true);
+  const ids = new Set(runs.map((run) => run.id));
+  const status = runOutcome(result, (id) => ids.has(id));
+  if (status !== "completed") return status;
+  let lost = false;
+  for (const source of child.runs) {
+    if (!carriesAwaitedWorkOf(source, (id) => ids.has(id)) || !runRanAfter(source, result))
+      continue;
+    lost = true;
+    const recovery = restartContinuations(child.runs, source).at(-1);
+    if (recovery === undefined) continue;
+    const group =
+      recovery.delegatedTaskId === undefined
+        ? [recovery]
+        : delegatedTaskRuns(child, recovery.delegatedTaskId);
+    const latest = delegatedTaskResultRun(group, child.messages) ?? recovery;
+    if (
+      delegatedTaskTerminalStatus(latest.status) === null ||
+      delegatedTaskAwaitsWork(group, child)
+    )
+      return "waiting";
+  }
+  return lost ? "interrupted" : status;
+}
+
+export function delegatedTaskTerminalStatus(
+  status: OrchestrationV2Run["status"],
+): OrchestrationV2Subagent["status"] | null {
+  switch (status) {
+    case "completed":
+    case "failed":
+    case "cancelled":
+    case "interrupted":
+      return status;
+    case "rolled_back":
+      return "cancelled";
+    case "preparing":
+    case "queued":
+    case "starting":
+    case "running":
+    case "waiting":
+      return null;
+  }
+}
+
 /** The provider never accepted this continuation's prompt, so starting it again repeats nothing. */
 export function continuationFailedBeforePrompt(
   run: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartContinuationOfRunId">,
@@ -616,7 +674,9 @@ function continuationNote(
   }
   return {
     work,
-    settled: isNoteSource(current, (attemptId) => cancelledAttempts.has(attemptId)),
+    settled: isNoteSource(current, (status) =>
+      (status === "completed" ? completedAttempts : cancelledAttempts).has(current.activeAttemptId),
+    ),
   };
 }
 

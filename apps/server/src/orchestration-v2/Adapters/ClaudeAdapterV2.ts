@@ -11154,6 +11154,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly threadDisposition?: "reusable" | "broken";
           readonly result?: SDKResultMessage;
         }) {
+          // Stop can let query exit finish the same turn while buffered replay is suspended.
+          if (requested.context.steersClosed) return;
           // A turn stopped by the retry budget settles as failed with the retry's error.
           const retryBudgetFailure = requested.context.retryBudgetFailure;
           const input =
@@ -16235,6 +16237,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     return next;
                   });
                 }
+                if (
+                  querySession.stopping ||
+                  (yield* Ref.get(queryContext)) !== querySession ||
+                  (yield* Ref.get(interruptedTurns)).has(context.providerTurnId)
+                )
+                  return;
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
                   yield* handleSdkMessage({ query: querySession.query, message: lastResult });
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);

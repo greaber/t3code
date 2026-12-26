@@ -214,6 +214,8 @@ it("does not repeat the note when a steer restarts the run on a new attempt", ()
 it("counts a prompted mid-turn or chained continuation as delivering the note", () => {
   const cut = run(1, claudeThread, { status: "cancelled", restartCancelledBackgroundWork: lost });
   const cutTurn = { ...turnFor(cut), status: "cancelled" as const };
+  assert.isFalse(restartContinuationNote(cut, [cut], [], []).settled);
+  assert.isTrue(restartContinuationNote(cut, [cut], [turnFor(cut)], []).settled);
   const continuation = run(2, claudeThread, { restartContinuationOfRunId: cut.id });
   assert.isTrue(isRestartNoteContinuation(continuation, [cut, continuation], [cutTurn], []));
   assert.isFalse(

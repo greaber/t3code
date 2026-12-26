@@ -112,6 +112,7 @@ import {
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
   delegatedTaskRuns,
+  followUpOutcome,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -2047,10 +2048,17 @@ const make = Effect.gen(function* () {
       childControls,
       task,
     );
+    const runStatus =
+      task.result === null &&
+      task.cancelledRunId === undefined &&
+      followupRuns !== undefined &&
+      taskResultRun !== undefined
+        ? taskStatusForRun({ status: followUpOutcome(childControls, followupRuns, taskResultRun) })
+        : taskStatusForRun(taskResultRun ?? childRun, followupRuns);
     const taskWorkState =
       followupRuns === undefined
         ? progress.state
-        : !isTerminalTaskStatus(taskStatusForRun(taskResultRun))
+        : !isTerminalTaskStatus(runStatus)
           ? "working"
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
@@ -2102,7 +2110,6 @@ const make = Effect.gen(function* () {
         .text;
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
-    const runStatus = taskStatusForRun(taskResultRun ?? childRun, followupRuns);
     const status =
       task.result !== null
         ? taskStatusForRun(
@@ -2125,7 +2132,7 @@ const make = Effect.gen(function* () {
       task.result !== null
         ? task.result
         : taskResultRun !== undefined && isTerminalTaskStatus(status)
-          ? resultText(taskResultRun)
+          ? resultText(status === "interrupted" ? { ...taskResultRun, status } : taskResultRun)
           : null;
     const resultTransfers = childControls.contextTransfers.filter(
       (transfer) =>
