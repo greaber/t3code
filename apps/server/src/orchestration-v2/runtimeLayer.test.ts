@@ -8934,6 +8934,24 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("registration before the first successful merge scan keeps older failures quiet", () =>
+    Effect.gen(function* () {
+      const { data, put, headSha, register, sweep, merge, current, results } =
+        yield* manualRunWatch("merge-first-read");
+      const historical = put(2, "failure", headSha);
+      data.listingFailed = true;
+      yield* merge;
+      assert.isTrue((yield* current)?.runsUnlisted);
+      const earlier = put(1, "pending");
+      yield* register(earlier);
+      data.listingFailed = false;
+      put(1, "success");
+      yield* sweep;
+      assert.isEmpty(yield* results(historical));
+      assert.lengthOf(yield* results(earlier), 1);
+    }),
+  );
+
   it.effect("a failed listing when adding another URL never replays old failures", () =>
     Effect.gen(function* () {
       const { data, stop, put, headSha, register, sweep, results } =

@@ -1026,9 +1026,8 @@ function followingRuns(
     return watch;
   // Only the reactor can finish an outstanding merge scan. Registration reads pending runs
   // only, so they cannot settle results owed through the merge or change that scan's baseline.
-  const baseline = endedRuns
-    ? endedRuns.unlisted && !watch.runsUnlisted
-    : watch.dispatchedRuns === undefined;
+  const baseline =
+    watch.dispatchedRuns === undefined || (endedRuns?.unlisted && !watch.runsUnlisted);
   const next = {
     ...watch,
     ...(baseline && { awaitingRunBaseline: true as const }),
