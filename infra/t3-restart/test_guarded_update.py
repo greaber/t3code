@@ -417,8 +417,9 @@ watcher.SAMPLE = 1; watcher.CLOSED = {closed}; sys.argv = ["watcher", "--follow"
                 time.sleep(0.05)
             before = [lab.runs(thread) for thread in threads]
             target = lab.versions[-1]
-            shutil.copy("/usr/bin/sleep", lab.home / "clone")
-            clone = subprocess.Popen([lab.home / "clone", "200"])
+            # A multicall sleep exits immediately when its executable is named clone.
+            shutil.copy(sys.executable, lab.home / "clone")
+            clone = subprocess.Popen([lab.home / "clone", "-I", "-B", "-S", "-c", "import time; time.sleep(200)"])
             try:
                 group = Path("/sys/fs/cgroup" + systemctl("show", "t3code.service", "-p", "ControlGroup", "--value"))
                 (group / "cgroup.procs").write_text(str(clone.pid))

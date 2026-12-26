@@ -2058,7 +2058,7 @@ const make = Effect.gen(function* () {
     const taskWorkState =
       followupRuns === undefined
         ? progress.state
-        : !isTerminalTaskStatus(runStatus)
+        : !isTerminalTaskStatus(taskStatusForRun(taskResultRun))
           ? "working"
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
@@ -2066,9 +2066,10 @@ const make = Effect.gen(function* () {
     const heldForRestart =
       task.result === null &&
       taskWorkState === "result_available" &&
-      (yield* threadManagement
-        .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
-        .pipe(Effect.mapError(threadManagementFailure)));
+      (runStatus === "waiting" ||
+        (yield* threadManagement
+          .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
+          .pipe(Effect.mapError(threadManagementFailure))));
     const recoveredQuestion =
       taskResultRun?.status === "cancelled" &&
       childControls.runtimeRequests.length > 0 &&

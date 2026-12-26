@@ -16607,6 +16607,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (completionPlan.offer && completionPlan.parentRun !== undefined) {
         yield* offerDelegatedCompletionDelivery(parentThreadId, completionPlan.parentRun.id);
       }
+      if (cancelled) return childRun;
     },
   );
 
@@ -16666,11 +16667,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (cancelled ? cancelAwaitsWork : progress.state !== "result_available")
       )
         continue;
-      yield* finalizeAppOwnedSubagentTask(childControls, {
+      const cancelledRun = yield* finalizeAppOwnedSubagentTask(childControls, {
         ...options,
         task,
         ...(progress.resultRun === undefined ? {} : { resultRun: progress.resultRun }),
       });
+      // A newer turn can be the thread's result while the cancelled task still owns a question.
+      if (cancelledRun !== undefined && cancelledRun.id !== progress.resultRun?.id) {
+        yield* dismissRecoveredQuestions(childControls, cancelledRun);
+      }
     }
 
     // Only the run a cancelled task settled from ends with it. The row read above has no
@@ -16701,6 +16706,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )
     )
       return;
+    yield* dismissRecoveredQuestions(childControls, resultRun);
+  });
+
+  const dismissRecoveredQuestions = Effect.fnUntraced(function* (
+    childControls: DelegatedChildControls,
+    resultRun: OrchestrationV2Run,
+  ) {
+    const childThreadId = childControls.thread.id;
     // Callers hold the parent lock; dismiss takes the child lock, as follow-up intake does.
     const { runtimeRequests } = yield* projectionStore.getThreadRecords(childThreadId, [
       "runtimeRequests",

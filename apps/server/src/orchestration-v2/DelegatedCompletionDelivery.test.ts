@@ -3709,6 +3709,16 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             );
             assert.equal(after?.status, "cancelled");
             assert.equal(after?.cancelledRunId, wakeRunId);
+            const stopped = yield* orchestrator.getThreadProjection(child.childThreadId);
+            const request = stopped.runtimeRequests.find((row) => row.id === requestId);
+            assert.equal(request?.status, "resolved");
+            assert.equal(request?.decision, "cancel");
+            assert.equal(
+              stopped.turnItems.find(
+                (item) => item.type === "user_input_request" && item.requestId === requestId,
+              )?.status,
+              "cancelled",
+            );
             return;
           }
           yield* orchestrator.dispatch({

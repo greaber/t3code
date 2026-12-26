@@ -16237,15 +16237,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     return next;
                   });
                 }
-                if (
-                  querySession.stopping ||
-                  (yield* Ref.get(queryContext)) !== querySession ||
-                  (yield* Ref.get(interruptedTurns)).has(context.providerTurnId)
-                )
+                if (querySession.stopping || (yield* Ref.get(queryContext)) !== querySession)
                   return;
+                // A failed interrupt still needs the buffered result. Stop can also land while
+                // handling that result, so check again before offering any later wake.
+                const offerNextWake = Effect.gen(function* () {
+                  if (
+                    leavesLaterWake &&
+                    !querySession.stopping &&
+                    (yield* Ref.get(queryContext)) === querySession &&
+                    !(yield* Deferred.isDone(querySession.stopExitWait))
+                  )
+                    yield* offerBufferedWake(nativeThreadId);
+                });
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
                   yield* handleSdkMessage({ query: querySession.query, message: lastResult });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  yield* offerNextWake;
                   return;
                 }
                 if (
@@ -16255,7 +16262,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ) {
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  yield* offerNextWake;
                 } else if (!context.nativeWakeStarted && !turnInput.resume) {
                   yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
                     Effect.andThen(
