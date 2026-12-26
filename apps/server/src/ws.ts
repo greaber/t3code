@@ -3872,13 +3872,15 @@ export const layerWsRpc = (
                   ),
               )
               .pipe(
-                Effect.ensuring(
-                  Effect.suspend(() =>
-                    checkoutStarted
-                      ? vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)
-                      : Effect.void,
-                  ),
-                ),
+                Effect.onExit((exit) => {
+                  if (!checkoutStarted) return Effect.void;
+                  // A full refresh can auto-pull into a checkout whose move just failed.
+                  if (exit._tag === "Failure")
+                    return vcsStatusBroadcaster
+                      .refreshLocalStatus(input.cwd)
+                      .pipe(Effect.ignoreCause({ log: true }));
+                  return vcsStatusBroadcaster.refreshAfterCheckout(input.cwd);
+                }),
               );
           },
         ),

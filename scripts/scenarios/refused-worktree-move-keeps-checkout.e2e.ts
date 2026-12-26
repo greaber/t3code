@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
+import * as Duration from "effect/Duration";
 import * as FileSystem from "effect/FileSystem";
 import * as Stream from "effect/Stream";
 
@@ -109,7 +110,25 @@ test(
       false,
     );
 
-    // A hook can fail after HEAD has changed. Tell the user what happened to the shared checkout.
+    // A hook can fail after HEAD moves. Leave main one commit behind its upstream so an
+    // unintended auto-pull on the failure path would also change the checked-out commit.
+    const before = (await git("rev-parse", "main")).stdout;
+    const remote = `${project}.git`;
+    await git(
+      "-c",
+      "user.name=Scenario",
+      "-c",
+      "user.email=scenario@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "remote change",
+    );
+    await git("clone", "--bare", "--single-branch", ".", remote);
+    await git("-C", remote, "branch", "-m", "main");
+    await git("remote", "set-url", "origin", remote);
+    await git("fetch", "origin");
+    await git("branch", "--set-upstream-to=origin/main", "main");
     await git("config", "core.hooksPath", ".git/hooks");
     await runPromise(
       Effect.gen(function* () {
@@ -118,12 +137,32 @@ test(
         yield* fs.makeDirectory(`${project}/.git/hooks`, { recursive: true });
         yield* fs.writeFileString(hook, "#!/bin/sh\nexit 1\n");
         yield* fs.chmod(hook, 0o755);
-      }),
+        const client = yield* rpcClient(T3_HOME, app.baseUrl!);
+        const { defaultAutoPull, automaticGitFetchInterval } = yield* client["server.getSettings"](
+          {},
+        );
+        yield* Effect.addFinalizer(() =>
+          client["server.updateSettings"]({
+            patch: { defaultAutoPull, automaticGitFetchInterval },
+          }).pipe(Effect.orDie),
+        );
+        yield* client["server.updateSettings"]({ patch: { defaultAutoPull: true } });
+        yield* Effect.promise(async () => {
+          await pickMain();
+          await screen.getByText("git checkout failed", { exact: false }).waitFor();
+          await app.screenshot("hook-failure");
+          expect((await git("branch", "--show-current")).stdout.trim()).toBe("main");
+          await expect(
+            screen.getByText("Project checkout is on main.", { exact: false }),
+          ).toBeVisible();
+        });
+        // Queue behind any remote refresh already in flight without triggering a new pull.
+        yield* client["server.updateSettings"]({
+          patch: { automaticGitFetchInterval: Duration.zero },
+        });
+        yield* client["vcs.refreshStatus"]({ cwd: project });
+      }).pipe(Effect.scoped),
     );
-    await pickMain();
-    await screen.getByText("git checkout failed", { exact: false }).waitFor();
-    await app.screenshot("hook-failure");
-    expect((await git("branch", "--show-current")).stdout.trim()).toBe("main");
-    await expect(screen.getByText("Project checkout is on main.", { exact: false })).toBeVisible();
+    expect((await git("rev-parse", "main")).stdout).toBe(before);
   },
 );
