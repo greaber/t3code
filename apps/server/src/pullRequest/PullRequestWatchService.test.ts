@@ -117,7 +117,6 @@ interface HarnessOptions {
   readonly readChecksState?: PullRequestSummary["checksState"];
   readonly runs?: ReadonlyArray<PullRequestDispatchedRun>;
   readonly runsFailure?: PullRequestService.PullRequestError;
-  readonly headRepository?: string;
 }
 
 const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
@@ -143,22 +142,14 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
         Effect.sync(
           () =>
             (invalidated
-              ? {
-                  state: "merged",
-                  headSha: "abc123",
-                  headBranch: "fix",
-                  headRepositoryNameWithOwner: options.headRepository,
-                  mergedAt: "2026-08-20T12:00:00Z",
-                }
+              ? { state: "merged", headSha: "abc123" }
               : { state: "open", headSha: "older" }) as PullRequestDetail,
         ),
       invalidate: () => Effect.sync(() => void (invalidated = true)),
-      dispatchedRuns: ({ headSha, headBranch }) =>
+      dispatchedRuns: ({ headSha }) =>
         options.runsFailure !== undefined
           ? Effect.fail(options.runsFailure)
-          : Effect.succeed(
-              (options.runs ?? []).filter((run) => run.headSha === headSha || headBranch === "fix"),
-            ),
+          : Effect.succeed((options.runs ?? []).filter((run) => run.headSha === headSha)),
       summary: (input) =>
         options.readFailure !== undefined
           ? Effect.fail(options.readFailure)
@@ -412,37 +403,6 @@ describe("PullRequestWatchService", () => {
         state: "merged",
         runsUnread: true,
       });
-    }),
-  );
-
-  it.effect("follows a merged pull request's runs on earlier commits of its own branch", () =>
-    Effect.gen(function* () {
-      const run = (id: number, createdAt: string) => ({
-        name: "ci",
-        status: "pending" as const,
-        url: `https://github.com/t3tools/t3code/actions/runs/${id}`,
-        attempt: 1,
-        headSha: "earlier",
-        createdAt,
-      });
-      // The second one belongs to a later use of the branch name.
-      const runs = [run(1, "2026-08-20T11:00:00Z"), run(2, "2026-08-20T13:00:00Z")];
-      const target = { repository: "t3tools/t3code", number: 1 };
-      const own = yield* makeHarness({
-        readState: "merged",
-        runs,
-        headRepository: "t3tools/t3code",
-      });
-      expect(yield* own.setWatching(true, target)).toMatchObject({ watching: true });
-      expect(yield* Ref.get(own.commands)).toMatchObject([
-        { endedRuns: { headSha: "abc123", runs: [{ url: runs[0]!.url, attempt: 1 }] } },
-      ]);
-      const fork = yield* makeHarness({
-        readState: "merged",
-        runs,
-        headRepository: "someone/t3code",
-      });
-      expect(yield* fork.setWatching(true, target)).toMatchObject({ watching: false });
     }),
   );
 
