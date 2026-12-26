@@ -3806,6 +3806,7 @@ export const layerWsRpc = (
               Effect.mapError(() => failure("The server is not ready to switch worktrees.")),
             );
             const commandId = yield* serverCommandId("switch-thread-to-project");
+            let checkoutStarted = false;
             const guard = assertCheckoutIdle(operation, input.cwd).pipe(
               Effect.provideService(ProjectService.ProjectService, projectService),
               Effect.provideService(
@@ -3832,6 +3833,7 @@ export const layerWsRpc = (
                         );
                       }
                       yield* guard;
+                      checkoutStarted = true;
                       return yield* checkout;
                     }),
                   })
@@ -3844,9 +3846,40 @@ export const layerWsRpc = (
                               "Could not move the thread to the project.",
                           ),
                     ),
+                    // A hook can fail after HEAD moves, or the session can become busy during Git.
+                    // Read HEAD under the checkout lease. Switching back could overwrite new work.
+                    Effect.catch((error) =>
+                      !checkoutStarted
+                        ? Effect.fail(error)
+                        : gitWorkflow.currentBranch(input.cwd).pipe(
+                            Effect.match({
+                              onFailure: () => "The project checkout may have changed.",
+                              onSuccess: (branch) =>
+                                branch === null
+                                  ? "The project checkout is not on a branch."
+                                  : `Project checkout is on ${branch}.`,
+                            }),
+                            Effect.flatMap((status) =>
+                              Effect.fail(
+                                new GitCommandError({
+                                  ...error,
+                                  detail: `${status} ${error.detail}`,
+                                }),
+                              ),
+                            ),
+                          ),
+                    ),
                   ),
               )
-              .pipe(Effect.tap(() => vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)));
+              .pipe(
+                Effect.ensuring(
+                  Effect.suspend(() =>
+                    checkoutStarted
+                      ? vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)
+                      : Effect.void,
+                  ),
+                ),
+              );
           },
         ),
         [WS_METHODS.vcsInit]: (input) =>

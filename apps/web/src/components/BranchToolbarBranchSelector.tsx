@@ -606,9 +606,9 @@ export function BranchToolbarBranchSelector({
           setBranchHold({
             branch: nextBranchName,
             environmentId,
-            // A moved thread that shows its old checkout again was moved back by a later pick.
+            // The checkout reply can arrive before the thread's move reaches the event stream.
             checkouts: [
-              ...(movesThread ? [] : [{ cwd: branchCwd, replaces: canonicalActiveBranch }]),
+              { cwd: branchCwd, replaces: canonicalActiveBranch },
               ...(movesCheckout
                 ? [
                     {

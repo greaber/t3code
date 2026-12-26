@@ -5045,6 +5045,17 @@ describe("orchestration v2 provider switching", () => {
           })
           .pipe(Effect.flip);
         assert.equal(failed, "local edits");
+
+        // A provider can report new background work during Git even while intake is locked.
+        const lateWork = yield* orchestrator
+          .moveThreadToProject({
+            ...move,
+            commandId: CommandId.make("command:worktree:late-work"),
+            checkout: Ref.set(backgroundWork, true).pipe(Effect.as({ refName: "main" })),
+          })
+          .pipe(Effect.flip);
+        assert.equal(lateWork._tag, "OrchestratorDispatchError");
+        yield* Ref.set(backgroundWork, false);
         const unchanged = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(unchanged.thread.worktreePath, cwd);
         assert.deepEqual(unchanged.providerSessions, projection.providerSessions);
