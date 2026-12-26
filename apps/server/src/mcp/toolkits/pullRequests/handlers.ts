@@ -70,6 +70,7 @@ import {
   PullRequestProjectNotFoundError,
   PullRequestsToolkit,
   type ThreadPullRequestEntry,
+  type WatchPullRequestResult,
   alreadyEndedWatchNext,
   endedWatchFollowsRunsNext,
   endedWatchRunsUnreadNext,
@@ -998,7 +999,18 @@ const make = Effect.gen(function* () {
         Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
       ),
     ),
-    watch_pull_request: writesThread((input) => setWatching(input, true)),
+    watch_pull_request: McpToolAccess.afterForwarding(
+      writesThread((input) => setWatching(input, true)),
+      (input, _environmentId, result: WatchPullRequestResult) =>
+        Effect.succeed(
+          input.runUrl && result.trackedRuns === undefined
+            ? {
+                ...result,
+                next: "The linked environment did not confirm this run. Update it before relying on runUrl.",
+              }
+            : result,
+        ),
+    ),
     unwatch_pull_request: writesThread((input) => setWatching(input, false)),
     write_pull_request_guides: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {

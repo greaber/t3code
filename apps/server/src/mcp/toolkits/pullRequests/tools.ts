@@ -266,7 +266,7 @@ export const WatchPullRequestResult = Schema.Struct({
   ...PullRequestIdentity,
   watching: Schema.Boolean,
   wasWatching: Schema.Boolean,
-  trackedRuns: Schema.Array(WatchedWorkflowRun),
+  trackedRuns: Schema.optional(Schema.Array(WatchedWorkflowRun)),
   finishedRun: Schema.optional(PullRequestDispatchedRun),
   state: Schema.optional(Schema.Literals(["merged", "closed"])),
   checksState: Schema.optional(PullRequestChecksState),

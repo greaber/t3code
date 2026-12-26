@@ -219,7 +219,8 @@ const make = Effect.gen(function* () {
         ),
         Effect.orElseSucceed(() => undefined),
       );
-      const headSha = ended?.headSha ?? before?.watch?.headSha ?? null;
+      const headSha =
+        ended?.headSha ?? before?.watch?.headSha ?? before?.endedWatch?.headSha ?? null;
       const listed = !ended?.headSha
         ? []
         : yield* pullRequests
