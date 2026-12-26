@@ -172,6 +172,30 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
+  it.effect.each([{ worktreePath: "/checkout/feature" }, { worktreePath: null }])(
+    "saving a branch tolerates the server syncing it first in checkout $worktreePath",
+    ({ worktreePath }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        yield* updateThreadMetadata({
+          threadId: v2ThreadId,
+          commandId: CommandId.make("save-branch"),
+          branch: "feature",
+          expectedWorktreePath: worktreePath,
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(commands).toEqual([
+          {
+            type: "thread.metadata.update",
+            commandId: "save-branch",
+            threadId: v2ThreadId,
+            branch: "feature",
+            expectedWorktreePath: worktreePath,
+          },
+        ]);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect("a failed checkout can only move the thread back from the branch it picked", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];

@@ -1,6 +1,7 @@
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as PlatformError from "effect/PlatformError";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, type ProjectTrackedFolder } from "@t3tools/contracts";
@@ -72,6 +73,42 @@ it("matches reopened submodule sections by their decoded, case-sensitive names",
 });
 
 it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
+  it.effect("a cancelled scan stops waiting while its blocked file read keeps a slot", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const twoStarted = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let reads = 0;
+      const scan = WorkspaceFolders.discoverFolders("/blocked").pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: () =>
+            Effect.gen(function* () {
+              if (++reads === 2) yield* Deferred.succeed(twoStarted, undefined);
+              yield* Deferred.await(release);
+              return "{}";
+            }),
+          readDirectory: () => Effect.succeed([]),
+          realPath: (path) => Effect.succeed(path),
+          exists: () => Effect.succeed(false),
+        }),
+      );
+      const first = yield* Effect.forkChild(scan);
+      const second = yield* Effect.forkChild(scan);
+      yield* Deferred.await(twoStarted);
+      const stopped = yield* Effect.forkChild(Fiber.interrupt(first));
+      const queued = yield* Effect.forkChild(scan);
+      yield* TestClock.adjust("1 second");
+      const stoppedBeforeRelease = stopped.pollUnsafe();
+      const startedBeforeRelease = reads;
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.interrupt(second);
+      yield* Fiber.join(queued);
+      assert.isDefined(stoppedBeforeRelease);
+      assert.equal(startedBeforeRelease, 2);
+    }),
+  );
+
   // A headless macOS service waits about 5 s in open() for each TCC-protected folder in `~`, then
   // gets EPERM. Each wait holds one of libuv's 4 threads, which every other fs call queues behind.
   it.effect("does not hold every libuv thread on folders whose listing stalls", () =>

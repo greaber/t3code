@@ -18,6 +18,7 @@ import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -83,7 +84,11 @@ const DETECTION_CONCURRENCY = 8;
 // libuv's four workers across scans, separately from icon reads so other turns can start.
 const scanPermits = Semaphore.makeUnsafe(2);
 const probe = <A, E, R>(read: Effect.Effect<A, E, R>) =>
-  scanPermits.withPermit(Effect.uninterruptible(read));
+  Effect.acquireUseRelease(
+    Effect.forkDetach(scanPermits.withPermit(Effect.uninterruptible(read))),
+    Fiber.join,
+    (fiber) => Effect.sync(() => fiber.interruptUnsafe()),
+  );
 // What `ProjectTrackedFolder.name` allows.
 const FOLDER_NAME_MAX = 128;
 const boundedName = (name: string) => {

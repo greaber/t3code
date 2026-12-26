@@ -249,13 +249,15 @@ export function BranchToolbarBranchSelector({
         input: {
           threadId: activeThreadId,
           branch,
-          worktreePath,
-          ...(automatic ? { expectedEmpty: true } : { expectedBranch: latest.branch }),
+          // WorktreeBranchSync may already have saved the new branch before Git replied.
+          // This is a label for that checkout, never a request to move the thread back.
+          expectedWorktreePath: worktreePath,
+          ...(automatic ? { expectedEmpty: true } : {}),
         },
       }).then((result) => {
-        if (result._tag === "Success") onActiveThreadBranchOverrideChange?.(branch);
-        else if (!automatic) reportSwitchFailure(result);
+        if (!automatic) reportSwitchFailure(result);
       });
+      onActiveThreadBranchOverrideChange?.(branch);
       return true;
     }
     const nextDraftEnvMode = resolveDraftEnvModeAfterBranchChange({
@@ -550,7 +552,11 @@ export function BranchToolbarBranchSelector({
       selectionTarget.reuseExistingWorktree &&
       !(selectionTarget.staysInActiveCheckout && canWriteSourceControl)
     ) {
-      setThreadBranch(refName.name, selectionTarget.nextWorktreePath);
+      if (hasServerThread && !selectionTarget.staysInActiveCheckout) {
+        await moveServerThread(refName.name, selectionTarget.nextWorktreePath, latest.branch);
+      } else {
+        setThreadBranch(refName.name, selectionTarget.nextWorktreePath);
+      }
       return;
     }
 
