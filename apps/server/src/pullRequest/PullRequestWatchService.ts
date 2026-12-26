@@ -4,6 +4,10 @@ import {
   ThreadId,
   type OrchestrationV2ThreadShell,
   type PullRequestChecksState,
+  type PullRequestDispatchedRun,
+  PullRequestOperationError,
+  type ThreadPullRequestWatch,
+  type WatchedWorkflowRun,
   type PullRequestUnavailableError,
   type PullRequestWatchUntil,
 } from "@t3tools/contracts";
@@ -61,12 +65,15 @@ export class PullRequestWatchService extends Context.Service<
       readonly threadId: ThreadId;
       readonly target: PullRequestTarget;
       readonly watching: boolean;
+      readonly runUrl?: string | undefined;
       readonly until?: PullRequestWatchUntil | undefined;
     }) => Effect.Effect<
       ResolvedTarget & {
         readonly watching: boolean;
         readonly wasWatching: boolean;
-        /** Set when the PR already ended, so no watch was registered. */
+        readonly trackedRuns: ReadonlyArray<WatchedWorkflowRun>;
+        readonly finishedRun?: PullRequestDispatchedRun;
+        /** On an ended PR the watch can only follow workflow runs. */
         readonly state?: "merged" | "closed";
         /** The ended PR's runs could not be read, so one may still be running unwatched. */
         readonly runsUnread?: boolean;
@@ -77,10 +84,32 @@ export class PullRequestWatchService extends Context.Service<
       | PullRequestWatchFromSubagentError
       | PullRequestWatchThreadNotFoundError
       | PullRequestTargetError
+      | PullRequestOperationError
       | PullRequestUnavailableError
     >;
   }
 >()("t3/pullRequest/PullRequestWatchService") {}
+
+export const trackedRuns = (watch: ThreadPullRequestWatch | undefined) =>
+  (watch?.dispatchedRuns ?? []).flatMap(({ url, attempt, owed }) =>
+    owed ? [{ url, attempt }] : [],
+  );
+
+function workflowRunUrl(target: ResolvedTarget, input: string) {
+  const parsed = URL.parse(input);
+  const match = parsed?.pathname.match(/^\/([^/]+\/[^/]+)\/actions\/runs\/([1-9]\d*)\/?$/);
+  if (
+    !parsed ||
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.host !== target.host ||
+    match?.[1]?.toLowerCase() !== target.repository.toLowerCase()
+  ) {
+    return null;
+  }
+  return `${parsed.origin}/${match[1]}/actions/runs/${match[2]}`;
+}
 
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
@@ -104,6 +133,7 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly target: PullRequestTarget;
     readonly watching: boolean;
+    readonly runUrl?: string | undefined;
     readonly until?: PullRequestWatchUntil | undefined;
   }) {
     const { watching } = input;
@@ -121,6 +151,30 @@ const make = Effect.gen(function* () {
     }
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;
+    const reference = { projectId: thread.projectId, ...target };
+    let requested: PullRequestDispatchedRun | undefined;
+    if (watching && input.runUrl !== undefined) {
+      const url = workflowRunUrl(target, input.runUrl);
+      if (url === null) {
+        return yield* new PullRequestOperationError({
+          operation: "dispatchedRun",
+          detail:
+            "Pass a GitHub Actions run URL from the PR's repository, ending in /actions/runs/<id>.",
+        });
+      }
+      requested = yield* pullRequests.dispatchedRun({ ...reference, url });
+    }
+    const pending =
+      requested?.status === "pending"
+        ? { url: requested.url, attempt: requested.attempt }
+        : undefined;
+    const result = (watch: ThreadPullRequestWatch | undefined) => ({
+      ...target,
+      watching: watch !== undefined,
+      wasWatching,
+      trackedRuns: trackedRuns(watch),
+      ...(requested && !pending && { finishedRun: requested }),
+    });
     const setWatch = (
       extra: Partial<Extract<OrchestrationV2Command, { type: "thread.pull-request.watch" }>>,
     ) =>
@@ -135,6 +189,7 @@ const make = Effect.gen(function* () {
             repository: target.repository,
             number: target.number,
             watching,
+            ...(pending && { run: pending }),
             ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
             ...extra,
           }),
@@ -147,7 +202,6 @@ const make = Effect.gen(function* () {
       );
     // A watch on an ended PR has only its unfinished runs left to report.
     const alreadyEnded = Effect.fnUntraced(function* (state: "merged" | "closed") {
-      const reference = { projectId: thread.projectId, ...target };
       const read = pullRequests.detail({ ...reference, allowStale: false });
       const ended = yield* read.pipe(
         // A detail cached before the PR ended can miss its last push.
@@ -155,28 +209,23 @@ const make = Effect.gen(function* () {
           (detail) => detail.state !== "open",
           () => pullRequests.invalidate({ reference }).pipe(Effect.andThen(read)),
         ),
-        Effect.flatMap(({ headSha }) =>
-          headSha == null
-            ? Effect.succeed(null)
-            : pullRequests.dispatchedRuns({ ...reference, headSha }).pipe(
-                Effect.map((runs) => ({
-                  headSha,
-                  runs: runs
-                    .filter((run) => run.status === "pending")
-                    .map(({ url, attempt }) => ({ url, attempt })),
-                })),
-              ),
-        ),
         Effect.orElseSucceed(() => undefined),
       );
-      const follows = ended != null && ended.runs.length > 0;
-      if (follows) yield* setWatch({ endedRuns: ended });
+      const headSha = ended?.headSha ?? before?.watch?.headSha ?? null;
+      const listed =
+        requested || !ended?.headSha
+          ? []
+          : yield* pullRequests
+              .dispatchedRuns({ ...reference, headSha: ended.headSha })
+              .pipe(Effect.orElseSucceed(() => undefined));
+      const runs = (listed ?? []).flatMap(({ status, url, attempt }) =>
+        status === "pending" ? [{ url, attempt }] : [],
+      );
+      if (pending || runs.length > 0) yield* setWatch({ endedRuns: { headSha, runs } });
       return {
-        ...target,
-        watching: wasWatching || follows,
-        wasWatching,
+        ...result(watchedLink(yield* requireThread(thread.id))?.watch),
         state,
-        ...(ended === undefined && { runsUnread: true }),
+        ...(!requested && (!ended || !listed) && { runsUnread: true }),
       };
     });
     // A closed snapshot still gets a read below, since the PR may have reopened.
@@ -208,7 +257,8 @@ const make = Effect.gen(function* () {
         return yield* alreadyEnded(read.state);
       }
       if (read === undefined && before?.watch?.endedAt !== undefined) {
-        return { ...target, watching: true, wasWatching };
+        if (pending) yield* setWatch({ endedRuns: { headSha: before.watch.headSha, runs: [] } });
+        return result(watchedLink(yield* requireThread(thread.id))?.watch);
       }
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
@@ -221,9 +271,7 @@ const make = Effect.gen(function* () {
     });
     const after = yield* requireThread(thread.id);
     return {
-      ...target,
-      watching: watchedLink(after)?.watch !== undefined,
-      wasWatching,
+      ...result(watchedLink(after)?.watch),
       ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
     };
   });

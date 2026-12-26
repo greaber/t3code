@@ -105,7 +105,11 @@ import {
   turnItemsSinceContextBoundary,
 } from "./contextBoundary.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
-import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
+import {
+  combinePullRequestWatchWakes,
+  type PullRequestWatchWake,
+  workflowRunKey,
+} from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
@@ -993,16 +997,39 @@ function withFinalPullRequestWatch(
   return { ...link, endedWatch };
 }
 
-function followingEndedRuns(
+function followingRuns(
   watch: ThreadPullRequestWatch,
-  { headSha, runs }: NonNullable<PullRequestWatchCommand["endedRuns"]>,
+  { run, endedRuns }: PullRequestWatchCommand,
   now: string,
 ): ThreadPullRequestWatch {
-  return {
+  if (!run && !endedRuns) return watch;
+  const known = new Map(watch.dispatchedRuns?.map((entry) => [workflowRunKey(entry.url), entry]));
+  let added = false;
+  const add = (requested: NonNullable<PullRequestWatchCommand["run"]>, explicit: boolean) => {
+    const key = workflowRunKey(requested.url);
+    const seen = known.get(key);
+    if (
+      seen &&
+      (seen.attempt > requested.attempt ||
+        (seen.attempt === requested.attempt && (!seen.owed || !explicit || seen.explicit)))
+    )
+      return;
+    added = true;
+    known.set(key, { ...requested, owed: true, ...(explicit && { explicit: true }) });
+  };
+  for (const pending of endedRuns?.runs ?? []) add(pending, false);
+  if (run) add(run, true);
+  if (!added && (!endedRuns || (watch.endedAt && watch.headSha === endedRuns.headSha)))
+    return watch;
+  const next = {
     ...watch,
-    // A read already in flight does not know these runs, so its answer must not land.
-    startedAt: now,
-    resultsSince: watch.resultsSince ?? watch.startedAt,
+    dispatchedRuns: [...known.values()],
+    runRevision: (watch.runRevision ?? 0) + 1,
+  };
+  if (!endedRuns) return next;
+  const { headSha } = endedRuns;
+  return {
+    ...next,
     ...(headSha !== watch.headSha && {
       headSha,
       failedChecks: [],
@@ -1012,10 +1039,6 @@ function followingEndedRuns(
     }),
     endedAt: watch.endedAt ?? now,
     checksPending: false,
-    dispatchedRuns: [
-      ...(watch.dispatchedRuns ?? []).filter((known) => !runs.some((run) => run.url === known.url)),
-      ...runs.map((run) => ({ ...run, owed: true })),
-    ],
   };
 }
 
@@ -4629,7 +4652,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pullRequestSnapshotEndsWatch(link?.snapshot ?? null, entry.startedAt),
       );
       if (
-        entries.some(({ entry, link }) => link?.watch?.startedAt !== entry.startedAt) ||
+        entries.some(({ entry, link }) => {
+          const next = entry.watch ?? entry.endedWatch;
+          return (
+            link?.watch?.startedAt !== entry.startedAt ||
+            (next !== undefined && link.watch.runRevision !== next.runRevision)
+          );
+        }) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
         (entries.length > 1 && outdated.some(Boolean))
@@ -5861,7 +5890,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         ? existing.endedWatch.awaitingBaseline
                         : "all",
                       ...(existing.endedWatch?.dispatchedRuns !== undefined && {
-                        dispatchedRuns: existing.endedWatch.dispatchedRuns,
+                        dispatchedRuns: existing.endedWatch.dispatchedRuns.filter(
+                          (run) => !existing.endedWatch?.stopped || !run.owed,
+                        ),
                       }),
                       ...(existing.endedWatch?.owedChecks !== undefined && {
                         owedChecks: existing.endedWatch.owedChecks,
@@ -5893,9 +5924,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     command.until,
                   );
           const watch =
-            endedRuns === undefined || started === undefined
-              ? started
-              : followingEndedRuns(started, endedRuns, startedAt);
+            command.type === "thread.pull-request.watch" && started !== undefined
+              ? followingRuns(started, command, startedAt)
+              : started;
           const final =
             command.type === "thread.pull-request-watch.sync" && watch === undefined
               ? command.endedWatch

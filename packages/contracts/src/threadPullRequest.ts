@@ -84,6 +84,12 @@ export const ThreadPullRequestKey = Schema.Struct({
 });
 export type ThreadPullRequestKey = typeof ThreadPullRequestKey.Type;
 
+export const WatchedWorkflowRun = Schema.Struct({
+  url: TrimmedNonEmptyString,
+  attempt: PositiveInt,
+});
+export type WatchedWorkflowRun = typeof WatchedWorkflowRun.Type;
+
 export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
@@ -131,14 +137,19 @@ export const ThreadPullRequestWatch = Schema.Struct({
    */
   checksPending: Schema.optional(Schema.Boolean),
   /**
-   * Runs started by hand that were seen on the head. One is owed until the agent is told how it
-   * finished, through pushes and reads that miss it. Absent until a read lists them.
+   * Runs seen on the head or requested by URL. An owed result survives pushes and missed reads.
    */
   dispatchedRuns: Schema.optional(
     Schema.Array(
-      Schema.Struct({ url: TrimmedNonEmptyString, attempt: PositiveInt, owed: Schema.Boolean }),
+      Schema.Struct({
+        ...WatchedWorkflowRun.fields,
+        owed: Schema.Boolean,
+        explicit: Schema.optional(Schema.Literal(true)),
+      }),
     ),
   ),
+  /** Reject reads started before a run was added without invalidating queued PR notifications. */
+  runRevision: Schema.optional(PositiveInt),
   /** When the PR merged or closed. The watch stays on after that only for the runs it owes. */
   endedAt: Schema.optional(IsoDateTime),
   /** On an `endedWatch` someone stopped: the results it queued are no longer wanted. */

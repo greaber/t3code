@@ -75,12 +75,21 @@ export interface FollowedRuns {
   readonly gone: ReadonlyArray<string>;
 }
 
+// A pasted Actions URL can differ from GitHub's listing in the owner's or repository's case.
+export const workflowRunKey = (url: string) => url.toLowerCase();
+
 export function owedRunsLeftOut(
   watch: ThreadPullRequestWatch,
   detail: Pick<PullRequestDetail, "dispatchedRuns">,
 ): ReadonlyArray<string> {
   return (watch.dispatchedRuns ?? [])
-    .filter((run) => run.owed && !detail.dispatchedRuns?.some((listed) => listed.url === run.url))
+    .filter(
+      (run) =>
+        run.owed &&
+        !detail.dispatchedRuns?.some(
+          (listed) => workflowRunKey(listed.url) === workflowRunKey(run.url),
+        ),
+    )
     .map((run) => run.url);
 }
 
@@ -99,31 +108,41 @@ function evaluateDispatchedRuns(input: {
   const { watch, headMoved, headSha, listed, followed } = input;
   const known = watch.dispatchedRuns;
   const next = new Map(
-    (known ?? []).filter((run) => run.owed || !headMoved).map((run) => [run.url, run]),
+    (known ?? [])
+      .filter((run) => run.owed || !headMoved)
+      .map((run) => [workflowRunKey(run.url), run]),
   );
-  for (const url of followed.gone) next.delete(url);
+  for (const url of followed.gone) next.delete(workflowRunKey(url));
   const finished: Array<FinishedRun> = [];
   for (const found of [...(listed ?? []), ...followed.runs]) {
     const onHead = found.headSha === null || headSha === null || found.headSha === headSha;
     const run = { ...found, onHead };
     const { url, attempt } = run;
-    const seen = next.get(url);
+    const seen = next.get(workflowRunKey(url));
     if (seen !== undefined && attempt < seen.attempt) continue;
     const pending = run.status === "pending";
     const owed =
       seen?.attempt === attempt
         ? seen.owed
         : pending ||
-          known !== undefined ||
+          (known !== undefined && !(watch.awaitingBaseline === "all" && watch.headSha === null)) ||
           headMoved ||
           // Finished before the first read is old news, unless the watch owed it by name before it
           // followed runs.
           watch.owedChecks?.includes(run.name) === true;
-    next.set(url, { url, attempt, owed: owed && pending });
+    next.set(workflowRunKey(url), {
+      url,
+      attempt,
+      owed: owed && pending,
+      ...(seen?.explicit && pending && { explicit: true }),
+    });
     // The agent moved on to the new head's run of the same workflow. Any other cancellation is
     // news, as when the run hit its time limit.
     const replaced =
-      run.status === "cancelled" && !onHead && listed?.some((other) => other.name === run.name);
+      !seen?.explicit &&
+      run.status === "cancelled" &&
+      !onHead &&
+      listed?.some((other) => other.name === run.name);
     if (owed && !pending && !replaced) finished.push(run);
   }
   return {
@@ -470,6 +489,7 @@ export function evaluatePullRequestWatch(
     changes,
     next: {
       startedAt: watch.startedAt,
+      ...(watch.runRevision !== undefined && { runRevision: watch.runRevision }),
       ...(watch.resultsSince !== undefined && { resultsSince: watch.resultsSince }),
       headSha,
       failedChecks,
@@ -676,9 +696,9 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
 };
 
 const WATCHING_CLOSING =
-  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox, unless you still wait for a workflow run you started by hand.";
+  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again unless adding a run with runUrl. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox, unless you still wait for a workflow run you started by hand.";
 const WATCHING_CLOSING_PLURAL =
-  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first for each on which you do not still wait for a workflow run you started by hand, so the thread returns to their inbox.";
+  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again unless adding a run with runUrl. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first for each on which you do not still wait for a workflow run you started by hand, so the thread returns to their inbox.";
 
 export interface PullRequestWatchWake {
   readonly text: string;

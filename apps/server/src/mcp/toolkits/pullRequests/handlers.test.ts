@@ -614,6 +614,33 @@ describe("pull request toolkit handlers", () => {
 });
 
 describe("listThreadPullRequests", () => {
+  it("shows which workflow runs a watch still owes, including earlier commits", () => {
+    const link = makeLink(1);
+    const url = "https://github.com/t3tools/t3code/actions/runs/17";
+    const { pullRequests } = listThreadPullRequests({
+      pullRequests: [
+        makeLink(1, {
+          watch: {
+            startedAt: link.linkedAt,
+            headSha: "later",
+            passed: true,
+            passedChecks: [],
+            failedChecks: [],
+            remarksThrough: link.linkedAt,
+            remarkIds: [],
+            conflicting: false,
+            wakes: 0,
+            dispatchedRuns: [
+              { url, attempt: 2, owed: true, explicit: true },
+              { url: url + "1", attempt: 1, owed: false },
+            ],
+          },
+        }),
+      ],
+    });
+    expect(pullRequests[0]?.trackedRuns).toEqual([{ url, attempt: 2 }]);
+  });
+
   it("reports a native stack position for each member", () => {
     const stack = {
       kind: "native" as const,

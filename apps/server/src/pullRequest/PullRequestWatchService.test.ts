@@ -111,6 +111,7 @@ function makeLink(
 
 interface HarnessOptions {
   readonly thread?: PullRequestTestThread | null;
+  readonly afterWatch?: PullRequestTestThread;
   readonly project?: OrchestrationProjectShell | null;
   readonly readFailure?: PullRequestService.PullRequestError;
   readonly readState?: PullRequestSummary["state"];
@@ -129,7 +130,12 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   const dependencies = Layer.mergeAll(
     Layer.mock(Orchestrator.OrchestratorV2)({
       getThreadShell: (id) =>
-        Effect.succeed(id === thread?.id ? v2PullRequestThread(thread) : null),
+        Ref.get(commands).pipe(
+          Effect.map((recorded) => {
+            const current = recorded.length > 0 ? (options.afterWatch ?? thread) : thread;
+            return id === current?.id ? v2PullRequestThread(current) : null;
+          }),
+        ),
       dispatch: (command) =>
         Ref.update(commands, (recorded) => [...recorded, command]).pipe(
           Effect.as({ sequence: 1, storedEvents: [] }),
@@ -146,6 +152,17 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
               : { state: "open", headSha: "older" }) as PullRequestDetail,
         ),
       invalidate: () => Effect.sync(() => void (invalidated = true)),
+      dispatchedRun: ({ url }) => {
+        const run = options.runs?.find((candidate) => candidate.url === url);
+        return run
+          ? Effect.succeed(run)
+          : Effect.fail(
+              new PullRequestOperationError({
+                operation: "dispatchedRun",
+                detail: "No such run.",
+              }),
+            );
+      },
       dispatchedRuns: ({ headSha }) =>
         options.runsFailure !== undefined
           ? Effect.fail(options.runsFailure)
@@ -174,8 +191,8 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   );
   return {
     commands,
-    setWatching: (watching: boolean, target: PullRequestTarget) =>
-      service.setWatching({ threadId: THREAD_ID, target, watching }),
+    setWatching: (watching: boolean, target: PullRequestTarget, runUrl?: string) =>
+      service.setWatching({ threadId: THREAD_ID, target, watching, runUrl }),
   };
 });
 
@@ -372,10 +389,34 @@ describe("PullRequestWatchService", () => {
       const harness = yield* makeHarness({
         readState: "merged",
         runs: [run(1, "success"), run(2, "pending", 2)],
+        afterWatch: makeThread([
+          makeLink(1, {
+            watch: {
+              startedAt: "2026-08-20T00:00:00.000Z",
+              headSha: "abc123",
+              failedChecks: [],
+              passed: false,
+              passedChecks: [],
+              remarksThrough: "2026-08-20T00:00:00.000Z",
+              remarkIds: [],
+              conflicting: false,
+              wakes: 0,
+              dispatchedRuns: [
+                { url: run(1, "success").url, attempt: 1, owed: false },
+                { url: run(2, "pending").url, attempt: 2, owed: true },
+              ],
+            },
+          }),
+        ]),
       });
       expect(
         yield* harness.setWatching(true, { repository: "t3tools/t3code", number: 1 }),
-      ).toMatchObject({ watching: true, wasWatching: false, state: "merged" });
+      ).toMatchObject({
+        watching: true,
+        wasWatching: false,
+        state: "merged",
+        trackedRuns: [{ url: run(2, "pending").url, attempt: 2 }],
+      });
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         {
           type: "thread.pull-request.watch",
@@ -403,6 +444,40 @@ describe("PullRequestWatchService", () => {
         state: "merged",
         runsUnread: true,
       });
+    }),
+  );
+
+  it.effect("returns an earlier run's result immediately if it finished before registration", () =>
+    Effect.gen(function* () {
+      const target = { repository: "t3tools/t3code", number: 1 };
+      const url = "https://github.com/t3tools/t3code/actions/runs/17";
+      const finishedRun = {
+        url,
+        attempt: 2,
+        headSha: "earlier",
+        name: "suite",
+        status: "failure" as const,
+      };
+      const harness = yield* makeHarness({ readState: "merged", runs: [finishedRun] });
+      expect(
+        yield* harness.setWatching(true, target, url + "?check_suite_focus=true"),
+      ).toMatchObject({
+        watching: false,
+        trackedRuns: [],
+        finishedRun,
+      });
+      for (const invalid of [
+        url.replace("github.com", "other.example"),
+        url.replace("t3tools", "other"),
+        url + "/job/23",
+        url.replace("https:", "http:"),
+      ]) {
+        const error = yield* harness.setWatching(true, target, invalid).pipe(Effect.flip);
+        expect(error.message).toContain("GitHub Actions run URL");
+      }
+      const missing = yield* harness.setWatching(true, target, url + "0").pipe(Effect.flip);
+      expect(missing.message).toContain("No such run.");
+      expect(yield* Ref.get(harness.commands)).toEqual([]);
     }),
   );
 

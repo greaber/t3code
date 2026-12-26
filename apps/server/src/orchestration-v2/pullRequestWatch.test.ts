@@ -816,6 +816,39 @@ describe("evaluatePullRequestWatch", () => {
       assert.deepEqual(owedRunsLeftOut(last, pushed), []);
     });
 
+    it("recognizes the same run in the automatic list despite repository casing", () => {
+      const current = watch({
+        dispatchedRuns: [
+          { url: run(1).replace("/o/r/", "/O/R/"), attempt: 1, owed: true, explicit: true },
+        ],
+      });
+      const read = { dispatchedRuns: [dispatchedRun(1, "success")] };
+      assert.deepEqual(owedRunsLeftOut(current, read), []);
+      const { told, last } = follow([read, read], current);
+      assert.deepEqual(
+        told.flat().filter((item) => item.includes("suite")),
+        ["suite 1 success"],
+      );
+      assert.isFalse(waits(last));
+    });
+
+    it("reports an explicitly requested cancellation without replaying unrelated results", () => {
+      const current = watch({
+        awaitingBaseline: "all",
+        dispatchedRuns: [{ url: run(1), attempt: 1, owed: true, explicit: true }],
+      });
+      const { told } = follow(
+        [
+          {
+            dispatchedRuns: [{ ...dispatchedRun(2, "success"), name: "suite 1" }],
+            followed: { runs: [dispatchedRun(1, "cancelled", 1, "earlier")], gone: [] },
+          },
+        ],
+        current,
+      );
+      assert.deepEqual(told, [["suite 1 cancelled"]]);
+    });
+
     it("knows a run's commit even when the head's list leaves the run out", () => {
       const missed = follow([{ dispatchedRuns: [dispatchedRun(1, "pending")] }]).last;
       const report = evaluate(missed, detail({ dispatchedRuns: [] }), noRemarks, 0, {
