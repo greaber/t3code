@@ -131,7 +131,7 @@ export const ThreadPullRequestWatch = Schema.Struct({
    */
   checksPending: Schema.optional(Schema.Boolean),
   /**
-   * Runs started by hand that were seen on the head. One is owed until the agent is told how it
+   * Runs started by hand that were seen on the PR's commits. One is owed until the agent is told how it
    * finished, through pushes and reads that miss it. Absent until a read lists them.
    */
   dispatchedRuns: Schema.optional(
@@ -147,7 +147,7 @@ export const ThreadPullRequestWatch = Schema.Struct({
   stopped: Schema.optional(Schema.Boolean),
   /** When the first watch began whose run results still count. Absent means this one. */
   resultsSince: Schema.optional(IsoDateTime),
-  /** The runs on the ended PR's head could not be listed yet, so one may still be unknown. */
+  /** The ended PR's runs could not all be listed yet, so one may still be unknown. */
   runsUnlisted: Schema.optional(Schema.Boolean),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),

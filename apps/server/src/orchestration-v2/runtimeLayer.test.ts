@@ -6122,15 +6122,19 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     { label: "past the merge", mergedFirst: false, failures: 0 },
     { label: "when the pull request merged before the first read", mergedFirst: true, failures: 0 },
     { label: "when its list then fails once", mergedFirst: true, failures: 1 },
-  ])("follows a run started before a push, $label", ({ mergedFirst, failures }) =>
+    { label: "when its detail then fails too", mergedFirst: true, failures: 1, retry: "fails" },
+    { label: "unless it was after a reopening", mergedFirst: true, failures: 1, retry: "open" },
+  ])("follows a run started before a push, $label", ({ mergedFirst, failures, retry }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threadId = ThreadId.make(
-        `runtime-pull-request-watch-earlier-${mergedFirst}-${failures}`,
+        `runtime-pull-request-watch-earlier-${mergedFirst}-${failures}-${retry}`,
       );
-      const projectId = ProjectId.make(`pr-watch-earlier-project-${mergedFirst}-${failures}`);
+      const projectId = ProjectId.make(
+        `pr-watch-earlier-project-${mergedFirst}-${failures}-${retry}`,
+      );
       const id = (step: string) =>
-        CommandId.make(`pr-watch-earlier-${mergedFirst}-${failures}-${step}`);
+        CommandId.make(`pr-watch-earlier-${mergedFirst}-${failures}-${retry}-${step}`);
       yield* seedProject({
         projectId,
         title: "Watch earlier",
@@ -6163,6 +6167,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* orchestrator.dispatch({ ...watch, commandId: id("watch") });
       let merged = mergedFirst;
       let failing = failures;
+      let mergedReads = 0;
       let status: "pending" | "failure" = "pending";
       const suite = () => ({
         name: "suite",
@@ -6170,29 +6175,40 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         attempt: 1,
         headSha: "earlier",
         status,
+        createdAt: "2026-10-02T11:00:00Z",
+        ...(status === "failure" && { finishedAt: "2026-10-02T12:10:00Z" }),
       });
       const host = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.mock(PullRequestService.PullRequestService)({
-          detail: () =>
-            Effect.sync(() => ({
-              ...watchedPullRequestDetail({
-                projectId,
-                number: 44,
-                at: "2026-10-02T12:00:00.000Z",
-              }),
-              headSha: "head44",
-              headBranch: "fix",
-              headRepositoryNameWithOwner: key.repository,
-              checks: [],
-              ...(merged
-                ? { state: "merged" as const, mergedAt: "2026-10-02T12:00:00.000Z" }
-                : { dispatchedRuns: [] }),
-            })),
-          dispatchedRuns: ({ headBranch }) =>
+          detail: (input) =>
+            Effect.suspend(() => {
+              // Watches left by other cases in this layer are swept too.
+              if (input.projectId === projectId && merged) mergedReads++;
+              const again = mergedReads > 1;
+              if (retry === "fails" && again && mergedReads === 2)
+                return Effect.fail(
+                  new PullRequestOperationError({ operation: "detail", detail: "Down." }),
+                );
+              return Effect.succeed({
+                ...watchedPullRequestDetail({
+                  projectId,
+                  number: 44,
+                  at: "2026-10-02T12:00:00.000Z",
+                }),
+                headSha: "head44",
+                headBranch: "fix",
+                headRepositoryNameWithOwner: key.repository,
+                checks: [],
+                ...(merged && !(retry === "open" && again)
+                  ? { state: "merged" as const, mergedAt: "2026-10-02T12:00:00.000Z" }
+                  : { dispatchedRuns: [] }),
+              });
+            }),
+          dispatchedRuns: ({ headBranch, ...input }) =>
             Effect.suspend(() =>
-              failing-- > 0
+              input.projectId === projectId && failing-- > 0
                 ? Effect.die("down")
                 : Effect.succeed(headBranch === "fix" ? [suite()] : []),
             ),
@@ -6216,6 +6232,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* sweep;
       const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
       const wakes = messages.filter((message) => message.notification !== undefined);
+      if (retry === "open") {
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        assert.deepEqual(
+          wakes.map((message) => message.notification?.summary),
+          ["#44: merged"],
+        );
+        const thread = yield* orchestrator.getThreadShell(threadId);
+        assert.isUndefined(thread?.pullRequests?.[0]?.watch);
+        return;
+      }
       assert.deepEqual(
         wakes.map((message) => message.notification?.summary),
         ["#44: merged", "#44: workflow runs finished, stopped watching"],

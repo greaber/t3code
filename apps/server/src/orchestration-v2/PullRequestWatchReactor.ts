@@ -696,7 +696,9 @@ export const make = Effect.gen(function* () {
             headSha: headShaOf(target),
             listed: listedFor(target),
             // Without a detail the branch is unknown. A host that never listed runs has none.
-            complete: detail !== null || target.watch.dispatchedRuns === undefined,
+            complete:
+              detail !== null ||
+              (target.watch.dispatchedRuns === undefined && target.watch.runsUnlisted !== true),
             followed: ofRuns(followed, leftOut(target)),
           },
           now,
@@ -1109,9 +1111,11 @@ export const make = Effect.gen(function* () {
         const unlisted = members.some(({ watch }) => watch.runsUnlisted === true);
         return (
           unlisted
-            ? pullRequests
-                .detail({ ...referenceOf(group), allowStale: false })
-                .pipe(Effect.orElseSucceed(() => null))
+            ? pullRequests.detail({ ...referenceOf(group), allowStale: false }).pipe(
+                // A cached or reopened one says nothing about how it ended.
+                Effect.map((read) => (read.state === "open" ? null : read)),
+                Effect.orElseSucceed(() => null),
+              )
             : Effect.succeed(null)
         ).pipe(Effect.flatMap((detail) => finished(group, null, detail)));
       },
