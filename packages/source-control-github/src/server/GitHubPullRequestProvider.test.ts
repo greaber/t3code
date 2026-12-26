@@ -490,11 +490,6 @@ const finishedSuite = {
   attempt: 1,
   headSha: "abc123",
 } as const;
-const earlierSuite = {
-  ...finishedSuite,
-  url: "https://github.com/acme/web/actions/runs/204",
-  headSha: "older",
-};
 
 it.effect("adds unstarted same-repository workflow runs as pending, not as approvals", () =>
   Effect.gen(function* () {
@@ -628,31 +623,6 @@ it.effect.each([
                   status,
                 }),
               ),
-      }),
-    ),
-  ),
-);
-
-it.effect("lists a branch's runs started by hand along with a commit's, each once", () =>
-  Effect.gen(function* () {
-    const provider = yield* make;
-    const list = (of: { readonly headSha?: string; readonly headBranch?: string }) =>
-      provider.listDispatchedRuns!({
-        cwd: "/w",
-        repository: "acme/web",
-        host: "github.com",
-        ...of,
-      });
-    expect(yield* list({ headSha: "abc123", headBranch: "fix" })).toEqual([
-      finishedSuite,
-      earlierSuite,
-    ]);
-    expect(yield* list({ headBranch: "fix" })).toEqual([earlierSuite, finishedSuite]);
-  }).pipe(
-    Effect.provide(
-      Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-        listHeadWorkflowRuns: () => Effect.succeed({ unfinished: [], dispatched: [finishedSuite] }),
-        listBranchDispatchedRuns: () => Effect.succeed([earlierSuite, finishedSuite]),
       }),
     ),
   ),

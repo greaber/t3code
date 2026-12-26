@@ -15,7 +15,6 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
-import { ownHeadBranch, withoutLaterRuns } from "../orchestration-v2/pullRequestWatch.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   resolveTarget,
@@ -156,19 +155,18 @@ const make = Effect.gen(function* () {
           (detail) => detail.state !== "open",
           () => pullRequests.invalidate({ reference }).pipe(Effect.andThen(read)),
         ),
-        Effect.flatMap((detail) => {
-          const { headSha } = detail;
-          if (headSha == null) return Effect.succeed(null);
-          const headBranch = ownHeadBranch(detail, target.repository);
-          return pullRequests.dispatchedRuns({ ...reference, headSha, headBranch }).pipe(
-            Effect.map((runs) => ({
-              headSha,
-              runs: withoutLaterRuns(runs, detail)
-                .filter((run) => run.status === "pending")
-                .map(({ url, attempt }) => ({ url, attempt })),
-            })),
-          );
-        }),
+        Effect.flatMap(({ headSha }) =>
+          headSha == null
+            ? Effect.succeed(null)
+            : pullRequests.dispatchedRuns({ ...reference, headSha }).pipe(
+                Effect.map((runs) => ({
+                  headSha,
+                  runs: runs
+                    .filter((run) => run.status === "pending")
+                    .map(({ url, attempt }) => ({ url, attempt })),
+                })),
+              ),
+        ),
         Effect.orElseSucceed(() => undefined),
       );
       const follows = ended != null && ended.runs.length > 0;

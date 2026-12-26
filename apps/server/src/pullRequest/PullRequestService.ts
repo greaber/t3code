@@ -285,12 +285,9 @@ export class PullRequestService extends Context.Service<
     readonly runAction: (
       input: PullRequestActionInput,
     ) => Effect.Effect<PullRequestSummary | undefined, PullRequestError>;
-    /** Runs started by hand on a commit, a branch, or either; none on a host without them. */
+    /** Runs started by hand on a commit; none on a host without them. */
     readonly dispatchedRuns: (
-      input: PullRequestRef & {
-        readonly headSha?: string | undefined;
-        readonly headBranch?: string | undefined;
-      },
+      input: PullRequestRef & { readonly headSha: string },
     ) => Effect.Effect<ReadonlyArray<PullRequestDispatchedRun>, PullRequestError>;
     /** One workflow run by its URL, wherever its commit is now. */
     readonly dispatchedRun: (
@@ -4074,7 +4071,6 @@ export const make = Effect.gen(function* () {
       repository: project.repository,
       host: project.host,
       headSha: input.headSha,
-      headBranch: input.headBranch,
     }).pipe(Effect.mapError(toPullRequestError("dispatchedRuns")));
   });
 

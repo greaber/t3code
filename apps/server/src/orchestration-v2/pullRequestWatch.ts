@@ -75,30 +75,6 @@ export interface FollowedRuns {
   readonly gone: ReadonlyArray<string>;
 }
 
-/** The head's branch, unless a fork has it: the repository's own branch of that name is unrelated. */
-export const ownHeadBranch = (
-  detail: Partial<Pick<PullRequestDetail, "headBranch" | "headRepositoryNameWithOwner">>,
-  repository: string,
-): string | undefined =>
-  detail.headRepositoryNameWithOwner?.toLowerCase() === repository.toLowerCase()
-    ? detail.headBranch
-    : undefined;
-
-/** A branch name can be used again, so what started on it after the pull request ended is not its. */
-export const withoutLaterRuns = (
-  runs: ReadonlyArray<PullRequestDispatchedRun>,
-  detail: Pick<PullRequestDetail, "headSha" | "mergedAt" | "closedAt">,
-): ReadonlyArray<PullRequestDispatchedRun> => {
-  const endedAt = detail.mergedAt ?? detail.closedAt;
-  return runs.filter(
-    (run) =>
-      run.headSha === detail.headSha ||
-      endedAt === null ||
-      run.createdAt === undefined ||
-      Date.parse(run.createdAt) <= Date.parse(endedAt),
-  );
-};
-
 export function owedRunsLeftOut(
   watch: ThreadPullRequestWatch,
   detail: Pick<PullRequestDetail, "dispatchedRuns">,
@@ -114,57 +90,40 @@ function evaluateDispatchedRuns(input: {
   readonly headMoved: boolean;
   readonly headSha: string | null;
   readonly listed: ReadonlyArray<PullRequestDispatchedRun> | null;
-  /** False when `listed` may lack runs on the branch's earlier commits. */
-  readonly complete: boolean;
   readonly followed: FollowedRuns;
-  readonly since: string;
 }): {
   readonly next: WatchedRuns | undefined;
   readonly waiting: number;
   readonly change: Extract<PullRequestWatchChange, { readonly kind: "runs-finished" }> | null;
 } {
-  const { watch, headMoved, headSha, listed, complete, followed } = input;
-  // GitHub's times are whole seconds.
-  const since = Math.floor(Date.parse(input.since) / 1000) * 1000;
+  const { watch, headMoved, headSha, listed, followed } = input;
   const known = watch.dispatchedRuns;
-  // A told run is kept while the host may list it, so that it is not told again.
-  const kept = (run: WatchedRuns[number]) =>
-    run.owed ||
-    !headMoved ||
-    listed === null ||
-    !complete ||
-    listed.some((found) => found.url === run.url);
-  const next = new Map((known ?? []).filter(kept).map((run) => [run.url, run]));
+  const next = new Map(
+    (known ?? []).filter((run) => run.owed || !headMoved).map((run) => [run.url, run]),
+  );
   for (const url of followed.gone) next.delete(url);
   const finished: Array<FinishedRun> = [];
-  const isOnHead = (run: PullRequestDispatchedRun) =>
-    run.headSha === null || headSha === null || run.headSha === headSha;
   for (const found of [...(listed ?? []), ...followed.runs]) {
-    const onHead = isOnHead(found);
+    const onHead = found.headSha === null || headSha === null || found.headSha === headSha;
     const run = { ...found, onHead };
     const { url, attempt } = run;
     const seen = next.get(url);
     if (seen !== undefined && attempt < seen.attempt) continue;
     const pending = run.status === "pending";
-    const finishedSince = run.finishedAt !== undefined && Date.parse(run.finishedAt) >= since;
-    if (seen === undefined && !onHead && !pending && !finishedSince) continue;
     const owed =
       seen?.attempt === attempt
         ? seen.owed
         : pending ||
           known !== undefined ||
           headMoved ||
-          finishedSince ||
-          // Finished before the watch started is old news, unless the watch owed it by name before
-          // it followed runs.
+          // Finished before the first read is old news, unless the watch owed it by name before it
+          // followed runs.
           watch.owedChecks?.includes(run.name) === true;
     next.set(url, { url, attempt, owed: owed && pending });
     // The agent moved on to the new head's run of the same workflow. Any other cancellation is
     // news, as when the run hit its time limit.
     const replaced =
-      run.status === "cancelled" &&
-      !onHead &&
-      listed?.some((other) => other.name === run.name && isOnHead(other));
+      run.status === "cancelled" && !onHead && listed?.some((other) => other.name === run.name);
     if (owed && !pending && !replaced) finished.push(run);
   }
   return {
@@ -200,31 +159,26 @@ export function evaluateEndedPullRequestWatch(
   watch: ThreadPullRequestWatch,
   read: {
     readonly headSha: string | null;
-    /** The pull request's runs; null when the list failed, undefined when it was not due. */
+    /** The head's runs; null when the list failed, undefined when it was not due. */
     readonly listed: ReadonlyArray<PullRequestDispatchedRun> | null | undefined;
-    /** False when `listed` may lack runs on the branch's earlier commits. */
-    readonly complete: boolean;
     readonly followed: FollowedRuns;
   },
   now: number,
 ): EndedPullRequestReport {
   const headMoved = watch.headSha !== null && read.headSha !== watch.headSha;
   const listed = read.listed ?? null;
-  const runsSince = watch.runsSince ?? DateTime.formatIso(DateTime.makeUnsafe(now));
   const { next, waiting, change } = evaluateDispatchedRuns({
     watch,
     headMoved,
     headSha: read.headSha,
     listed,
-    complete: read.complete,
     followed: read.followed,
-    since: runsSince,
   });
   const endedAt = watch.endedAt ?? DateTime.formatIso(DateTime.makeUnsafe(now));
   const age = now - Date.parse(endedAt);
   const runsUnlisted =
     age < UNLISTED_RUNS_LIMIT_MS &&
-    (read.listed === undefined ? watch.runsUnlisted === true : listed === null || !read.complete);
+    (read.listed === undefined ? watch.runsUnlisted === true : listed === null);
   // A failed read says nothing about the run, so only a much older end gives up on one unread.
   const readUrls = new Set([...(listed ?? []), ...read.followed.runs].map((run) => run.url));
   const allRead = (next ?? []).every((run) => !run.owed || readUrls.has(run.url));
@@ -236,7 +190,6 @@ export function evaluateEndedPullRequestWatch(
       ...(headMoved && { failedChecks: [], passed: false, passedChecks: [], conflicting: false }),
       headSha: read.headSha,
       endedAt,
-      runsSince,
       owedChecks: [],
       checksAwaitedSince: null,
       checksPending: false,
@@ -267,8 +220,6 @@ export function evaluatePullRequestWatch(
   remarks: ReadonlyArray<PullRequestComment> | null,
   now: number,
   followed: FollowedRuns = { runs: [], gone: [] },
-  /** False when `detail.dispatchedRuns` may lack runs on the branch's earlier commits. */
-  complete = true,
 ): PullRequestWatchReport {
   const changes: Array<PullRequestWatchChange> = [];
   // A read without a head says nothing about pushes, so it keeps the last known one.
@@ -291,15 +242,12 @@ export function evaluatePullRequestWatch(
   // Runs started by hand are followed one by one; names cannot tell two apart. A required check
   // can link to such a run and still be a check of its own.
   const headRuns = detail.dispatchedRuns ?? null;
-  const runsSince = watch.runsSince ?? DateTime.formatIso(DateTime.makeUnsafe(now));
   const dispatched = evaluateDispatchedRuns({
     watch,
     headMoved,
     headSha,
     listed: headRuns,
-    complete,
     followed,
-    since: runsSince,
   });
   const checks = detail.checks.filter(
     (check) =>
@@ -523,7 +471,6 @@ export function evaluatePullRequestWatch(
     next: {
       startedAt: watch.startedAt,
       ...(watch.resultsSince !== undefined && { resultsSince: watch.resultsSince }),
-      runsSince,
       headSha,
       failedChecks,
       passed,
