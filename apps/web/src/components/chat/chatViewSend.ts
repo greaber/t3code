@@ -16,6 +16,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -489,6 +490,14 @@ export function prepareTurnAttachments(input: {
         });
         const uploaded = getUploadedAttachments({ environmentId, images: [attachment] })?.[0];
         if (!uploaded) {
+          const state = readAttachmentUpload(attachment.id);
+          // The upload watcher may already have restarted the transfer on a new connection.
+          if (state?.status === "uploading" || (state?.status === "failed" && state.retryable)) {
+            throw new ConnectionTransientError({
+              reason: "network",
+              detail: state.status === "failed" ? state.reason : m(msg("Upload failed")),
+            });
+          }
           throw new Error(
             m(msg("Attachment ''{name}'' failed to upload.", { name: attachment.name })),
           );

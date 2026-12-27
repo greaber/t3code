@@ -15,10 +15,11 @@ export interface ThreadOutboxStorage {
 
 export interface ThreadOutboxState {
   readonly messages: ReadonlyArray<OutboxMessage>;
-  /** Messages sending, being removed or waiting to retry cannot be changed meanwhile. */
+  /** In-flight deliveries and storage changes cannot be edited. */
   readonly busy: ReadonlyArray<MessageId>;
   readonly enqueue: (message: OutboxMessage) => Promise<void>;
   readonly remove: (messageId: MessageId) => Promise<boolean>;
+  readonly acknowledge: (messageId: MessageId) => Promise<void>;
   readonly setFailure: (messageId: MessageId, reason: string | null) => Promise<void>;
   readonly setBusy: (messageId: MessageId, busy: boolean) => void;
 }
@@ -39,6 +40,14 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
         messages: [...messages.filter((item) => item.messageId !== message.messageId), message],
       }));
     },
+    acknowledge: async (id) => {
+      // Only local deletion can be retried after a receipt. Never offer to edit or send it again.
+      set(({ messages, busy }) => ({
+        messages: messages.filter((item) => item.messageId !== id),
+        busy: busy.filter((entry) => entry !== id),
+      }));
+      await storage.remove(id);
+    },
     remove: async (id) => {
       const message = get().messages.find((item) => item.messageId === id);
       if (!message) return false;
@@ -47,7 +56,6 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
         await storage.remove(id);
         set(({ messages }) => ({ messages: messages.filter((item) => item.messageId !== id) }));
       } catch {
-        // Keep the head paused even if deleting a delivered message failed.
         markFailure(message, storageError());
         return false;
       } finally {
@@ -102,8 +110,29 @@ export function startThreadOutboxDelivery(input: {
   const { store } = input;
   const connections = new Map<EnvironmentId, () => void>();
   const retryAttempts = new Map<MessageId, number>();
+  const waiting = new Set<MessageId>();
   const retryTimers = new Set<ReturnType<typeof setTimeout>>();
   let stopped = false;
+
+  const retryLater = (id: MessageId, retry: () => void) => {
+    const attempt = (retryAttempts.get(id) ?? 0) + 1;
+    retryAttempts.set(id, attempt);
+    const delayMs = Math.min(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), RETRY_MAX_DELAY_MS);
+    const timer = setTimeout(() => {
+      retryTimers.delete(timer);
+      retry();
+    }, delayMs);
+    retryTimers.add(timer);
+  };
+
+  const cleanUpDelivered = async (id: MessageId) => {
+    try {
+      await store.getState().acknowledge(id);
+      retryAttempts.delete(id);
+    } catch {
+      if (!stopped) retryLater(id, () => void cleanUpDelivered(id));
+    }
+  };
 
   const deliver = async (message: OutboxMessage) => {
     const state = store.getState();
@@ -117,7 +146,8 @@ export function startThreadOutboxDelivery(input: {
     const current = store.getState();
     if (result.ok) {
       retryAttempts.delete(message.messageId);
-      if (await current.remove(message.messageId)) input.onDelivered?.(message);
+      input.onDelivered?.(message);
+      await cleanUpDelivered(message.messageId);
       return;
     }
     if (outboxFailureAction(result) === "refused") {
@@ -125,15 +155,14 @@ export function startThreadOutboxDelivery(input: {
       await current.setFailure(message.messageId, input.describeError(result.error));
       return;
     }
-    // A dropped connection resumes on reconnect; a live one backs off before retrying.
-    const attempt = (retryAttempts.get(message.messageId) ?? 0) + 1;
-    retryAttempts.set(message.messageId, attempt);
-    const delayMs = Math.min(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), RETRY_MAX_DELAY_MS);
-    const timer = setTimeout(() => {
-      retryTimers.delete(timer);
-      store.getState().setBusy(message.messageId, false);
-    }, delayMs);
-    retryTimers.add(timer);
+    if (!stopped) {
+      retryLater(message.messageId, () => {
+        waiting.delete(message.messageId);
+        pump();
+      });
+      waiting.add(message.messageId);
+    }
+    current.setBusy(message.messageId, false);
   };
 
   let pumping = false;
@@ -170,7 +199,11 @@ export function startThreadOutboxDelivery(input: {
         connections.set(environmentId, input.subscribeConnection(environmentId, pump));
       }
     }
-    for (const message of outboxMessagesToSend(messages, input.isConnected, new Set(busy))) {
+    for (const message of outboxMessagesToSend(
+      messages,
+      input.isConnected,
+      new Set([...busy, ...waiting]),
+    )) {
       void deliver(message);
     }
   };

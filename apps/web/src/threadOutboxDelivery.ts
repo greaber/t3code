@@ -43,6 +43,29 @@ function releasePreviews(message: OutboxMessage) {
   }
 }
 
+/** Optimistic previews can be revoked as soon as the user leaves the thread. */
+export async function enqueueInterruptedTurn(message: OutboxMessage) {
+  const snapshot = message.snapshot;
+  const waiting = snapshot
+    ? {
+        ...message,
+        snapshot: {
+          ...snapshot,
+          images: snapshot.images.map((image) => ({
+            ...image,
+            previewUrl: URL.createObjectURL(image.file),
+          })),
+        },
+      }
+    : message;
+  try {
+    await threadOutboxStore.getState().enqueue(waiting);
+  } catch (error) {
+    releasePreviews(waiting);
+    throw error;
+  }
+}
+
 export async function takeOutboxMessage(message: OutboxMessage) {
   const state = threadOutboxStore.getState();
   if (state.busy.includes(message.messageId) || !state.messages.includes(message)) return false;
@@ -54,21 +77,6 @@ export async function takeOutboxMessage(message: OutboxMessage) {
 export async function discardOutboxMessage(message: OutboxMessage) {
   if (await takeOutboxMessage(message))
     releaseDraftAttachments(message.snapshot?.attachments ?? []);
-}
-
-export async function clearEnvironmentOutbox(environmentId: EnvironmentId) {
-  await threadOutboxStore.loaded;
-  const state = threadOutboxStore.getState();
-  await Promise.all(
-    state.messages
-      .filter((message) => message.environmentId === environmentId)
-      .map(async (message) => {
-        if (await state.remove(message.messageId)) {
-          releasePreviews(message);
-          releaseDraftAttachments(message.snapshot?.attachments ?? []);
-        }
-      }),
-  );
 }
 
 export function retryOutboxMessage(message: OutboxMessage) {
@@ -161,6 +169,7 @@ export function startAppThreadOutboxDelivery(): void {
           input: {
             threadId: message.threadId,
             commandId: message.commandId,
+            resendAfterSocketLoss: false,
             message: prepared,
             modelSelection: message.modelSelection,
             runtimeMode: message.runtimeMode,

@@ -610,6 +610,25 @@ describe("attachmentUploadQueue", () => {
     );
   });
 
+  it.each([
+    [503, true],
+    [413, false],
+  ] as const)(
+    "reports whether a failed HTTP %i transfer can be retried automatically",
+    async (status, retryable) => {
+      const image = makeImage("retry-" + status);
+      startAttachmentUpload({ environmentId: firstEnvironment, image });
+      await Promise.resolve();
+      const settled = awaitAttachmentUploads([image.id]);
+      TestXmlHttpRequest.requests[0]!.complete(status);
+      await settled;
+      const upload = readAttachmentUpload(image.id);
+      expect(upload?.status).toBe("failed");
+      expect(upload?.status === "failed" && Boolean(upload.retryable)).toBe(retryable);
+      releaseAttachmentUpload(image.id);
+    },
+  );
+
   it("uploads images immediately and sends attachment references", async () => {
     const image = {
       ...makeImage("image-1"),

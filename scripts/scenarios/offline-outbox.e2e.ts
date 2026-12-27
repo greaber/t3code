@@ -20,6 +20,20 @@ test(
     await browser.addInitScript(() => {
       const NativeWebSocket = window.WebSocket;
       window.WebSocket = class extends NativeWebSocket {
+        override send(data: Parameters<WebSocket["send"]>[0]) {
+          if (
+            typeof data === "string" &&
+            data.includes("Lost socket reply") &&
+            data.includes("message.dispatch") &&
+            !sessionStorage.dropped
+          ) {
+            sessionStorage.dropped = "yes";
+            sessionStorage.holdConnection = "yes";
+            this.close();
+            return;
+          }
+          super.send(data);
+        }
         constructor(url: string | URL, protocols?: string | string[]) {
           const rpc = new URL(url, location.href).pathname === "/ws";
           if (rpc && sessionStorage.holdConnection) throw new Error("Offline");
@@ -60,6 +74,16 @@ test(
     await expect(waiting).toHaveCount(2);
     await app.screenshot("after-reload");
     await browser.evaluate(() => {
+      const send = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function (body) {
+        if (body instanceof File && body.name === "notes.txt") {
+          XMLHttpRequest.prototype.send = send;
+          sessionStorage.failedUpload = "yes";
+          this.dispatchEvent(new ProgressEvent("error"));
+          return;
+        }
+        send.call(this, body);
+      };
       sessionStorage.removeItem("holdConnection");
       window.dispatchEvent(new Event("online"));
       return null;
@@ -67,8 +91,25 @@ test(
     const sent = browser.locator('[data-message-role="user"]');
     await expect(sent.nth(1)).toContainText("Read this file");
     await expect(sent.nth(1)).toContainText("notes.txt");
+    expect(await browser.evaluate(() => sessionStorage.failedUpload)).toBe("yes");
     await expect(sent.nth(2)).toContainText("Next message");
     await expect(waiting).toHaveCount(0);
     await app.screenshot("connected");
+
+    // The laptop can look connected until the first write exposes the dead socket.
+    await expect(browser.locator('button[aria-label="Submit message"]')).toBeVisible();
+    await composer.fill("Lost socket reply");
+    await composer.press("Enter");
+    await expect(waiting).toHaveCount(1);
+    await browser.reload();
+    await expect(waiting).toHaveCount(1);
+    await browser.evaluate(() => {
+      sessionStorage.removeItem("holdConnection");
+      window.dispatchEvent(new Event("online"));
+      return null;
+    });
+    await expect(sent.nth(3)).toContainText("Lost socket reply");
+    await expect(waiting).toHaveCount(0);
+    await expect(sent).toHaveCount(4);
   },
 );

@@ -76,8 +76,12 @@ import {
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
 import { newMessageId, newThreadId, randomUUID } from "~/lib/utils";
-import { outboxSendDecision } from "../../threadOutbox.logic";
-import { threadOutboxStore } from "../../threadOutboxDelivery";
+import {
+  outboxFailureAction,
+  outboxSendDecision,
+  type OutboxMessage,
+} from "../../threadOutbox.logic";
+import { enqueueInterruptedTurn, threadOutboxStore } from "../../threadOutboxDelivery";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -555,6 +559,15 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     // A cold start can show a cached thread before IndexedDB has returned its waiting messages.
     if (isServerThread && !waitingForConnection) await threadOutboxStore.loaded.catch(() => {});
+    const isTurn =
+      isServerThread &&
+      sendCtx !== undefined &&
+      sendCtx.multipleModelSelections === null &&
+      (keepsDraft || !queuedRunEdit.isEditing) &&
+      sideChatCommand === null &&
+      parseCodexFeedbackCommand(promptAtSend) === null &&
+      sendCtx.shownPendingApprovalIds.length === 0 &&
+      !answeringQuestion;
     const outboxDecision = outboxSendDecision({
       environmentUnavailable: activeEnvironmentUnavailable || waitingForConnection,
       environmentWillConnect: activeEnvironmentWillConnect,
@@ -564,15 +577,7 @@ export function useComposerSend(input: ComposerSendInput) {
           (message) =>
             message.environmentId === environmentId && message.threadId === activeThread.id,
         ),
-      isTurn:
-        isServerThread &&
-        sendCtx !== undefined &&
-        sendCtx.multipleModelSelections === null &&
-        (keepsDraft || !queuedRunEdit.isEditing) &&
-        sideChatCommand === null &&
-        parseCodexFeedbackCommand(promptAtSend) === null &&
-        sendCtx.shownPendingApprovalIds.length === 0 &&
-        !answeringQuestion,
+      isTurn,
     });
     if (outboxDecision === "reject") {
       const toastSlot = environmentUnavailableSendToastSlotRef.current;
@@ -1081,11 +1086,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
-    if (outboxDecision === "queue") {
-      const finishWatching = keepsDraft ? null : watchComposerSendEdits(composerDraftTarget);
-      sendInFlightRef.current = true;
-      const saved = await settlePromise(() =>
-        threadOutboxStore.getState().enqueue({
+    const outboxMessage: OutboxMessage | null = isTurn
+      ? {
           environmentId,
           threadId: threadIdForSend,
           messageId: messageIdForSend,
@@ -1099,8 +1101,12 @@ export function useComposerSend(input: ComposerSendInput) {
           ...(freshArm === undefined ? {} : { freshContext: true }),
           createdAt: messageCreatedAt,
           failure: null,
-        }),
-      );
+        }
+      : null;
+    if (outboxDecision === "queue" && outboxMessage) {
+      const finishWatching = keepsDraft ? null : watchComposerSendEdits(composerDraftTarget);
+      sendInFlightRef.current = true;
+      const saved = await settlePromise(() => threadOutboxStore.getState().enqueue(outboxMessage));
       sendInFlightRef.current = false;
       const draftStatus = finishWatching?.();
       if (saved._tag === "Failure") {
@@ -1609,7 +1615,17 @@ export function useComposerSend(input: ComposerSendInput) {
       ctxSelectedModelSelection.options,
     );
 
+    // A socket can appear connected after wake until the first write. Hand an unanswered
+    // ordinary send to durable delivery with its original receipt ID. Live actions keep their intent.
+    const recoverable =
+      outboxMessage &&
+      !baseBranchForWorktree &&
+      !compactBeforeSend &&
+      (turnDispatchMode === "auto" || turnDispatchMode === "queue")
+        ? outboxMessage
+        : null;
     let failure: AtomCommandResult<unknown, unknown> | null = null;
+    let canRecover = false;
 
     if (failure === null && isServerThread) {
       const settingsResult = await persistThreadSettingsForNextTurn({
@@ -1636,6 +1652,7 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     if (failure === null && turnAttachmentsResult._tag === "Failure") {
       failure = turnAttachmentsResult;
+      canRecover = true;
     }
 
     if (failure === null && compactBeforeSend) {
@@ -1709,6 +1726,9 @@ export function useComposerSend(input: ComposerSendInput) {
         environmentId,
         input: {
           threadId: threadIdForSend,
+          ...(recoverable
+            ? { commandId: recoverable.commandId, resendAfterSocketLoss: false }
+            : {}),
           message: {
             messageId: messageIdForSend,
             role: "user",
@@ -1756,6 +1776,7 @@ export function useComposerSend(input: ComposerSendInput) {
       const startResult = await startPromise;
       if (startResult._tag === "Failure") {
         failure = startResult;
+        canRecover = true;
       } else {
         turnStartSucceeded = true;
         if (isSkillReloadCommand(trimmed)) {
@@ -1832,8 +1853,23 @@ export function useComposerSend(input: ComposerSendInput) {
         const next = existing.filter((message) => message.id !== messageIdForSend);
         return next.length === existing.length ? existing : next;
       });
-      // A restored draft clones its images, so the sent copies are no longer used.
       optimisticBlobPreviews.release(optimisticMessage);
+      if (
+        recoverable &&
+        canRecover &&
+        outboxFailureAction({
+          interrupted: isAtomCommandInterrupted(failure),
+          error: squashAtomCommandFailure(failure),
+        }) === "retry"
+      ) {
+        const saved = await settlePromise(() => enqueueInterruptedTurn(recoverable));
+        if (saved._tag === "Success") {
+          if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
+          failure = null;
+        }
+      }
+    }
+    if (failure !== null) {
       if (keepsDraft) {
         // Nothing left the composer to put back.
       } else if (

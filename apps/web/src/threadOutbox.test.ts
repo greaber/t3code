@@ -133,6 +133,7 @@ describe("thread outbox delivery", () => {
         () => expect(vi.getTimerCount()).toBe(1),
       );
       expect(sends).toHaveLength(1);
+      expect(store.getState().busy).toEqual([]);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(sends).toHaveLength(2);
       expect(sends[1]!.message.commandId).toBe(first.commandId);
@@ -168,19 +169,26 @@ describe("thread outbox delivery", () => {
     stop();
   });
 
-  it("holds the queue if storage cannot remove an acknowledged message", async () => {
-    const { storage, store, sends, connect, settle, stop } = setup();
-    const first = outboxMessage("a");
-    await store.getState().enqueue(first);
-    await store.getState().enqueue(outboxMessage("bb"));
-    vi.spyOn(storage, "remove").mockRejectedValueOnce(new Error("quota"));
-    connect(devbox, true);
-    await settle(0, { ok: true });
-    expect(store.getState().messages[0]?.failure).toBe("storage failed");
-    expect(sends).toHaveLength(1);
-    await store.getState().remove(first.messageId);
-    expect(sends).toHaveLength(2);
-    stop();
+  it("retries only local cleanup when deletion fails after a receipt", async () => {
+    vi.useFakeTimers();
+    try {
+      const { storage, store, sends, connect, settle, stop } = setup();
+      const first = outboxMessage("a");
+      const second = outboxMessage("bb");
+      await store.getState().enqueue(first);
+      await store.getState().enqueue(second);
+      vi.spyOn(storage, "remove").mockRejectedValueOnce(new Error("quota"));
+      connect(devbox, true);
+      await settle(0, { ok: true }, () => expect(vi.getTimerCount()).toBe(1));
+      expect(store.getState().messages).toEqual([second]);
+      expect(sends[1]?.message).toEqual(second);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await storage.load()).toEqual([second]);
+      expect(sends).toHaveLength(2);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps queued messages across a restart", async () => {
