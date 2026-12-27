@@ -49,7 +49,7 @@ import {
   releasePersistedAttachmentUpload,
   verifyStashedAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
-import { forgetVoiceRecording, readVoiceRecording } from "../../lib/voiceRecordingStore";
+import { forgetDraftFile, readDraftFile } from "../../lib/draftFileStore";
 import { remainingComposerAttachmentSlots } from "./composerThreadImport";
 import { composerImageDedupKey } from "./composerAttachmentFiles";
 import {
@@ -238,7 +238,7 @@ export function useComposerStash(input: {
       (_, index) => verifications[index]?.status === "missing",
     );
     // A voice recording outlives its pending upload; it restores as bytes that upload again.
-    const recoveredRecordings = await Promise.all(missingFiles.map(readVoiceRecording));
+    const recoveredRecordings = await Promise.all(missingFiles.map(readDraftFile));
     const recoveredFiles = new Map(
       missingFiles.flatMap((file, index) => {
         const recording = recoveredRecordings[index];
@@ -418,7 +418,7 @@ export function useComposerStash(input: {
       // deleting these uploads would leave it pointing at nothing.
       if (durable) {
         for (const id of unrestoredFileIds) {
-          if (!existingFileIds.has(id)) forgetVoiceRecording(id);
+          if (!existingFileIds.has(id)) forgetDraftFile(id);
         }
         for (const file of duplicateFiles) {
           releasePersistedAttachmentUpload({
@@ -428,7 +428,7 @@ export function useComposerStash(input: {
           });
         }
         for (const file of skippedFiles) {
-          forgetVoiceRecording(file.id);
+          forgetDraftFile(file.id);
           if (file.uploadedAttachmentId) {
             releasePersistedAttachmentUpload({
               id: file.id,
@@ -574,7 +574,7 @@ export function useComposerStash(input: {
     }
     if (durable && removed) {
       for (const file of removed.files ?? []) {
-        forgetVoiceRecording(file.id);
+        forgetDraftFile(file.id);
         releasePersistedAttachmentUpload({
           id: file.id,
           environmentId: file.environmentId,

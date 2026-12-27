@@ -37,7 +37,7 @@ import {
 } from "../composerDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentCatalog } from "../connection/catalog";
-import { forgetVoiceRecording, readVoiceRecording } from "./voiceRecordingStore";
+import { forgetDraftFile, readDraftFile } from "./draftFileStore";
 import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
@@ -246,7 +246,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
       return job.persistedAttachmentId;
     }
     if (verification.status === "missing" && !file && job.image.type === "file") {
-      file = yield* Effect.promise(() => readVoiceRecording(job.image));
+      file = yield* Effect.promise(() => readDraftFile(job.image));
     }
     if (verification.status === "missing" && !file && job.image.type === "file") {
       const draftTarget = resolveCurrentFileDraftTarget(job);
@@ -287,7 +287,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
         );
   if (!mimeType) return yield* failUpload(job, msg("Unsupported image type"));
   if (!file && job.image.type === "file") {
-    file = yield* Effect.promise(() => readVoiceRecording(job.image));
+    file = yield* Effect.promise(() => readDraftFile(job.image));
   }
   if (!file) return yield* failUpload(job, msg("Original file is no longer available"));
   if (!canOperate(job.environmentId)) {
@@ -364,6 +364,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
           : msg("Upload failed"),
     result.attachmentId ?? undefined,
     (result.error instanceof Error && shouldRetryThreadOutboxDelivery(result.error.cause)) ||
+      (result.step === "mint" && !readPreparedConnection(job.environmentId)) ||
       (result.step === "resolve-url" && canOperate(job.environmentId)) ||
       shouldRetryThreadOutboxDelivery(result.error),
   );
@@ -620,9 +621,7 @@ export async function refreshExpiredAttachmentUploads(input: {
       const retryWithBytes =
         verification.status === "missing" || verification.status === "unchecked";
       const recovered =
-        retryWithBytes && !image.file && image.type === "file"
-          ? await readVoiceRecording(image)
-          : null;
+        retryWithBytes && !image.file && image.type === "file" ? await readDraftFile(image) : null;
       if (readAttachmentUpload(image.id) !== upload) return;
       if (retryWithBytes && (image.file || recovered)) {
         if (verification.status === "missing") clearUploadState(image.id);
@@ -680,8 +679,7 @@ export function getUploadedAttachments(input: {
 export function releaseDraftAttachment(
   attachment: ComposerImageAttachment | ComposerFileAttachment,
 ): void {
-  if (attachment.type === "file" && attachment.mimeType === "audio/wav")
-    forgetVoiceRecording(attachment.id);
+  if (attachment.type === "file") forgetDraftFile(attachment.id);
   releaseDraftAttachmentUpload(attachment);
 }
 

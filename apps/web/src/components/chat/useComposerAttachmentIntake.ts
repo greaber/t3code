@@ -39,7 +39,7 @@ import {
   formatAttachmentSize,
 } from "@t3tools/client-runtime/state/attachments";
 import { fileContextReference, imageContextReference } from "~/lib/composerContextRecords";
-import { saveVoiceRecording } from "~/lib/voiceRecordingStore";
+import { saveDraftFile } from "~/lib/draftFileStore";
 import { isMacPlatform, randomUUID } from "~/lib/utils";
 import {
   nextPastedTextFileName,
@@ -251,7 +251,7 @@ export function useComposerAttachmentIntake(input: {
       const { addedIds, committedIds } = addComposerFilesToDraft(acceptedFiles);
       if (options?.voiceRecording) {
         for (const { id, file } of acceptedFiles) {
-          if (file && committedIds.includes(id)) saveVoiceRecording(id, file);
+          if (file && committedIds.includes(id)) saveDraftFile(id, file);
         }
       }
       const storedIds = new Set(addedIds);

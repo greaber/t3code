@@ -110,6 +110,13 @@ test(
     await app.screenshot("offline");
     await browser.reload();
     await expect(waiting).toHaveCount(1);
+    await waiting.tap();
+    await expect(waiting).toHaveCount(0);
+    await expect(screen.getByText("notes.txt", { exact: false }).first()).toBeVisible();
+    await browser.reload();
+    await expect(browser.locator('button[aria-label^="Send when "]')).toBeEnabled();
+    await composer.press("Enter");
+    await expect(waiting).toHaveCount(1);
     await composer.fill("Next message");
     await composer.press("Enter");
     await expect(waiting).toHaveCount(2);

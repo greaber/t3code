@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { CommandId, MessageId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
@@ -10,6 +10,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes several seconds;
 // importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
+import { armFreshSession, readFreshSessionArm } from "./chat/freshSessionArms";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
@@ -17,6 +18,7 @@ import { startAppThreadOutboxDelivery, threadOutboxStore } from "~/threadOutboxD
 import {
   ENVIRONMENT_ID,
   disconnectFakeEnvironment,
+  dispatchedCommands,
   installFakeEnvironment,
   threadWithHistory,
   type FakeDriver,
@@ -41,7 +43,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 
 it("shows a message sent while disconnected in the thread until it is edited back", async () => {
   const thread = threadWithHistory("outbox-waiting", 1);
-  using _environment = installFakeEnvironment([thread]);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -76,7 +78,33 @@ it("shows a message sent while disconnected in the thread until it is edited bac
       }),
     );
     await expect.element(page.getByText(/Thread settings changed/)).toBeVisible();
-    await page.getByRole("button", { name: "Remove waiting message" }).click();
+    expect(dispatchedCommands().some((command) => command.type === "thread.runtime-mode.set")).toBe(
+      false,
+    );
+
+    // With another message still waiting, an explicit send must be able to apply the selected mode.
+    await act(() => {
+      useComposerDraftStore.getState().setRuntimeMode(threadRef, "approval-required");
+      useComposerDraftStore.getState().setPrompt(threadRef, "Also wait for approval");
+    });
+    await page.getByRole("button", { name: "Submit message" }).click();
+    await expect.element(page.getByText("Also wait for approval", { exact: false })).toBeVisible();
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "thread.runtime-mode.set",
+        runtimeMode: "approval-required",
+      }),
+    );
+    expect(threadOutboxStore.getState().messages.map((entry) => entry.runtimeMode)).toEqual([
+      "approval-required",
+      "approval-required",
+    ]);
+    const remove = page.getByRole("button", { name: "Remove waiting message" });
+    await remove.last().click();
+    await expect
+      .element(page.getByText("Also wait for approval", { exact: false }))
+      .not.toBeInTheDocument();
+    await remove.click();
     await expect.element(page.getByText(/Thread settings changed/)).not.toBeInTheDocument();
   } finally {
     stop();
@@ -86,6 +114,7 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   const replyTo = useComposerDraftStore.getState().getComposerDraft(threadRef)?.replyTo;
   expect(replyTo).toBeTruthy();
   await act(() => disconnectFakeEnvironment());
+  await act(() => armFreshSession(scopedThreadKey(threadRef)));
   const send = page.getByRole("button", { name: /^Send when .+ connects$/ });
   await act(() => useComposerDraftStore.getState().setPrompt(threadRef, "Wait for the link"));
   await send.click();
@@ -98,6 +127,8 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   ]);
 
   expect(threadOutboxStore.getState().messages[0]?.snapshot?.replyTo).toEqual(replyTo);
+  expect(threadOutboxStore.getState().messages[0]?.freshContext).toBe(true);
+  expect(readFreshSessionArm(scopedThreadKey(threadRef))).toBeUndefined();
   await page.getByRole("button", { name: "Edit waiting message" }).click();
   await expect
     .element(page.getByRole("button", { name: "Edit waiting message" }))
@@ -108,4 +139,13 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe(
     "Wait for the link",
   );
+  expect(readFreshSessionArm(scopedThreadKey(threadRef))).toBeDefined();
+  await send.click();
+  await expect.element(page.getByRole("button", { name: "Edit waiting message" })).toBeVisible();
+  expect(threadOutboxStore.getState().messages[0]?.freshContext).toBe(true);
+  expect(readFreshSessionArm(scopedThreadKey(threadRef))).toBeUndefined();
+  await page.getByRole("button", { name: "Remove waiting message" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Remove waiting message" }))
+    .not.toBeInTheDocument();
 });

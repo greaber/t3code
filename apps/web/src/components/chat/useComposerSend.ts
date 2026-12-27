@@ -1120,6 +1120,31 @@ export function useComposerSend(input: ComposerSendInput) {
     if (outboxDecision === "queue" && outboxMessage) {
       const finishWatching = keepsDraft ? null : watchComposerSendEdits(composerDraftTarget);
       sendInFlightRef.current = true;
+      // An explicit connected send can apply the chosen mode just like a direct turn.
+      // Background delivery never changes another device's settings.
+      if (!waitingForConnection) {
+        const settings = await persistThreadSettingsForNextTurn({
+          threadId: threadIdForSend,
+          createdAt: messageCreatedAt,
+          runtimeMode,
+          interactionMode: DEFAULT_INTERACTION_MODE,
+        });
+        if (settings._tag === "Failure") {
+          const error = squashAtomCommandFailure(settings);
+          if (
+            outboxFailureAction({ error, interrupted: isAtomCommandInterrupted(settings) }) ===
+            "refused"
+          ) {
+            sendInFlightRef.current = false;
+            finishWatching?.();
+            setThreadError(
+              threadIdForSend,
+              thrownErrorMessage(error, m) ?? m(msg("Failed to send message.")),
+            );
+            return;
+          }
+        }
+      }
       const saved = await settlePromise(() => enqueueOutboxTurn(outboxMessage));
       sendInFlightRef.current = false;
       const draftStatus = finishWatching?.();
@@ -1640,7 +1665,7 @@ export function useComposerSend(input: ComposerSendInput) {
         ? outboxMessage
         : null;
     let failure: AtomCommandResult<unknown, unknown> | null = null;
-    let interruptedStage: "upload" | "dispatch" | undefined;
+    let interruptedStage: "settings" | "upload" | "dispatch" | undefined;
 
     if (failure === null && isServerThread) {
       const settingsResult = await persistThreadSettingsForNextTurn({
@@ -1654,6 +1679,7 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       if (settingsResult._tag === "Failure") {
         failure = settingsResult;
+        if (!localCheckoutBranchMismatch) interruptedStage = "settings";
       }
     }
 

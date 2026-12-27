@@ -1,3 +1,4 @@
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
@@ -12,6 +13,7 @@ import { useStore } from "zustand";
 
 import { m } from "./i18n/messages";
 import { releaseDraftAttachments } from "./lib/attachmentUploadQueue";
+import { saveDraftFiles } from "./lib/draftFileStore";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentPresentations } from "./state/presentation";
 import {
@@ -70,17 +72,33 @@ export async function enqueueOutboxTurn(message: OutboxMessage) {
   }
 }
 
-export async function takeOutboxMessage(message: OutboxMessage, forgetUnconfirmed = false) {
+export async function takeOutboxMessage(
+  message: OutboxMessage,
+  action: "edit" | "discard" = "edit",
+) {
   const state = threadOutboxStore.getState();
   if (state.busy.includes(message.messageId) || !state.messages.includes(message)) return undefined;
-  const removed = await state.remove(message.messageId, forgetUnconfirmed);
+  if (action === "edit" && message.snapshot?.files.length) {
+    // Read committed bytes even when the file selected on disk has since changed.
+    try {
+      const stored = await readStoredOutboxMessage(message.messageId);
+      await saveDraftFiles(stored?.snapshot?.files ?? []);
+    } catch {
+      toastManager.add({ type: "error", title: storageError() });
+      return undefined;
+    }
+  }
+  const removed = await state.remove(
+    message.messageId,
+    action === "discard" && message.awaitingReceipt === true,
+  );
   if (!threadOutboxStore.getState().messages.some((entry) => entry.messageId === message.messageId))
     releaseOutboxPreviews(message);
   return removed;
 }
 
 export async function discardOutboxMessage(message: OutboxMessage) {
-  if (await takeOutboxMessage(message, message.awaitingReceipt === true))
+  if (await takeOutboxMessage(message, "discard"))
     releaseDraftAttachments(message.snapshot?.attachments ?? []);
 }
 
@@ -103,6 +121,44 @@ function isConnected(environmentId: EnvironmentId) {
   );
 }
 
+function subscribeConnection(environmentId: EnvironmentId, onChange: () => void) {
+  const connection = appAtomRegistry.subscribe(
+    environmentPresentations.presentationAtom(environmentId),
+    onChange,
+  );
+  const session = appAtomRegistry.subscribe(
+    environmentSession.sessionStateAtom(environmentId),
+    onChange,
+  );
+  const shell = appAtomRegistry.subscribe(environmentShell.statusAtom(environmentId), onChange);
+  return () => {
+    shell();
+    connection();
+    session();
+  };
+}
+
+// Cached queries can keep their previous result in the waiting state throughout backoff.
+// Release the outbox row for editing as soon as its connection drops.
+async function readWhileConnected<A, E>(environmentId: EnvironmentId, query: Effect.Effect<A, E>) {
+  const controller = new AbortController();
+  const onChange = () => {
+    if (!isConnected(environmentId)) controller.abort();
+  };
+  const unsubscribe = subscribeConnection(environmentId, onChange);
+  try {
+    onChange();
+    return await Effect.runPromise(query, { signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new ConnectionTransientError({ reason: "network", detail: m(msg("Not connected")) });
+    }
+    throw error;
+  } finally {
+    unsubscribe();
+  }
+}
+
 async function checkThreadSettings(message: OutboxMessage) {
   const { environmentId, threadId } = message;
   const currentThread = () =>
@@ -113,7 +169,8 @@ async function checkThreadSettings(message: OutboxMessage) {
   if (!thread) {
     // Older settled threads and children can be absent from a synchronized shell.
     threadFamilies.refresh(appAtomRegistry, environmentId, threadId);
-    const family = await Effect.runPromise(
+    const family = await readWhileConnected(
+      environmentId,
       AtomRegistry.getResult(appAtomRegistry, threadFamilies.familyAtom(environmentId, threadId), {
         suspendOnWaiting: true,
       }),
@@ -126,7 +183,11 @@ async function checkThreadSettings(message: OutboxMessage) {
     thread.runtimeMode !== message.runtimeMode ||
     thread.interactionMode !== message.interactionMode
   ) {
-    throw new Error(m(msg("Thread settings changed. Edit this message and send it again.")));
+    throw new Error(
+      message.awaitingReceipt
+        ? m(msg("Thread settings changed. Check the thread before retrying."))
+        : m(msg("Thread settings changed. Edit this message and send it again.")),
+    );
   }
 }
 
@@ -144,7 +205,8 @@ async function checkLinkedThreads(message: OutboxMessage) {
   if (appAtomRegistry.get(offersLinkedEnvironmentsAtom(environmentId))) {
     const atom = peerLinkEnvironment.names({ environmentId, input: {} });
     appAtomRegistry.refresh(atom);
-    const { links } = await Effect.runPromise(
+    const { links } = await readWhileConnected(
+      environmentId,
       AtomRegistry.getResult(appAtomRegistry, atom, { suspendOnWaiting: true }),
     );
     if (
@@ -190,22 +252,7 @@ export function startAppThreadOutboxDelivery() {
   return startThreadOutboxDelivery({
     store: threadOutboxStore,
     isConnected,
-    subscribeConnection: (environmentId, onChange) => {
-      const connection = appAtomRegistry.subscribe(
-        environmentPresentations.presentationAtom(environmentId),
-        onChange,
-      );
-      const session = appAtomRegistry.subscribe(
-        environmentSession.sessionStateAtom(environmentId),
-        onChange,
-      );
-      const shell = appAtomRegistry.subscribe(environmentShell.statusAtom(environmentId), onChange);
-      return () => {
-        shell();
-        connection();
-        session();
-      };
-    },
+    subscribeConnection,
     send: async (message) => {
       const { environmentId } = message;
       if (readEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope)) {

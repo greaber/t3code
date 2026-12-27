@@ -2774,9 +2774,11 @@ export default function ChatView(props: ChatViewProps) {
     pendingUserInputs.length > 0;
   // A typed /compact queues behind a running turn, so only the immediate compaction waits for idle.
   const compactDisabled = compactThreadUnavailable || isWorking;
-  const freshSessionAvailable =
-    activeMessageCount > 0 && serverConfig?.environment.capabilities.freshContext === true;
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
+  // An edited waiting message already carried this intent before the offline reload.
+  const freshSessionAvailable =
+    (isServerThread && freshSessionArmed) ||
+    (activeMessageCount > 0 && serverConfig?.environment.capabilities.freshContext === true);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
@@ -4044,7 +4046,7 @@ export default function ChatView(props: ChatViewProps) {
                         canDismiss={canOperateThread}
                         onSend={canSubmitMessage && !isSendBusy ? sendSuggestionStable : null}
                         onEdit={
-                          canOperateThread &&
+                          canSubmitMessage &&
                           !queuedRunEdit.isEditing &&
                           pendingUserInputs.length === 0
                             ? editSuggestionStable

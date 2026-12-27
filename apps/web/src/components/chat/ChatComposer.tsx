@@ -1,8 +1,4 @@
-import {
-  forgetVoiceRecording,
-  readVoiceRecording,
-  saveVoiceRecording,
-} from "../../lib/voiceRecordingStore";
+import { forgetDraftFile, readDraftFile, saveDraftFile } from "../../lib/draftFileStore";
 import { copySnapshot } from "./copySnapshot";
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
@@ -999,9 +995,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const cancel = () => {
       cancelled = true;
     };
-    // In-app recordings keep their bytes in IndexedDB, so a reload restores them instead of asking to reattach.
+    // Voice notes and files moved from the outbox can restore their bytes after a reload.
     for (const file of composerFiles.filter(composerFileNeedsReattach)) {
-      void readVoiceRecording(file).then((recovered) => {
+      void readDraftFile(file).then((recovered) => {
         if (!cancelled && recovered) {
           restoreComposerDraftFileBytes(attachmentDraftTarget, file.id, recovered);
         }
@@ -1978,11 +1974,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     for (const fileId of attachmentChanges.filesToRemove) {
       const file = composerFiles.find((candidate) => candidate.id === fileId);
-      if (file?.mimeType === "audio/wav") {
-        // Keep Undo in memory without leaving deleted recordings on disk.
-        if (!retained.recordings.has(fileId))
-          retained.recordings.set(fileId, readVoiceRecording(file));
-        forgetVoiceRecording(fileId);
+      if (file) {
+        // Keep Undo in memory without leaving deleted files on disk.
+        if (!retained.recordings.has(fileId)) retained.recordings.set(fileId, readDraftFile(file));
+        forgetDraftFile(fileId);
       }
       removeComposerDraftFile(attachmentDraftTarget, fileId);
     }
@@ -1998,7 +1993,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             !getComposerDraft(attachmentDraftTarget)?.files.some((item) => item.id === id)
           )
             return;
-          saveVoiceRecording(id, file);
+          saveDraftFile(id, file);
           restoreComposerDraftFileBytes(attachmentDraftTarget, id, file);
         });
       }
@@ -2196,7 +2191,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             );
             if (!committedIds.includes(id))
               throw new Error(gt("Could not finish voice recording."));
-            saveVoiceRecording(id, file);
+            saveDraftFile(id, file);
           },
           // The route, not the draft target: a queued-message edit has a draft id but no route.
           open: () =>

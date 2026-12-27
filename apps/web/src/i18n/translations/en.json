@@ -1554,6 +1554,7 @@
   "5590426dc4cfa3f6": "Notifications with sound",
   "3be16c619e0be03f": "Could not update waiting messages on this device.",
   "a4ad0cd363c1cad2": "This thread is no longer available.",
+  "ac2da9f9bb569a3b": "Thread settings changed. Check the thread before retrying.",
   "8868518cb9ee5d69": "Thread settings changed. Edit this message and send it again.",
   "87d59d5dbb3eaf83": "Attached thread is on another machine",
   "2d3ad1215c5d8a52": "This connection cannot change threads.",
