@@ -666,7 +666,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterV2TurnInput["readLatestProviderTurnOrdinal"];
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
+  readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
   readonly hasWorkspaceMoved?: () => Effect.Effect<boolean, never>;
   /** Restores inline context handoffs if the provider drops this turn's prompt before persisting it. */
@@ -769,7 +769,10 @@ export const layer: Layer.Layer<
         readonly providerThread: OrchestrationV2ProviderThread;
         readonly attempt: OrchestrationV2RunAttempt;
         readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
-        readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
+        readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<
+          boolean,
+          ProjectionStoreV2Error
+        >;
         readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
         readonly openRunOwnedSubagents?: OpenRunOwnedSubagentProjection;
         readonly openRunOwnedSubagentsTerminal?: ProviderTerminalEvent;
@@ -1992,26 +1995,31 @@ export const layer: Layer.Layer<
             // Stop plans under this lock from stored turns. Storing the first turn and rechecking
             // the attempt and any pending interrupt request under it ensures a Stop targeting an
             // earlier recovered turn cannot be missed by its replacement.
-            const [stored, stillRunning, interruptRequested] = yield* threadCommands.withLock(
+            const [stored, ownership] = yield* threadCommands.withLock(
               input.run.threadId,
               Effect.all([
                 ingestDelivered(event, deliveredEvent),
-                shouldStartProviderTurn().pipe(Effect.orElseSucceed(() => true)),
-                input.hasUnpairedRunInterruptRequest === undefined
-                  ? Effect.succeed(false)
-                  : input.hasUnpairedRunInterruptRequest().pipe(Effect.orElseSucceed(() => false)),
+                Effect.gen(function* () {
+                  if (!(yield* shouldStartProviderTurn().pipe(Effect.retry({ times: 2 }))))
+                    return false;
+                  return !(yield* (
+                    input.hasUnpairedRunInterruptRequest?.() ?? Effect.succeed(false)
+                  ));
+                }).pipe(Effect.exit),
               ]),
             );
             storedEventCount = stored;
-            const owned = stillRunning && !interruptRequested;
-            if (!owned) {
-              yield* Ref.get(latestProviderThread).pipe(
-                Effect.flatMap((providerThread) =>
-                  input.session.interruptTurn({
-                    providerThread,
-                    providerTurnId: startedRootTurn.id,
-                  }),
-                ),
+            // A persistent read failure fails ingestion only after the turn is stored for recovery.
+            if (!(yield* ownership)) {
+              yield* Effect.gen(function* () {
+                if ((yield* Ref.get(terminalEvent)) !== null) return;
+                yield* input.session.interruptTurn({
+                  providerThread: yield* Ref.get(latestProviderThread),
+                  providerTurnId: startedRootTurn.id,
+                });
+              }).pipe(
+                // Another Stop cannot reach an attempt that already settled.
+                Effect.retry({ times: 2, schedule: Schedule.spaced("15 seconds") }),
                 Effect.catchCauseIf(
                   (cause) => !Cause.hasInterruptsOnly(cause),
                   (cause) =>

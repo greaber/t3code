@@ -2652,6 +2652,9 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         providerInstanceId,
         // One settled task ran in a provider session this thread also uses.
         providerSessionId: name === "acknowledged" ? sharedSessionId : null,
+        ...(name === "acknowledged" || name === "running"
+          ? { pendingBackgroundTasks: [{ taskId: name, kind: "command" as const }] }
+          : {}),
         ownerNodeId: null,
         nativeThreadRef: null,
         nativeConversationHeadRef: null,
@@ -2692,6 +2695,16 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     (yield* store.getThreadRecords(threadId, ["providerThreads"])).providerThreads,
     subagents.length,
   );
+  const progress = yield* store.getThreadRecords(threadId, ["providerThreads"], {
+    providerThreadsWithPendingBackgroundTasksOnly: true,
+  });
+  assert.deepEqual(
+    progress.providerThreads.flatMap(
+      (thread) => thread.pendingBackgroundTasks?.map((task) => task.taskId) ?? [],
+    ),
+    ["acknowledged", "running"],
+  );
+  assert.lengthOf(progress.providerThreads, 2);
   // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
   // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
   yield* sql`ANALYZE orchestration_v2_projection_provider_threads`;

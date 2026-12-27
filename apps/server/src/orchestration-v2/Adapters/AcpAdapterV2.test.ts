@@ -13781,19 +13781,21 @@ describe("AcpAdapterV2", () => {
           driver: ACP_TEST_DRIVER,
           nativeTurnId: acpScopedNativeId(instanceId, `${sessionId}:turn:1`),
         });
-        yield* runtime.steerTurn({
-          threadId,
-          runId: RunId.make(`run:${threadId}:1`),
-          providerThread,
-          providerTurnId,
-          message: {
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("steer-meta-1"),
-            text: "Also say PINEAPPLE",
-            attachments: [],
-          },
-        });
+        const steer = (text: string) =>
+          runtime.steerTurn({
+            threadId,
+            runId: RunId.make(`run:${threadId}:1`),
+            providerThread,
+            providerTurnId,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(text),
+              text,
+              attachments: [],
+            },
+          });
+        yield* steer("Also say PINEAPPLE");
         yield* Deferred.await(steerSent);
         const stop =
           outcome === "stopped"
@@ -13823,6 +13825,8 @@ describe("AcpAdapterV2", () => {
             ...(outcome === "stopped" ? [] : [["Also say PINEAPPLE", undefined]]),
           ],
         );
+        const late = yield* steer("Too late").pipe(Effect.flip);
+        assert.equal(late._tag, "ProviderAdapterSteerDeclinedError");
       }).pipe(Effect.provide(layerTest)),
   );
 
@@ -14035,6 +14039,11 @@ describe("AcpAdapterV2", () => {
         });
         yield* Deferred.await(turn2.started);
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
+
+        // A message aimed at the previous turn must not enter this one.
+        const late = yield* steer(1, "Late message", "Note C").pipe(Effect.flip);
+        assert.equal(late._tag, "ProviderAdapterSteerDeclinedError");
+        assert.equal(steeredTexts.at(-1), "After Note B");
 
         // A queued steer whose turn settles before injection must not mark Note C delivered.
         const droppedSteerSent = yield* Deferred.make<void>();

@@ -18059,6 +18059,99 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect("retries Stop when Codex refuses the first interrupt due to overload", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "overloaded-stop-thread";
+      const nativeTurnId = "overloaded-stop-turn";
+      const busy = yield* Deferred.make<void>();
+      let attempts = 0;
+      const params = { threadId: nativeThreadId, turnId: nativeTurnId };
+      const interrupt = (id: number) => ({
+        type: "expect_outbound" as const,
+        label: "turn/interrupt",
+        frame: { id, method: "turn/interrupt", params },
+      });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "overloaded-stop",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }),
+            interrupt(4),
+            {
+              type: "emit_inbound",
+              label: "busy",
+              frame: { id: 4, error: { code: -32_001, message: "Server overloaded" } },
+            },
+            interrupt(5),
+            { type: "emit_inbound", label: "accepted", frame: { id: 5, result: {} } },
+            {
+              type: "emit_inbound",
+              label: "turn/completed",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+                },
+              },
+            },
+          ],
+        }),
+        undefined,
+        (method) =>
+          Effect.sync(() => {
+            if (method === "turn/interrupt") attempts += 1;
+          }),
+        undefined,
+        (entry) =>
+          entry.label === "busy"
+            ? Deferred.succeed(busy, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-overloaded-stop"),
+          text: "work",
+        }),
+      );
+      const stopping = yield* harness.runtime
+        .interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeTurnId,
+          }),
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(busy);
+      yield* TestClock.adjust("999 millis");
+      assert.equal(attempts, 1);
+      assert.isEmpty(harness.terminalEvents());
+      yield* TestClock.adjust("1 millis");
+      assert.equal(attempts, 2);
+
+      yield* Fiber.join(stopping);
+      yield* harness.awaitTerminal(1);
+      assert.deepEqual(
+        harness.terminalEvents().map((event) => event.status),
+        ["interrupted"],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect.each([
     "Codex completes it later",
     "its thread is unloaded",

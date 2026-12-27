@@ -1354,15 +1354,20 @@ it.effect.each([
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(Orchestrator.OrchestratorV2)({
-              getThreadRecords: () =>
-                Effect.succeed({
+              getThreadRecords: (_id, fields, filter) => {
+                const includeProvider = fields.some((field) => field === "providerThreads");
+                if (includeProvider) {
+                  expect(filter?.providerThreadIds).toEqual([providerThreadId]);
+                }
+                return Effect.succeed({
                   thread: {
                     id: threadId,
                     deletedAt: null,
                     activeProviderThreadId: providerThreadId,
                   },
-                  providerThreads: [providerThread],
-                } as unknown as OrchestrationV2ThreadProjection),
+                  providerThreads: includeProvider ? [providerThread] : [],
+                } as unknown as OrchestrationV2ThreadProjection);
+              },
             }),
             Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
               get: () =>
