@@ -70,6 +70,26 @@ class TextOutboxTest {
     }
 
     @Test
+    fun aStalledAnswerDoesNotBlockAnotherConversationOrAllowSameThreadOvertaking() = runTest {
+        rows.upsert(first.copy(answer = answer))
+        val check = CompletableDeferred<QuestionState>()
+        val sent = mutableListOf<String>()
+        start(checkQuestion = { check.await() }) {
+            sent.add(it.commandId)
+            accepted
+        }
+        testScheduler.runCurrent()
+        rows.upsert(first.copy(commandId = "other", threadId = "another", messageId = "third"))
+        wake.send(Unit)
+        testScheduler.runCurrent()
+        assertEquals(listOf("other"), sent)
+        assertEquals(1, rows.discard("one", "pending"))
+        check.complete(QuestionState.Current)
+        testScheduler.runCurrent()
+        assertEquals(listOf("other", "two"), sent)
+    }
+
+    @Test
     fun staleQuestionIsNeverSubmittedAndTheNextMessageCanStillGoThrough() = runTest {
         rows.upsert(first.copy(answer = answer))
         var state: QuestionState = QuestionState.Unknown
@@ -384,8 +404,9 @@ class TextOutboxTest {
         override suspend fun hasEntries(envId: String, threadId: String) = entries.isNotEmpty()
         override suspend fun getPendingForEnvironment(envId: String) =
             entries.values.filter { it.status in setOf("pending", "confirming", "queued") }
-        override suspend fun recoverInterrupted(envId: String) {
-            entries.values.filter { it.status == "sending" }.forEach { upsert(it.copy(status = "confirming")) }
+        override suspend fun recoverInterrupted(envId: String?) {
+            entries.values.filter { (envId == null || it.environmentId == envId) && it.status == "sending" }
+                .forEach { upsert(it.copy(status = "confirming")) }
         }
         override suspend fun deleteConfirmed(envId: String) {
             entries.values.removeAll { it.messageId in echoes }

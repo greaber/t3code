@@ -511,10 +511,11 @@ interface OutboxDao {
     @Query(
         """
         UPDATE outbox_messages SET status = 'confirming'
-        WHERE environmentId = :envId AND (status = 'sending' OR (status = 'pending' AND error IS NOT NULL))
+        WHERE (:envId IS NULL OR environmentId = :envId)
+        AND (status = 'sending' OR (status = 'pending' AND error IS NOT NULL))
         """,
     )
-    suspend fun recoverInterrupted(envId: String)
+    suspend fun recoverInterrupted(envId: String?)
 
     @Query(
         """

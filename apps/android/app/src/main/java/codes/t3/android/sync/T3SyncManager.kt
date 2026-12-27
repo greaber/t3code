@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
@@ -143,6 +142,7 @@ class T3SyncManager(private val appContext: Context) {
     @Volatile
     private var started = false
 
+    @Synchronized
     fun start() {
         if (started) return
         started = true
@@ -166,6 +166,9 @@ class T3SyncManager(private val appContext: Context) {
             }
         }
         scope.launch {
+            // After a process death there are no live attempts. Make retries
+            // stoppable even if a session cannot connect or is disabled.
+            db.outbox().recoverInterrupted(envId = null)
             combine(
                 db.environments().observeEnabledIds().distinctUntilChanged(),
                 preferences.flow.map { it.t3LinkConfigJson.isNotBlank() }.distinctUntilChanged(),
@@ -292,20 +295,17 @@ class T3SyncManager(private val appContext: Context) {
 
     private fun registerNetworkCallback() {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         runCatching {
-            cm.registerNetworkCallback(
-                request,
+            // Cellular may already be available and validated when Wi-Fi disappears.
+            cm.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
-                    private var activeNetworkId: Long? = null
-                    private val validated = mutableSetOf<Network>()
+                    private var current: Network? = null
+                    private var validated: Boolean? = null
 
                     override fun onAvailable(network: Network) {
-                        val handle = network.networkHandle
-                        val changed = activeNetworkId != null && activeNetworkId != handle
-                        activeNetworkId = handle
+                        val changed = current != null
+                        current = network
+                        validated = null
                         // Migrate the embedded QUIC socket in place across Wi-Fi <-> cellular handoffs
                         // and refresh tsnet DNS. Keep `t3link:` loopback sockets open instead of bouncing them.
                         T3LinkNative.rebindNetwork()
@@ -314,10 +314,8 @@ class T3SyncManager(private val appContext: Context) {
                         for ((id, session) in sessions) {
                             if (changed && !id.startsWith("t3link:")) {
                                 session.triggerReconnectNow()
-                            } else if (changed) {
-                                session.networkChanged()
                             } else {
-                                session.wakeNow()
+                                session.networkChanged()
                             }
                         }
                     }
@@ -330,16 +328,17 @@ class T3SyncManager(private val appContext: Context) {
                     }
 
                     override fun onLost(network: Network) {
-                        validated.remove(network)
+                        if (current == network) sessions.values.forEach { it.networkLost() }
                     }
 
                     override fun onCapabilitiesChanged(
                         network: Network,
                         caps: NetworkCapabilities,
                     ) {
-                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                            validated.remove(network)
-                        } else if (validated.add(network)) {
+                        if (current != network) return
+                        val wasValidated = validated
+                        validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        if (wasValidated == false && validated == true) {
                             T3LinkNative.rebindNetwork()
                             sessions.values.forEach { it.networkChanged() }
                         }

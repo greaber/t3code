@@ -82,6 +82,10 @@ class EffectRpcSocket(
     private var heartbeatJob: Job? = null
     private val framePartBuffer = StringBuilder()
 
+    @Volatile
+    internal var framePartsReceived = 0L
+        private set
+
     suspend fun connect(timeoutMs: Long = 15_000L) {
         val request = Request.Builder()
             .url(wsUrl)
@@ -231,6 +235,7 @@ class EffectRpcSocket(
     private fun handleTextFrame(text: String) {
         lastInboundAtMs = System.currentTimeMillis()
         val wholeFrame = if (text.isNotEmpty() && text[0] == FRAME_PART_PREFIX) {
+            framePartsReceived++
             framePartBuffer.append(text, 1, text.length)
             return
         } else if (framePartBuffer.isNotEmpty()) {

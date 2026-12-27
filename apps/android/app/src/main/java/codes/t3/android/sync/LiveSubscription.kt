@@ -56,21 +56,29 @@ internal fun Flow<JsonElement>.confirmedLinkShell(): Flow<JsonElement> = flow {
     }
 }
 
-// Local WebSocket pongs do not exercise the route to the destination. Only
-// probe a quiet thread while it is actually on screen.
+// Pongs from the local proxy don't count. An in-progress frame can hold
+// the probe reply behind it on the same socket.
 @OptIn(ExperimentalCoroutinesApi::class)
-internal fun Flow<JsonElement>.watchThreadSync(probe: suspend () -> Unit): Flow<JsonElement> = flow {
+internal fun Flow<JsonElement>.watchThreadSync(
+    frameParts: () -> Long = { 0L },
+    probe: suspend () -> Unit,
+): Flow<JsonElement> = flow {
     coroutineScope {
         val incoming = this@watchThreadSync.produceIn(this)
         var current = false
         var silentIntervals = 0
         while (true) {
+            val before = frameParts()
             // Timing out a consuming receive can lose a racing event and skip its cursor.
             val next = select<ChannelResult<JsonElement>?> {
                 incoming.onReceiveCatching { it }
                 onTimeout(if (current) 30_000L else 12_000L) { null }
             }
             if (next == null) {
+                if (frameParts() != before) {
+                    silentIntervals = 0
+                    continue
+                }
                 if (!current && ++silentIntervals >= 5) throw java.net.SocketTimeoutException("Waiting for conversation sync")
                 probe()
                 continue

@@ -11,12 +11,17 @@ import codes.t3.android.protocol.T3Commands
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.ThreadSuggestion
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -115,6 +120,7 @@ internal fun QueuedAnswer.checkQuestion(threadId: String, snapshot: JsonObject):
     return if (form == questions && form.isNotEmpty()) QuestionState.Current else QuestionState.Changed
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 internal suspend fun runTextOutbox(
     envId: String,
     outbox: OutboxDao,
@@ -123,41 +129,17 @@ internal suspend fun runTextOutbox(
     checkQuestion: suspend (OutboxEntity) -> QuestionState,
     onAccepted: suspend (OutboxEntity, Long) -> Unit,
     dispatch: suspend (JsonObject) -> JsonElement,
-) {
+) = coroutineScope {
     outbox.recoverInterrupted(envId)
-    var backoffMs = 1_000L
-    wake.receive()
-    while (true) {
-        outbox.deleteConfirmed(envId)
-        val waiting = mutableSetOf<String>()
-        var online: Boolean? = null
-        for (item in outbox.getPendingForEnvironment(envId)) {
-            if (item.threadId in waiting) continue
-            // A live loopback socket can still be offline upstream. Leave the
-            // row cancellable until the destination itself has answered.
-            if (online == null) {
-                online = try {
-                    probe()
-                    true
-                } catch (_: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    false
-                }
-            }
-            if (online == false) {
-                waiting.add(item.threadId)
-                continue
-            }
+    suspend fun drain(items: List<OutboxEntity>): Boolean {
+        for (item in items) {
             val question = if (item.answer == null) null else try {
                 checkQuestion(item)
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 QuestionState.Unknown
             }
-            if (question == QuestionState.Unknown) {
-                waiting.add(item.threadId)
-                continue
-            }
+            if (question == QuestionState.Unknown) return false
             if (outbox.claim(item.commandId, item.status) != 1) continue
             try {
                 currentCoroutineContext().ensureActive()
@@ -173,8 +155,7 @@ internal suspend fun runTextOutbox(
                 }
                 val result = item.deliver(dispatch, onAccepted) ?: continue
                 outbox.finishAttempt(item.commandId, result.status, result.error)
-                if (result.status == "queued" || result.status == "pending") online = false
-                if (online == false || result.status == "confirming") waiting.add(item.threadId)
+                if (result.status in setOf("queued", "pending", "confirming")) return false
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
                     val status = if (item.status == "queued") "queued" else "confirming"
@@ -183,12 +164,43 @@ internal suspend fun runTextOutbox(
                 throw cancelled
             }
         }
-        if (waiting.isEmpty()) {
-            backoffMs = 1_000L
-            wake.receive()
-        } else {
-            withTimeoutOrNull(backoffMs) { wake.receive() }
-            backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
+        return true
+    }
+
+    // Keep order within a conversation. A long question check must not
+    // suspend the worker for another conversation, including new arrivals.
+    val active = mutableMapOf<String, Deferred<Boolean>>()
+    val waiting = mutableSetOf<String>()
+    var backoffMs = 1_000L
+    wake.receive()
+    while (true) {
+        outbox.deleteConfirmed(envId)
+        val pending = outbox.getPendingForEnvironment(envId).groupBy { it.threadId }
+        waiting.retainAll(pending.keys)
+        val ready = pending.filterKeys { it !in active && it !in waiting }
+        if (ready.isNotEmpty()) {
+            // A local loopback socket can still be offline upstream.
+            try {
+                probe()
+                for ((id, items) in ready) active[id] = async { drain(items) }
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                waiting.addAll(ready.keys)
+            }
+        }
+        if (waiting.isEmpty() && active.isEmpty()) backoffMs = 1_000L
+        select<Unit> {
+            for ((id, job) in active) {
+                job.onAwait { drained ->
+                    active.remove(id)
+                    if (!drained) waiting.add(id)
+                }
+            }
+            wake.onReceive { waiting.clear() }
+            if (waiting.isNotEmpty()) onTimeout(backoffMs) {
+                waiting.clear()
+                backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
+            }
         }
     }
 }

@@ -51,6 +51,19 @@ class LiveSubscriptionTest {
     }
 
     @Test
+    fun aLongMultipartDownloadDoesNotRestartOrQueueProbesBehindIt() = runTest {
+        var frames = 0L
+        val values = flow {
+            repeat(14) {
+                delay(5_000)
+                frames++
+            }
+            emit(marker)
+        }.watchThreadSync({ frames }) { error("Probe would be blocked by the download") }.toList()
+        assertEquals(listOf(marker), values)
+    }
+
+    @Test
     fun slowSnapshotAndEventAtTheProbeDeadlineBothReachTheConsumer() = runTest {
         val snapshot = Json.parseToJsonElement("""{"kind":"snapshot","snapshotSequence":4}""")
         val event = Json.parseToJsonElement("""{"kind":"event","sequence":5}""")

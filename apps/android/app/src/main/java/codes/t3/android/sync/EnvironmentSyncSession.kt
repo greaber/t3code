@@ -211,6 +211,10 @@ internal class EnvironmentSyncSession(
         if (activeSocket != null) scope.launch { refresh(false) }
     }
 
+    fun networkLost() {
+        activeSocket?.let(::markOffline)
+    }
+
     private fun markOffline(socket: EffectRpcSocket) {
         if (socket !== activeSocket || destinationOffline) return
         destinationOffline = true
@@ -222,15 +226,25 @@ internal class EnvironmentSyncSession(
         onConnectionCountChanged()
     }
 
-    private suspend fun probeDestination(socket: EffectRpcSocket) {
+    private suspend fun probeDestination(socket: EffectRpcSocket, downloading: Boolean = false) {
+        val before = socket.framePartsReceived
         try {
             socket.call("server.probe", timeoutMs = 5_000)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
+            if (error is java.net.SocketTimeoutException && socket.framePartsReceived != before) {
+                if (downloading) return
+                throw error
+            }
             markOffline(socket)
             throw error
         }
     }
+
+    private fun EffectRpcSocket.threadStream(payload: JsonObject) =
+        subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).watchThreadSync({ framePartsReceived }) {
+            probeDestination(this, downloading = true)
+        }
 
     private fun refreshBadges(threadId: String? = null, suppressedId: String? = null) {
         badgeChecks.update { it + (threadId to (suppressedId ?: it[threadId])) }
@@ -938,9 +952,7 @@ internal class EnvironmentSyncSession(
                     put("requestCompletionMarker", true)
                     put("acceptBoundedSnapshot", true)
                 }
-                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).watchThreadSync {
-                    probeDestination(socket)
-                }
+                socket.threadStream(payload)
             }.collect { obj ->
                 if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) {
                     if (destinationOffline && focus.value === target) {
@@ -1239,8 +1251,11 @@ internal class EnvironmentSyncSession(
             put("acceptBoundedSnapshot", true)
             put("requestCompletionMarker", true)
         }
-        return subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload)
-            .first { (it as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull == "snapshot" }
+        return threadStream(payload)
+            .first {
+                val kind = (it as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull
+                kind == "snapshot" || kind == "synchronized"
+            }
             .jsonObject
     }
 
@@ -1250,9 +1265,7 @@ internal class EnvironmentSyncSession(
             probe = { probeDestination(socket) },
             checkQuestion = { item ->
                 val state = try {
-                    withTimeoutOrNull(60_000L) {
-                        checkNotNull(item.answer).checkQuestion(item.threadId, socket.questionSnapshot(item.threadId))
-                    } ?: QuestionState.Unknown
+                    checkNotNull(item.answer).checkQuestion(item.threadId, socket.questionSnapshot(item.threadId))
                 } catch (error: RpcFailureException) {
                     if (!error.confirmsMissingThread(item.threadId)) throw error
                     QuestionState.Changed
