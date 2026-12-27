@@ -2115,17 +2115,35 @@ describe("MessagesTimeline messages", () => {
       expect(viewport.scrollTop).toBeGreaterThan(200);
       expect(distanceFromEnd()).toBeLessThan(2);
     });
-    await screen.rerender(
-      timeline({ isWorking: true, anchorMessageId: MessageId.make("sent") }, [...tail, sent]),
+    const sending = { isWorking: true, anchorMessageId: MessageId.make("sent") };
+    const expectSentAtEnd = () =>
+      vi.waitFor(() => {
+        const row = screen.container.querySelector('[data-timeline-row-id="entry-sent"]');
+        expect(row).not.toBeNull();
+        const spaceUnderSent =
+          viewport.getBoundingClientRect().bottom - row!.getBoundingClientRect().bottom;
+        expect(spaceUnderSent + distanceFromEnd()).toBeLessThan(viewport.clientHeight / 2);
+        expect(distanceFromEnd()).toBeLessThan(2);
+      });
+    await screen.rerender(timeline(sending, [...tail, sent]));
+    await expectSentAtEnd();
+
+    // Loading an assistant-only page must not turn a follow-up into the first user message.
+    const earlier = Array.from({ length: 6 }, (_, index) =>
+      message(`Earlier result ${index}`, { role: "assistant" }, `earlier-${index}`),
     );
-    await vi.waitFor(() => {
-      const row = screen.container.querySelector('[data-timeline-row-id="entry-sent"]');
-      expect(row).not.toBeNull();
-      const spaceUnderSent =
-        viewport.getBoundingClientRect().bottom - row!.getBoundingClientRect().bottom;
-      expect(spaceUnderSent + distanceFromEnd()).toBeLessThan(viewport.clientHeight / 2);
-      expect(distanceFromEnd()).toBeLessThan(2);
-    });
+    const height = viewport.scrollHeight;
+    await screen.rerender(
+      timeline(
+        {
+          ...sending,
+          historyControls: { ...props.historyControls, hasMoreHistory: false },
+        },
+        [...earlier, ...tail, sent],
+      ),
+    );
+    await vi.waitFor(() => expect(viewport.scrollHeight).toBeGreaterThan(height));
+    await expectSentAtEnd();
   });
 });
 

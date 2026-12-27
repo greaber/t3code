@@ -2709,9 +2709,12 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     (yield* store.getThreadRecords(threadId, ["providerThreads"])).providerThreads,
     subagents.length,
   );
-  const progress = yield* store.getThreadRecords(threadId, ["providerThreads"], {
-    providerThreadsWithPendingBackgroundTasksOnly: true,
-  });
+  const progressTrace = traceSqlStatements();
+  const progress = yield* store
+    .getThreadRecords(threadId, ["providerThreads"], {
+      providerThreadsWithPendingBackgroundTasksOnly: true,
+    })
+    .pipe(Effect.withTracer(progressTrace.tracer));
   assert.deepEqual(
     progress.providerThreads.flatMap(
       (thread) => thread.pendingBackgroundTasks?.map((task) => task.taskId) ?? [],
@@ -2724,7 +2727,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     omitSettledSubagentRecords: true,
   });
   assert.deepEqual(shared.providerThreads, progress.providerThreads);
-  // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
+  // Command and progress reads must avoid a scan of all nodes or provider threads.
   // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
   yield* sql`ANALYZE orchestration_v2_projection_provider_threads`;
   yield* sql`DELETE FROM sqlite_stat1 WHERE tbl = 'orchestration_v2_projection_provider_threads'`;
@@ -2737,8 +2740,9 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     yield* sql`INSERT INTO sqlite_stat1 VALUES ('orchestration_v2_projection_provider_threads', ${index}, ${stat})`;
   }
   yield* sql`ANALYZE sqlite_schema`;
-  for (const [table, seeks] of [
+  for (const [trace, table, seeks] of [
     [
+      commandTrace,
       "nodes",
       [
         "SEARCH node USING INTEGER PRIMARY KEY",
@@ -2749,6 +2753,12 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       ],
     ],
     [
+      progressTrace,
+      "provider_threads",
+      ["provider_threads_pending_tasks_idx (thread_id=?)", "SEARCH pt USING INTEGER PRIMARY KEY"],
+    ],
+    [
+      commandTrace,
       "provider_threads",
       [
         "SEARCH orchestration_v2_projection_provider_threads USING INTEGER PRIMARY KEY",
@@ -2757,7 +2767,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       ],
     ],
   ] as const) {
-    const query = commandTrace.statements.find((statement) =>
+    const query = trace.statements.find((statement) =>
       statement.includes(`FROM orchestration_v2_projection_${table}`),
     );
     assert.isDefined(query);
