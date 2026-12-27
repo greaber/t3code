@@ -14150,115 +14150,158 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  const interruptLateSubagentTurnTranscript = makeCodexReplayTranscript({
-    scenario: "codex-interrupt-late-subagent-turn",
-    entries: [
-      ...interruptSubagentCommandTranscript.entries.slice(0, rootCompletionIndex),
-      {
-        type: "emit_inbound",
-        label: "turn/started/late-child",
-        frame: {
-          method: "turn/started",
-          params: {
-            threadId: INTERRUPT_CHILD_NATIVE_THREAD,
-            turn: makeCodexReplayTurn({
-              id: INTERRUPT_LATE_CHILD_NATIVE_TURN,
-              status: "inProgress",
-            }),
+  it.effect.each(["accepted", "overloaded"] as const)(
+    "interrupts descendants that start after the initial Stop snapshot (%s)",
+    (outcome) =>
+      Effect.gen(function* () {
+        const busy = yield* Deferred.make<void>();
+        const entries: Array<CodexReplay.CodexAppServerReplayEntry> = [
+          ...interruptSubagentCommandTranscript.entries.slice(0, rootCompletionIndex),
+          {
+            type: "emit_inbound",
+            label: "turn/started/late-child",
+            frame: {
+              method: "turn/started",
+              params: {
+                threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                turn: makeCodexReplayTurn({
+                  id: INTERRUPT_LATE_CHILD_NATIVE_TURN,
+                  status: "inProgress",
+                }),
+              },
+            },
           },
-        },
-      },
-      ...interruptSubagentCommandTranscript.entries.slice(rootCompletionIndex, -1),
-      {
-        type: "expect_outbound",
-        label: "turn/interrupt/late-child",
-        frame: {
-          id: 7,
-          method: "turn/interrupt",
-          params: {
-            threadId: INTERRUPT_CHILD_NATIVE_THREAD,
-            turnId: INTERRUPT_LATE_CHILD_NATIVE_TURN,
-          },
-        },
-      },
-      {
-        type: "emit_inbound",
-        label: "turn/interrupt/late-child",
-        frame: { id: 7, result: {} },
-      },
-      { type: "runtime_exit", status: "success" },
-    ],
-  });
+          ...interruptSubagentCommandTranscript.entries.slice(rootCompletionIndex, -1),
+        ];
+        const params = {
+          threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+          turnId: INTERRUPT_LATE_CHILD_NATIVE_TURN,
+        };
+        const attempts = outcome === "accepted" ? 1 : 10;
+        for (let i = 0; i < attempts; i++) {
+          const id = 7 + i;
+          entries.push(
+            {
+              type: "expect_outbound",
+              label: "turn/interrupt/late-child",
+              frame: { id, method: "turn/interrupt", params },
+            },
+            {
+              type: "emit_inbound",
+              label: "response",
+              frame:
+                outcome === "accepted"
+                  ? { id, result: {} }
+                  : { id, error: { code: -32_001, message: "Server overloaded" } },
+            },
+          );
+        }
+        if (outcome === "overloaded") {
+          entries.push({
+            type: "emit_inbound",
+            label: "turn/completed/late-child",
+            afterMs: 6_000,
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                turn: makeCodexReplayTurn({
+                  id: INTERRUPT_LATE_CHILD_NATIVE_TURN,
+                  status: "completed",
+                }),
+              },
+            },
+          });
+        }
+        entries.push({ type: "runtime_exit", status: "success" });
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({ scenario: "codex-interrupt-late-subagent-turn", entries }),
+          undefined,
+          undefined,
+          undefined,
+          (entry) =>
+            entry.label === "response"
+              ? Deferred.succeed(busy, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+        );
+        const now = yield* DateTime.now;
 
-  it.effect("interrupts descendants that start after the initial Stop snapshot", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeCodexReplayHarness(interruptLateSubagentTurnTranscript);
-      const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-codex-interrupt-late-subagent-turn"),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "command_execution" &&
+              event.turnItem.nativeItemRef?.nativeId === INTERRUPT_CHILD_COMMAND_ITEM &&
+              event.turnItem.status === "running",
+          ),
+        );
+        const providerTurnId = harness.events.find(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > => event.type === "provider_turn.updated" && event.threadId === harness.threadId,
+        )?.providerTurn.id;
+        assert.isDefined(providerTurnId);
 
-      yield* harness.runtime.startTurn(
-        makeCodexTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now,
-          attemptId: RunAttemptId.make("attempt-codex-interrupt-late-subagent-turn"),
-          text: INTERRUPT_PROMPT,
-        }),
-      );
-      yield* harness.until(() =>
-        harness.events.some(
-          (event) =>
-            event.type === "turn_item.updated" &&
-            event.turnItem.type === "command_execution" &&
-            event.turnItem.nativeItemRef?.nativeId === INTERRUPT_CHILD_COMMAND_ITEM &&
-            event.turnItem.status === "running",
-        ),
-      );
-      const providerTurnId = harness.events.find(
-        (
-          event,
-        ): event is Extract<
-          ProviderAdapter.ProviderAdapterV2Event,
-          { type: "provider_turn.updated" }
-        > => event.type === "provider_turn.updated" && event.threadId === harness.threadId,
-      )?.providerTurn.id;
-      assert.isDefined(providerTurnId);
+        const interruptFiber = yield* harness.runtime
+          .interruptTurn({ providerThread: harness.providerThread, providerTurnId })
+          .pipe(Effect.forkScoped);
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_LATE_CHILD_NATIVE_TURN,
+          ),
+        );
+        if (outcome === "overloaded") {
+          yield* Deferred.await(busy);
+          yield* TestClock.adjust("10 seconds");
+          const result = yield* Fiber.join(interruptFiber).pipe(Effect.result);
+          assert.equal(
+            result._tag === "Failure" ? result.failure._tag : "success",
+            "ProviderAdapterInterruptTimeoutError",
+          );
+          assert.isEmpty(harness.terminalEvents());
+          yield* TestClock.adjust("5 seconds");
+        } else {
+          yield* Fiber.join(interruptFiber);
+        }
 
-      const interruptFiber = yield* harness.runtime
-        .interruptTurn({ providerThread: harness.providerThread, providerTurnId })
-        .pipe(Effect.forkScoped);
-      yield* harness.until(() =>
-        harness.events.some(
-          (event) =>
+        yield* harness.awaitTerminal(1);
+        const lateChildUpdates = harness.events.filter(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > =>
             event.type === "provider_turn.updated" &&
             event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_LATE_CHILD_NATIVE_TURN,
-        ),
-      );
-      yield* Fiber.join(interruptFiber);
-
-      yield* harness.awaitTerminal(1);
-      const lateChildUpdates = harness.events.filter(
-        (
-          event,
-        ): event is Extract<
-          ProviderAdapter.ProviderAdapterV2Event,
-          { type: "provider_turn.updated" }
-        > =>
-          event.type === "provider_turn.updated" &&
-          event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_LATE_CHILD_NATIVE_TURN,
-      );
-      assert.equal(lateChildUpdates.at(-1)?.providerTurn.status, "interrupted");
-      assertChildProviderTerminalBeforeRoot(harness.events, harness.threadId);
-      assert.isFalse(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
+        );
+        assert.equal(lateChildUpdates.at(-1)?.providerTurn.status, "interrupted");
+        assertChildProviderTerminalBeforeRoot(harness.events, harness.threadId);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   const interruptSubagentTurnAfterStopTranscript = makeCodexReplayTranscript({
