@@ -65,7 +65,7 @@ export class PeerForwarding extends Context.Service<
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
-    /** `t3_thread_read` there. */
+    /** Live reads only. A mirror may still show an earlier reply or queue state. */
     readonly readThread: (
       scope: Scope,
       environmentId: EnvironmentId,
@@ -261,6 +261,7 @@ const make = Effect.gen(function* () {
     success: Schema.Top,
     environmentId: EnvironmentId,
     params: unknown,
+    source: "live" | "allowMirror" = "live",
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
@@ -299,6 +300,7 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.catchIf(
           (error) =>
+            source === "allowMirror" &&
             error.code === "environment_unreachable" &&
             ClusterMirrorFallback.MIRROR_FALLBACK_TOOLS.has(toolName) &&
             Option.isSome(maybeHttpClient),
@@ -312,7 +314,7 @@ const make = Effect.gen(function* () {
                 maybeHttpClient.value,
                 scope.environmentId,
                 hubOrigin,
-              );
+              ).pipe(Effect.mapError(() => error));
               const peer = clusterPeers.find((p) => p.link.environmentId === environmentId);
               if (peer === undefined) {
                 return yield* error;
@@ -394,7 +396,15 @@ const make = Effect.gen(function* () {
     const forwardTool = (
       args: unknown,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> =>
-      forward(scope, tool.name, tool.parametersSchema, tool.successSchema, environmentId, args);
+      forward(
+        scope,
+        tool.name,
+        tool.parametersSchema,
+        tool.successSchema,
+        environmentId,
+        args,
+        "allowMirror",
+      );
     const newest = newestPage(tool.name, params);
     const forwarded: Effect.Effect<
       Tool.Success<typeof tool>,

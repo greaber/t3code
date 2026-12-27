@@ -78,6 +78,8 @@ export const certificateErrorCode = (error: unknown) => {
 /** A usable link: where to reach the peer and the token to send there. */
 export interface ResolvedPeerLink {
   readonly link: PeerLink;
+  /** A stored pairing is standing in for a route with independent permissions. */
+  readonly clusterUnavailable?: string;
   /** The first address that answered as this peer. */
   readonly url: string;
   readonly token: string;
@@ -114,9 +116,10 @@ export class PeerLinks extends Context.Service<
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
-    /** The stored link, without asking the peer whether it answers. */
+    /** Use confirmMissing before treating a missing link as permanent during a hub outage. */
     readonly get: (
       environmentId: EnvironmentId,
+      options?: { readonly confirmMissing: true },
     ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
     /** Forgets the link here, then asks the peer to end the link's session. */
     readonly unlink: (
@@ -295,6 +298,7 @@ const make = Effect.gen(function* () {
     const selfId = yield* environment.getEnvironmentId;
     return yield* ClusterPeerLinks.listClusterPeers(peerHttpClient, selfId, hubOrigin);
   });
+  const listedClusterPeers = discoverClusterPeers.pipe(Effect.orElseSucceed(() => []));
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -682,7 +686,7 @@ const make = Effect.gen(function* () {
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
     const [links, cluster, now] = yield* Effect.all([
       readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink))),
-      discoverClusterPeers,
+      listedClusterPeers,
       DateTime.now,
     ]);
     const clusterIds = new Set(cluster.map((peer) => peer.link.environmentId));
@@ -697,7 +701,7 @@ const make = Effect.gen(function* () {
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
     const [links, cluster, now] = yield* Effect.all([
       readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink))),
-      discoverClusterPeers,
+      listedClusterPeers,
       DateTime.now,
     ]);
     const clusterIds = new Set(cluster.map((peer) => peer.link.environmentId));
@@ -715,21 +719,15 @@ const make = Effect.gen(function* () {
     ];
   });
 
-  const get: PeerLinks["Service"]["get"] = (environmentId) =>
-    discoverClusterPeers.pipe(
-      Effect.flatMap((peers) => {
-        const found = peers.find((peer) => peer.link.environmentId === environmentId);
-        if (found !== undefined) return Effect.succeedSome(found.link);
-        return readRow(environmentId).pipe(
-          Effect.flatMap(
-            Option.match({
-              onNone: () => Effect.succeedNone,
-              onSome: (row) => Effect.asSome(toLink(row)),
-            }),
-          ),
-        );
-      }),
-    );
+  const get: PeerLinks["Service"]["get"] = Effect.fn("PeerLinks.get")(
+    function* (environmentId, options) {
+      const peers = yield* options?.confirmMissing ? discoverClusterPeers : listedClusterPeers;
+      const peer = peers.find((item) => item.link.environmentId === environmentId);
+      if (peer !== undefined) return Option.some(peer.link);
+      const row = yield* readRow(environmentId);
+      return Option.isSome(row) ? Option.some(yield* toLink(row.value)) : Option.none();
+    },
+  );
 
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
@@ -797,9 +795,10 @@ const make = Effect.gen(function* () {
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
-      const clusterPeer = (yield* discoverClusterPeers).find(
-        (peer) => peer.link.environmentId === environmentId,
-      );
+      const catalog = yield* Effect.result(discoverClusterPeers);
+      const clusterPeer = Result.isSuccess(catalog)
+        ? catalog.success.find((peer) => peer.link.environmentId === environmentId)
+        : undefined;
       if (clusterPeer !== undefined && clusterPeer.summary.status === "reachable") {
         const descriptor = yield* ClusterPeerLinks.probeClusterPeerDescriptor(
           peerHttpClient,
@@ -814,19 +813,24 @@ const make = Effect.gen(function* () {
           };
         }
       }
+      // Try a stored route during an outage, but a stale pairing says nothing about
+      // whether the cluster link is gone.
+      const unavailable = Result.isFailure(catalog)
+        ? catalog.failure
+        : clusterPeer === undefined
+          ? undefined
+          : new PeerLinkError({
+              reason: "unreachable",
+              message:
+                clusterPeer.summary.status !== "reachable"
+                  ? `${clusterPeer.link.label} is currently asleep in the t3-link cluster.`
+                  : `${clusterPeer.link.label} did not answer through t3-link at ${clusterPeer.url}.`,
+            });
       const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) {
-        if (clusterPeer === undefined) return yield* notLinked;
-        return yield* new PeerLinkError({
-          reason: "unreachable",
-          message:
-            clusterPeer.summary.status !== "reachable"
-              ? `${clusterPeer.link.label} is currently asleep in the t3-link cluster.`
-              : `${clusterPeer.link.label} did not answer through t3-link at ${clusterPeer.url}.`,
-        });
-      }
+      if (Option.isNone(row)) return yield* unavailable ?? notLinked;
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
+        if (unavailable) return yield* unavailable;
         return yield* new PeerLinkError({
           reason: "expired",
           message: `The link to ${link.label} expired. Link it again with a new pairing code from ${link.label}.`,
@@ -834,6 +838,7 @@ const make = Effect.gen(function* () {
       }
       const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
+        if (unavailable) return yield* unavailable;
         // An unlink between the two reads removes the row before its secret.
         if (Option.isNone(yield* readRow(environmentId))) return yield* notLinked;
         return yield* new PeerLinkError({
@@ -865,6 +870,7 @@ const make = Effect.gen(function* () {
       // A link made before the peer had to fence linked work, or a peer moved
       // back to such a version, would carry work past those limits.
       if (!linkLimitsHold(peer)) {
+        if (unavailable) return yield* unavailable;
         return yield* new PeerLinkError({
           reason: "incompatible",
           message: `${link.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
@@ -872,6 +878,7 @@ const make = Effect.gen(function* () {
       }
       return {
         link: yield* withLabel(link, peer.label),
+        ...(unavailable === undefined ? {} : { clusterUnavailable: unavailable.message }),
         url,
         token: new TextDecoder().decode(stored.value),
         capabilities: peer.capabilities,

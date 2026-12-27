@@ -1,6 +1,8 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   EnvironmentId,
   MessageId,
+  OrchestratorMcpFailure,
   type OrchestratorMcpThreadListResult,
   type OrchestratorMcpThreadReadResult,
   type Project,
@@ -11,12 +13,19 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 
+import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { tryReadFromClusterMirror } from "./ClusterMirrorFallback.ts";
+import * as PeerForwarding from "./PeerForwarding.ts";
+import * as PeerLinks from "./PeerLinks.ts";
+import * as PeerMcpClient from "./PeerMcpClient.ts";
 
 const targetEnvId = EnvironmentId.make("08c4b573-ec94-48b7-a573-ed2cfafc2d2c");
 const projectId = ProjectId.make("project-1");
@@ -225,6 +234,18 @@ const fakeThreadPayload = JSON.stringify({
 
 const makeMirrorHttpClient = () =>
   HttpClient.make((request) => {
+    if (request.url.endsWith("/_cluster/nodes")) {
+      const nodes = [
+        {
+          node_id: "macbook",
+          label: "Laptop",
+          environment_id: targetEnvId,
+          status: "asleep",
+          last_seen_unix_ms: 1_796_800_000_000,
+        },
+      ];
+      return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ nodes })));
+    }
     if (request.url.endsWith("/_cluster/mirror/nodes/macbook/shell")) {
       return Effect.succeed(
         HttpClientResponse.fromWeb(
@@ -274,6 +295,54 @@ const makeMirrorHttpClient = () =>
   });
 
 describe("ClusterMirrorFallback", () => {
+  it.effect(
+    "offline browsing can use the mirror, but a delegated result requires a live read",
+    () =>
+      Effect.gen(function* () {
+        const forwarding = yield* PeerForwarding.PeerForwarding;
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("037fd648-5a96-4db0-bd63-6dde7f282554"),
+          requestNamespace: "test",
+          capabilities: new Set(["orchestration"]),
+          thread: undefined,
+          client: undefined,
+          issuedAt: 1,
+        };
+        vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+        const page = yield* forwarding.call(
+          scope,
+          OrchestratorToolkit.tools.t3_thread_read,
+          targetEnvId,
+          { threadId },
+        );
+        expect(page.items[0]?.text).toBe("Check the GPU run on j5");
+        const result = yield* Effect.flip(forwarding.readThread(scope, targetEnvId, { threadId }));
+        expect(result.code).toBe("environment_unreachable");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          PeerForwarding.layer.pipe(
+            Layer.provide(NodeCrypto.layer),
+            Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+            Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.succeed(true) })),
+            Layer.provide(
+              Layer.mock(PeerMcpClient.PeerMcpClient)({
+                call: () =>
+                  Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "environment_unreachable",
+                      message: "Asleep",
+                    }),
+                  ),
+              }),
+            ),
+            Layer.provide(Layer.succeed(HttpClient.HttpClient, makeMirrorHttpClient())),
+          ),
+        ),
+      ),
+  );
+
   it.effect(
     "serves t3_project_list, t3_thread_list, and t3_thread_read from the central hub mirror",
     () =>

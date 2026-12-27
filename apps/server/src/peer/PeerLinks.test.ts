@@ -977,13 +977,14 @@ const setClusterHubEnv = (value: string | undefined): string | undefined => {
   return prev;
 };
 
-const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor) =>
+const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor, status = 200) =>
   Effect.acquireRelease(
     Effect.callback<NodeHttp.Server>((resume) => {
       const server = NodeHttp.createServer((req, res) => {
         res.setHeader("content-type", "application/json");
         res.setHeader("connection", "close");
         if (req.url === "/_cluster/nodes") {
+          res.statusCode = status;
           res.end(
             JSON.stringify({
               nodes: [
@@ -1020,6 +1021,62 @@ const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor) =>
       return `http://127.0.0.1:${addr.port}`;
     }),
   );
+
+it.effect("a t3-link outage leaves manual links usable and other links retryable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const pairing = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+      const hub = yield* serveMockClusterHub(box, 503);
+      const prev = setClusterHubEnv(hub);
+      yield* Effect.addFinalizer(() => Effect.sync(() => void setClusterHubEnv(prev)));
+
+      expect((yield* a.links.resolve(box.environmentId)).url).toBe(b.url);
+      expect(yield* a.links.list).toHaveLength(1);
+      expect(yield* a.links.names).toHaveLength(1);
+      const other = descriptorOf("environment-other", "Other").environmentId;
+      expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unreachable" });
+      yield* a.sql`UPDATE peer_environment_links SET expires_at = '1970-01-01T00:00:00.000Z'`;
+      expect(yield* Effect.flip(probe(a))).toMatchObject({ code: "environment_unreachable" });
+      // Pairing can still offer a card. Failing a task requires a confirmed absence.
+      expect(yield* a.links.get(other)).toEqual(Option.none());
+      expect(yield* Effect.flip(a.links.get(other, { confirmMissing: true }))).toMatchObject({
+        reason: "unreachable",
+      });
+      setClusterHubEnv(yield* serveMockClusterHub(box));
+      expect((yield* a.links.resolve(box.environmentId)).token).toBe("t3-link-cluster");
+      expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unknown_link" });
+      expect(yield* a.links.get(other, { confirmMissing: true })).toEqual(Option.none());
+      setClusterHubEnv(undefined);
+      expect(yield* Effect.flip(a.links.resolve(box.environmentId))).toMatchObject({
+        reason: "expired",
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([false, true])(
+  "a rejected fallback pairing cannot revoke an unavailable cluster link (session open: %s)",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveB(box);
+        const a = yield* makeA(laptop);
+        const pairing = yield* b.auth.issuePairingCredential();
+        yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+        if (open) yield* probe(a);
+        const [session] = yield* linkedSessions(b);
+        yield* b.auth.revokeSession(session!.sessionId);
+        const prev = setClusterHubEnv(yield* serveMockClusterHub(box, 503));
+        yield* Effect.addFinalizer(() => Effect.sync(() => void setClusterHubEnv(prev)));
+        expect(yield* Effect.flip(probe(a))).toMatchObject({ code: "orchestration_error" });
+        setClusterHubEnv(undefined);
+        expect(yield* Effect.flip(probe(a))).toMatchObject({ code: "capability_denied" });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
 
 it.effect("prefers a reachable t3-link cluster peer over a stale manual link", () =>
   Effect.scoped(

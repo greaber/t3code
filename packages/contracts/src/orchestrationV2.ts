@@ -1122,6 +1122,8 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
   title: Schema.optional(Schema.String),
   /** The run there that carries the task; absent on tasks recorded before it was kept. */
   runId: Schema.optional(RunId),
+  /** Only a follow-up can have been queued behind another task on the same thread. */
+  delivery: Schema.optional(Schema.Literals(["started", "queued"])),
   /**
    * Nothing is left to stop there: a stop reached it, was refused for good, or the thread
    * or link is gone. A run ending there by itself sets it too, unless the task here was
@@ -1134,6 +1136,8 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
    * one owed, so each reaches the thread there once however often it is sent.
    */
   stopCount: Schema.optional(NonNegativeInt),
+  /** A parent Stop owns the thread. A raced cancellation may only own a queued run. */
+  pendingStop: Schema.optional(Schema.Literals(["thread", "task"])),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
