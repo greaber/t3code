@@ -3699,6 +3699,14 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
                   }),
                 ],
               });
+            if (ending === "cancel question")
+              yield* eventSink.commitRejectedCommand({
+                commandId: CommandId.make(`command:system:delegated-task-question:${requestId}`),
+                threadId: child.childThreadId,
+                commandType: "thread.user-input.dismiss",
+                rejectedAt: now,
+                error: "Could not read the response context.",
+              });
             const afterSequence = yield* eventSink.latestSequence();
             yield* orchestrator.cancelDelegatedTask({
               parentThreadId,

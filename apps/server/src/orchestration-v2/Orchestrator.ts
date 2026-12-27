@@ -16740,7 +16740,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (owner !== undefined && resultRunIds.has(owner.runId)) {
         yield* dispatchWithReceipt({
           type: "thread.user-input.dismiss",
-          commandId: CommandId.make(`command:system:delegated-task-question:${request.id}`),
+          // A failed attempt can have a durable rejection. Retry only while the question is open.
+          commandId: yield* idAllocator.allocate.command({
+            fixtureName: "delegated-task-question",
+            commandName: "dismiss",
+          }),
           threadId: childThreadId,
           requestId: request.id,
         }).pipe(

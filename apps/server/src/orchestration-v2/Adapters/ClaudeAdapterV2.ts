@@ -7227,8 +7227,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
           >(),
         );
-        // Replay can outlast turn settlement, and a rejected interrupt can leave the query reusable.
-        const interruptedTurns = new WeakSet<ActiveClaudeTurnContext>();
+        // A rejected Stop still interrupts this turn, but leaves the process and later wakes live.
+        const interruptedTurns = new WeakMap<ActiveClaudeTurnContext, Deferred.Deferred<void>>();
+        const stoppingTurn = (context: ActiveClaudeTurnContext) => {
+          const stop = interruptedTurns.get(context);
+          return stop !== undefined && !Deferred.isDoneUnsafe(stop);
+        };
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
         let hostedWith:
@@ -11662,7 +11666,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               closedQuery.handedOffSubagents.has(subagent),
             ),
             buffered: (yield* Ref.get(wakeBuffers)).get(closedQuery.nativeThreadId)?.messages,
-            interrupted: closedQuery.stopping || interruptedTurns.has(context),
+            interrupted: closedQuery.stopping || stoppingTurn(context),
           });
         });
 
@@ -11675,16 +11679,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // A replacement query can reuse the native thread id; only this query's turn is ours.
           const context = closedQuery.lastTurn;
           if (context === null) return;
-          const interrupted = closedQuery.stopping || interruptedTurns.has(context);
+          const interrupted = closedQuery.stopping || stoppingTurn(context);
+          const turnInterrupted = closedQuery.stopping || interruptedTurns.has(context);
           // Finalization can yield to a replacement process; capture ownership and outcomes first.
           const subagents = yield* Ref.get(sessionSubagentsByTaskId);
           const buffered = (yield* Ref.get(wakeBuffers)).get(closedQuery.nativeThreadId)?.messages;
           if (current === context) {
             yield* finalizeActiveTurn({
               context,
-              status: interrupted ? "interrupted" : "failed",
+              status: turnInterrupted ? "interrupted" : "failed",
               completedAt: yield* DateTime.now,
-              ...(interrupted
+              ...(turnInterrupted
                 ? {}
                 : {
                     failure: makeProviderFailure({
@@ -11708,7 +11713,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             buffered,
             interrupted,
           });
-          if (interruptedTurns.has(context) && (yield* Ref.get(queryContext)) === null) {
+          if (
+            interrupted &&
+            interruptedTurns.has(context) &&
+            (yield* Ref.get(queryContext)) === null
+          ) {
             yield* clearWakeStateForNativeThread(closedQuery.nativeThreadId);
           }
           if (cause !== undefined) {
@@ -16229,15 +16238,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
                 if (querySession.stopping || (yield* Ref.get(queryContext)) !== querySession)
                   return;
-                // A failed interrupt still needs the buffered result. Stop can also land while
-                // handling that result, so check again before offering any later wake.
                 const offerNextWake = Effect.gen(function* () {
-                  if (
-                    leavesLaterWake &&
-                    !querySession.stopping &&
-                    (yield* Ref.get(queryContext)) === querySession &&
-                    !interruptedTurns.has(context)
-                  )
+                  if (!leavesLaterWake) return;
+                  // The interrupt can still be in flight when the first result settles.
+                  const stop = interruptedTurns.get(context);
+                  if (stop) yield* Deferred.await(stop);
+                  if (!querySession.stopping && (yield* Ref.get(queryContext)) === querySession)
                     yield* offerBufferedWake(nativeThreadId);
                 });
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
@@ -16355,23 +16361,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
               });
             }
-            interruptedTurns.add(currentTurn);
-            yield* Deferred.succeed(existing.stopExitWait, undefined);
             const isClosed = Deferred.isDone(existing.closed).pipe(
               Effect.map((closed) => closed || existing.streamEnded),
             );
-            if (!(yield* isClosed)) {
-              yield* existing.query.interrupt.pipe(
-                Effect.timeoutOption("10 seconds"),
-                // Teardown can close the CLI between the check and the write.
-                Effect.catch((error) =>
-                  isClosed.pipe(
-                    Effect.flatMap((closed) => (closed ? Effect.void : Effect.fail(error))),
+            const stop = yield* Deferred.make<void>();
+            // Resolve the decision before close, which may itself wait for replay.
+            const shouldClose = yield* Effect.gen(function* () {
+              interruptedTurns.set(currentTurn, stop);
+              const open = !(yield* isClosed);
+              if (open) {
+                yield* existing.query.interrupt.pipe(
+                  Effect.timeoutOption("10 seconds"),
+                  // Teardown can close the CLI between the check and the write.
+                  Effect.catch((error) =>
+                    isClosed.pipe(
+                      Effect.flatMap((closed) => (closed ? Effect.void : Effect.fail(error))),
+                    ),
                   ),
-                ),
-              );
-              yield* existing.query.close.pipe(Effect.ignore);
-            }
+                );
+              }
+              existing.stopping = true;
+              yield* Deferred.succeed(existing.stopExitWait, undefined);
+              return open;
+            }).pipe(Effect.ensuring(Deferred.succeed(stop, undefined)));
+            if (shouldClose) yield* existing.query.close.pipe(Effect.ignore);
             const closed = yield* Deferred.await(existing.closed).pipe(
               Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
             );
