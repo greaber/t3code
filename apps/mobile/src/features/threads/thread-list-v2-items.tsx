@@ -1031,7 +1031,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
   const showsWoke =
     (status === "ready" && props.wokeAt !== null) ||
-    (status === "failed" && wakeFollowsFailure(thread, props.wokeAt));
+    (status === "failed" && Boolean(wakeFollowsFailure(thread, props.wokeAt)));
   const statusEntry = threadRowStatusLabel(status, {
     goalActive: thread.goal?.status === "active",
     unread: isUnread,
