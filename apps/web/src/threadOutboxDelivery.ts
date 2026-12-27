@@ -17,7 +17,7 @@ import { useStore } from "zustand";
 
 import { m } from "./i18n/messages";
 import { releaseDraftAttachments } from "./lib/attachmentUploadQueue";
-import { saveDraftFiles } from "./lib/draftFileStore";
+import { readDraftFile, saveDraftFiles } from "./lib/draftFileStore";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentPresentations } from "./state/presentation";
 import {
@@ -56,18 +56,22 @@ export function releaseOutboxPreviews(message: OutboxMessage) {
 /** Composer edits and optimistic rows own their own preview URLs. */
 export async function enqueueOutboxTurn(message: OutboxMessage) {
   const snapshot = message.snapshot;
-  const waiting = snapshot
-    ? {
-        ...message,
-        snapshot: {
-          ...snapshot,
-          images: snapshot.images.map((image) => ({
-            ...image,
-            previewUrl: URL.createObjectURL(image.file),
-          })),
-        },
-      }
-    : message;
+  if (!snapshot) return threadOutboxStore.getState().enqueue(message);
+  // A reloaded draft with an upload ID can still have local bytes. Move them with the
+  // message so an expired upload or draft cleanup cannot strand the queued attachment.
+  const files = await Promise.all(
+    snapshot.files.map(async (entry) =>
+      entry.file ? entry : { ...entry, file: await readDraftFile(entry) },
+    ),
+  );
+  const images = snapshot.images.map((image) => ({
+    ...image,
+    previewUrl: URL.createObjectURL(image.file),
+  }));
+  const waiting = {
+    ...message,
+    snapshot: { ...snapshot, images, files, attachments: [...images, ...files] },
+  };
   try {
     await threadOutboxStore.getState().enqueue(waiting);
   } catch (error) {
@@ -237,11 +241,23 @@ async function prepareMessage(message: OutboxMessage) {
   if (capabilities.fileBlockReason) throw new Error(capabilities.fileBlockReason);
   if (capabilities.supportsAttachmentUploads)
     startDraftAttachmentUploads(environmentId, snapshot.attachments);
-  const attachments = await prepareTurnAttachments({
-    environmentId,
-    attachments: snapshot.attachments,
-    usesAttachmentUploads: capabilities.supportsAttachmentUploads,
-  });
+  // The shared upload job can outlive this attempt, but a waiting verification must
+  // not keep the outbox row busy on a disconnected machine.
+  const attachments =
+    snapshot.attachments.length === 0
+      ? []
+      : await readWhileConnected(
+          environmentId,
+          Effect.tryPromise({
+            try: () =>
+              prepareTurnAttachments({
+                environmentId,
+                attachments: snapshot.attachments,
+                usesAttachmentUploads: capabilities.supportsAttachmentUploads,
+              }),
+            catch: (error) => error,
+          }),
+        );
   return {
     ...base,
     attachments,

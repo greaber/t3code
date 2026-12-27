@@ -13,14 +13,21 @@ import "~/components/ChatView";
 import { armFreshSession, readFreshSessionArm } from "./chat/freshSessionArms";
 import { snapshotComposerSend } from "./ChatView.logic";
 import { saveDraftFiles, readDraftFile, forgetDraftFile } from "~/lib/draftFileStore";
-import { browserThreadOutboxStorage } from "~/threadOutboxStorage";
+import { browserThreadOutboxStorage, readStoredOutboxMessage } from "~/threadOutboxStorage";
+import { verifyStashedAttachmentUpload } from "~/lib/attachmentUploadQueue";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
-import { startAppThreadOutboxDelivery, threadOutboxStore } from "~/threadOutboxDelivery";
+import {
+  enqueueOutboxTurn,
+  startAppThreadOutboxDelivery,
+  threadOutboxStore,
+} from "~/threadOutboxDelivery";
 import {
   ENVIRONMENT_ID,
   disconnectFakeEnvironment,
+  answerAssetUrls,
+  hasPendingAssetUrl,
   dispatchedCommands,
   installFakeEnvironment,
   threadWithHistory,
@@ -172,10 +179,46 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   await page.getByRole("button", { name: "Reply to this response" }).first().click();
   const replyTo = useComposerDraftStore.getState().getComposerDraft(threadRef)?.replyTo;
   expect(replyTo).toBeTruthy();
-  await act(() => disconnectFakeEnvironment());
+  // A refresh of a cached upload can wait for the next socket. The row stays editable meanwhile.
+  const uploaded = {
+    ...attachment,
+    file: null,
+    uploadedAttachmentId: "pending-file",
+    uploadEnvironmentId: ENVIRONMENT_ID,
+  };
+  const cached = verifyStashedAttachmentUpload({
+    environmentId: ENVIRONMENT_ID,
+    attachmentId: uploaded.uploadedAttachmentId,
+  });
+  await vi.waitFor(() => expect(hasPendingAssetUrl()).toBe(true));
+  await answerAssetUrls();
+  expect(await cached).toEqual({ status: "verified" });
+  await saveDraftFiles([attachment]);
+  const pending = {
+    ...stale,
+    messageId: MessageId.make("message:requeued"),
+    commandId: CommandId.make("command:requeued"),
+    snapshot: { ...stale.snapshot, files: [uploaded], attachments: [uploaded] },
+  };
+  await act(() => enqueueOutboxTurn(pending));
+  const saved = await readStoredOutboxMessage(pending.messageId);
+  expect(await saved?.snapshot?.files[0]?.file?.text()).toBe("data");
+  const stopChecking = startAppThreadOutboxDelivery();
+  try {
+    await vi.waitFor(() => expect(hasPendingAssetUrl()).toBe(true));
+    await act(() => disconnectFakeEnvironment());
+    const removeWaiting = page.getByRole("button", { name: "Remove waiting message" });
+    await expect.element(removeWaiting).toBeEnabled();
+    await removeWaiting.click();
+    await expect.element(removeWaiting).not.toBeInTheDocument();
+  } finally {
+    stopChecking();
+    await answerAssetUrls();
+    forgetDraftFile(attachment.id);
+  }
   await act(() => armFreshSession(scopedThreadKey(threadRef)));
   const send = page.getByRole("button", { name: /^Send when .+ connects$/ });
-  await act(() => useComposerDraftStore.getState().setPrompt(threadRef, "Wait for the link"));
+  await page.getByTestId("composer-editor").fill("Wait for the link");
   await send.click();
 
   // The message leaves the composer and waits, visibly, at the end of the thread.
