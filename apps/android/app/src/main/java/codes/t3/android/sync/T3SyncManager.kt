@@ -300,6 +300,7 @@ class T3SyncManager(private val appContext: Context) {
                 request,
                 object : ConnectivityManager.NetworkCallback() {
                     private var activeNetworkId: Long? = null
+                    private val validated = mutableSetOf<Network>()
 
                     override fun onAvailable(network: Network) {
                         val handle = network.networkHandle
@@ -328,13 +329,19 @@ class T3SyncManager(private val appContext: Context) {
                         tsnet.updateSystemDns()
                     }
 
+                    override fun onLost(network: Network) {
+                        validated.remove(network)
+                    }
+
                     override fun onCapabilitiesChanged(
                         network: Network,
                         caps: NetworkCapabilities,
                     ) {
-                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            validated.remove(network)
+                        } else if (validated.add(network)) {
                             T3LinkNative.rebindNetwork()
-                            sessions.values.forEach { it.wakeNow() }
+                            sessions.values.forEach { it.networkChanged() }
                         }
                     }
                 },

@@ -214,6 +214,7 @@ internal class EnvironmentSyncSession(
     private fun markOffline(socket: EffectRpcSocket) {
         if (socket !== activeSocket || destinationOffline) return
         destinationOffline = true
+        focus.update { if (it?.ready == true) Focus(it.id, it.reload) else it }
         if (shellReady) {
             shellReady = false
             scope.launch { refresh(false) }

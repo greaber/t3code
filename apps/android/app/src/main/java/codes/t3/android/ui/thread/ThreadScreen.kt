@@ -389,7 +389,7 @@ internal fun ThreadScreen(
                 },
                 title = {
                     Column(
-                        modifier = Modifier.clickable(onClickLabel = "Sync now") {
+                        modifier = Modifier.clickable(enabled = canSendHere, onClickLabel = "Sync now") {
                             syncManager.reloadThread(envId, threadId)
                         },
                     ) {
@@ -800,6 +800,7 @@ internal fun ThreadScreen(
                 PendingRequestCard(
                     request = req,
                     current = syncStatus == null && canSendHere,
+                    canSend = canSendHere,
                     submitting = actions.isResponding(key, req.requestId),
                     questionDraft = { actions.questionDraft(key, req.requestId, it) },
                     onDismissQuestion = {
@@ -1456,6 +1457,7 @@ internal fun PendingRequestCard(
     onAnswerQuestions: (JsonObject) -> Unit,
     questionDraft: (List<UserQuestion>) -> QuestionDraft = ::QuestionDraft,
     current: Boolean = true,
+    canSend: Boolean = true,
 ) {
     Column(
         modifier = Modifier
@@ -1483,7 +1485,9 @@ internal fun PendingRequestCard(
                 }
             }
         }
-        if (!current) {
+        if (!canSend) {
+            Text("Server unavailable", color = T3Colors.Warning, style = MaterialTheme.typography.bodySmall)
+        } else if (!current) {
             Text(
                 if (request.kind == "user_input") "This question may be out of date. Your answer will wait until the server confirms the question is still open."
                 else "Sync this conversation before reviewing the request.",
@@ -1575,14 +1579,14 @@ internal fun PendingRequestCard(
             }
             Button(
                 onClick = { if (answers != null) onAnswerQuestions(answers) },
-                enabled = !submitting && answers != null,
+                enabled = canSend && !submitting && answers != null,
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = T3Colors.Accent,
                     contentColor = Color(0xFF042016),
                 ),
             ) {
-                Text(if (current) "Submit Answer" else "Queue answer")
+                Text(if (current || !canSend) "Submit Answer" else "Queue answer")
             }
         } else {
             val options = remember(request.payloadJson) { T3ProtocolParser.approvalOptions(request.payloadJson) }

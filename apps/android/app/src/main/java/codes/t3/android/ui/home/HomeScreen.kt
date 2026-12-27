@@ -290,7 +290,7 @@ internal fun HomeScreen(
                                 reachable = connection.first,
                                 total = connection.second,
                                 refreshing = isRefreshing,
-                                stale = failedServers.isNotEmpty() || currentLists.size < connection.first,
+                                stale = failedServers.isNotEmpty(),
                                 hasAuthError = hasAuthError,
                             )
                         }
@@ -567,10 +567,10 @@ private fun ConnectionDot(connected: Int, reachable: Int, total: Int, hasAuthErr
         refreshing -> T3Colors.Info to "Checking…"
         hasAuthError -> T3Colors.Destructive to "Auth"
         reachable == 0 -> T3Colors.Warning to "Offline"
-        connected == total && total > 0 && !stale -> T3Colors.Accent to "Online"
+        stale -> T3Colors.Warning to "Out of date"
+        connected == total && total > 0 -> T3Colors.Accent to "Online"
         connected > 0 && connected < total -> T3Colors.Warning to "$connected/$total online"
-        stale -> T3Colors.Warning to "Syncing…"
-        else -> T3Colors.Warning to "Offline"
+        else -> T3Colors.Warning to "Syncing…"
     }
     Row(
         modifier = Modifier
