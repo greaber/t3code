@@ -874,11 +874,9 @@ const make = Effect.gen(function* () {
         const count = remote.stopCount === undefined ? "stop" : `stop-${remote.stopCount}`;
         // Named for its run too: a follow-up task shares the thread there and counts its own stops.
         const key = remote.runId === undefined ? count : `${count}:${remote.runId}`;
-        // A parent Stop covers the whole thread, even after its original run ages off the page.
-        const stop =
-          task.status === "interrupted" || remote.stopCount !== undefined
-            ? stopThere
-            : stopTaskThere;
+        // A parent Stop covers the thread even after the original run ages off the page.
+        // A cancellation can still owe a run-specific stop if the result won the race.
+        const stop = task.status === "cancelled" ? stopTaskThere : stopThere;
         yield* stop(scope, remote, key).pipe(
           // Its thread there now runs above what this side may touch, say
           // because the parent here was lowered since; no retry changes that.

@@ -309,22 +309,18 @@ describe("ClusterMirrorFallback", () => {
           issuedAt: 1,
         };
         vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
-        try {
-          const page = yield* forwarding.call(
-            scope,
-            OrchestratorToolkit.tools.t3_thread_read,
-            targetEnvId,
-            { threadId },
-          );
-          expect(page.items[0]?.text).toBe("Check the GPU run on j5");
-          const result = yield* Effect.flip(
-            forwarding.readThread(scope, targetEnvId, { threadId }),
-          );
-          expect(result.code).toBe("environment_unreachable");
-        } finally {
-          vi.unstubAllEnvs();
-        }
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+        const page = yield* forwarding.call(
+          scope,
+          OrchestratorToolkit.tools.t3_thread_read,
+          targetEnvId,
+          { threadId },
+        );
+        expect(page.items[0]?.text).toBe("Check the GPU run on j5");
+        const result = yield* Effect.flip(forwarding.readThread(scope, targetEnvId, { threadId }));
+        expect(result.code).toBe("environment_unreachable");
       }).pipe(
+        Effect.scoped,
         Effect.provide(
           PeerForwarding.layer.pipe(
             Layer.provide(NodeCrypto.layer),

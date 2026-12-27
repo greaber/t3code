@@ -21,7 +21,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2364,51 +2364,73 @@ it.effect("a follower that keeps hitting defects fails the task and wakes the pa
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("reaching a finished run resets backoff once while collecting its live reply", () =>
-  Effect.gen(function* () {
-    const nativeFetch = yield* FetchHttpClient.Fetch;
-    let waits = 0;
-    let reads = 0;
-    const fetch: typeof globalThis.fetch = (input, init) => {
-      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
-      if (
-        (body.includes('"t3_thread_wait"') && ++waits <= 2) ||
-        (body.includes('"t3_thread_read"') && body.includes('"afterPosition"') && ++reads <= 2)
-      )
-        return Promise.resolve(new Response(null, { status: 503 }));
-      return nativeFetch(input, init);
-    };
-    const backoff: Array<number> = [];
-    const schedule = Schedule.forever.pipe(
-      Schedule.tap(({ attempt }) => Effect.sync(() => backoff.push(attempt))),
-    );
-    return yield* Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
-        yield* Ref.set(thread.reply, "Recovered.");
-        yield* Ref.set(thread.status, "completed");
-        yield* Deferred.succeed(thread.finished, undefined);
-        const delegated = yield* delegateToBox(a);
-        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
-          status: "completed",
-          result: "Recovered.",
-        });
-        expect(backoff).toEqual([1, 2, 1, 2]);
-      }),
-    ).pipe(
-      Effect.provide(NodeHttpServer.layerTest),
-      Effect.provideService(FetchHttpClient.Fetch, fetch),
-      Effect.provideService(RemoteDelegation.FollowRetrySchedule, schedule),
-    );
-  }),
+it.effect(
+  "reaching a finished run after a catalog outage resets backoff once for its live reply",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      let outages = 0;
+      let reads = 0;
+      const fetch: typeof globalThis.fetch = (input, init) => {
+        if (String(input instanceof Request ? input.url : input).endsWith("/_cluster/nodes")) {
+          outages += 1;
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+        if (body.includes('"t3_thread_read"') && body.includes('"afterPosition"') && ++reads <= 2)
+          return Promise.resolve(new Response(null, { status: 503 }));
+        return nativeFetch(input, init);
+      };
+      const backoff: Array<number> = [];
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+          const sql = Context.get(linking, SqlClient.SqlClient);
+          const schedule = Schedule.forever.pipe(
+            Schedule.tap(({ attempt }) => Effect.sync(() => backoff.push(attempt))),
+          );
+          const beforeFollow = Effect.suspend(() =>
+            backoff.length === 2
+              ? sql`UPDATE peer_environment_links SET fenced = 1`.pipe(Effect.orDie, Effect.asVoid)
+              : Effect.void,
+          );
+          const a = yield* makeLaptop(database, offers, linking, beforeFollow).pipe(
+            Effect.provideService(RemoteDelegation.FollowRetrySchedule, schedule),
+          );
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          // The hub goes down after launch. Only an expired pairing remains until the third try.
+          yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+          yield* Ref.set(
+            thread.afterLaunch,
+            Effect.sync(() => vi.stubEnv("T3CODE_CLUSTER_HUB_URL", b.url)).pipe(
+              Effect.andThen(sql`UPDATE peer_environment_links SET fenced = 0`),
+              Effect.orDie,
+              Effect.asVoid,
+            ),
+          );
+          yield* Ref.set(thread.reply, "Recovered.");
+          yield* Ref.set(thread.status, "completed");
+          yield* Deferred.succeed(thread.finished, undefined);
+          const delegated = yield* delegateToBox(a);
+          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+            status: "completed",
+            result: "Recovered.",
+          });
+          expect(outages).toBeGreaterThanOrEqual(2);
+          expect(backoff).toEqual([1, 2, 1, 2]);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
 );
 
 it.effect.each(["a still-running wait", "a failed attempt"] as const)(
