@@ -44,7 +44,7 @@ export const PULL_REQUEST_STATE_PRESENTATION = {
   },
   closed: {
     label: msg("Closed", { $context: "pull request state" }),
-    toneClassName: "text-red-600 dark:text-red-300/90",
+    toneClassName: "text-muted-foreground",
     Icon: PullRequestGlyph.closed,
   },
   merged: {

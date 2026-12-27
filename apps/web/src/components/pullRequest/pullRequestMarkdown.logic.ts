@@ -100,3 +100,14 @@ export function pullRequestCommentPreview(body: string, provider: string): strin
   const options = provider === "github" ? GITHUB_PREVIEW_MARKDOWN : PREVIEW_MARKDOWN;
   return commentPreviewText(wordsHast(body, options)).replace(/\s+/gu, " ").trim();
 }
+
+export function pullRequestDescriptionPreview(body: string, provider: string): string {
+  const options = provider === "github" ? GITHUB_PREVIEW_MARKDOWN : PREVIEW_MARKDOWN;
+  const blocks = wordsHast(body.slice(0, 4096), options).children;
+  for (const block of blocks) {
+    if (block.type !== "element" || !["p", "ol", "ul"].includes(block.tagName)) continue;
+    const text = commentPreviewText(block).replace(/\s+/gu, " ").trim();
+    if (text) return text;
+  }
+  return "";
+}
