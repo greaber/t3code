@@ -35,6 +35,8 @@ export type OutboxMessage = typeof TextMessage.Type & {
   /** Old text-only entries have no composer snapshot. */
   readonly snapshot?: ComposerSendSnapshot;
   readonly freshContext?: boolean;
+  /** A dispatch may already have reached the server. Only its original command can be retried. */
+  readonly awaitingReceipt?: boolean;
 };
 
 const isTextMessage = Schema.is(TextMessage);

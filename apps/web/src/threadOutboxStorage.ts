@@ -65,18 +65,14 @@ export const browserThreadOutboxStorage: ThreadOutboxStorage = {
   async save(message) {
     await transaction("readwrite", (store) => store.put(message));
   },
-  async remove(id) {
+  async update(id, change) {
     return transaction<OutboxMessage | undefined>("readwrite", (store) => {
-      const row = store.get(id);
-      store.delete(id);
-      return row;
-    });
-  },
-  async updateFailure(id, failure) {
-    await transaction("readwrite", (store) => {
       const row: IDBRequest<OutboxMessage | undefined> = store.get(id);
       row.onsuccess = () => {
-        if (row.result) store.put({ ...row.result, failure });
+        if (!row.result) return;
+        const next = change(row.result);
+        if (!next) store.delete(id);
+        else if (next !== row.result) store.put(next);
       };
       return row;
     });

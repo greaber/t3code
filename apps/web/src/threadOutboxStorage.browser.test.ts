@@ -26,14 +26,17 @@ it("moves waiting text into IndexedDB once without changing retry IDs or unblock
     expect(await storage.load()).toContainEqual(message);
     expect(localStorage.getItem(key)).toBeNull();
     expect(await storage.load()).toContainEqual(message);
-    await storage.updateFailure(message.messageId, null);
+    await storage.update(message.messageId, (row) => ({ ...row, failure: null }));
     expect(await readStoredOutboxMessage(message.messageId)).toEqual({ ...message, failure: null });
-    expect(await storage.remove(message.messageId)).toEqual({ ...message, failure: null });
-    await storage.updateFailure(message.messageId, "Too late");
+    expect(await storage.update(message.messageId, () => undefined)).toEqual({
+      ...message,
+      failure: null,
+    });
+    await storage.update(message.messageId, (row) => ({ ...row, failure: "Too late" }));
     expect(await readStoredOutboxMessage(message.messageId)).toBeUndefined();
     expect(await storage.load()).not.toContainEqual(message);
   } finally {
     localStorage.removeItem(key);
-    await storage.remove(message.messageId);
+    await storage.update(message.messageId, () => undefined);
   }
 });

@@ -1599,7 +1599,7 @@ export default function ChatView(props: ChatViewProps) {
     resetLocalDispatch,
     localDispatchStartedAt,
     isPreparingWorktree: isLocallyPreparingWorktree,
-    isSendBusy,
+    isSendBusy: localDispatchBusy,
     localDispatchProviderInstanceId,
     backgroundSubmissionPending,
   } = useLocalDispatchState({
@@ -1613,6 +1613,8 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput: activePendingUserInput?.requestId ?? null,
     threadError,
   });
+  // A socket can drop after the receipt but before the thread update clears the local busy state.
+  const isSendBusy = localDispatchBusy && !canQueueLocally;
   const optimisticCompactionMessage = optimisticUserMessages.at(-1);
   const latestServerUserItem = serverVisibleTurnItems.findLast(
     (row) => row.item.type === "user_message",

@@ -260,7 +260,11 @@ export function QueuedRunsControl({
     editLatest(repeat) {
       const waiting = outboxQueued.at(-1);
       if (waiting && props.editingRunId === null) {
-        if (props.editBlockedReason !== null || outboxBusy.includes(waiting.messageId))
+        if (
+          waiting.awaitingReceipt ||
+          props.editBlockedReason !== null ||
+          outboxBusy.includes(waiting.messageId)
+        )
           return false;
         if (!repeat) props.onEditOutboxMessage(waiting);
         return true;
@@ -553,8 +557,13 @@ function OutboxMessageActions(props: {
 }) {
   const gt = useGT();
   const { message, busy } = props;
-  const status =
-    message.failure !== null
+  const uncertain = message.awaitingReceipt === true;
+  const stopRetrying = uncertain && message.failure !== null;
+  const status = uncertain
+    ? message.failure === null
+      ? gt("Waiting for delivery confirmation")
+      : gt("Delivery unconfirmed: {reason}", { reason: message.failure })
+    : message.failure !== null
       ? gt("Not sent: {reason}", { reason: message.failure })
       : busy
         ? gt("Sending")
@@ -585,7 +594,7 @@ function OutboxMessageActions(props: {
           size="icon-xs"
           variant="ghost-muted"
           aria-label={gt("Edit waiting message")}
-          disabled={busy || props.editBlocked}
+          disabled={busy || uncertain || props.editBlocked}
           onClick={() => props.onEdit(message)}
         >
           <PencilIcon />
@@ -596,12 +605,12 @@ function OutboxMessageActions(props: {
           <Button
             size="icon-xs"
             variant="ghost-muted"
-            aria-label={gt("Remove waiting message")}
-            disabled={busy}
+            aria-label={stopRetrying ? gt("Stop retrying") : gt("Remove waiting message")}
+            disabled={busy || (uncertain && !stopRetrying)}
             onClick={() => void discardOutboxMessage(message)}
           />
         }
-        label={<T>Don't send</T>}
+        label={stopRetrying ? gt("Stop retrying") : <T>Don't send</T>}
       >
         <XIcon />
       </SharedTooltipTrigger>

@@ -70,17 +70,17 @@ export async function enqueueOutboxTurn(message: OutboxMessage) {
   }
 }
 
-export async function takeOutboxMessage(message: OutboxMessage) {
+export async function takeOutboxMessage(message: OutboxMessage, forgetUnconfirmed = false) {
   const state = threadOutboxStore.getState();
   if (state.busy.includes(message.messageId) || !state.messages.includes(message)) return undefined;
-  const removed = await state.remove(message.messageId);
+  const removed = await state.remove(message.messageId, forgetUnconfirmed);
   if (!threadOutboxStore.getState().messages.some((entry) => entry.messageId === message.messageId))
     releaseOutboxPreviews(message);
   return removed;
 }
 
 export async function discardOutboxMessage(message: OutboxMessage) {
-  if (await takeOutboxMessage(message))
+  if (await takeOutboxMessage(message, message.awaitingReceipt === true))
     releaseDraftAttachments(message.snapshot?.attachments ?? []);
 }
 
@@ -230,6 +230,8 @@ export function startAppThreadOutboxDelivery() {
       ) {
         return { ok: false, error: null, interrupted: true };
       }
+      if (!(await threadOutboxStore.getState().beginDispatch(message.messageId)))
+        return { ok: true };
       const result = await runAtomCommand(
         appAtomRegistry,
         threadEnvironment.startTurn,
@@ -254,9 +256,16 @@ export function startAppThreadOutboxDelivery() {
       if (result._tag === "Success") {
         return { ok: true };
       }
+      const error = squashAtomCommandFailure(result);
       return {
         ok: false,
-        error: squashAtomCommandFailure(result),
+        error,
+        rejected:
+          typeof error === "object" &&
+          error !== null &&
+          "_tag" in error &&
+          (error._tag === "OrchestrationV2DispatchCommandError" ||
+            error._tag === "OrchestrationDispatchCommandError"),
         interrupted: isAtomCommandInterrupted(result),
       };
     },

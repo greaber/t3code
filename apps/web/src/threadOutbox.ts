@@ -10,8 +10,11 @@ import {
 export interface ThreadOutboxStorage {
   readonly load: () => Promise<OutboxMessage[]>;
   readonly save: (message: OutboxMessage) => Promise<void>;
-  readonly remove: (id: MessageId) => Promise<OutboxMessage | undefined>;
-  readonly updateFailure: (id: MessageId, failure: string | null) => Promise<void>;
+  /** Change an existing row atomically and return its previous contents. */
+  readonly update: (
+    id: MessageId,
+    change: (row: OutboxMessage) => OutboxMessage | undefined,
+  ) => Promise<OutboxMessage | undefined>;
 }
 
 export interface ThreadOutboxState {
@@ -20,16 +23,27 @@ export interface ThreadOutboxState {
   /** In-flight deliveries and storage changes cannot be edited. */
   readonly busy: ReadonlyArray<MessageId>;
   readonly enqueue: (message: OutboxMessage) => Promise<void>;
-  readonly remove: (messageId: MessageId) => Promise<OutboxMessage | undefined>;
+  readonly remove: (
+    messageId: MessageId,
+    forgetUnconfirmed?: boolean,
+  ) => Promise<OutboxMessage | undefined>;
+  readonly beginDispatch: (messageId: MessageId) => Promise<boolean>;
   readonly acknowledge: (messageId: MessageId) => Promise<void>;
-  readonly setFailure: (messageId: MessageId, reason: string | null) => Promise<void>;
+  readonly setFailure: (
+    messageId: MessageId,
+    reason: string | null,
+    rejected?: boolean,
+  ) => Promise<void>;
   readonly setBusy: (messageId: MessageId, busy: boolean) => void;
 }
 
 export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageError: () => string) {
-  function markFailure(message: OutboxMessage, failure: string | null) {
+  function patch(
+    id: MessageId,
+    fields: Partial<Pick<OutboxMessage, "failure" | "awaitingReceipt">>,
+  ) {
     store.setState(({ messages }) => ({
-      messages: messages.map((item) => (item === message ? { ...message, failure } : item)),
+      messages: messages.map((item) => (item.messageId === id ? { ...item, ...fields } : item)),
     }));
   }
   const store = createStore<ThreadOutboxState>((set, get) => ({
@@ -49,32 +63,50 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
         messages: messages.filter((item) => item.messageId !== id),
         busy: busy.filter((entry) => entry !== id),
       }));
-      await storage.remove(id);
+      await storage.update(id, () => undefined);
     },
-    remove: async (id) => {
+    beginDispatch: async (id) => {
+      // Serialize the last check against an edit or removal in another tab during upload.
+      const current = await storage.update(id, (row) =>
+        row.failure !== null || row.awaitingReceipt ? row : { ...row, awaitingReceipt: true },
+      );
+      if (!current) return false;
+      if (current.failure !== null) throw new Error(current.failure);
+      if (!get().messages.find((item) => item.messageId === id)?.awaitingReceipt)
+        patch(id, { awaitingReceipt: true });
+      return true;
+    },
+    remove: async (id, forgetUnconfirmed = false) => {
       const message = get().messages.find((item) => item.messageId === id);
-      if (!message) return undefined;
+      if (!message || get().busy.includes(id)) return undefined;
       get().setBusy(id, true);
       try {
-        const removed = await storage.remove(id);
+        const locked = (row: OutboxMessage) =>
+          row.awaitingReceipt && !(forgetUnconfirmed && row.failure !== null);
+        const removed = await storage.update(id, (row) => (locked(row) ? row : undefined));
+        if (removed && locked(removed)) {
+          patch(id, { awaitingReceipt: true, failure: removed.failure });
+          return undefined;
+        }
         set(({ messages }) => ({ messages: messages.filter((item) => item.messageId !== id) }));
         return removed;
       } catch {
-        markFailure(message, storageError());
+        patch(id, { failure: storageError() });
         return undefined;
       } finally {
         get().setBusy(id, false);
       }
     },
-    setFailure: async (id, failure) => {
+    setFailure: async (id, failure, rejected = false) => {
       const message = get().messages.find((item) => item.messageId === id);
       if (!message) return;
       get().setBusy(id, true);
       try {
-        await storage.updateFailure(id, failure);
-        markFailure(message, failure);
+        const fields = { failure, ...(rejected ? { awaitingReceipt: false } : {}) };
+        const before = await storage.update(id, (row) => ({ ...row, ...fields }));
+        patch(id, { ...(before?.awaitingReceipt ? { awaitingReceipt: true } : {}), ...fields });
       } catch {
-        markFailure(message, failure ?? storageError());
+        patch(id, { failure: failure ?? storageError() });
       } finally {
         get().setBusy(id, false);
       }
@@ -100,7 +132,12 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
 
 export type OutboxSendResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly error: unknown; readonly interrupted: boolean };
+  | {
+      readonly ok: false;
+      readonly error: unknown;
+      readonly interrupted: boolean;
+      readonly rejected?: boolean;
+    };
 
 const RETRY_BASE_DELAY_MS = 1_000;
 const RETRY_MAX_DELAY_MS = 30_000;
@@ -163,13 +200,18 @@ export function startThreadOutboxDelivery(input: {
     }
     if (outboxFailureAction(result) === "refused") {
       retryAttempts.delete(message.messageId);
-      await current.setFailure(message.messageId, input.describeError(result.error));
+      await current.setFailure(
+        message.messageId,
+        input.describeError(result.error),
+        result.rejected,
+      );
       return;
     }
     if (!stopped) {
       retryLater(message.messageId, () => {
         waiting.delete(message.messageId);
-        if (!store.getState().messages.includes(message)) retryAttempts.delete(message.messageId);
+        if (!store.getState().messages.some((entry) => entry.messageId === message.messageId))
+          retryAttempts.delete(message.messageId);
         pump();
       });
       waiting.add(message.messageId);

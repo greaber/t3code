@@ -33,6 +33,7 @@ test(
       Object.defineProperty(navigator, "onLine", { get: () => false });
       const NativeWebSocket = window.WebSocket;
       window.WebSocket = class extends NativeWebSocket {
+        private dropReplyTo: string | null = null;
         override send(data: Parameters<WebSocket["send"]>[0]) {
           if (
             typeof data === "string" &&
@@ -45,13 +46,40 @@ test(
             this.close();
             return;
           }
+          if (
+            typeof data === "string" &&
+            data.includes("message.dispatch") &&
+            ((data.includes("Lost acknowledgement") && !sessionStorage.accepted) ||
+              (data.includes("Lost refresh") && !sessionStorage.received))
+          ) {
+            this.dropReplyTo = String(JSON.parse(data).id);
+          }
           super.send(data);
         }
         constructor(url: string | URL, protocols?: string | string[]) {
           const rpc = new URL(url, location.href).pathname === "/ws";
           if (rpc && sessionStorage.holdConnection) throw new Error("Offline");
           super(url, protocols);
-          if (rpc) window.addEventListener("disconnect", () => this.close(), { once: true });
+          if (!rpc) return;
+          window.addEventListener("disconnect", () => this.close(), { once: true });
+          this.addEventListener("message", (event) => {
+            if (this.dropReplyTo === null) return;
+            const reply = [JSON.parse(String(event.data))]
+              .flat()
+              .find(
+                (frame) => frame._tag === "Exit" && String(frame.requestId) === this.dropReplyTo,
+              );
+            if (!reply) return;
+            if (sessionStorage.accepted) {
+              sessionStorage.received = reply.exit._tag;
+            } else {
+              event.stopImmediatePropagation();
+              sessionStorage.accepted = reply.exit._tag;
+            }
+            this.dropReplyTo = null;
+            sessionStorage.holdConnection = "yes";
+            this.close(4000, "Connection lost");
+          });
         }
       };
     });
@@ -116,5 +144,42 @@ test(
     await expect(sent.nth(3)).toContainText("Lost socket reply");
     await expect(waiting).toHaveCount(0);
     await expect(sent).toHaveCount(4);
+
+    // Now drop only the receipt, after the server has already accepted the command.
+    await expect(browser.locator('button[aria-label="Submit message"]')).toBeVisible();
+    await composer.fill("Lost acknowledgement");
+    await composer.press("Enter");
+    await expect(waiting).toBeDisabled();
+    expect(await browser.evaluate(() => sessionStorage.accepted)).toBe("Success");
+    await browser.reload();
+    await expect(waiting).toBeDisabled();
+    await expect(screen.getByRole("button", "Remove waiting message")).toBeDisabled();
+    await browser.evaluate(() => {
+      sessionStorage.removeItem("holdConnection");
+      window.dispatchEvent(new Event("online"));
+      return null;
+    });
+    await expect(sent.nth(4)).toContainText("Lost acknowledgement");
+    await expect(waiting).toHaveCount(0);
+    await expect(sent).toHaveCount(5);
+
+    // Keep the receipt and drop the following thread refresh. The next reply can still queue.
+    await expect(browser.locator('button[aria-label="Submit message"]')).toBeVisible();
+    await composer.fill("Lost refresh");
+    await composer.press("Enter");
+    await expect(browser.locator('button[aria-label^="Send when "]')).toBeVisible();
+    expect(await browser.evaluate(() => sessionStorage.received)).toBe("Success");
+    await composer.fill("After receipt");
+    await composer.press("Enter");
+    await expect(waiting).toBeEnabled();
+    await browser.evaluate(() => {
+      sessionStorage.removeItem("holdConnection");
+      window.dispatchEvent(new Event("online"));
+      return null;
+    });
+    await expect(sent.nth(5)).toContainText("Lost refresh");
+    await expect(sent.nth(6)).toContainText("After receipt");
+    await expect(waiting).toHaveCount(0);
+    await expect(sent).toHaveCount(7);
   },
 );

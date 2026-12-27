@@ -45,14 +45,17 @@ function setup() {
     save: async (message: OutboxMessage) => {
       saved.set(message.messageId, message);
     },
-    remove: async (id: MessageId) => {
+    update: async (
+      id: MessageId,
+      change: (message: OutboxMessage) => OutboxMessage | undefined,
+    ) => {
       const message = saved.get(id);
-      saved.delete(id);
+      if (message) {
+        const next = change(message);
+        if (next) saved.set(id, next);
+        else saved.delete(id);
+      }
       return message;
-    },
-    updateFailure: async (id: MessageId, failure: string | null) => {
-      const message = saved.get(id);
-      if (message) saved.set(id, { ...message, failure });
     },
   };
   const store = createThreadOutboxStore(storage, () => "storage failed");
@@ -165,6 +168,33 @@ describe("thread outbox delivery", () => {
     }
   });
 
+  it("serializes dispatch against an edit or removal in another tab", async () => {
+    const { store, storage, stop } = setup();
+    const first = outboxMessage("a");
+    const second = outboxMessage("b");
+    await store.getState().enqueue(first);
+    await store.getState().enqueue(second);
+    const other = createThreadOutboxStore(storage, () => "storage failed");
+    await other.load();
+
+    // Removed during preparation: the original send must stop before dispatch.
+    expect(await other.getState().remove(first.messageId)).toEqual(first);
+    expect(await store.getState().beginDispatch(first.messageId)).toBe(false);
+
+    // Already dispatched: even a stale tab must not offer a fresh command for the same send.
+    expect(await store.getState().beginDispatch(second.messageId)).toBe(true);
+    expect(await other.getState().remove(second.messageId)).toBeUndefined();
+    expect(other.getState().messages[0]?.awaitingReceipt).toBe(true);
+    const reopened = createThreadOutboxStore(storage, () => "storage failed");
+    await reopened.load();
+    expect(await reopened.getState().remove(second.messageId)).toBeUndefined();
+    await reopened.getState().setFailure(second.messageId, "refused", true);
+    expect(await reopened.getState().remove(second.messageId)).toMatchObject({
+      failure: "refused",
+    });
+    stop();
+  });
+
   it("recovers from a transient failure reading the queue at startup", async () => {
     const { storage, store, stop } = setup();
     vi.spyOn(storage, "load").mockRejectedValueOnce(new Error("could not open"));
@@ -192,7 +222,7 @@ describe("thread outbox delivery", () => {
       const second = outboxMessage("bb");
       await store.getState().enqueue(first);
       await store.getState().enqueue(second);
-      vi.spyOn(storage, "remove").mockRejectedValueOnce(new Error("quota"));
+      vi.spyOn(storage, "update").mockRejectedValueOnce(new Error("quota"));
       connect(devbox, true);
       await settle(0, { ok: true }, () => expect(vi.getTimerCount()).toBe(1));
       expect(store.getState().messages).toEqual([second]);

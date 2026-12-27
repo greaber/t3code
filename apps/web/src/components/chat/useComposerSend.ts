@@ -562,9 +562,11 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     // A cold start can show a cached thread before IndexedDB has returned its waiting messages.
     if (isServerThread && !waitingForConnection && !threadOutboxStore.getState().initialized) {
+      const finishWatching = keepsDraft ? null : watchComposerSendEdits(composerDraftTarget);
       sendInFlightRef.current = true;
       await threadOutboxStore.load().catch(() => {});
       sendInFlightRef.current = false;
+      if (finishWatching && finishWatching() !== "ready") return;
     }
     const isTurn =
       isServerThread &&
@@ -1638,7 +1640,7 @@ export function useComposerSend(input: ComposerSendInput) {
         ? outboxMessage
         : null;
     let failure: AtomCommandResult<unknown, unknown> | null = null;
-    let canRecover = false;
+    let interruptedStage: "upload" | "dispatch" | undefined;
 
     if (failure === null && isServerThread) {
       const settingsResult = await persistThreadSettingsForNextTurn({
@@ -1665,7 +1667,7 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     if (failure === null && turnAttachmentsResult._tag === "Failure") {
       failure = turnAttachmentsResult;
-      canRecover = true;
+      interruptedStage = "upload";
     }
 
     if (failure === null && compactBeforeSend) {
@@ -1789,7 +1791,7 @@ export function useComposerSend(input: ComposerSendInput) {
       const startResult = await startPromise;
       if (startResult._tag === "Failure") {
         failure = startResult;
-        canRecover = true;
+        interruptedStage = "dispatch";
       } else {
         turnStartSucceeded = true;
         if (isSkillReloadCommand(trimmed)) {
@@ -1869,13 +1871,19 @@ export function useComposerSend(input: ComposerSendInput) {
       optimisticBlobPreviews.release(optimisticMessage);
       if (
         recoverable &&
-        canRecover &&
+        interruptedStage &&
         outboxFailureAction({
           interrupted: isAtomCommandInterrupted(failure),
           error: squashAtomCommandFailure(failure),
         }) === "retry"
       ) {
-        const saved = await settlePromise(() => enqueueOutboxTurn(recoverable));
+        const saved = await settlePromise(() =>
+          enqueueOutboxTurn(
+            interruptedStage === "dispatch"
+              ? { ...recoverable, awaitingReceipt: true }
+              : recoverable,
+          ),
+        );
         if (saved._tag === "Success") {
           if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
           failure = null;
