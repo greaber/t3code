@@ -29,9 +29,14 @@ import {
   isThreadPullRequestDismissed,
   pullRequestListLines,
   resolveThreadCurrentPullRequestLink,
-  resolveThreadPullRequestChains,
   type ThreadPullRequestBadge,
 } from "@t3tools/client-runtime/thread-pull-requests";
+import {
+  orderedPullRequestLines,
+  pullRequestCountsLabel,
+  requestStates,
+  type ThreadPullRequestOverview,
+} from "./pullRequest/threadPullRequestOverview";
 import { useRender } from "@base-ui/react/use-render";
 import {
   type ComponentType,
@@ -222,89 +227,55 @@ function linkedPullRequestSnapshotStatus(
   };
 }
 
-export interface ThreadPullRequestBadgePresentation {
+interface SinglePullRequestPresentation {
   readonly Icon: PullRequestGlyphIcon;
   readonly toneClassName: string;
   readonly label: string;
-  readonly text: string | number;
+  readonly text: string;
 }
+type ThreadPullRequestBadgePresentation =
+  | SinglePullRequestPresentation
+  | {
+      readonly overview: ThreadPullRequestOverview;
+      readonly label: string;
+    };
 
 type PullRequestBadgeState = ThreadPullRequestBadge["state"];
 
-function stackBadgeLabel(
-  state: PullRequestBadgeState,
-  count: number,
-  term: ChangeRequestTermKind,
-  resolve: MessageResolver,
-): string {
-  switch (state) {
-    case "open":
-      return resolve(
-        msg(
-          "{count, plural, one {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, open} other {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, open}}",
-          { count, term },
-        ),
-      );
-    case "draft":
-      return resolve(
-        msg(
-          "{count, plural, one {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, draft} other {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, draft}}",
-          { count, term },
-        ),
-      );
-    case "closed":
-      return resolve(
-        msg(
-          "{count, plural, one {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, closed} other {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, closed}}",
-          { count, term },
-        ),
-      );
-    case "merged":
-      return resolve(
-        msg(
-          "{count, plural, one {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, merged} other {Stack of {count} {term, select, mr {merge requests} cr {change requests} other {pull requests}}, merged}}",
-          { count, term },
-        ),
-      );
-  }
-}
-
-function moreLinkedBadgeLabel(
-  state: PullRequestBadgeState,
-  tooltip: string,
-  others: number,
-  resolve: MessageResolver,
-): string {
-  switch (state) {
-    case "open":
-      return resolve(
-        msg(
-          "{others, plural, one {{tooltip}, and {others} more linked; overall open} other {{tooltip}, and {others} more linked; overall open}}",
-          { tooltip, others },
-        ),
-      );
-    case "draft":
-      return resolve(
-        msg(
-          "{others, plural, one {{tooltip}, and {others} more linked; overall draft} other {{tooltip}, and {others} more linked; overall draft}}",
-          { tooltip, others },
-        ),
-      );
-    case "closed":
-      return resolve(
-        msg(
-          "{others, plural, one {{tooltip}, and {others} more linked; overall closed} other {{tooltip}, and {others} more linked; overall closed}}",
-          { tooltip, others },
-        ),
-      );
-    case "merged":
-      return resolve(
-        msg(
-          "{others, plural, one {{tooltip}, and {others} more linked; overall merged} other {{tooltip}, and {others} more linked; overall merged}}",
-          { tooltip, others },
-        ),
-      );
-  }
+function PullRequestCounts({
+  overview,
+  settled,
+}: {
+  overview: ThreadPullRequestOverview;
+  settled?: boolean;
+}) {
+  return (
+    <span aria-hidden className="inline-flex items-center gap-1.5 font-normal text-xs tabular-nums">
+      {requestStates.map((state) => {
+        const count = overview.counts[state];
+        if (!count || (state === "closed" && count < overview.total)) return null;
+        const { Icon, toneClassName } =
+          state === "pending"
+            ? { Icon: PullRequestGlyph.pullRequest, toneClassName: "text-muted-foreground" }
+            : PULL_REQUEST_STATE_PRESENTATION[state];
+        return (
+          <span
+            key={state}
+            className={cn(
+              "inline-flex items-center gap-0.5",
+              settled
+                ? cn("text-secondary-label", state !== "pending" && settledPrHoverColorClass(state))
+                : toneClassName,
+            )}
+          >
+            <Icon className="size-3 shrink-0 text-current" />
+            {state === "pending" ? "?" : null}
+            {count}
+          </span>
+        );
+      })}
+    </span>
+  );
 }
 
 function prStatusLabels(
@@ -372,7 +343,7 @@ function resolveThreadPullRequestBadgePresentation(
     url,
     status,
   }: {
-    readonly badge: ThreadPullRequestBadge | null;
+    readonly badge: ThreadPullRequestOverview | null;
     readonly number?: number | undefined;
     readonly url?: string | undefined;
     readonly status: PrStatusIndicator | null;
@@ -380,18 +351,10 @@ function resolveThreadPullRequestBadgePresentation(
   resolve: MessageResolver = m,
 ): ThreadPullRequestBadgePresentation | null {
   const terminology = changeRequestTerminologyForUrl(url);
-  if (badge?.kind === "stack") {
-    const aggregate = PULL_REQUEST_STATE_PRESENTATION[badge.state];
+  if (badge && badge.total > 1) {
     return {
-      Icon: PullRequestGlyph.stack,
-      toneClassName: aggregate.toneClassName,
-      label: stackBadgeLabel(
-        badge.state,
-        badge.layers,
-        changeRequestTermKind(terminology),
-        resolve,
-      ),
-      text: badge.layers,
+      label: `${resolve(msg("{term, select, mr {Merge requests} cr {Change requests} other {Pull requests}}", { term: changeRequestTermKind(terminology) }))} · ${pullRequestCountsLabel(badge, resolve)}`,
+      overview: badge,
     };
   }
   if (number === undefined || url === undefined) return null;
@@ -404,20 +367,11 @@ function resolveThreadPullRequestBadgePresentation(
         number,
       }),
     );
-  if (badge?.kind === "pull-request" && badge.others > 0) {
-    const aggregate = PULL_REQUEST_STATE_PRESENTATION[badge.state];
-    return {
-      Icon: aggregate.Icon,
-      toneClassName: aggregate.toneClassName,
-      label: moreLinkedBadgeLabel(badge.state, tooltip, badge.others, resolve),
-      text: `+${badge.others + 1}`,
-    };
-  }
   return {
     Icon: status?.Icon ?? PullRequestGlyph.pullRequest,
     toneClassName: status?.colorClass ?? "text-muted-foreground",
     label: tooltip,
-    text: number,
+    text: `#${number}`,
   };
 }
 
@@ -435,7 +389,7 @@ export function ThreadPullRequestBadgeControl({
   side,
 }: {
   render: ReactElement<{ render?: useRender.RenderProp }>;
-  badge: ThreadPullRequestBadge | null;
+  badge: ThreadPullRequestOverview | null;
   environmentId: EnvironmentId;
   projectId: ProjectId | null;
   pullRequests: ReadonlyArray<ThreadPullRequestLink>;
@@ -453,7 +407,6 @@ export function ThreadPullRequestBadgeControl({
     <PullRequestBadge
       render={render}
       presentation={presentation}
-      opensList={badge !== null && (badge.kind === "stack" || badge.others > 0)}
       url={url}
       number={number}
       status={status}
@@ -470,7 +423,6 @@ export function ThreadPullRequestBadgeControl({
 function PullRequestBadge({
   render,
   presentation,
-  opensList,
   url,
   number,
   status,
@@ -482,8 +434,7 @@ function PullRequestBadge({
   side,
 }: {
   render: ReactElement<{ render?: useRender.RenderProp }>;
-  presentation: NonNullable<ReturnType<typeof resolveThreadPullRequestBadgePresentation>>;
-  opensList: boolean;
+  presentation: ThreadPullRequestBadgePresentation;
   url: string | undefined;
   number: number | undefined;
   status: PrStatusIndicator | null;
@@ -494,6 +445,7 @@ function PullRequestBadge({
   onOpenPullRequest: (event: MouseEvent<HTMLElement>, url?: string) => void;
   side: ThreadLinkBadgeSide | undefined;
 }) {
+  const opensList = "overview" in presentation;
   const onClick = opensList
     ? (event: MouseEvent<HTMLElement>) => {
         event.preventDefault();
@@ -519,9 +471,17 @@ function PullRequestBadge({
     <ThreadLinkBadge
       key={opensList ? "list" : "link"}
       control={control}
-      Icon={presentation.Icon}
-      toneClassName={presentation.toneClassName}
-      text={presentation.text}
+      indicator={
+        opensList ? (
+          <PullRequestCounts overview={presentation.overview} />
+        ) : (
+          <ThreadLinkNumber
+            Icon={presentation.Icon}
+            toneClassName={presentation.toneClassName}
+            text={presentation.text}
+          />
+        )
+      }
       side={side}
     >
       {pullRequests.some((link) => link.source !== "stack-dismissed") ? (
@@ -532,7 +492,7 @@ function PullRequestBadge({
           onOpenPullRequest={onOpenPullRequest}
           onShowAll={onOpenList}
         />
-      ) : number !== undefined && url !== undefined ? (
+      ) : !opensList && number !== undefined && url !== undefined ? (
         <ul className="flex flex-col gap-1">
           <ThreadPullRequestMiniListItem
             number={number}
@@ -549,18 +509,31 @@ function PullRequestBadge({
 
 type ThreadLinkBadgeSide = "top" | "right";
 
-export function ThreadLinkBadge({
-  control,
+export function ThreadLinkNumber({
   Icon,
   toneClassName,
   text,
+}: {
+  Icon: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+  toneClassName: string;
+  text: string | number;
+}) {
+  return (
+    <span className={cn("contents font-normal text-xs tabular-nums", toneClassName)}>
+      <Icon aria-hidden className="size-3 shrink-0" />
+      <span className="max-w-16 truncate">{text}</span>
+    </span>
+  );
+}
+
+export function ThreadLinkBadge({
+  control,
+  indicator,
   side = "top",
   children,
 }: {
   control: ReactElement;
-  Icon: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
-  toneClassName: string;
-  text: string | number;
+  indicator: ReactNode;
   side?: ThreadLinkBadgeSide | undefined;
   children: ReactNode;
 }) {
@@ -579,10 +552,7 @@ export function ThreadLinkBadge({
         </div>
       }
     >
-      <span className={cn("contents font-normal text-xs tabular-nums", toneClassName)}>
-        <Icon aria-hidden className="size-3 shrink-0" />
-        <span className="max-w-16 truncate">{text}</span>
-      </span>
+      {indicator}
     </SharedTooltipTrigger>
   );
 }
@@ -640,10 +610,21 @@ export function ThreadPullRequestsMiniList({
   onOpenPullRequest?: (event: MouseEvent<HTMLAnchorElement>, url: string) => void;
   onShowAll?: (() => void) | undefined;
 }) {
-  const lines = pullRequestListLines(resolveThreadPullRequestChains(pullRequests));
+  const m = useMessages();
+  const overview = useSharedThreadPullRequestBadge(
+    environmentId,
+    projectId ?? undefined,
+    pullRequests,
+  );
+  const lines = orderedPullRequestLines(pullRequests, overview);
   if (lines.length === 0) return null;
   return (
     <>
+      {overview && overview.total > 1 ? (
+        <div className="mb-1.5 border-b border-border/60 px-1 pb-1.5 text-xs font-medium">
+          {pullRequestCountsLabel(overview, m)}
+        </div>
+      ) : null}
       <ul className="flex flex-col gap-1">
         {lines.slice(0, LINKED_ITEMS_PREVIEW_LIMIT).map((line) => (
           <LinkedPullRequestMiniListItem
@@ -714,7 +695,7 @@ function ThreadPullRequestMiniListItem({
   number: number;
   url: string;
   title: string;
-  presentation: Pick<ThreadPullRequestBadgePresentation, "Icon" | "toneClassName"> | null;
+  presentation: Pick<SinglePullRequestPresentation, "Icon" | "toneClassName"> | null;
   depth?: number;
   onOpenPullRequest?: ((event: MouseEvent<HTMLAnchorElement>, url: string) => void) | undefined;
   children?: ReactNode;
@@ -1172,7 +1153,7 @@ function settledPrHoverColorClass(state: ThreadPullRequestBadge["state"]): strin
     case "merged":
       return "group-hover/sidebar-row:text-violet-600 dark:group-hover/sidebar-row:text-violet-300/90";
     case "closed":
-      return "group-hover/sidebar-row:text-red-600 dark:group-hover/sidebar-row:text-red-300/90";
+      return "group-hover/sidebar-row:text-muted-foreground";
   }
 }
 
@@ -1226,14 +1207,14 @@ export function ThreadSearchPullRequestNumber({
     m,
   );
   if (presentation === null) return null;
-  const aggregate = badge !== null && (badge.kind === "stack" || badge.others > 0);
-  const state = aggregate
-    ? badge.state
-    : pr === null
-      ? null
-      : pr.state === "open" && pr.isDraft
-        ? "draft"
-        : pr.state;
+  if ("overview" in presentation) {
+    return (
+      <span aria-label={presentation.label}>
+        <PullRequestCounts overview={presentation.overview} settled={settled} />
+      </span>
+    );
+  }
+  const state = pr === null ? null : pr.state === "open" && pr.isDraft ? "draft" : pr.state;
   return (
     <span
       aria-label={presentation.label}
