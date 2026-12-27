@@ -3397,10 +3397,13 @@ export default function ChatView(props: ChatViewProps) {
       );
       if (!confirmed || currentRouteThreadKeyRef.current !== routeThreadKey) return;
     }
-    const message = await takeOutboxMessage(waiting);
-    if (!message) return;
+    const taken = await takeOutboxMessage(waiting);
+    if (!taken) return;
+    const { message, persistedImages } = taken;
     if (message.snapshot) {
-      restoreComposerDraft(composerDraftTarget, message.snapshot);
+      const images = restoreComposerDraft(composerDraftTarget, message.snapshot);
+      if (persistedImages.length)
+        void draftStore.appendPersistedAttachments(composerDraftTarget, images, persistedImages);
     } else {
       const current = draftStore.getComposerDraft(composerDraftTarget)?.prompt;
       draftStore.setPrompt(

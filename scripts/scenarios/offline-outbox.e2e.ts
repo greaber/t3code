@@ -37,6 +37,16 @@ test(
         override send(data: Parameters<WebSocket["send"]>[0]) {
           if (
             typeof data === "string" &&
+            sessionStorage.dropCheck &&
+            data.includes("assets.createUrl")
+          ) {
+            sessionStorage.removeItem("dropCheck");
+            sessionStorage.holdConnection = "yes";
+            this.close();
+            return;
+          }
+          if (
+            typeof data === "string" &&
             data.includes("Lost socket reply") &&
             data.includes("message.dispatch") &&
             !sessionStorage.dropped
@@ -97,16 +107,18 @@ test(
     });
     await expect(browser.locator('button[aria-label^="Send when "]')).toBeVisible();
     await composer.fill("Read this file");
-    await browser.evaluate(() => {
-      const clipboardData = new DataTransfer();
-      clipboardData.items.add(new File(["Hello"], "notes.txt", { type: "text/plain" }));
-      document
-        .querySelector('[contenteditable="true"]')!
-        .dispatchEvent(
-          new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
-        );
-      return null;
-    });
+    const pasteFile = () =>
+      browser.evaluate(() => {
+        const clipboardData = new DataTransfer();
+        clipboardData.items.add(new File(["Hello"], "notes.txt", { type: "text/plain" }));
+        document
+          .querySelector('[contenteditable="true"]')!
+          .dispatchEvent(
+            new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+          );
+        return null;
+      });
+    await pasteFile();
     await expect(screen.getByText("notes.txt", { exact: false }).first()).toBeVisible();
     await composer.press("Enter");
     const waiting = screen.getByRole("button", "Edit waiting message");
@@ -194,5 +206,30 @@ test(
     await expect(sent.nth(6)).toContainText("After receipt");
     await expect(waiting).toHaveCount(0);
     await expect(sent).toHaveCount(7);
+
+    // A live send can lose its connection while revalidating an already uploaded file.
+    const submit = browser.locator('button[aria-label="Submit message"]');
+    await expect(submit).toBeVisible();
+    await composer.fill("Lost file check");
+    await pasteFile();
+    await expect(composer).toContainText("notes.txt");
+    await expect(submit).toBeEnabled();
+    await browser.evaluate(() => {
+      sessionStorage.dropCheck = "yes";
+      return null;
+    });
+    await composer.press("Enter");
+    await expect(waiting).toBeEnabled();
+    await browser.reload();
+    await expect(waiting).toBeEnabled();
+    await browser.evaluate(() => {
+      sessionStorage.removeItem("holdConnection");
+      window.dispatchEvent(new Event("online"));
+      return null;
+    });
+    await expect(sent.nth(7)).toContainText("Lost file check");
+    await expect(sent.nth(7)).toContainText("notes.txt");
+    await expect(waiting).toHaveCount(0);
+    await expect(sent).toHaveCount(8);
   },
 );

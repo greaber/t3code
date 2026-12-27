@@ -84,6 +84,7 @@ import {
 } from "../../threadOutbox.logic";
 import {
   enqueueOutboxTurn,
+  prepareAttachmentsWhileConnected,
   releaseOutboxPreviews,
   threadOutboxStore,
 } from "../../threadOutboxDelivery";
@@ -1578,12 +1579,13 @@ export function useComposerSend(input: ComposerSendInput) {
       );
     }
 
-    const turnAttachmentsPromise = prepareTurnAttachments({
-      environmentId,
-      attachments: composerAttachmentsSnapshot,
-      usesAttachmentUploads: turnUsesAttachmentUploads,
-      draftTarget: composerDraftTarget,
-    });
+    const prepareAttachments = () =>
+      prepareTurnAttachments({
+        environmentId,
+        attachments: composerAttachmentsSnapshot,
+        usesAttachmentUploads: turnUsesAttachmentUploads,
+        draftTarget: composerDraftTarget,
+      });
     if (multipleModelSelections !== null) {
       await sendToMultipleModels({
         threadId: threadIdForSend,
@@ -1593,7 +1595,7 @@ export function useComposerSend(input: ComposerSendInput) {
         targets: multipleTargets,
         sendSnapshot,
         createdAt: messageCreatedAt,
-        attachmentsPromise: turnAttachmentsPromise,
+        attachmentsPromise: prepareAttachments(),
         usesAttachmentUploads: turnUsesAttachmentUploads,
         readFileBlockReason: () => readLiveAttachmentCapabilities().fileBlockReason,
         buildOutgoingMessageContext,
@@ -1695,7 +1697,10 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     const turnAttachmentsResult = await settlePromise(async () => {
-      const turnAttachments = await turnAttachmentsPromise;
+      const turnAttachments =
+        recoverable && composerAttachmentsSnapshot.length > 0
+          ? await prepareAttachmentsWhileConnected(environmentId, prepareAttachments)
+          : await prepareAttachments();
       const liveFileBlockReason = readLiveAttachmentCapabilities().fileBlockReason;
       if (liveFileBlockReason !== null) {
         throw new Error(liveFileBlockReason);

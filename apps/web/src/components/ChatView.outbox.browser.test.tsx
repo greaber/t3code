@@ -15,7 +15,7 @@ import { snapshotComposerSend } from "./ChatView.logic";
 import { saveDraftFiles, readDraftFile, forgetDraftFile } from "~/lib/draftFileStore";
 import { browserThreadOutboxStorage, readStoredOutboxMessage } from "~/threadOutboxStorage";
 import { verifyStashedAttachmentUpload } from "~/lib/attachmentUploadQueue";
-import { useComposerDraftStore } from "~/composerDraftStore";
+import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
@@ -250,4 +250,30 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   await expect
     .element(page.getByRole("button", { name: "Remove waiting message" }))
     .not.toBeInTheDocument();
+
+  // The draft must already contain the image bytes when the waiting row disappears.
+  const dataUrl = document.createElement("canvas").toDataURL();
+  const png = new File([await (await fetch(dataUrl)).blob()], "capture.png", { type: "image/png" });
+  const image = {
+    id: "image:edit",
+    type: "image" as const,
+    file: png,
+    name: png.name,
+    sizeBytes: png.size,
+    mimeType: png.type,
+    previewUrl: dataUrl,
+  };
+  await act(() =>
+    enqueueOutboxTurn({
+      ...stale,
+      messageId: MessageId.make("message:picture"),
+      commandId: CommandId.make("command:picture"),
+      snapshot: { ...stale.snapshot, images: [image], files: [], attachments: [image] },
+    }),
+  );
+  await page.getByRole("button", { name: "Edit waiting message" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Edit waiting message" }))
+    .not.toBeInTheDocument();
+  expect(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toContain(dataUrl);
 });

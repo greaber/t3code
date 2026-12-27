@@ -17,6 +17,8 @@ import { AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
 import { useStore } from "zustand";
 
+import { serializeComposerImages } from "./components/chat/composerImagePersistence";
+import type { PersistedComposerImageAttachment } from "./composerDraftStore";
 import { m } from "./i18n/messages";
 import { releaseDraftAttachments } from "./lib/attachmentUploadQueue";
 import { readDraftFile, saveDraftFiles } from "./lib/draftFileStore";
@@ -89,11 +91,20 @@ export async function takeOutboxMessage(
 ) {
   const state = threadOutboxStore.getState();
   if (state.busy.includes(message.messageId) || !state.messages.includes(message)) return undefined;
-  if (action === "edit" && message.snapshot?.files.length) {
-    // Read committed bytes even when the file selected on disk has since changed.
+  let persistedImages: PersistedComposerImageAttachment[] = [];
+  if (action === "edit" && message.snapshot?.attachments.length) {
+    // Prepare the draft from committed bytes before removing the waiting copy. The
+    // normal composer effect can finish too late if the user reloads after Edit.
     try {
       const stored = await readStoredOutboxMessage(message.messageId);
-      await saveDraftFiles(stored?.snapshot?.files ?? []);
+      if (stored?.snapshot) {
+        persistedImages = await serializeComposerImages(stored.snapshot.images, []);
+        if (persistedImages.length !== stored.snapshot.images.length) {
+          toastManager.add({ type: "error", title: storageError() });
+          return undefined;
+        }
+        await saveDraftFiles(stored.snapshot.files);
+      }
     } catch {
       toastManager.add({ type: "error", title: storageError() });
       return undefined;
@@ -105,7 +116,7 @@ export async function takeOutboxMessage(
   );
   if (!threadOutboxStore.getState().messages.some((entry) => entry.messageId === message.messageId))
     releaseOutboxPreviews(message);
-  return removed;
+  return removed && { message: removed, persistedImages };
 }
 
 export async function discardOutboxMessage(message: OutboxMessage) {
@@ -168,6 +179,21 @@ async function readWhileConnected<A, E>(environmentId: EnvironmentId, query: Eff
   } finally {
     unsubscribe();
   }
+}
+
+// Uploads are shared with drafts and can outlive a send. A cached upload check
+// must still release that send when the socket goes away.
+export function prepareAttachmentsWhileConnected<A>(
+  environmentId: EnvironmentId,
+  prepare: () => Promise<A>,
+) {
+  return readWhileConnected(
+    environmentId,
+    Effect.tryPromise({
+      try: prepare,
+      catch: (error) => (isConnectionTransientError(error) ? error : attachmentUploadError(error)),
+    }),
+  );
 }
 
 async function checkThreadSettings(message: OutboxMessage) {
@@ -244,22 +270,14 @@ async function prepareMessage(message: OutboxMessage) {
   if (capabilities.fileBlockReason) throw new Error(capabilities.fileBlockReason);
   if (capabilities.supportsAttachmentUploads)
     startDraftAttachmentUploads(environmentId, snapshot.attachments);
-  // The shared upload job can outlive this attempt, but a waiting verification must
-  // not keep the outbox row busy on a disconnected machine.
   const attachments =
     snapshot.attachments.length === 0
       ? []
-      : await readWhileConnected(
-          environmentId,
-          Effect.tryPromise({
-            try: () =>
-              prepareTurnAttachments({
-                environmentId,
-                attachments: snapshot.attachments,
-                usesAttachmentUploads: capabilities.supportsAttachmentUploads,
-              }),
-            catch: (error) =>
-              isConnectionTransientError(error) ? error : attachmentUploadError(error),
+      : await prepareAttachmentsWhileConnected(environmentId, () =>
+          prepareTurnAttachments({
+            environmentId,
+            attachments: snapshot.attachments,
+            usesAttachmentUploads: capabilities.supportsAttachmentUploads,
           }),
         );
   return {
