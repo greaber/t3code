@@ -1038,10 +1038,21 @@ it.effect("a t3-link outage leaves manual links usable and other links retryable
       expect(yield* a.links.names).toHaveLength(1);
       const other = descriptorOf("environment-other", "Other").environmentId;
       expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unreachable" });
-      expect(yield* Effect.flip(a.links.get(other))).toMatchObject({ reason: "unreachable" });
-      setClusterHubEnv(yield* serveMockClusterHub(box));
-      expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unknown_link" });
+      yield* a.sql`UPDATE peer_environment_links SET expires_at = '1970-01-01T00:00:00.000Z'`;
+      expect(yield* Effect.flip(probe(a))).toMatchObject({ code: "environment_unreachable" });
+      // Pairing can still offer a card. Failing a task requires a confirmed absence.
       expect(yield* a.links.get(other)).toEqual(Option.none());
+      expect(yield* Effect.flip(a.links.get(other, { confirmMissing: true }))).toMatchObject({
+        reason: "unreachable",
+      });
+      setClusterHubEnv(yield* serveMockClusterHub(box));
+      expect((yield* a.links.resolve(box.environmentId)).token).toBe("t3-link-cluster");
+      expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unknown_link" });
+      expect(yield* a.links.get(other, { confirmMissing: true })).toEqual(Option.none());
+      setClusterHubEnv(undefined);
+      expect(yield* Effect.flip(a.links.resolve(box.environmentId))).toMatchObject({
+        reason: "expired",
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

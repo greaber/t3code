@@ -647,10 +647,11 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.flatMap((read) => {
           const run = read.recentRuns.find((candidate) => candidate.runId === runId);
-          // A lost acknowledgement can leave the queued run already cancelled on retry.
+          // A lost acknowledgement can leave a queued run cancelled. Recovery also cancels
+          // started runs, which can still have a continuation and delegates to stop.
           const runScoped =
             run?.status === "queued" ||
-            run?.status === "cancelled" ||
+            (run?.status === "cancelled" && run.startedAt === null) ||
             (run === undefined && read.thread.activeRunId !== runId);
           return runScoped
             ? forwarding
@@ -769,7 +770,7 @@ const make = Effect.gen(function* () {
       const { task } = yield* readTask(parentThreadId, taskId);
       const environmentId = task?.remoteChild?.environmentId;
       if (environmentId === undefined) return error.message;
-      const link = yield* links.get(environmentId);
+      const link = yield* links.get(environmentId, { confirmMissing: true });
       return Option.isSome(link) ? undefined : error.message;
     },
     Effect.orElseSucceed(() => undefined),
@@ -790,7 +791,20 @@ const make = Effect.gen(function* () {
       const noDefect = Effect.sync(() => {
         defects = 0;
       });
-      return followOnce(parentThreadId, taskId).pipe(
+      // Reaching the result breaks the streak of failed waits. Rereading the same
+      // terminal status on each failed attempt to collect it isn't further progress.
+      let collecting = false;
+      const onResult = Effect.sync(() => {
+        collecting = true;
+      });
+      const schedule = Schedule.fromStep(
+        Effect.gen(function* () {
+          const wait = yield* Schedule.toStep(followRetry);
+          const read = yield* Schedule.toStep(followRetry);
+          return (now: number, error: unknown) => (collecting ? read : wait)(now, error);
+        }),
+      );
+      return followOnce(parentThreadId, taskId, onResult).pipe(
         Effect.tap(noDefect),
         Effect.catchTags({
           OrchestratorMcpFailure: Effect.fn("RemoteDelegation.followFailed")(function* (error) {
@@ -809,7 +823,7 @@ const make = Effect.gen(function* () {
           }),
         ),
         failOnDefect,
-        Effect.retry({ schedule: followRetry, while: () => defects < FOLLOW_MAX_DEFECTS }),
+        Effect.retry({ schedule, while: () => defects < FOLLOW_MAX_DEFECTS }),
         // A successful wait starts a fresh backoff for the next outage.
         Effect.repeat({ while: (done) => done === false }),
         Effect.catch(
@@ -838,6 +852,7 @@ const make = Effect.gen(function* () {
   const followOnce = Effect.fn("RemoteDelegation.followOnce")(function* (
     parentThreadId: ThreadId,
     taskId: NodeId,
+    onResult: Effect.Effect<void>,
   ) {
     const sequence = yield* threads.getThreadEventSequence(parentThreadId);
     const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -859,7 +874,12 @@ const make = Effect.gen(function* () {
         const count = remote.stopCount === undefined ? "stop" : `stop-${remote.stopCount}`;
         // Named for its run too: a follow-up task shares the thread there and counts its own stops.
         const key = remote.runId === undefined ? count : `${count}:${remote.runId}`;
-        yield* stopTaskThere(scope, remote, key).pipe(
+        // A parent Stop covers the whole thread, even after its original run ages off the page.
+        const stop =
+          task.status === "interrupted" || remote.stopCount !== undefined
+            ? stopThere
+            : stopTaskThere;
+        yield* stop(scope, remote, key).pipe(
           // Its thread there now runs above what this side may touch, say
           // because the parent here was lowered since; no retry changes that.
           Effect.catchIf(isModeRefusal, (error) =>
@@ -912,7 +932,8 @@ const make = Effect.gen(function* () {
       .pipe(Effect.raceFirst(endedHere));
     // The next look reads the result and stops it there.
     if ("endedHere" in waited) return false;
-    if (waited.timedOut) return false;
+    if (waited.timedOut || (waited.runId !== null && !isTerminal(waited.status))) return false;
+    yield* onResult;
     // A task recorded without its run waits on the thread's latest; a
     // thread there with none has nothing left to wait for.
     if (waited.runId === null) {
@@ -926,7 +947,6 @@ const make = Effect.gen(function* () {
       );
       return yield* settled(parentThreadId, taskId);
     }
-    if (!isTerminal(waited.status)) return false;
     // A peer without `runScopedThreadWait` names the thread's latest answer, which may be another
     // open follow-up's run or its restart, and no run id here names a restart. While another task
     // shares the thread, this task's answer is then its own run's latest restart, the one waited on.
@@ -1039,7 +1059,8 @@ const make = Effect.gen(function* () {
       }`;
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        yield* stopThere(there, remote, key, reason).pipe(
+        const stop = task.status === "cancelled" ? stopTaskThere : stopThere;
+        yield* stop(there, remote, key, reason).pipe(
           Effect.andThen(
             complete(
               task.threadId,

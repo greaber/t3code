@@ -2364,6 +2364,53 @@ it.effect("a follower that keeps hitting defects fails the task and wakes the pa
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("reaching a finished run resets backoff once while collecting its live reply", () =>
+  Effect.gen(function* () {
+    const nativeFetch = yield* FetchHttpClient.Fetch;
+    let waits = 0;
+    let reads = 0;
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+      if (
+        (body.includes('"t3_thread_wait"') && ++waits <= 2) ||
+        (body.includes('"t3_thread_read"') && body.includes('"afterPosition"') && ++reads <= 2)
+      )
+        return Promise.resolve(new Response(null, { status: 503 }));
+      return nativeFetch(input, init);
+    };
+    const backoff: Array<number> = [];
+    const schedule = Schedule.forever.pipe(
+      Schedule.tap(({ attempt }) => Effect.sync(() => backoff.push(attempt))),
+    );
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* Ref.set(thread.reply, "Recovered.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        const delegated = yield* delegateToBox(a);
+        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+          status: "completed",
+          result: "Recovered.",
+        });
+        expect(backoff).toEqual([1, 2, 1, 2]);
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provideService(RemoteDelegation.FollowRetrySchedule, schedule),
+    );
+  }),
+);
+
 it.effect.each(["a still-running wait", "a failed attempt"] as const)(
   "defects separated by %s do not add up to giving up",
   (between) =>
@@ -2905,6 +2952,8 @@ it.effect("a Stop on a task that has its result reaches there after a restart", 
       expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([
         { parentThreadId, taskId: delegated.taskId },
       ]);
+      // The old run no longer appears on the peer's page. Parent Stop still owns the thread.
+      yield* Ref.set(thread.runless, true);
       yield* after.remote.start();
       expect(yield* stoppedThere(after, delegated.taskId)).toMatchObject({ status: "completed" });
       expect(yield* Ref.get(thread.stops)).toEqual(["thread.stop", "delegated-tasks"]);
@@ -2976,6 +3025,8 @@ it.effect("a task cancelled while the box is unreachable is stopped there after 
       );
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
 
+      // A server restart there marked the started run cancelled. Its own delegates survive.
+      yield* Ref.set(thread.status, "cancelled");
       yield* Ref.set(b.descriptor, box);
       const after = yield* makeLaptop(database, offers, linking);
       yield* after.remote.start();
@@ -3152,8 +3203,9 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
         }
         return nativeFetch(input, init);
       };
+      const cancel = { taskId: queuedTask.id, clientRequestId: "cancel-queued" };
       yield* a
-        .call("task_cancel", { taskId: queuedTask.id })
+        .call("task_cancel", cancel)
         .pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
       const result = yield* taskResult(a, queuedTask.id);
       expect(result).toMatchObject({ status: "cancelled" });
@@ -3161,6 +3213,10 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
         expect(result?.remoteChild?.stoppedThere).not.toBe(true);
         yield* stoppedThere(a, queuedTask.id, null);
       }
+
+      // The caller lost the response after cancellation was recorded here.
+      const replay = yield* a.call("task_cancel", cancel);
+      expect(replay.isError, JSON.stringify(replay.content)).toBe(false);
 
       // Only the task's own queued run ends there; the other turn and the queue are untouched.
       expect(runsOf(yield* box_.orchestrator.getThreadProjection(remoteId))).toEqual(
