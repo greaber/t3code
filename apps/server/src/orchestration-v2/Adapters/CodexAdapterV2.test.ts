@@ -14022,9 +14022,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   const rootCompletionIndex = interruptSubagentCommandTranscript.entries.findIndex(
     (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
   );
-  it.effect.each([1, 15])(
-    "stops a child command when the root finishes during overload backoff %i",
-    (attempts) =>
+  it.effect.each([
+    { target: "root", attempts: 1, endsAfterDeadline: false },
+    { target: "root", attempts: 15, endsAfterDeadline: false },
+    { target: "root", attempts: 15, endsAfterDeadline: true },
+    { target: "child", attempts: 15, endsAfterDeadline: true },
+  ])(
+    "stops a child command despite $attempts refusals by the $target (late completion $endsAfterDeadline)",
+    ({ target, attempts, endsAfterDeadline }) =>
       Effect.gen(function* () {
         const entries = interruptSubagentCommandTranscript.entries;
         const response = entries.findIndex(
@@ -14033,13 +14038,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const busy = yield* Deferred.make<void>();
         const requests: Array<unknown> = [];
         const root = { threadId: INTERRUPT_NATIVE_THREAD, turnId: INTERRUPT_NATIVE_TURN };
+        const child = {
+          threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+          turnId: INTERRUPT_CHILD_NATIVE_TURN,
+        };
+        const overloaded = target === "child" ? child : root;
         const refused = (id: number) => ({
           type: "emit_inbound" as const,
           label: "busy",
           frame: { id, error: { code: -32_001, message: "Server overloaded" } },
         });
         const rootEnd = entries[rootCompletionIndex]!;
-        if (rootEnd.type !== "emit_inbound") return assert.fail("missing root completion");
+        const childEnd = entries[rootCompletionIndex + 1]!;
+        if (rootEnd.type !== "emit_inbound" || childEnd.type !== "emit_inbound")
+          return assert.fail("missing completion");
         const retries: Array<CodexReplay.CodexAppServerReplayEntry> = [];
         for (let i = 1; i < attempts; i++) {
           const id = 6 + i;
@@ -14047,7 +14059,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             {
               type: "expect_outbound",
               label: "retry",
-              frame: { id, method: "turn/interrupt", params: root },
+              frame: { id, method: "turn/interrupt", params: overloaded },
             },
             refused(id),
           );
@@ -14057,11 +14069,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             scenario: "overloaded-stop-finished-root",
             entries: [
               ...entries.slice(0, response),
-              refused(4),
-              ...entries.slice(response + 1, rootCompletionIndex),
+              target === "root" ? refused(4) : entries[response]!,
+              entries[response + 1]!,
+              target === "child" ? refused(5) : entries[response + 2]!,
+              ...entries.slice(response + 3, rootCompletionIndex),
+              target === "child" ? rootEnd : childEnd,
               ...retries,
-              { ...rootEnd, afterMs: 500 },
-              ...entries.slice(rootCompletionIndex + 1),
+              {
+                ...(target === "child" ? childEnd : rootEnd),
+                afterMs: endsAfterDeadline ? 1500 : 500,
+              },
+              ...entries.slice(rootCompletionIndex + 2),
             ],
           }),
           undefined,
@@ -14103,16 +14121,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           })
           .pipe(Effect.timeoutOption("15 seconds"), Effect.forkScoped);
         yield* Deferred.await(busy);
-        // Finish the root halfway through the backoff, including the last one before the deadline.
         yield* TestClock.adjust((attempts - 1) * 1000 + 500);
         yield* TestClock.adjust("500 millis");
         assert.deepEqual(requests, [
           root,
-          { threadId: INTERRUPT_CHILD_NATIVE_THREAD, turnId: INTERRUPT_CHILD_NATIVE_TURN },
+          child,
           { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
-          ...Array.from({ length: attempts - 1 }, () => root),
+          ...Array.from({ length: attempts - 1 }, () => overloaded),
         ]);
-        assert.isTrue(Option.isSome(yield* Fiber.join(stopping)));
+        assert.equal(Option.isNone(yield* Fiber.join(stopping)), endsAfterDeadline);
+        if (endsAfterDeadline) {
+          assert.isEmpty(harness.terminalEvents());
+          assert.isTrue(yield* harness.hasPendingBackgroundWork);
+          yield* TestClock.adjust("500 millis");
+        }
         yield* harness.awaitTerminal(1);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
       }).pipe(

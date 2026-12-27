@@ -11731,17 +11731,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }),
                 );
               });
-              // Codex may still be working, so a root stays open and marked interrupting.
-              // Whatever ends it later (Codex, Force stop) settles the rest of this Stop.
-              const deferToActiveRoots = Effect.gen(function* () {
+              // A child whose interrupt was never accepted may still be working after its parent
+              // ends. Keep it open like a root until Codex or Force stop ends the turn.
+              const awaitingInterrupt = new Set(interruptTargetContexts);
+              const deferToUnconfirmedTurns = Effect.gen(function* () {
                 const registered = yield* Ref.get(activeTurns);
-                const roots = interruptTargets.filter(
+                const pending = interruptTargets.filter(
                   ({ context }) =>
-                    lineageRoots.includes(context) &&
+                    (lineageRoots.includes(context) || awaitingInterrupt.has(context)) &&
                     registered.get(context.nativeTurnId) === context,
                 );
-                if (roots.length === 0) return false;
-                for (const { context } of roots) {
+                if (pending.length === 0) return false;
+                for (const { context } of pending) {
                   yield* Effect.logWarning("orchestration-v2.codex-interrupt-timeout", {
                     providerSessionId: input.providerSessionId,
                     providerThreadId: context.providerThread.id,
@@ -11749,7 +11750,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     nativeTurnId: context.nativeTurnId,
                   });
                 }
-                yield* Effect.forEach(roots, (target) => Deferred.await(target.completion), {
+                yield* Effect.forEach(pending, (target) => Deferred.await(target.completion), {
                   concurrency: "unbounded",
                   discard: true,
                 }).pipe(
@@ -11797,6 +11798,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       requestTurnInterrupt(context),
                       Deferred.await(completion),
                     );
+                    awaitingInterrupt.delete(context);
                   }),
                 );
                 const waitForCompletion = Effect.forEach(
@@ -11813,7 +11815,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ],
                   { concurrency: "unbounded" },
                 );
-                if (Option.isSome(completed) || !(yield* deferToActiveRoots)) {
+                if (Option.isSome(completed) || !(yield* deferToUnconfirmedTurns)) {
                   yield* settleInterruptedLineage;
                   return false;
                 }
@@ -11827,7 +11829,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   // Neither a caller's deadline nor a failed retry of a pending Stop confirms
                   // that the turn ended.
                   return Cause.hasInterruptsOnly(exit.cause) || joinedPendingStop
-                    ? Effect.flatMap(deferToActiveRoots, (deferred) =>
+                    ? Effect.flatMap(deferToUnconfirmedTurns, (deferred) =>
                         deferred ? Effect.void : abandon,
                       )
                     : abandon;
