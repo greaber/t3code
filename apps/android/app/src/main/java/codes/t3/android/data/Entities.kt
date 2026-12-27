@@ -5,6 +5,13 @@ import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import androidx.room.TypeConverter
+import androidx.room.TypeConverters
+import codes.t3.android.protocol.UserQuestion
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 @Entity(tableName = "tailnets")
 data class TailnetEntity(
@@ -201,10 +208,24 @@ data class OutboxEntity(
     val threadId: String,
     val messageId: String,
     val text: String,
-    val dispatchMode: String, // "start_immediately" | "steer_active" | "queue_after_active"
+    val dispatchMode: String, // "start_immediately" | "steer_active" | "queue_after_active" | "answer"
     val targetRunId: String?,
     val modelSelectionJson: String?,
     val status: String = "pending", // pending, sending, confirming, queued, failed, refused, rejected
     val error: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
+    @field:TypeConverters(AnswerConverter::class) val answer: QueuedAnswer? = null,
 )
+
+@Serializable
+data class QueuedAnswer(
+    val requestId: String,
+    val observedSequence: Long,
+    val questions: List<UserQuestion>,
+    val answers: JsonObject,
+)
+
+class AnswerConverter {
+    @TypeConverter fun encode(value: QueuedAnswer): String = Json.encodeToString(value)
+    @TypeConverter fun decode(value: String): QueuedAnswer = Json.decodeFromString(value)
+}

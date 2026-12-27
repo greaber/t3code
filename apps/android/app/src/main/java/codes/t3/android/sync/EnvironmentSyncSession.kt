@@ -1,5 +1,7 @@
 package codes.t3.android.sync
 
+import android.os.SystemClock
+import android.util.Log
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.ProjectEntity
@@ -196,6 +198,13 @@ internal class EnvironmentSyncSession(
     fun reloadThread(threadId: String) {
         refreshBadges(threadId)
         focus.update { if (it?.id == threadId) Focus(threadId, reload = true) else it }
+        wakeNow()
+    }
+
+    fun networkChanged() {
+        focus.update { it?.let { current -> Focus(current.id, current.reload) } }
+        onConnectionCountChanged()
+        wakeNow()
     }
 
     private fun refreshBadges(threadId: String? = null, suppressedId: String? = null) {
@@ -695,16 +704,7 @@ internal class EnvironmentSyncSession(
                     val closed = withTimeoutOrNull(10_000L) {
                         db.refreshRequestBadge(
                             envId, id,
-                            reload = {
-                                val payload = buildJsonObject {
-                                    put("threadId", id)
-                                    put("acceptBoundedSnapshot", true)
-                                    put("requestCompletionMarker", true)
-                                }
-                                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload)
-                                    .first { (it as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull == "snapshot" }
-                                    .jsonObject
-                            },
+                            reload = { socket.questionSnapshot(id) },
                             loadFamily = {
                                 socket.call(T3RpcMethods.GET_THREAD_FAMILY, buildJsonObject { put("threadId", id) })
                                     .jsonObject
@@ -878,9 +878,17 @@ internal class EnvironmentSyncSession(
     private suspend fun runFocusedThreadLoop(socket: EffectRpcSocket) {
         focus.collectLatest { target ->
             val threadId = target?.id ?: return@collectLatest
+            var waitingSince = SystemClock.elapsedRealtime()
             fun setReady(ready: Boolean) {
                 if (target.ready == ready) return
                 target.ready = ready
+                if (ready) {
+                    val elapsed = SystemClock.elapsedRealtime() - waitingSince
+                    if (elapsed >= 5_000) Log.i("T3Sync", "Conversation caught up after $elapsed ms")
+                    outboxTrigger.trySend(Unit)
+                } else {
+                    waitingSince = SystemClock.elapsedRealtime()
+                }
                 onConnectionCountChanged()
             }
             // Loopback pongs only confirm the phone's local proxy. Only the focused
@@ -902,7 +910,9 @@ internal class EnvironmentSyncSession(
                     put("requestCompletionMarker", true)
                     put("acceptBoundedSnapshot", true)
                 }
-                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload)
+                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).watchThreadSync {
+                    socket.call("server.probe", timeoutMs = 5_000)
+                }
             }.collect { obj ->
                 if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) setReady(true)
                 if (!obj.isCachedSnapshot && obj["kind"]?.jsonPrimitive?.contentOrNull == "snapshot") {
@@ -1189,11 +1199,45 @@ internal class EnvironmentSyncSession(
         }
     }
 
+    private suspend fun EffectRpcSocket.questionSnapshot(threadId: String): JsonObject {
+        val payload = buildJsonObject {
+            put("threadId", threadId)
+            put("acceptBoundedSnapshot", true)
+            put("requestCompletionMarker", true)
+        }
+        return subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload)
+            .first { (it as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull == "snapshot" }
+            .jsonObject
+    }
+
     private suspend fun runOutboxLoop(socket: EffectRpcSocket) {
         runTextOutbox(
             envId, db.outbox(), outboxTrigger,
             probe = { socket.call("server.probe", timeoutMs = 5_000) },
-            onAccepted = db::acceptText,
+            checkQuestion = { item ->
+                val state = try {
+                    withTimeoutOrNull(10_000L) {
+                        checkNotNull(item.answer).checkQuestion(item.threadId, socket.questionSnapshot(item.threadId))
+                    } ?: QuestionState.UNKNOWN
+                } catch (error: RpcFailureException) {
+                    if (!error.confirmsMissingThread(item.threadId)) throw error
+                    QuestionState.CHANGED
+                }
+                if (state == QuestionState.CHANGED) refreshBadges(item.threadId)
+                state
+            },
+            onAccepted = { item, sequence ->
+                val answer = item.answer
+                if (answer == null) {
+                    db.acceptText(item)
+                } else {
+                    db.withTransaction {
+                        db.confirmRequest(envId, item.threadId, answer.requestId, "completed", sequence)
+                        db.outbox().deleteSent(item.commandId)
+                    }
+                    clearResolvedAlert(item.threadId, answer.requestId)
+                }
+            },
             dispatch = { socket.call(T3RpcMethods.DISPATCH_COMMAND, it) },
         )
     }

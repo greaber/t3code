@@ -23,7 +23,7 @@ internal fun threadActions(): ThreadActions {
 
 internal data class ThreadKey(val environmentId: String, val threadId: String)
 
-internal class QuestionDraft(questions: List<UserQuestion>) {
+internal class QuestionDraft(val questions: List<UserQuestion>) {
     val choices = mutableStateOf(mapOf<String, List<String>>())
     val custom = mutableStateOf(questions.mapNotNull { q -> q.initialAnswer?.let { q.id to it } }.toMap())
 }
@@ -37,7 +37,8 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     private val answers = mutableMapOf<Pair<ThreadKey, String>, QuestionDraft>()
 
     fun questionDraft(key: ThreadKey, requestId: String, questions: List<UserQuestion>): QuestionDraft =
-        answers.getOrPut(key to requestId) { QuestionDraft(questions) }
+        answers[key to requestId]?.takeIf { it.questions == questions }
+            ?: QuestionDraft(questions).also { answers[key to requestId] = it }
 
     fun value(key: ThreadKey) = drafts[key] ?: TextFieldValue()
 

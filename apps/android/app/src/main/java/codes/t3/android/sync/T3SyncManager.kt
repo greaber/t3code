@@ -9,7 +9,9 @@ import android.net.NetworkRequest
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
+import codes.t3.android.data.QueuedAnswer
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
 import codes.t3.android.data.ThreadItemEntity
@@ -309,6 +311,8 @@ class T3SyncManager(private val appContext: Context) {
                         for ((id, session) in sessions) {
                             if (changed && !id.startsWith("t3link:")) {
                                 session.triggerReconnectNow()
+                            } else if (changed) {
+                                session.networkChanged()
                             } else {
                                 session.wakeNow()
                             }
@@ -569,14 +573,37 @@ class T3SyncManager(private val appContext: Context) {
         closeRequest(envId, threadId, requestId, "completed", receipt)
     }
 
-    suspend fun respondUserInput(
-        envId: String,
-        threadId: String,
-        requestId: String,
-        answers: JsonObject,
-    ) {
-        val receipt = dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
-        closeRequest(envId, threadId, requestId, "completed", receipt)
+    suspend fun respondUserInput(request: PendingRequestEntity, answers: JsonObject) {
+        val envId = request.environmentId
+        val threadId = request.threadId
+        val questions = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
+        db.withTransaction {
+            check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
+                "This server is unavailable. Check Servers & Settings."
+            }
+            val current = db.pendingRequests().getById(envId, threadId, request.requestId)
+            check(current?.kind == "user_input" && current.status == "pending" && questions.isNotEmpty() &&
+                T3ProtocolParser.parseQuestionsFromPayload(current.payloadJson) == questions
+            ) { "The question changed. Review it before answering." }
+            check(db.outbox().getAnswers(envId, threadId).none { it.answer?.requestId == request.requestId }) {
+                "This question already has an answer waiting."
+            }
+            val text = answers.values.joinToString("\n") { value ->
+                if (value is JsonArray) value.joinToString { it.jsonPrimitive.content } else value.jsonPrimitive.content
+            }
+            db.outbox().upsert(OutboxEntity(
+                commandId = T3Commands.newCommandId(),
+                environmentId = envId,
+                threadId = threadId,
+                messageId = T3Commands.newMessageId(),
+                text = text,
+                dispatchMode = "answer",
+                targetRunId = null,
+                modelSelectionJson = null,
+                answer = QueuedAnswer(request.requestId, current.observedSequence, questions, answers),
+            ))
+        }
+        sessions[envId]?.notifyOutboxChanged()
     }
 
     suspend fun dismissUserInput(envId: String, threadId: String, requestId: String) {

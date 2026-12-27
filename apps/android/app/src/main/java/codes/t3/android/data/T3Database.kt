@@ -26,10 +26,11 @@ class RefreshSidebar : AutoMigrationSpec {
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 11,
+    version = 12,
     autoMigrations = [
         AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class),
         AutoMigration(from = 10, to = 11, spec = RefreshSidebar::class),
+        AutoMigration(from = 11, to = 12),
     ],
     exportSchema = true,
 )

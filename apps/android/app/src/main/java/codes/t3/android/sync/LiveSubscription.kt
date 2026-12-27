@@ -1,11 +1,14 @@
 package codes.t3.android.sync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -46,6 +49,27 @@ internal fun Flow<JsonElement>.confirmedLinkShell(): Flow<JsonElement> = flow {
                 pending = null
                 emit(obj)
             }
+        }
+    }
+}
+
+// Local WebSocket pongs do not exercise the route to the destination. Only
+// probe a quiet thread while it is actually on screen.
+internal fun Flow<JsonElement>.watchThreadSync(probe: suspend () -> Unit): Flow<JsonElement> = flow {
+    coroutineScope {
+        val incoming = this@watchThreadSync.produceIn(this)
+        var current = false
+        while (true) {
+            val next = withTimeoutOrNull(if (current) 30_000L else 12_000L) { incoming.receiveCatching() }
+            if (next == null) {
+                if (!current) throw java.net.SocketTimeoutException("Waiting for conversation sync")
+                probe()
+                continue
+            }
+            next.exceptionOrNull()?.let { throw it }
+            val item = next.getOrNull() ?: break
+            emit(item)
+            if (item.jsonObject["kind"]?.jsonPrimitive?.content == "synchronized") current = true
         }
     }
 }

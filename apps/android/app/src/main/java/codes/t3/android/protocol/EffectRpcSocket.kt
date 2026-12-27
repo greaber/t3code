@@ -165,7 +165,17 @@ class EffectRpcSocket(
             put("id", id)
             put("tag", tag)
             put("payload", payload)
-            put("headers", buildJsonArray {})
+            put("headers", buildJsonArray {
+                if (tag == T3RpcMethods.DISPATCH_COMMAND) {
+                    when ((payload as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull) {
+                        "message.dispatch", "runtime-request.respond", "thread.user-input.dismiss" ->
+                            add(buildJsonArray {
+                                add(JsonPrimitive("x-t3-live-only"))
+                                add(JsonPrimitive("1"))
+                            })
+                    }
+                }
+            })
         }
         return webSocket?.send(json.encodeToString(JsonObject.serializer(), frame)) == true
     }

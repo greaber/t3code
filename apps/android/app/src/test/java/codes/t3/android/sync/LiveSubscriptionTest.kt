@@ -4,6 +4,7 @@ import codes.t3.android.data.ProjectDao
 import codes.t3.android.data.ProjectEntity
 import codes.t3.android.protocol.RpcFailureException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -27,6 +28,25 @@ class LiveSubscriptionTest {
     private val cached = Json.parseToJsonElement(
         """{"kind":"snapshot","cached":true,"snapshotSequence":40,"projection":{"thread":{"id":"t"}},"historyCursor":"page","hasMoreHistory":true}""",
     ).jsonObject
+
+    @Test
+    fun hangingInitialSyncRetriesButAQuietCurrentThreadCanStayOpen() = runTest {
+        var attempts = 0
+        var probes = 0
+        val live = liveSubscription {
+            attempts++
+            flow {
+                if (attempts > 1) emit(marker)
+                awaitCancellation()
+            }.watchThreadSync {
+                probes++
+                if (probes == 2) error("Destination stopped responding")
+            }
+        }
+        live.first { attempts == 3 }
+        assertEquals(3, attempts)
+        assertEquals(2, probes)
+    }
 
     @Test
     fun rejectedAndEndedSubscriptionsResumeAfterTheLastCommittedEvent() = runTest {

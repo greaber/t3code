@@ -490,6 +490,9 @@ interface OutboxDao {
     )
     fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>>
 
+    @Query("SELECT * FROM outbox_messages WHERE environmentId = :envId AND threadId = :threadId AND answer IS NOT NULL")
+    suspend fun getAnswers(envId: String, threadId: String): List<OutboxEntity>
+
     @Query("SELECT EXISTS(SELECT 1 FROM outbox_messages WHERE environmentId = :envId AND threadId = :threadId)")
     suspend fun hasEntries(envId: String, threadId: String): Boolean
 

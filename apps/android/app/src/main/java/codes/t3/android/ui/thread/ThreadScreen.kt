@@ -211,7 +211,7 @@ internal fun ThreadScreen(
             timeline to timeline.unconfirmed(queued)
         }.flowOn(Dispatchers.Default)
     }.collectAsStateWithLifecycle(initialValue = ThreadTimeline() to emptyList())
-    val (history, outbox) = rows
+    val (history, queued) = rows
     val userCardId = thread?.takeIf { it.hasPendingRequest && it.pendingRequestKind == "user_only" }?.pendingRequestId
     val timeline = remember(history, userCardId) {
         if (userCardId == null) history else history.copy(entries = history.entries.filterNot {
@@ -220,6 +220,13 @@ internal fun ThreadScreen(
     }
     val displayEntries = timeline.entries
     val pendingRequests = timeline.pendingRequests
+    val outbox = queued.filterNot { row ->
+        row.answer != null && pendingRequests.any { it.requestId == row.answer.requestId }
+    }
+
+    fun cancelQueued(entry: OutboxEntity) {
+        actions.perform("Could not remove the message.") { syncManager.cancelOutboxMessage(entry) }
+    }
 
     val env = allEnvironments.firstOrNull { it.id == envId }
     val currentThread by syncManager.currentThread.collectAsStateWithLifecycle()
@@ -380,7 +387,11 @@ internal fun ThreadScreen(
                     }
                 },
                 title = {
-                    Column {
+                    Column(
+                        modifier = Modifier.clickable(onClickLabel = "Sync now") {
+                            syncManager.reloadThread(envId, threadId)
+                        },
+                    ) {
                         Text(
                             text = thread?.title ?: "Thread",
                             style = MaterialTheme.typography.titleMedium,
@@ -400,7 +411,7 @@ internal fun ThreadScreen(
                                 )
                             }
                             val subtitle = listOfNotNull(
-                                syncStatus, project?.title, thread?.branch?.takeIf { it.isNotBlank() },
+                                syncStatus ?: "Online", env?.label, project?.title, thread?.branch?.takeIf { it.isNotBlank() },
                             ).joinToString(" · ")
                             Text(
                                 text = subtitle.ifEmpty { threadId },
@@ -415,7 +426,12 @@ internal fun ThreadScreen(
                 actions = {
                     if (request != null || userCardId != null) {
                         TextButton(onClick = { scope.launch { scroll.showRequest(firstRequestIndex) } }) {
-                            Text(if (request?.kind == "user_input") "Answer" else "Review", color = T3Colors.Warning)
+                            val label = when {
+                                request?.kind != "user_input" -> "Review"
+                                queued.any { it.answer?.requestId == request.requestId } -> "View reply"
+                                else -> "Answer"
+                            }
+                            Text(label, color = T3Colors.Warning)
                         }
                     } else if (thread?.hasPendingRequest == true) {
                         TextButton(onClick = { syncManager.reloadThread(envId, threadId) }) {
@@ -765,6 +781,11 @@ internal fun ThreadScreen(
             }
 
             items(items = pendingRequests, key = { "req:${it.requestId}" }) { req ->
+                val reply = queued.firstOrNull { it.answer?.requestId == req.requestId }
+                if (reply != null) {
+                    OutboxMessageCard(reply, null, onRetry = null, onCancel = { cancelQueued(reply) })
+                    return@items
+                }
                 fun submit(action: suspend () -> Unit) {
                     actions.respond(key, req.requestId) {
                         try {
@@ -777,6 +798,7 @@ internal fun ThreadScreen(
                 }
                 PendingRequestCard(
                     request = req,
+                    current = syncStatus == null && canSendHere,
                     submitting = actions.isResponding(key, req.requestId),
                     questionDraft = { actions.questionDraft(key, req.requestId, it) },
                     onDismissQuestion = {
@@ -787,7 +809,7 @@ internal fun ThreadScreen(
                         submit { syncManager.respondApproval(envId, threadId, req.requestId, decision) }
                     },
                     onAnswerQuestions = { answers ->
-                        submit { syncManager.respondUserInput(envId, threadId, req.requestId, answers) }
+                        submit { syncManager.respondUserInput(req, answers) }
                     },
                 )
             }
@@ -801,9 +823,7 @@ internal fun ThreadScreen(
                             syncManager.retryOutboxMessage(entry, asFollowUp)
                         }
                     },
-                    onCancel = {
-                        actions.perform("Could not remove the message.") { syncManager.cancelOutboxMessage(entry) }
-                    },
+                    onCancel = { cancelQueued(entry) },
                 )
             }
             // Target the space after the final row, even when that row is taller than the screen.
@@ -1434,6 +1454,7 @@ internal fun PendingRequestCard(
     onApprove: (decision: String) -> Unit,
     onAnswerQuestions: (JsonObject) -> Unit,
     questionDraft: (List<UserQuestion>) -> QuestionDraft = ::QuestionDraft,
+    current: Boolean = true,
 ) {
     Column(
         modifier = Modifier
@@ -1456,10 +1477,18 @@ internal fun PendingRequestCard(
                 request.kind == "user_input" && T3ProtocolParser.canDismissQuestion(request.payloadJson)
             }
             if (dismissible) {
-                TextButton(enabled = !submitting, onClick = onDismissQuestion) {
+                TextButton(enabled = current && !submitting, onClick = onDismissQuestion) {
                     Text(stringResource(R.string.thread_dismiss_question))
                 }
             }
+        }
+        if (!current) {
+            Text(
+                if (request.kind == "user_input") "This question may be out of date. Your answer will wait until the server confirms the question is still open."
+                else "Sync this conversation before reviewing the request.",
+                color = T3Colors.Warning, style = MaterialTheme.typography.bodySmall,
+            )
+            TextButton(onClick = onReload) { Text("Sync now") }
         }
         if (!request.prompt.isNullOrBlank()) {
             SelectionContainer {
@@ -1489,7 +1518,7 @@ internal fun PendingRequestCard(
                 TextButton(onClick = onReload) { Text("Reload question") }
                 return@Column
             }
-            val draft = remember(request.environmentId, request.threadId, request.requestId) { questionDraft(questions) }
+            val draft = remember(request.environmentId, request.threadId, request.requestId, questions) { questionDraft(questions) }
             var choices by draft.choices
             var custom by draft.custom
             val answers = T3Commands.userInputAnswers(questions, choices, custom)
@@ -1552,7 +1581,7 @@ internal fun PendingRequestCard(
                     contentColor = Color(0xFF042016),
                 ),
             ) {
-                Text("Submit Answer")
+                Text(if (current) "Submit Answer" else "Queue answer")
             }
         } else {
             val options = remember(request.payloadJson) { T3ProtocolParser.approvalOptions(request.payloadJson) }
@@ -1566,7 +1595,7 @@ internal fun PendingRequestCard(
                 }
                 OutlinedButton(
                     onClick = { onApprove(option.decision) },
-                    enabled = !submitting,
+                    enabled = current && !submitting,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -1587,12 +1616,12 @@ internal fun PendingRequestCard(
 internal fun OutboxMessageCard(
     entry: OutboxEntity,
     runningRunId: String?,
-    onRetry: (asFollowUp: Boolean) -> Unit,
+    onRetry: ((asFollowUp: Boolean) -> Unit)?,
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current
     val refused = entry.status == "rejected" || entry.status == "refused"
-    val canRetry = refused || entry.status == "failed"
+    val failed = refused || entry.status == "failed"
     val asFollowUp = refused && entry.dispatchMode == "steer_active" &&
         (runningRunId == null || entry.targetRunId != runningRunId)
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -1603,12 +1632,16 @@ internal fun OutboxMessageCard(
                 .background(T3Colors.SurfaceElevated.copy(alpha = 0.7f))
                 .border(
                     1.dp,
-                    if (canRetry) T3Colors.Destructive else T3Colors.Accent.copy(alpha = 0.4f),
+                    if (failed) T3Colors.Destructive else T3Colors.Accent.copy(alpha = 0.4f),
                     RoundedCornerShape(14.dp),
                 )
                 .padding(horizontal = 13.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            entry.answer?.let {
+                Text(it.questions.joinToString("\n") { q -> q.question },
+                    style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+            }
             SelectionContainer {
                 Text(entry.text, style = MaterialTheme.typography.bodyLarge, color = T3Colors.Foreground)
             }
@@ -1623,14 +1656,15 @@ internal fun OutboxMessageCard(
                         Text(
                             text = when (entry.status) {
                                 "sending" -> "Waiting for delivery confirmation…"
-                                "queued" -> "Queued offline. Waiting for the server to confirm delivery."
+                                "queued" -> "Handed off for delivery. Waiting for confirmation."
                                 "confirming" -> "Delivery unconfirmed. Retrying automatically."
                                 "failed" -> "Delivery unconfirmed. ${entry.error.orEmpty()}"
                                 "rejected", "refused" -> entry.error ?: "The server rejected this message."
-                                else -> "Waiting to send"
+                                else -> if (entry.answer != null) "Queued on this phone. Checking the question…"
+                                    else "Queued on this phone"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (canRetry) T3Colors.Destructive else T3Colors.Muted,
+                            color = if (failed) T3Colors.Destructive else T3Colors.Muted,
                         )
                     }
                 }
@@ -1647,19 +1681,25 @@ internal fun OutboxMessageCard(
                         )
                     }
                 }
-                if (refused || (entry.status == "pending" && entry.error == null)) {
+                if (entry.status == "pending" && entry.error == null) {
+                    TextButton(onClick = onCancel) {
+                        Text(if (entry.answer == null) "Cancel message" else "Cancel answer")
+                    }
+                } else if (refused && entry.answer != null) {
+                    TextButton(onClick = onCancel) { Text("Discard") }
+                } else if (refused) {
                     IconButton(onClick = onCancel) {
                         Icon(Icons.Outlined.Delete, "Discard", tint = T3Colors.Muted, modifier = Modifier.size(18.dp))
                     }
                 }
             }
-            if (canRetry) {
+            if (failed && entry.answer == null && onRetry != null) {
                 TextButton(onClick = { onRetry(asFollowUp) }) {
                     Text(if (asFollowUp) "Send as follow-up" else "Retry")
                 }
-                if (entry.status == "failed") {
-                    TextButton(onClick = onCancel) { Text("Remove local copy only") }
-                }
+            }
+            if (entry.status == "failed") {
+                TextButton(onClick = onCancel) { Text("Remove local copy only") }
             }
         }
     }
