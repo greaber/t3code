@@ -206,9 +206,10 @@ internal class EnvironmentSyncSession(
 
     fun networkChanged() {
         focus.update { it?.let { current -> Focus(current.id, current.reload) } }
+        shellReady = false
+        shellRefresh.reopen()
         onConnectionCountChanged()
         wakeNow()
-        if (activeSocket != null) scope.launch { refresh(false) }
     }
 
     fun networkLost() {
@@ -221,7 +222,7 @@ internal class EnvironmentSyncSession(
         focus.update { if (it?.ready == true) Focus(it.id, it.reload) else it }
         if (shellReady) {
             shellReady = false
-            scope.launch { refresh(false) }
+            shellRefresh.reopen()
         }
         onConnectionCountChanged()
     }
@@ -957,7 +958,7 @@ internal class EnvironmentSyncSession(
                 if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) {
                     if (destinationOffline && focus.value === target) {
                         destinationOffline = false
-                        scope.launch { refresh(false) }
+                        shellRefresh.reopen()
                     }
                     setReady(true)
                 }

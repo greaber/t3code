@@ -19,13 +19,20 @@ internal class ShellRefresh(private val onTimeout: () -> Unit = {}) {
         var waiters = 0
     }
 
-    private val requests = MutableStateFlow<Request?>(null)
+    private class Subscription(val request: Request?)
+    private val subscriptions = MutableStateFlow(Subscription(null))
+
+    // Replace a stale stream on handoff without losing anyone still waiting
+    // for the active pull, including an archive refresh.
+    fun reopen() = synchronized(subscriptions) {
+        subscriptions.value = Subscription(subscriptions.value.request)
+    }
 
     suspend fun request(includeArchived: Boolean = false, wake: () -> Unit = {}): Boolean {
         val next = Request(includeArchived)
-        val pending = synchronized(requests) {
-            val request = requests.value?.takeIf { it.result.isActive }
-                ?: next.also { requests.value = it }
+        val pending = synchronized(subscriptions) {
+            val request = subscriptions.value.request?.takeIf { it.result.isActive }
+                ?: next.also { subscriptions.value = Subscription(it) }
             request.waiters++
             request
         }
@@ -37,7 +44,7 @@ internal class ShellRefresh(private val onTimeout: () -> Unit = {}) {
             }
         } finally {
             // Leaving Home must neither abandon a pending pull nor cancel a worker sharing it.
-            synchronized(requests) {
+            synchronized(subscriptions) {
                 if (--pending.waiters == 0) pending.result.complete(false)
             }
         }
@@ -46,7 +53,7 @@ internal class ShellRefresh(private val onTimeout: () -> Unit = {}) {
     }
 
     fun fail() {
-        requests.value?.result?.complete(false)
+        subscriptions.value.request?.result?.complete(false)
     }
 
     suspend fun collect(
@@ -57,11 +64,13 @@ internal class ShellRefresh(private val onTimeout: () -> Unit = {}) {
     ) {
         // Cancel and join the previous reader before resuming from its last committed cursor.
         // Each marker belongs only to the subscription that produced it.
-        requests.collectLatest { request ->
+        subscriptions.collectLatest { subscription ->
+            val request = subscription.request
             subscribe().collect { item ->
                 val obj = item.jsonObject
                 when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
                     "synchronized" -> {
+                        if (subscription !== subscriptions.value) return@collect
                         onSynchronized()
                         if (request != null && request.result.isActive) {
                             val success = try {
@@ -71,7 +80,7 @@ internal class ShellRefresh(private val onTimeout: () -> Unit = {}) {
                                 currentCoroutineContext().ensureActive()
                                 false
                             }
-                            request.result.complete(success)
+                            if (subscription === subscriptions.value) request.result.complete(success)
                         }
                     }
                     // Metadata can arrive ahead of replay and carries a newer, unrelated cursor.

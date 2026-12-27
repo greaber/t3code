@@ -225,7 +225,9 @@ internal fun ThreadScreen(
     }
 
     fun cancelQueued(entry: OutboxEntity) {
-        actions.perform("Could not remove the message.") { syncManager.cancelOutboxMessage(entry) }
+        actions.perform(if (entry.answer == null) "Could not remove the message." else "Could not remove the answer.") {
+            syncManager.cancelOutboxMessage(entry)
+        }
     }
 
     val env = allEnvironments.firstOrNull { it.id == envId }
@@ -1665,8 +1667,7 @@ internal fun OutboxMessageCard(
                                 "confirming" -> "Delivery unconfirmed. Retrying automatically."
                                 "failed" -> "Delivery unconfirmed. ${entry.error.orEmpty()}"
                                 "rejected", "refused" -> entry.error ?: "The server rejected this message."
-                                else -> if (entry.answer != null) "Queued on this phone. Checking the question…"
-                                    else "Queued on this phone"
+                                else -> "Queued on this phone"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (failed) T3Colors.Destructive else T3Colors.Muted,

@@ -62,6 +62,31 @@ class ShellRefreshTest {
     }
 
     @Test
+    fun aNetworkHandoffReopensTheStreamAndPreservesAPendingArchivePull() = runTest {
+        val refresh = ShellRefresh()
+        val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
+        var loads = 0
+        backgroundScope.launch {
+            refresh.collect(
+                subscribe = { subscriptions.open() },
+                persist = {},
+                loadArchive = { loads++ },
+            )
+        }
+        subscriptions.receive()
+        val pull = async { refresh.request(includeArchived = true) }
+        val old = subscriptions.receive()
+        refresh.reopen()
+        old.trySend(marker)
+        val fresh = subscriptions.receive()
+        assertFalse(pull.isCompleted)
+        assertEquals(0, loads)
+        fresh.send(marker)
+        assertTrue(pull.await())
+        assertEquals(1, loads)
+    }
+
+    @Test
     fun aFailedWriteStopsTheStreamBeforeAnAlreadyQueuedMarker() = runTest {
         val refresh = ShellRefresh()
         val subscriptions = Channel<Channel<JsonElement>>(Channel.UNLIMITED)
