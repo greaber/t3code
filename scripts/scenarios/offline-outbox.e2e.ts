@@ -85,12 +85,16 @@ test(
     });
     await t3.open(thread);
     await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    const composer = screen.getByRole("textbox");
+    const fresh = screen.getByText("Your next message starts a fresh session");
+    await composer.fill("/clear ");
+    await composer.press("Enter");
+    await expect(fresh).toBeVisible();
     await browser.evaluate(() => {
       sessionStorage.holdConnection = "yes";
       window.dispatchEvent(new Event("disconnect"));
       return null;
     });
-    const composer = screen.getByRole("textbox");
     await expect(browser.locator('button[aria-label^="Send when "]')).toBeVisible();
     await composer.fill("Read this file");
     await browser.evaluate(() => {
@@ -114,9 +118,11 @@ test(
     await expect(waiting).toHaveCount(0);
     await expect(screen.getByText("notes.txt", { exact: false }).first()).toBeVisible();
     await browser.reload();
+    await expect(fresh).toBeVisible();
     await expect(browser.locator('button[aria-label^="Send when "]')).toBeEnabled();
     await composer.press("Enter");
     await expect(waiting).toHaveCount(1);
+    await expect(fresh).toHaveCount(0);
     await composer.fill("Next message");
     await composer.press("Enter");
     await expect(waiting).toHaveCount(2);

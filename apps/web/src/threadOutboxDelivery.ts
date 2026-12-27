@@ -1,5 +1,9 @@
 import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
-import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  isRuntimeModeAbove,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
@@ -90,7 +94,7 @@ export async function takeOutboxMessage(
   }
   const removed = await state.remove(
     message.messageId,
-    action === "discard" && message.awaitingReceipt === true,
+    message.awaitingReceipt === true && message.failure !== null,
   );
   if (!threadOutboxStore.getState().messages.some((entry) => entry.messageId === message.messageId))
     releaseOutboxPreviews(message);
@@ -180,8 +184,8 @@ async function checkThreadSettings(message: OutboxMessage) {
   if (!thread) throw new Error(m(msg("This thread is no longer available.")));
   // Existing turns inherit the server's settings. Never overwrite another device's changes.
   if (
-    thread.runtimeMode !== message.runtimeMode ||
-    thread.interactionMode !== message.interactionMode
+    isRuntimeModeAbove(thread.runtimeMode, message.runtimeMode) ||
+    (message.interactionMode === "plan" && thread.interactionMode !== "plan")
   ) {
     throw new Error(
       message.awaitingReceipt
@@ -301,25 +305,17 @@ export function startAppThreadOutboxDelivery() {
         { reportFailure: false },
       );
       if (result._tag === "Success") {
+        // Only a receipt releases the bytes. A missing row may now be a draft in another tab.
+        releaseDraftAttachments(stored.snapshot?.attachments ?? []);
         return { ok: true };
       }
-      const error = squashAtomCommandFailure(result);
       return {
         ok: false,
-        error,
-        rejected:
-          typeof error === "object" &&
-          error !== null &&
-          "_tag" in error &&
-          (error._tag === "OrchestrationV2DispatchCommandError" ||
-            error._tag === "OrchestrationDispatchCommandError"),
+        error: squashAtomCommandFailure(result),
         interrupted: isAtomCommandInterrupted(result),
       };
     },
-    onDelivered: (message) => {
-      releaseDraftAttachments(message.snapshot?.attachments ?? []);
-      releaseOutboxPreviews(message);
-    },
+    onRemoved: releaseOutboxPreviews,
     describeError: (error) => (error instanceof Error ? error.message : "The server refused it."),
   });
 }

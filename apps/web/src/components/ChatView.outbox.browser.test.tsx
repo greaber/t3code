@@ -11,6 +11,9 @@ import { AppRoot } from "~/AppRoot";
 // importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
 import { armFreshSession, readFreshSessionArm } from "./chat/freshSessionArms";
+import { snapshotComposerSend } from "./ChatView.logic";
+import { saveDraftFiles, readDraftFile, forgetDraftFile } from "~/lib/draftFileStore";
+import { browserThreadOutboxStorage } from "~/threadOutboxStorage";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
@@ -60,23 +63,38 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
 
   // The fake server's thread runs with full access. A queued supervised send must not inherit it.
+  const firstId = MessageId.make("message:supervised");
+  const first = {
+    environmentId: ENVIRONMENT_ID,
+    threadId: thread.id,
+    messageId: firstId,
+    commandId: CommandId.make("command:supervised"),
+    modelSelection: thread.modelSelection!,
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    text: "Ask before running",
+    draftText: "Ask before running",
+    failure: null,
+  } as const;
+  await act(() => threadOutboxStore.getState().enqueue(first));
+  // A later send must not modify the thread's permissions while an earlier upload is busy.
+  await act(() => {
+    threadOutboxStore.getState().setBusy(firstId, true);
+    useComposerDraftStore.getState().setRuntimeMode(threadRef, "auto-accept-edits");
+    useComposerDraftStore.getState().setPrompt(threadRef, "Wait behind upload");
+  });
   const stop = startAppThreadOutboxDelivery();
   try {
-    await act(() =>
-      threadOutboxStore.getState().enqueue({
-        environmentId: ENVIRONMENT_ID,
-        threadId: thread.id,
-        messageId: MessageId.make("message:supervised"),
-        commandId: CommandId.make("command:supervised"),
-        modelSelection: thread.modelSelection!,
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        createdAt: "2026-01-01T00:00:00.000Z",
-        text: "Ask before running",
-        draftText: "Ask before running",
-        failure: null,
-      }),
+    await page.getByRole("button", { name: "Submit message" }).click();
+    const removeWaiting = page.getByRole("button", { name: "Remove waiting message" });
+    await expect.element(removeWaiting.last()).toBeEnabled();
+    expect(dispatchedCommands().some((command) => command.type === "thread.runtime-mode.set")).toBe(
+      false,
     );
+    await removeWaiting.last().click();
+    await expect.element(page.getByText(/Wait behind upload/)).not.toBeInTheDocument();
+    await act(() => threadOutboxStore.getState().setBusy(firstId, false));
     await expect.element(page.getByText(/Thread settings changed/)).toBeVisible();
     expect(dispatchedCommands().some((command) => command.type === "thread.runtime-mode.set")).toBe(
       false,
@@ -85,9 +103,10 @@ it("shows a message sent while disconnected in the thread until it is edited bac
     // With another message still waiting, an explicit send must be able to apply the selected mode.
     await act(() => {
       useComposerDraftStore.getState().setRuntimeMode(threadRef, "approval-required");
-      useComposerDraftStore.getState().setPrompt(threadRef, "Also wait for approval");
     });
+    await page.getByTestId("composer-editor").fill("Also wait for approval");
     await page.getByRole("button", { name: "Submit message" }).click();
+    await expect.element(removeWaiting.nth(1)).toBeVisible();
     await expect.element(page.getByText("Also wait for approval", { exact: false })).toBeVisible();
     expect(dispatchedCommands()).toContainEqual(
       expect.objectContaining({
@@ -99,15 +118,55 @@ it("shows a message sent while disconnected in the thread until it is edited bac
       "approval-required",
       "approval-required",
     ]);
-    const remove = page.getByRole("button", { name: "Remove waiting message" });
-    await remove.last().click();
+    await removeWaiting.last().click();
     await expect
       .element(page.getByText("Also wait for approval", { exact: false }))
       .not.toBeInTheDocument();
-    await remove.click();
+    await removeWaiting.click();
     await expect.element(page.getByText(/Thread settings changed/)).not.toBeInTheDocument();
   } finally {
     stop();
+  }
+
+  // Another tab edited this message. The stale tab must leave the edited draft's file intact.
+  const file = new File(["data"], "offline.txt", { type: "text/plain" });
+  const attachment = {
+    id: "edited-file",
+    file,
+    type: "file" as const,
+    sizeBytes: file.size,
+    mimeType: file.type,
+    name: file.name,
+  };
+  const stale = {
+    ...first,
+    messageId: MessageId.make("message:edited"),
+    commandId: CommandId.make("command:edited"),
+    snapshot: snapshotComposerSend({
+      prompt: first.text,
+      images: [],
+      files: [attachment],
+      terminalContexts: [],
+      sendableTerminalContexts: [],
+      previewAnnotations: [],
+      reviewComments: [],
+      threadContexts: [],
+      environmentContexts: [],
+      replyTo: null,
+    }),
+  };
+  await act(() => threadOutboxStore.getState().enqueue(stale));
+  await saveDraftFiles([attachment]);
+  await browserThreadOutboxStorage.update(stale.messageId, () => undefined);
+  const stopStale = startAppThreadOutboxDelivery();
+  try {
+    await expect
+      .element(page.getByRole("button", { name: "Remove waiting message" }))
+      .not.toBeInTheDocument();
+    expect(await (await readDraftFile(attachment))?.text()).toBe("data");
+  } finally {
+    stopStale();
+    forgetDraftFile(attachment.id);
   }
 
   await page.getByRole("button", { name: "Reply to this response" }).first().click();

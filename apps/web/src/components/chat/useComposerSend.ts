@@ -79,6 +79,7 @@ import { newMessageId, newThreadId, randomUUID } from "~/lib/utils";
 import {
   outboxFailureAction,
   outboxSendDecision,
+  threadOutboxMessages,
   type OutboxMessage,
 } from "../../threadOutbox.logic";
 import {
@@ -1120,9 +1121,19 @@ export function useComposerSend(input: ComposerSendInput) {
     if (outboxDecision === "queue" && outboxMessage) {
       const finishWatching = keepsDraft ? null : watchComposerSendEdits(composerDraftTarget);
       sendInFlightRef.current = true;
-      // An explicit connected send can apply the chosen mode just like a direct turn.
-      // Background delivery never changes another device's settings.
-      if (!waitingForConnection) {
+      // Only a paused queue can change modes. A message still uploading or awaiting a
+      // receipt must never inherit a later send's broader permissions.
+      const queue = threadOutboxStore.getState();
+      const [oldest] = threadOutboxMessages(queue.messages, environmentId, threadIdForSend);
+      if (
+        !waitingForConnection &&
+        oldest &&
+        oldest.failure !== null &&
+        !oldest.awaitingReceipt &&
+        !queue.busy.includes(oldest.messageId) &&
+        oldest.runtimeMode === runtimeMode &&
+        oldest.interactionMode === DEFAULT_INTERACTION_MODE
+      ) {
         const settings = await persistThreadSettingsForNextTurn({
           threadId: threadIdForSend,
           createdAt: messageCreatedAt,

@@ -3388,6 +3388,15 @@ export default function ChatView(props: ChatViewProps) {
       );
       return;
     }
+    if (waiting.awaitingReceipt) {
+      if (waiting.failure === null) return;
+      const confirmed = await readLocalApi()?.dialogs.confirm(
+        gt(
+          "The server may already have this message. Sending an edited copy could run it twice. Edit anyway?",
+        ),
+      );
+      if (!confirmed || currentRouteThreadKeyRef.current !== routeThreadKey) return;
+    }
     const message = await takeOutboxMessage(waiting);
     if (!message) return;
     if (message.snapshot) {

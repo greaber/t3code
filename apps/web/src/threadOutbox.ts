@@ -29,11 +29,7 @@ export interface ThreadOutboxState {
   ) => Promise<OutboxMessage | undefined>;
   readonly beginDispatch: (messageId: MessageId) => Promise<boolean>;
   readonly acknowledge: (messageId: MessageId) => Promise<void>;
-  readonly setFailure: (
-    messageId: MessageId,
-    reason: string | null,
-    rejected?: boolean,
-  ) => Promise<void>;
+  readonly setFailure: (messageId: MessageId, reason: string | null) => Promise<void>;
   readonly setBusy: (messageId: MessageId, busy: boolean) => void;
 }
 
@@ -97,14 +93,14 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
         get().setBusy(id, false);
       }
     },
-    setFailure: async (id, failure, rejected = false) => {
+    setFailure: async (id, failure) => {
       const message = get().messages.find((item) => item.messageId === id);
       if (!message) return;
       get().setBusy(id, true);
       try {
-        const fields = { failure, ...(rejected ? { awaitingReceipt: false } : {}) };
-        const before = await storage.update(id, (row) => ({ ...row, ...fields }));
-        patch(id, { ...(before?.awaitingReceipt ? { awaitingReceipt: true } : {}), ...fields });
+        // A replay error cannot tell us whether the original command already committed.
+        const before = await storage.update(id, (row) => ({ ...row, failure }));
+        patch(id, { ...(before?.awaitingReceipt ? { awaitingReceipt: true } : {}), failure });
       } catch {
         patch(id, { failure: failure ?? storageError() });
       } finally {
@@ -136,7 +132,6 @@ export type OutboxSendResult =
       readonly ok: false;
       readonly error: unknown;
       readonly interrupted: boolean;
-      readonly rejected?: boolean;
     };
 
 const RETRY_BASE_DELAY_MS = 1_000;
@@ -153,7 +148,7 @@ export function startThreadOutboxDelivery(input: {
   readonly subscribeConnection: (environmentId: EnvironmentId, onChange: () => void) => () => void;
   readonly send: (message: OutboxMessage) => Promise<OutboxSendResult>;
   readonly describeError: (error: unknown) => string;
-  readonly onDelivered?: (message: OutboxMessage) => void;
+  readonly onRemoved?: (message: OutboxMessage) => void;
 }): () => void {
   const { store } = input;
   const connections = new Map<EnvironmentId, () => void>();
@@ -194,17 +189,13 @@ export function startThreadOutboxDelivery(input: {
     const current = store.getState();
     if (result.ok) {
       retryAttempts.delete(message.messageId);
-      input.onDelivered?.(message);
+      input.onRemoved?.(message);
       await cleanUpDelivered(message.messageId);
       return;
     }
     if (outboxFailureAction(result) === "refused") {
       retryAttempts.delete(message.messageId);
-      await current.setFailure(
-        message.messageId,
-        input.describeError(result.error),
-        result.rejected,
-      );
+      await current.setFailure(message.messageId, input.describeError(result.error));
       return;
     }
     if (!stopped) {

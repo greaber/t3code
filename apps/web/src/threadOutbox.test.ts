@@ -188,9 +188,11 @@ describe("thread outbox delivery", () => {
     const reopened = createThreadOutboxStore(storage, () => "storage failed");
     await reopened.load();
     expect(await reopened.getState().remove(second.messageId)).toBeUndefined();
-    await reopened.getState().setFailure(second.messageId, "refused", true);
-    expect(await reopened.getState().remove(second.messageId)).toMatchObject({
-      failure: "refused",
+    await reopened.getState().setFailure(second.messageId, "replay unavailable");
+    expect(await reopened.getState().remove(second.messageId)).toBeUndefined();
+    expect(await reopened.getState().remove(second.messageId, true)).toMatchObject({
+      failure: "replay unavailable",
+      awaitingReceipt: true,
     });
     stop();
   });

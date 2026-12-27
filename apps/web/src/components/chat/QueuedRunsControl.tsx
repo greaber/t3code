@@ -261,7 +261,7 @@ export function QueuedRunsControl({
       const waiting = outboxQueued.at(-1);
       if (waiting && props.editingRunId === null) {
         if (
-          waiting.awaitingReceipt ||
+          (waiting.awaitingReceipt && waiting.failure === null) ||
           props.editBlockedReason !== null ||
           outboxBusy.includes(waiting.messageId)
         )
@@ -594,7 +594,7 @@ function OutboxMessageActions(props: {
           size="icon-xs"
           variant="ghost-muted"
           aria-label={gt("Edit waiting message")}
-          disabled={busy || uncertain || props.editBlocked}
+          disabled={busy || (uncertain && !stopRetrying) || props.editBlocked}
           onClick={() => props.onEdit(message)}
         >
           <PencilIcon />

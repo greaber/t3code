@@ -390,6 +390,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   threadContexts: Schema.optionalKey(Schema.Array(ThreadContextRecord)),
   environmentContexts: Schema.optionalKey(Schema.Array(EnvironmentContextRecord)),
   replyTo: Schema.optionalKey(ResponseContextRecord),
+  freshSessionArm: Schema.optionalKey(Schema.Number),
   modelSelectionByProvider: Schema.optionalKey(Schema.Record(ProviderInstanceId, ModelSelection)),
   activeProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
   modelSelectionExplicit: Schema.optionalKey(Schema.Boolean),
@@ -521,6 +522,7 @@ export interface ComposerThreadDraftState {
   environmentContexts: EnvironmentContextRecord[];
   /** The response this message replies to. It becomes a context record when the message is sent. */
   replyTo: ResponseContextRecord | null;
+  freshSessionArm?: number;
   modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
   activeProvider: ProviderInstanceId | null;
   modelSelectionExplicit?: boolean;
@@ -1090,6 +1092,7 @@ function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     draft.threadContexts.length === 0 &&
     draft.environmentContexts.length === 0 &&
     draft.replyTo === null &&
+    draft.freshSessionArm === undefined &&
     Object.keys(draft.modelSelectionByProvider).length === 0 &&
     draft.activeProvider === null &&
     draft.runtimeMode === null &&
@@ -2414,6 +2417,9 @@ function normalizePersistedDraftsByThreadId(
       ...(threadContexts.length > 0 ? { threadContexts } : {}),
       ...(environmentContexts.length > 0 ? { environmentContexts } : {}),
       ...(replyTo ? { replyTo: replyTo as DeepMutable<ResponseContextRecord> } : {}),
+      ...(typeof draftCandidate.freshSessionArm === "number"
+        ? { freshSessionArm: draftCandidate.freshSessionArm }
+        : {}),
       ...(hasModelData
         ? {
             modelSelectionByProvider: compactModelSelectionByProvider(modelSelectionByProvider),
@@ -2580,6 +2586,9 @@ export function partializeComposerDraftStoreState(
         : {}),
       ...(draft.replyTo
         ? { replyTo: { ...draft.replyTo } as DeepMutable<ResponseContextRecord> }
+        : {}),
+      ...(draft.freshSessionArm !== undefined && composerDraftHasUserContent(draft)
+        ? { freshSessionArm: draft.freshSessionArm }
         : {}),
       ...(hasModelData
         ? {
@@ -2865,6 +2874,9 @@ function toHydratedThreadDraft(
     threadContexts: persistedDraft.threadContexts?.map((record) => ({ ...record })) ?? [],
     environmentContexts: persistedDraft.environmentContexts?.map((record) => ({ ...record })) ?? [],
     replyTo: persistedDraft.replyTo ?? null,
+    ...(persistedDraft.freshSessionArm !== undefined
+      ? { freshSessionArm: persistedDraft.freshSessionArm }
+      : {}),
     modelSelectionByProvider,
     activeProvider,
     ...(persistedDraft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
@@ -4743,6 +4755,20 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
 
 export const useComposerDraftStore = composerDraftStore;
+
+export function setFreshSessionArm(threadKey: string, value: number | undefined) {
+  composerDraftStore.setState((state) => {
+    const current = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+    if (current.freshSessionArm === value) return state;
+    const next = { ...current };
+    if (value === undefined) delete next.freshSessionArm;
+    else next.freshSessionArm = value;
+    const draftsByThreadKey = { ...state.draftsByThreadKey };
+    if (shouldRemoveDraft(next)) delete draftsByThreadKey[threadKey];
+    else draftsByThreadKey[threadKey] = next;
+    return { draftsByThreadKey };
+  });
+}
 
 export function referencedComposerDraftFileIds(): Set<string> | null {
   // Other tabs merge their drafts into storage without replacing this tab's in-memory drafts.
