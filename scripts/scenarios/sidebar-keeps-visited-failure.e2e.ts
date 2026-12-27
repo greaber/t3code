@@ -1,6 +1,6 @@
-import * as NodeFSP from "node:fs/promises";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Stream from "effect/Stream";
 
 import { T3_HOME } from "../e2e.config.ts";
@@ -11,6 +11,10 @@ test("Opening a failed thread keeps its sidebar status", WEB, async ({ t3, app, 
   // t3.thread starts a replay turn, so wait for its model to be available.
   await runPromise(
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const hook = `${project}/.git/hooks/post-checkout`;
+      yield* fs.writeFileString(hook, "#!/bin/sh\nexit 1\n");
+      yield* fs.chmod(hook, 0o755);
       const client = yield* rpcClient(T3_HOME, app.baseUrl!);
       yield* client.subscribeServerConfig({}).pipe(
         Stream.filter((event) => {
@@ -31,9 +35,6 @@ test("Opening a failed thread keeps its sidebar status", WEB, async ({ t3, app, 
     }).pipe(Effect.scoped, Effect.timeout("30 seconds")),
   );
   await t3.thread({ project, title: "Other task", messages: ["Hello"] });
-  await NodeFSP.writeFile(`${project}/.git/hooks/post-checkout`, "#!/bin/sh\nexit 1\n", {
-    mode: 0o755,
-  });
   const failed = await runPromise(
     makeState(T3_HOME).cli(
       [
