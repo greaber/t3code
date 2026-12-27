@@ -1,3 +1,4 @@
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -3415,7 +3416,7 @@ export default function ChatView(props: ChatViewProps) {
     !threadDetailLoading &&
     !queuedRunEdit.isEditing &&
     !hasHeldQueuedRuns &&
-    !pendingBackgroundTasks.length &&
+    !backgroundWorkHoldsCompletion(pendingBackgroundTasks) &&
     !pendingApprovals.length &&
     !pendingUserInputs.length &&
     !activeRuntime?.lastError

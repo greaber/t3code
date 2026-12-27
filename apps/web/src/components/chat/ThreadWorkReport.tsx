@@ -1,5 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T } from "gt-react";
 import { CheckCircle2Icon, ChevronRightIcon, ListTodoIcon } from "lucide-react";
 import { useState } from "react";
 import { useAssistantMessageText } from "~/state/entities";
@@ -18,7 +18,6 @@ export function ThreadWorkReport({
 }) {
   const text = useAssistantMessageText(threadRef, itemId);
   const report = text ? parseThreadWorkReport(text) : null;
-  const gt = useGT();
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   if (!report) return null;
   const { ready, remaining, optional } = report;
@@ -96,7 +95,7 @@ export function ThreadWorkReport({
                 onClick={() => {
                   onEdit(
                     [
-                      gt("Please work on the following items."),
+                      "Please work on the following items.",
                       ...choices.map((item) => `- ${item}`),
                     ].join("\n"),
                   );

@@ -8,6 +8,16 @@ import { MessageId } from "@t3tools/contracts";
 import { finalReportItem, parseThreadWorkReport } from "./threadWorkReport.logic";
 
 describe("thread work reports", () => {
+  it("keeps distinct destinations when the labels match", () => {
+    expect(
+      parseThreadWorkReport(
+        "## Optional follow-ups\n- Review [the patch](https://example.com/1).\n- Review [the patch](https://example.com/2).",
+      )?.optional,
+    ).toEqual([
+      "Review the patch (https://example.com/1).",
+      "Review the patch (https://example.com/2).",
+    ]);
+  });
   it("keeps required work separate and takes precedence over a contradictory sign-off", () => {
     expect(
       parseThreadWorkReport(
@@ -18,6 +28,24 @@ describe("thread work reports", () => {
       optional: ["Add examples.", "Profile large files."],
       ready: false,
     });
+  });
+  it("keeps bullets after a lead-in or subheading until the next section", () => {
+    expect(
+      parseThreadWorkReport(
+        "## Remaining work\nThe following is pending.\n\n### Checks\n- None of the Windows tests ran.\n\n# Notes\n- Unrelated.\n\nReady to settle.",
+      ),
+    ).toEqual({
+      remaining: ["None of the Windows tests ran."],
+      optional: [],
+      ready: false,
+    });
+  });
+  it("does not turn a statement that nothing remains into a task", () => {
+    expect(
+      parseThreadWorkReport(
+        "## Remaining work\n- None. The change landed.\n- No remaining work.\n\n## Optional follow-ups\n- No optional follow-ups.\n\nReady to settle.",
+      ),
+    ).toEqual({ remaining: [], optional: [], ready: true });
   });
   it("lets a thread be ready with optional work", () => {
     expect(
@@ -78,6 +106,21 @@ it("takes only the final local answer of the current finished run", () => {
   };
   const finished = { ...projection, runs: [run], visibleTurnItems: visibleTurnItems.slice(0, 3) };
   expect(finalReportItem(finished, thread, latestRun)).toBe("history-assistant-item");
+  const watch = {
+    taskId: "pull-request-watch:github.com/acme/app#1",
+    description: "Watching pull request #1",
+    kind: "monitor" as const,
+  };
+  expect(finalReportItem(finished, { ...thread, pendingBackgroundTasks: [watch] }, latestRun)).toBe(
+    "history-assistant-item",
+  );
+  expect(
+    finalReportItem(
+      finished,
+      { ...thread, pendingBackgroundTasks: [{ ...watch, awaited: true }] },
+      latestRun,
+    ),
+  ).toBeNull();
   expect(finalReportItem(finished, thread, { ...latestRun, runId })).toBeNull();
   expect(finalReportItem(finished, thread, { ...latestRun, status: "running" })).toBeNull();
   expect(finalReportItem(finished, { ...thread, hasPendingApprovals: true }, latestRun)).toBeNull();

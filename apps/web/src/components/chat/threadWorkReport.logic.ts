@@ -1,6 +1,8 @@
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import type { Nodes } from "hast";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { markdownTree } from "~/markdown/wordsHast";
-import { hastPlainTextDeep, plainHastText } from "./markdownHast.logic";
+import { plainHastText } from "./markdownHast.logic";
 
 export function finalReportItem(
   projection: ThreadStructure,
@@ -18,7 +20,7 @@ export function finalReportItem(
     thread.hasPendingUserInput ||
     thread.hasActionableProposedPlan ||
     thread.pendingGuestMessageCount ||
-    thread.pendingBackgroundTasks.length
+    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks)
   )
     return null;
   const { runId } = latestRun;
@@ -44,6 +46,20 @@ export function finalReportItem(
 const READY = "Ready to settle.";
 const REMAINING = "Remaining work";
 const OPTIONAL = "Optional follow-ups";
+const EMPTY_ITEM = /^(?:none|nothing|no remaining work|no optional follow-ups)(?:[.!](?:\s|$)|$)/iu;
+
+function workItemText(node: Nodes): string {
+  if (node.type === "text") return node.value;
+  if (node.type !== "element") return "";
+  const text = node.children.map(workItemText).join("");
+  if (node.tagName === "a") {
+    const href = node.properties.href;
+    if (typeof href === "string" && href !== text) return `${text} (${href})`;
+  }
+  return node.tagName === "br" || node.tagName === "p" || node.tagName === "li"
+    ? `${text}\n`
+    : text;
+}
 
 export function parseThreadWorkReport(text: string) {
   const body = text.trimEnd();
@@ -67,10 +83,10 @@ export function parseThreadWorkReport(text: string) {
     } else if (section !== null && (block.tagName === "ul" || block.tagName === "ol")) {
       for (const child of block.children) {
         if (child.type !== "element" || child.tagName !== "li") continue;
-        const item = hastPlainTextDeep(child).trim();
-        if (item && !/^none[.!]?$/iu.test(item) && !section.includes(item)) section.push(item);
+        const item = workItemText(child).trim();
+        if (item && !EMPTY_ITEM.test(item) && !section.includes(item)) section.push(item);
       }
-    } else {
+    } else if (block.tagName === "h1") {
       section = null;
     }
   }
