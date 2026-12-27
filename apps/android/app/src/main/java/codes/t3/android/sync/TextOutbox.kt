@@ -70,24 +70,49 @@ internal suspend fun T3Database.acceptText(item: OutboxEntity) = withTransaction
     ))
 }
 
-internal enum class QuestionState { CURRENT, CHANGED, UNKNOWN }
+internal sealed interface QuestionState {
+    data object Current : QuestionState
+    data object Changed : QuestionState
+    data object Unknown : QuestionState
+    data class Answered(val sequence: Long) : QuestionState
+}
 
 internal fun QueuedAnswer.checkQuestion(threadId: String, snapshot: JsonObject): QuestionState {
-    if (!snapshot.isBoundedSnapshot() || snapshot.isCachedSnapshot) return QuestionState.UNKNOWN
-    val sequence = (snapshot["snapshotSequence"] as JsonPrimitive).longOrNull ?: return QuestionState.UNKNOWN
-    val projection = snapshot["projection"] as? JsonObject ?: return QuestionState.UNKNOWN
-    if (sequence < observedSequence || ("threadId" in snapshot && snapshot["threadId"] != JsonPrimitive(threadId)) ||
+    if (!snapshot.isBoundedSnapshot() || snapshot.isCachedSnapshot) return QuestionState.Unknown
+    val sequence = (snapshot["snapshotSequence"] as JsonPrimitive).longOrNull ?: return QuestionState.Unknown
+    val projection = snapshot["projection"] as? JsonObject ?: return QuestionState.Unknown
+    if (("threadId" in snapshot && snapshot["threadId"] != JsonPrimitive(threadId)) ||
         (projection["thread"] as? JsonObject)?.get("id") != JsonPrimitive(threadId)
-    ) return QuestionState.UNKNOWN
-    val raw = projection["runtimeRequests"] as? JsonArray ?: return QuestionState.UNKNOWN
+    ) return QuestionState.Unknown
+    val raw = projection["runtimeRequests"] as? JsonArray ?: return QuestionState.Unknown
     val requests = T3ProtocolParser.parseRuntimeRequests(projection)
-    if (!requests.completeRequests(raw)) return QuestionState.UNKNOWN
-    val request = requests.singleOrNull { it.requestId == requestId } ?: return QuestionState.CHANGED
-    if (request.status != "pending" || request.kind != "user_input") return QuestionState.CHANGED
+    if (!requests.completeRequests(raw)) return QuestionState.Unknown
+    if (sequence < observedSequence) return QuestionState.Changed
+    val request = requests.singleOrNull { it.requestId == requestId } ?: return QuestionState.Changed
+    if (request.status == "resolved") {
+        for (field in listOf("turnItems", "visibleTurnItems")) {
+            for (row in (projection[field] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()) {
+                val item = row["item"] as? JsonObject ?: row
+                if (row.isFallback() || item.isFallback() || item["requestId"] != JsonPrimitive(requestId) ||
+                    item["status"] != JsonPrimitive("completed")
+                ) continue
+                val reply = item["questionAnswer"] as? JsonObject ?: continue
+                if (reply["requestId"] == JsonPrimitive(requestId) && reply["answers"] == answers) {
+                    return QuestionState.Answered(sequence)
+                }
+            }
+        }
+    }
+    if (request.status != "pending" || request.kind != "user_input") return QuestionState.Changed
     val current = raw.filterIsInstance<JsonObject>().singleOrNull { it["id"] == JsonPrimitive(requestId) }
-    if (current?.get("status") != JsonPrimitive("pending")) return QuestionState.UNKNOWN
+    if (current?.get("status") != JsonPrimitive("pending")) return QuestionState.Unknown
+    val capability = (current["responseCapability"] as? JsonObject)?.get("type")
+    if (capability == JsonPrimitive("not_resumable") || (capability != null &&
+        capability != JsonPrimitive(if (messageMode) "message" else "live")) ||
+        T3ProtocolParser.canDismissQuestion(request.payloadJson) != messageMode
+    ) return QuestionState.Changed
     val form = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
-    return if (form == questions && form.isNotEmpty()) QuestionState.CURRENT else QuestionState.CHANGED
+    return if (form == questions && form.isNotEmpty()) QuestionState.Current else QuestionState.Changed
 }
 
 internal suspend fun runTextOutbox(
@@ -127,16 +152,20 @@ internal suspend fun runTextOutbox(
                 checkQuestion(item)
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
-                QuestionState.UNKNOWN
+                QuestionState.Unknown
             }
-            if (question == QuestionState.UNKNOWN) {
+            if (question == QuestionState.Unknown) {
                 waiting.add(item.threadId)
                 continue
             }
             if (outbox.claim(item.commandId, item.status) != 1) continue
             try {
                 currentCoroutineContext().ensureActive()
-                if (question == QuestionState.CHANGED) {
+                if (question is QuestionState.Answered && item.status != "pending") {
+                    onAccepted(item, question.sequence)
+                    continue
+                }
+                if (question == QuestionState.Changed || question is QuestionState.Answered) {
                     val notice = if (item.status == "pending") "Answer not sent. The question closed or changed."
                         else "The question closed or changed. Check the conversation for your answer."
                     outbox.finishAttempt(item.commandId, "refused", notice)
@@ -183,7 +212,7 @@ private suspend fun OutboxEntity.deliver(
         if (failure !is RpcFailureException) return Undelivered("confirming")
         val reason = failure.reason(commandId, command.getValue("type"))
         return when {
-            reason == "NodeAsleep" -> Undelivered(if (status == "pending") "pending" else status)
+            reason == "NodeAsleep" || reason == "LocalBackendUnavailable" -> Undelivered(status)
             reason in temporaryBackendErrors -> Undelivered("confirming")
             reason == "OrchestratorCommandPreviouslyRejectedError" ||
                 reason == "OrchestratorCommandRejectedError" -> Undelivered("rejected", error ?: failure.message)

@@ -110,13 +110,14 @@ class EffectRpcSocket(
         tag: String,
         payload: JsonElement = JsonObject(emptyMap()),
         timeoutMs: Long = 25_000L,
+        liveOnly: Boolean = false,
     ): JsonElement {
         openDeferred.await()
         val id = nextRequestId.getAndIncrement().toString()
         val deferred = CompletableDeferred<JsonElement>()
         unaryWaiters[id] = deferred
 
-        val sent = sendRequest(id = id, tag = tag, payload = payload)
+        val sent = sendRequest(id = id, tag = tag, payload = payload, liveOnly = liveOnly)
         if (!sent) {
             unaryWaiters.remove(id)
             throw IllegalStateException("WebSocket is not open for RPC $tag")
@@ -159,22 +160,17 @@ class EffectRpcSocket(
         }
     }
 
-    private fun sendRequest(id: String, tag: String, payload: JsonElement): Boolean {
+    private fun sendRequest(id: String, tag: String, payload: JsonElement, liveOnly: Boolean = false): Boolean {
         val frame = buildJsonObject {
             put("_tag", "Request")
             put("id", id)
             put("tag", tag)
             put("payload", payload)
             put("headers", buildJsonArray {
-                if (tag == T3RpcMethods.DISPATCH_COMMAND) {
-                    when ((payload as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull) {
-                        "message.dispatch", "runtime-request.respond", "thread.user-input.dismiss" ->
-                            add(buildJsonArray {
-                                add(JsonPrimitive("x-t3-live-only"))
-                                add(JsonPrimitive("1"))
-                            })
-                    }
-                }
+                if (liveOnly) add(buildJsonArray {
+                    add(JsonPrimitive("x-t3-live-only"))
+                    add(JsonPrimitive("1"))
+                })
             })
         }
         return webSocket?.send(json.encodeToString(JsonObject.serializer(), frame)) == true

@@ -133,6 +133,9 @@ internal class EnvironmentSyncSession(
     @Volatile
     private var shellReady = false
 
+    @Volatile
+    private var destinationOffline = false
+
     private val shellRefresh = ShellRefresh { activeSocket?.checkAfterStall() }
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
@@ -205,6 +208,27 @@ internal class EnvironmentSyncSession(
         focus.update { it?.let { current -> Focus(current.id, current.reload) } }
         onConnectionCountChanged()
         wakeNow()
+        if (activeSocket != null) scope.launch { refresh(false) }
+    }
+
+    private fun markOffline(socket: EffectRpcSocket) {
+        if (socket !== activeSocket || destinationOffline) return
+        destinationOffline = true
+        if (shellReady) {
+            shellReady = false
+            scope.launch { refresh(false) }
+        }
+        onConnectionCountChanged()
+    }
+
+    private suspend fun probeDestination(socket: EffectRpcSocket) {
+        try {
+            socket.call("server.probe", timeoutMs = 5_000)
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            markOffline(socket)
+            throw error
+        }
     }
 
     private fun refreshBadges(threadId: String? = null, suppressedId: String? = null) {
@@ -217,9 +241,9 @@ internal class EnvironmentSyncSession(
         outboxTrigger.trySend(Unit)
     }
 
-    suspend fun callRpc(tag: String, payload: JsonElement): JsonElement {
+    suspend fun callRpc(tag: String, payload: JsonElement, liveOnly: Boolean = false): JsonElement {
         val sock = activeSocket ?: throw IllegalStateException("Server is currently offline")
-        return sock.call(tag, payload)
+        return sock.call(tag, payload, liveOnly = liveOnly)
     }
 
     internal suspend fun readUserCard(threadId: String, id: String): LiveUserCard? {
@@ -289,7 +313,7 @@ internal class EnvironmentSyncSession(
         return result
     }
 
-    fun isConnected(): Boolean = activeSocket != null
+    fun isConnected(): Boolean = activeSocket != null && !destinationOffline
 
     fun hasCurrentList(): Boolean = isConnected() && shellReady
 
@@ -302,7 +326,7 @@ internal class EnvironmentSyncSession(
         if (prior != policy && focus.value?.id == threadId) onConnectionCountChanged()
     }
 
-    fun hasLiveList(): Boolean = shellReady && activeSocket?.hasRecentTraffic() == true
+    fun hasLiveList(): Boolean = hasCurrentList() && activeSocket?.hasRecentTraffic() == true
 
     private suspend fun runLoop() {
         // Android can keep posted notifications after this process has been replaced.
@@ -348,6 +372,7 @@ internal class EnvironmentSyncSession(
                 )
                 socket.connect()
                 shellReady = false
+                destinationOffline = false
                 focus.value?.ready = false
                 liveAudioModels = emptySet()
                 activeSocket = socket
@@ -470,6 +495,7 @@ internal class EnvironmentSyncSession(
         fun markInterrupted() {
             needsCatchUp = true
             shellReady = false
+            markOffline(socket)
             onConnectionCountChanged()
         }
         shellRefresh.collect(
@@ -495,6 +521,7 @@ internal class EnvironmentSyncSession(
                 // A previous connection may have dropped between saving the list and loading details.
                 if (needsCatchUp) batchSyncTrigger.trySend(Unit)
                 needsCatchUp = false
+                destinationOffline = false
                 shellReady = true
                 refreshBadges()
                 outboxTrigger.trySend(Unit)
@@ -911,10 +938,16 @@ internal class EnvironmentSyncSession(
                     put("acceptBoundedSnapshot", true)
                 }
                 socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).watchThreadSync {
-                    socket.call("server.probe", timeoutMs = 5_000)
+                    probeDestination(socket)
                 }
             }.collect { obj ->
-                if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) setReady(true)
+                if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) {
+                    if (destinationOffline && focus.value === target) {
+                        destinationOffline = false
+                        scope.launch { refresh(false) }
+                    }
+                    setReady(true)
+                }
                 if (!obj.isCachedSnapshot && obj["kind"]?.jsonPrimitive?.contentOrNull == "snapshot") {
                     target.reload = false
                 }
@@ -1213,17 +1246,17 @@ internal class EnvironmentSyncSession(
     private suspend fun runOutboxLoop(socket: EffectRpcSocket) {
         runTextOutbox(
             envId, db.outbox(), outboxTrigger,
-            probe = { socket.call("server.probe", timeoutMs = 5_000) },
+            probe = { probeDestination(socket) },
             checkQuestion = { item ->
                 val state = try {
-                    withTimeoutOrNull(10_000L) {
+                    withTimeoutOrNull(60_000L) {
                         checkNotNull(item.answer).checkQuestion(item.threadId, socket.questionSnapshot(item.threadId))
-                    } ?: QuestionState.UNKNOWN
+                    } ?: QuestionState.Unknown
                 } catch (error: RpcFailureException) {
                     if (!error.confirmsMissingThread(item.threadId)) throw error
-                    QuestionState.CHANGED
+                    QuestionState.Changed
                 }
-                if (state == QuestionState.CHANGED) refreshBadges(item.threadId)
+                if (state == QuestionState.Changed) refreshBadges(item.threadId)
                 state
             },
             onAccepted = { item, sequence ->
@@ -1238,7 +1271,7 @@ internal class EnvironmentSyncSession(
                     clearResolvedAlert(item.threadId, answer.requestId)
                 }
             },
-            dispatch = { socket.call(T3RpcMethods.DISPATCH_COMMAND, it) },
+            dispatch = { socket.call(T3RpcMethods.DISPATCH_COMMAND, it, liveOnly = true) },
         )
     }
 

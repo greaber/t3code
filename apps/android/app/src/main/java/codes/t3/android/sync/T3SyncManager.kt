@@ -119,6 +119,8 @@ class T3SyncManager(private val appContext: Context) {
 
     private val _currentLists = MutableStateFlow(emptySet<String>())
     val currentLists = _currentLists.asStateFlow()
+    private val _connectedServers = MutableStateFlow(emptySet<String>())
+    internal val connectedServers = _connectedServers.asStateFlow()
 
     private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
     internal val snoozePresets = _snoozePresets.asStateFlow()
@@ -380,8 +382,9 @@ class T3SyncManager(private val appContext: Context) {
     @Synchronized
     private fun updateConnectionSummary() {
         val total = sessions.size
-        val connected = sessions.values.count { it.isConnected() }
-        _connectionSummary.value = connected to total
+        val connected = sessions.filterValues { it.isConnected() }.keys
+        _connectedServers.value = connected
+        _connectionSummary.value = connected.size to total
         _currentLists.value = sessions.filterValues { it.hasCurrentList() }.keys
         _currentThread.value = focusedThread.first?.let { envId ->
             sessions[envId]?.currentThread()
@@ -530,9 +533,16 @@ class T3SyncManager(private val appContext: Context) {
     }
 
     suspend fun cancelOutboxMessage(entry: OutboxEntity) {
-        check(db.outbox().discard(entry.commandId, entry.status) == 1) {
+        val dao = db.outbox()
+        val removed = if (entry.status == "confirming" || entry.status == "queued") {
+            dao.stopRetrying(entry.commandId, entry.status)
+        } else {
+            dao.discard(entry.commandId, entry.status)
+        }
+        check(removed == 1) {
             "The message may already be on its way."
         }
+        sessions[entry.environmentId]?.notifyOutboxChanged()
     }
 
     suspend fun stopRun(envId: String, threadId: String, runId: String) {
@@ -577,20 +587,27 @@ class T3SyncManager(private val appContext: Context) {
         val envId = request.environmentId
         val threadId = request.threadId
         val questions = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
+        val messageMode = T3ProtocolParser.canDismissQuestion(request.payloadJson)
         db.withTransaction {
             check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
                 "This server is unavailable. Check Servers & Settings."
             }
             val current = db.pendingRequests().getById(envId, threadId, request.requestId)
             check(current?.kind == "user_input" && current.status == "pending" && questions.isNotEmpty() &&
+                T3ProtocolParser.canDismissQuestion(current.payloadJson) == messageMode &&
                 T3ProtocolParser.parseQuestionsFromPayload(current.payloadJson) == questions
             ) { "The question changed. Review it before answering." }
             check(db.outbox().getAnswers(envId, threadId).none { it.answer?.requestId == request.requestId }) {
                 "This question already has an answer waiting."
             }
-            val text = answers.values.joinToString("\n") { value ->
-                if (value is JsonArray) value.joinToString { it.jsonPrimitive.content } else value.jsonPrimitive.content
-            }
+            val text = questions.mapNotNull { question ->
+                val value = answers[question.id] ?: return@mapNotNull null
+                val values = if (value is JsonArray) value else listOf(value)
+                values.joinToString { option ->
+                    val raw = option.jsonPrimitive.content
+                    question.options.firstOrNull { it.value == raw }?.label ?: raw
+                }
+            }.joinToString("\n")
             db.outbox().upsert(OutboxEntity(
                 commandId = T3Commands.newCommandId(),
                 environmentId = envId,
@@ -600,7 +617,7 @@ class T3SyncManager(private val appContext: Context) {
                 dispatchMode = "answer",
                 targetRunId = null,
                 modelSelectionJson = null,
-                answer = QueuedAnswer(request.requestId, current.observedSequence, questions, answers),
+                answer = QueuedAnswer(request.requestId, current.observedSequence, questions, answers, messageMode),
             ))
         }
         sessions[envId]?.notifyOutboxChanged()
@@ -850,11 +867,12 @@ class T3SyncManager(private val appContext: Context) {
     }
 
     private suspend fun dispatchCommand(envId: String, command: JsonObject): Long {
-        val result = callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
+        val response = command["type"]?.jsonPrimitive?.content in setOf("runtime-request.respond", "thread.user-input.dismiss")
+        val session = sessions[envId] ?: throw IllegalStateException("Server is not connected")
+        val result = session.callRpc(T3RpcMethods.DISPATCH_COMMAND, command, liveOnly = response)
         if ((result as? JsonObject)?.get("queued")?.jsonPrimitive?.booleanOrNull == true) {
             throw CommandQueuedOffline()
         }
-        val response = command["type"]?.jsonPrimitive?.content in setOf("runtime-request.respond", "thread.user-input.dismiss")
         check(
             result.confirmsCommand(command.getValue("commandId").jsonPrimitive.content) &&
                 (!response || result.isLiveReceipt())

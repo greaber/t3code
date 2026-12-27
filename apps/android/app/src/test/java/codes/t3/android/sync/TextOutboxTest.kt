@@ -47,7 +47,7 @@ class TextOutboxTest {
     }
 
     private val answer = QueuedAnswer("req", 4, listOf(UserQuestion("q", "", "Choose")),
-        Json.parseToJsonElement("""{"q":"Yes"}""").jsonObject)
+        Json.parseToJsonElement("""{"q":"Yes"}""").jsonObject, messageMode = false)
 
     @Test
     fun cancellationWinsWhileThePhoneIsCheckingTheDestinationOrQuestion() = runTest {
@@ -64,7 +64,7 @@ class TextOutboxTest {
         reachable.complete(Unit)
         testScheduler.runCurrent()
         assertEquals(1, rows.discard("two", "pending"))
-        checked.complete(QuestionState.CURRENT)
+        checked.complete(QuestionState.Current)
         testScheduler.runCurrent()
         assertTrue(sent.isEmpty())
     }
@@ -72,7 +72,7 @@ class TextOutboxTest {
     @Test
     fun staleQuestionIsNeverSubmittedAndTheNextMessageCanStillGoThrough() = runTest {
         rows.upsert(first.copy(answer = answer))
-        var state = QuestionState.UNKNOWN
+        var state: QuestionState = QuestionState.Unknown
         val sent = mutableListOf<String>()
         start(checkQuestion = { state }) {
             sent.add(it.commandId)
@@ -81,7 +81,7 @@ class TextOutboxTest {
         testScheduler.runCurrent()
         assertEquals("pending", rows.entries.getValue("one").status)
         assertTrue(sent.isEmpty())
-        state = QuestionState.CHANGED
+        state = QuestionState.Changed
         wake.send(Unit)
         assertEquals("two", rows.removed.receive())
         assertEquals(listOf("two"), sent)
@@ -93,7 +93,7 @@ class TextOutboxTest {
         rows.upsert(first.copy(answer = answer))
         val sent = mutableListOf<JsonObject>()
         var checks = 0
-        start(checkQuestion = { checks++; QuestionState.CURRENT }) {
+        start(checkQuestion = { checks++; QuestionState.Current }) {
             sent.add(it)
             if (sent.size == 1) error("Lost reply")
             accepted
@@ -113,14 +113,52 @@ class TextOutboxTest {
             "thread":{"id":"thread"},"runtimeRequests":[{"id":"req","kind":"user_input","status":"pending"}],
             "turnItems":[{"item":{"requestId":"req","questions":[{"id":"q","question":"Choose"}]}}]}}"""
         fun check(raw: String) = answer.checkQuestion("thread", Json.parseToJsonElement(raw).jsonObject)
-        assertEquals(QuestionState.CURRENT, check(json))
-        assertEquals(QuestionState.UNKNOWN, check(json.replace("5", "3")))
-        assertEquals(QuestionState.UNKNOWN, check(json.replace("\"thread\"}", "\"elsewhere\"}")))
-        assertEquals(QuestionState.UNKNOWN, check(json.replace("\"kind\"", "\"cached\":true,\"kind\"")))
-        assertEquals(QuestionState.UNKNOWN, check(json.replace("\"thread\":", "\"offline\":true,\"thread\":")))
-        assertEquals(QuestionState.CHANGED, check(json.replace("pending", "resolved")))
-        assertEquals(QuestionState.CHANGED, check(json.replace("Choose", "Changed")))
-        assertEquals(QuestionState.CHANGED, check(json.replace("\"req\"", "\"replacement\"")))
+        assertEquals(QuestionState.Current, check(json))
+        assertEquals(QuestionState.Changed, check(json.replace("5", "3")))
+        assertEquals(QuestionState.Unknown, check(json.replace("\"thread\"}", "\"elsewhere\"}")))
+        assertEquals(QuestionState.Unknown, check(json.replace("\"kind\"", "\"cached\":true,\"kind\"")))
+        assertEquals(QuestionState.Unknown, check(json.replace("\"thread\":", "\"offline\":true,\"thread\":")))
+        assertEquals(QuestionState.Changed, check(json.replace("pending", "resolved")))
+        assertEquals(QuestionState.Changed, check(json.replace("Choose", "Changed")))
+        assertEquals(QuestionState.Changed, check(json.replace("\"req\"", "\"replacement\"")))
+        assertEquals(QuestionState.Changed, check(json.replace("\"kind\"",
+            """"responseCapability":{"type":"message"},"kind"""")))
+        val answered = json.replace("pending", "resolved").replace("\"questions\"",
+            """"status":"completed","questionAnswer":{"requestId":"req","answers":{"q":"Yes"}},"questions"""")
+        assertEquals(QuestionState.Answered(5), check(answered))
+        assertEquals(QuestionState.Changed, check(answered.replace("Yes", "No")))
+    }
+
+    @Test
+    fun aLostReceiptCanBeConfirmedFromTheAnswerWithoutResendingIt() = runTest {
+        rows.upsert(first.copy(answer = answer))
+        var attempts = 0
+        start(checkQuestion = {
+            if (attempts == 0) QuestionState.Current else QuestionState.Answered(42)
+        }) {
+            if (it.commandId == "one") {
+                attempts++
+                error("Lost reply")
+            }
+            accepted
+        }
+        assertEquals("one", rows.removed.receive())
+        assertEquals("two", rows.removed.receive())
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun backendUnavailableBeforeHandoffKeepsTheMessageCancellable() = runTest {
+        for (tag in listOf("NodeAsleep", "LocalBackendUnavailable")) {
+            rows.upsert(first)
+            val job = start {
+                val cause = Json.parseToJsonElement("""[{"_tag":"Fail","error":{"_tag":"$tag"}}]""")
+                throw RpcFailureException("1", "Unavailable", cause)
+            }
+            testScheduler.runCurrent()
+            assertEquals(1, rows.discard("one", "pending"))
+            job.cancelAndJoin()
+        }
     }
 
     @Test
@@ -342,6 +380,7 @@ class TextOutboxTest {
         val echoes = mutableSetOf<String>()
         override suspend fun upsert(entry: OutboxEntity) { entries[entry.commandId] = entry }
         override suspend fun getAnswers(envId: String, threadId: String) = entries.values.filter { it.answer != null }
+        override suspend fun stopRetrying(commandId: String, status: String) = error("Unexpected stop")
         override suspend fun hasEntries(envId: String, threadId: String) = entries.isNotEmpty()
         override suspend fun getPendingForEnvironment(envId: String) =
             entries.values.filter { it.status in setOf("pending", "confirming", "queued") }

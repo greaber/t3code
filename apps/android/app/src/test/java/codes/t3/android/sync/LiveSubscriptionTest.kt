@@ -5,12 +5,14 @@ import codes.t3.android.data.ProjectEntity
 import codes.t3.android.protocol.RpcFailureException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -40,12 +42,31 @@ class LiveSubscriptionTest {
                 awaitCancellation()
             }.watchThreadSync {
                 probes++
-                if (probes == 2) error("Destination stopped responding")
+                if (attempts == 1 || probes == 3) error("Destination stopped responding")
             }
         }
         live.first { attempts == 3 }
         assertEquals(3, attempts)
-        assertEquals(2, probes)
+        assertEquals(3, probes)
+    }
+
+    @Test
+    fun slowSnapshotAndEventAtTheProbeDeadlineBothReachTheConsumer() = runTest {
+        val snapshot = Json.parseToJsonElement("""{"kind":"snapshot","snapshotSequence":4}""")
+        val event = Json.parseToJsonElement("""{"kind":"event","sequence":5}""")
+        val next = Json.parseToJsonElement("""{"kind":"event","sequence":6}""")
+        var probes = 0
+        val values = flow {
+            delay(17_000L)
+            emit(snapshot)
+            emit(marker)
+            delay(30_000L)
+            emit(event)
+            delay(1L)
+            emit(next)
+        }.watchThreadSync { probes++ }.toList()
+        assertTrue(probes >= 1)
+        assertEquals(listOf(snapshot, marker, event, next), values)
     }
 
     @Test

@@ -1,6 +1,8 @@
 package codes.t3.android.sync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -8,7 +10,8 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.transformWhile
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -55,17 +58,24 @@ internal fun Flow<JsonElement>.confirmedLinkShell(): Flow<JsonElement> = flow {
 
 // Local WebSocket pongs do not exercise the route to the destination. Only
 // probe a quiet thread while it is actually on screen.
+@OptIn(ExperimentalCoroutinesApi::class)
 internal fun Flow<JsonElement>.watchThreadSync(probe: suspend () -> Unit): Flow<JsonElement> = flow {
     coroutineScope {
         val incoming = this@watchThreadSync.produceIn(this)
         var current = false
+        var silentIntervals = 0
         while (true) {
-            val next = withTimeoutOrNull(if (current) 30_000L else 12_000L) { incoming.receiveCatching() }
+            // Timing out a consuming receive can lose a racing event and skip its cursor.
+            val next = select<ChannelResult<JsonElement>?> {
+                incoming.onReceiveCatching { it }
+                onTimeout(if (current) 30_000L else 12_000L) { null }
+            }
             if (next == null) {
-                if (!current) throw java.net.SocketTimeoutException("Waiting for conversation sync")
+                if (!current && ++silentIntervals >= 5) throw java.net.SocketTimeoutException("Waiting for conversation sync")
                 probe()
                 continue
             }
+            silentIntervals = 0
             next.exceptionOrNull()?.let { throw it }
             val item = next.getOrNull() ?: break
             emit(item)

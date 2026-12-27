@@ -562,6 +562,14 @@ interface OutboxDao {
     )
     suspend fun discard(commandId: String, status: String): Int
 
+    @Query(
+        """
+        DELETE FROM outbox_messages WHERE commandId = :commandId AND status = :status
+        AND status IN ('confirming', 'queued')
+        """,
+    )
+    suspend fun stopRetrying(commandId: String, status: String): Int
+
     @Query("DELETE FROM outbox_messages WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)
 }

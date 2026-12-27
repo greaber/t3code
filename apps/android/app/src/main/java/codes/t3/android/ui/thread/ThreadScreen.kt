@@ -229,10 +229,11 @@ internal fun ThreadScreen(
     }
 
     val env = allEnvironments.firstOrNull { it.id == envId }
+    val connectedServers by syncManager.connectedServers.collectAsStateWithLifecycle()
     val currentThread by syncManager.currentThread.collectAsStateWithLifecycle()
     val synced = currentThread?.takeIf { it.environmentId == envId && it.threadId == threadId }
     val syncStatus = when {
-        env != null && env.connectionState != "connected" -> "Offline"
+        env != null && (env.connectionState != "connected" || envId !in connectedServers) -> "Offline"
         synced == null -> "Syncing…"
         else -> null
     }
@@ -411,7 +412,7 @@ internal fun ThreadScreen(
                                 )
                             }
                             val subtitle = listOfNotNull(
-                                syncStatus ?: "Online", env?.label, project?.title, thread?.branch?.takeIf { it.isNotBlank() },
+                                syncStatus ?: "Online", project?.title, thread?.branch?.takeIf { it.isNotBlank() }, env?.label,
                             ).joinToString(" · ")
                             Text(
                                 text = subtitle.ifEmpty { threadId },
@@ -1700,6 +1701,14 @@ internal fun OutboxMessageCard(
             }
             if (entry.status == "failed") {
                 TextButton(onClick = onCancel) { Text("Remove local copy only") }
+            }
+            if (entry.status == "confirming" || entry.status == "queued") {
+                Text(
+                    if (entry.status == "queued") "The relay may still deliver this even if you stop retrying."
+                    else "The server may already have received this.",
+                    style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted,
+                )
+                TextButton(onClick = onCancel) { Text("Stop retrying on this phone") }
             }
         }
     }

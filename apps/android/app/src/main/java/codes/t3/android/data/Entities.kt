@@ -223,6 +223,7 @@ data class QueuedAnswer(
     val observedSequence: Long,
     val questions: List<UserQuestion>,
     val answers: JsonObject,
+    val messageMode: Boolean,
 )
 
 class AnswerConverter {
