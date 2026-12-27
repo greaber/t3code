@@ -1057,6 +1057,27 @@ it.effect("a t3-link outage leaves manual links usable and other links retryable
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each([false, true])(
+  "a rejected fallback pairing cannot revoke an unavailable cluster link (session open: %s)",
+  (open) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveB(box);
+        const a = yield* makeA(laptop);
+        const pairing = yield* b.auth.issuePairingCredential();
+        yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+        if (open) yield* probe(a);
+        const [session] = yield* linkedSessions(b);
+        yield* b.auth.revokeSession(session!.sessionId);
+        const prev = setClusterHubEnv(yield* serveMockClusterHub(box, 503));
+        yield* Effect.addFinalizer(() => Effect.sync(() => void setClusterHubEnv(prev)));
+        expect(yield* Effect.flip(probe(a))).toMatchObject({ code: "orchestration_error" });
+        setClusterHubEnv(undefined);
+        expect(yield* Effect.flip(probe(a))).toMatchObject({ code: "capability_denied" });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("prefers a reachable t3-link cluster peer over a stale manual link", () =>
   Effect.scoped(
     Effect.gen(function* () {

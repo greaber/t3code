@@ -3122,6 +3122,8 @@ const cancelCases = [
   "failed read",
   "lost acknowledgement",
   "older than the page",
+  "parent Stop",
+  "repeated parent Stop before delivery",
 ] as const;
 
 const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
@@ -3134,7 +3136,13 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
       const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
+      const beforeFollow = yield* Ref.make(Effect.void);
+      const a = yield* makeLaptop(
+        database,
+        offers,
+        undefined,
+        Effect.flatten(Ref.get(beforeFollow)),
+      );
       yield* a.remote.start();
       yield* linkTo(a.links, b, "full-access");
       yield* seedParent(a);
@@ -3213,6 +3221,37 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
         projection.runs.map(({ id, status, queueHeld }) => ({ id, status, queueHeld }));
       const before = runsOf(yield* box_.orchestrator.getThreadProjection(remoteId));
 
+      const resume = box_.orchestrator
+        .dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("command:box:resume"),
+          threadId: remoteId,
+        })
+        .pipe(Effect.andThen(box_.orchestrator.getThreadProjection(remoteId)));
+      if (scenario === "parent Stop" || scenario === "repeated parent Stop before delivery") {
+        const repeated = scenario === "repeated parent Stop before delivery";
+        const resumeFollower = yield* Deferred.make<void>();
+        if (repeated) yield* Ref.set(beforeFollow, Deferred.await(resumeFollower));
+        yield* a.threads.stopDelegatedTasks({
+          threadId: parentThreadId,
+          commandId: CommandId.make("command:stop:while-queued"),
+        });
+        if (repeated) {
+          yield* a.threads.stopDelegatedTasks({
+            threadId: parentThreadId,
+            commandId: CommandId.make("command:stop:while-queued-again"),
+          });
+          yield* Deferred.succeed(resumeFollower, undefined);
+        }
+        yield* stoppedThere(a, delegated.taskId, repeated ? 2 : 1);
+        yield* stoppedThere(a, busySent.taskId!, repeated ? 1 : null);
+        yield* stoppedThere(a, queuedTask.id, repeated ? 1 : null);
+        const resumed = yield* resume;
+        expect(resumed.runs.find((run) => run.id === busySent.runId)?.status).toBe("interrupted");
+        expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
+        return;
+      }
+
       const nativeFetch = yield* FetchHttpClient.Fetch;
       const fetch: typeof globalThis.fetch = (input, init) => {
         const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
@@ -3249,17 +3288,12 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
       expect(yield* Ref.get(thread.stops)).toEqual([]);
 
       // Resuming the queue there cannot start the cancelled task's run.
-      yield* box_.orchestrator.dispatch({
-        type: "queue.resume",
-        commandId: CommandId.make("command:box:resume"),
-        threadId: remoteId,
-      });
-      const resumed = yield* box_.orchestrator.getThreadProjection(remoteId);
+      const resumed = yield* resume;
       expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest));
 
 it.effect.each(cancelCases)(
-  "cancelling a queued follow-up task there cancels only its own run (%s)",
+  "cancelling a queued follow-up task there keeps it cancelled after Resume (%s)",
   cancelQueuedFollowUp,
 );

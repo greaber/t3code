@@ -134,6 +134,24 @@ const fromLinkError = (error: PeerLinkError) =>
         message: error.message,
       });
 
+// A refusal on the fallback pairing cannot settle a task on the unavailable cluster route.
+const refusal = (route: PeerLinks.ResolvedPeerLink, error: OrchestratorMcpFailure) =>
+  route.clusterUnavailable !== undefined &&
+  (error.code === "capability_denied" ||
+    error.code === "runtime_mode_escalation_denied" ||
+    error.code === "interaction_mode_escalation_denied")
+    ? new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `${route.clusterUnavailable} The stored link refused this call. ${error.message}`,
+      })
+    : error;
+
+const linkRejected = new OrchestratorMcpFailure({
+  code: "capability_denied",
+  message:
+    "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+});
+
 /** Not final, so a task already running there resumes once the beta is on there again. */
 const linkedEnvironmentsOffThere = new OrchestratorMcpFailure({
   code: "orchestration_error",
@@ -190,10 +208,8 @@ const make = Effect.gen(function* () {
     );
 
   const openSession = Effect.fn("PeerMcpClient.openSession")(
-    function* (
-      { link, url, token }: PeerLinks.ResolvedPeerLink,
-      limitHeader: Record<string, string>,
-    ) {
+    function* (resolved: PeerLinks.ResolvedPeerLink, limitHeader: Record<string, string>) {
+      const { link, url, token } = resolved;
       const initialized = yield* post(
         url,
         token,
@@ -210,17 +226,15 @@ const make = Effect.gen(function* () {
         limitHeader,
       );
       const sessionId = initialized.headers["mcp-session-id"];
+      if (initialized.status === 401) return yield* refusal(resolved, linkRejected);
       if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
       if (initialized.status >= 500) {
         return yield* new PeerGatewayError({ status: initialized.status, toolRequestSent: false });
       }
       if (initialized.status !== 200 || sessionId === undefined) {
         return yield* new OrchestratorMcpFailure({
-          code: initialized.status === 401 ? "capability_denied" : "orchestration_error",
-          message:
-            initialized.status === 401
-              ? "The linked environment no longer accepts this link. It may have been revoked there; link it again."
-              : `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
+          code: "orchestration_error",
+          message: `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
         });
       }
       yield* recordLinkExpiry(link, initialized.headers);
@@ -296,13 +310,7 @@ const make = Effect.gen(function* () {
         yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
         response = yield* callOnce(renewed);
       }
-      if (response.status === 401) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message:
-            "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
-        });
-      }
+      if (response.status === 401) return yield* refusal(resolved, linkRejected);
       if (response.status === 403) return yield* linkedEnvironmentsOffThere;
       if (response.status >= 500) {
         return yield* new PeerGatewayError({ status: response.status, toolRequestSent: true });
@@ -342,10 +350,13 @@ const make = Effect.gen(function* () {
         const refused = decodeFailure(text);
         return Result.fail(
           refused._tag === "Some"
-            ? new OrchestratorMcpFailure({
-                code: refused.value.code,
-                message: refused.value.message,
-              })
+            ? refusal(
+                resolved,
+                new OrchestratorMcpFailure({
+                  code: refused.value.code,
+                  message: refused.value.message,
+                }),
+              )
             : new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: text || "The linked environment refused the call.",

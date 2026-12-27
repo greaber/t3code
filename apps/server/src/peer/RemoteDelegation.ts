@@ -400,6 +400,7 @@ const make = Effect.gen(function* () {
         threadId: launched.threadId,
         label: link?.label ?? target.environmentId,
         title,
+        delivery: "started",
         ...(launched.runId === null ? {} : { runId: launched.runId }),
       };
       const recorded = yield* threads
@@ -508,6 +509,7 @@ const make = Effect.gen(function* () {
             threadId: sent.threadId,
             label: finished.remoteChild.label,
             runId: sent.runId,
+            delivery: sent.delivery,
           },
           completionWake: "always",
         })
@@ -652,7 +654,9 @@ const make = Effect.gen(function* () {
           const runScoped =
             run?.status === "queued" ||
             (run?.status === "cancelled" && run.startedAt === null) ||
-            (run === undefined && read.thread.activeRunId !== runId);
+            (run === undefined &&
+              read.thread.activeRunId !== runId &&
+              remote.delivery !== "started");
           return runScoped
             ? forwarding
                 .interruptThread(scope, remote.environmentId, {
@@ -667,11 +671,21 @@ const make = Effect.gen(function* () {
       );
   };
 
-  // An old result need not describe the Stop owed now. Older records only have the status.
-  const stopAfterResult = (task: OrchestrationV2Subagent, remote: OrchestrationV2RemoteTaskChild) =>
-    (remote.pendingStop ?? (task.status === "cancelled" ? "task" : "thread")) === "task"
-      ? stopTaskThere
-      : stopThere;
+  const stopAfterResult = (
+    task: OrchestrationV2Subagent,
+    remote: OrchestrationV2RemoteTaskChild,
+  ) => {
+    // A parent Stop interrupts each open task. A thread Stop alone only holds queued
+    // follow-ups, which would then run on Resume. The original task also stops the thread.
+    if (
+      remote.delivery === "queued" ||
+      (remote.delivery === undefined && task.status === "interrupted")
+    )
+      return stopTaskThere;
+    // An old result need not describe the Stop owed now. Older records only have the status.
+    const pending = remote.pendingStop ?? (task.status === "cancelled" ? "task" : "thread");
+    return pending === "task" ? stopTaskThere : stopThere;
+  };
 
   /**
    * The last reply `runId` gave on the task's thread there, which is its

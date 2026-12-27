@@ -78,6 +78,8 @@ export const certificateErrorCode = (error: unknown) => {
 /** A usable link: where to reach the peer and the token to send there. */
 export interface ResolvedPeerLink {
   readonly link: PeerLink;
+  /** A stored pairing is standing in for a route with independent permissions. */
+  readonly clusterUnavailable?: string;
   /** The first address that answered as this peer. */
   readonly url: string;
   readonly token: string;
@@ -876,6 +878,7 @@ const make = Effect.gen(function* () {
       }
       return {
         link: yield* withLabel(link, peer.label),
+        ...(unavailable === undefined ? {} : { clusterUnavailable: unavailable.message }),
         url,
         token: new TextDecoder().decode(stored.value),
         capabilities: peer.capabilities,
