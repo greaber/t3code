@@ -109,6 +109,7 @@ async function install(dir, key) {
       ["--version"],
       {
         stdio: ["ignore", "ignore", "pipe"],
+        env: { ...process.env, T3_SSH_VERSION_QUERY: undefined },
         encoding: "utf8",
         timeout: 30_000,
         killSignal: "SIGKILL",

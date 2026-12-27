@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Resolves the real CLI entrypoint for subprocess tests.
+import * as NodeHttp from "node:http";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -6,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+import packageJson from "../package.json" with { type: "json" };
 
 it.live("loads the CLI with its cache settings only when the command needs it", () =>
   Effect.gen(function* () {
@@ -61,6 +64,35 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     expect(normal.stderr.replaceAll("\\", "/")).toContain(
       `CACHE=${root}/cache/t3code/compile-cache`.replaceAll("\\", "/"),
     );
+    const sshVersion = yield* run({ T3_SSH_VERSION_QUERY: "1" }, ["--version"]);
+    expect(sshVersion.exitCode).toBe(0);
+    expect(sshVersion.stdout).toBe(`t3 v${packageJson.version}\n`);
+    expect(sshVersion.stderr).not.toContain("LOADED_CLI_MAIN");
+    const server = NodeHttp.createServer((_, response) => response.end("ready"));
+    yield* Effect.acquireRelease(
+      Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))),
+      () => Effect.sync(() => server.close()),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test listener");
+    const runtimeFile = `${root}/server-runtime.json`;
+    yield* fs.writeFileString(
+      runtimeFile,
+      JSON.stringify({ pid: process.pid, port: address.port, origin: "http://127.0.0.1" }),
+    );
+    const runtime = yield* run({}, ["__ssh-helper", "runtime-port", runtimeFile]);
+    expect(runtime.exitCode).toBe(0);
+    expect(runtime.stdout).toBe(`${process.pid} ${address.port}`);
+    expect(runtime.stderr).not.toContain("LOADED_CLI_MAIN");
+    const ready = yield* run({}, [
+      "__ssh-helper",
+      "wait-ready",
+      String(address.port),
+      "2000",
+      "1000",
+    ]);
+    expect(ready.exitCode).toBe(0);
+    expect(ready.stderr).not.toContain("LOADED_CLI_MAIN");
     const launcher = yield* run({ T3CODE_HOME: "" }, ["__service-launcher"]);
     expect(launcher.exitCode).toBe(1);
     expect(launcher.stderr).toContain("[service-launcher] T3CODE_HOME is required");

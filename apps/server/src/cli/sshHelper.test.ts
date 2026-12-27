@@ -4,7 +4,8 @@ import type * as NodeNet from "node:net";
 
 import { assert, it } from "@effect/vitest";
 
-import { keepsRunningServer, probe } from "./sshHelper.ts";
+import { keepsRunningServer } from "./sshHelper.ts";
+import { probe } from "./sshReuse.ts";
 
 const runtime = (fields: Record<string, unknown>) =>
   JSON.stringify({ version: 1, pid: 42, port: 3773, ...fields });

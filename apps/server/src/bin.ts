@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
+import packageJson from "../package.json" with { type: "json" };
 import { isEntrypoint } from "./entrypoint.ts";
 
 // Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
@@ -56,7 +57,21 @@ if (
   const launcher =
     process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
   const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
-  if (launcher !== undefined && launcherOptions !== undefined) {
+  // Reusing a running server makes three version queries and two probes. Loading the
+  // full CLI for each costs seconds. Normal --version still validates installs and the desktop sidecar.
+  const reuse =
+    process.argv[2] === "__ssh-helper"
+      ? (await import("./cli/sshReuse.ts")).parseSshReuseArgs(process.argv.slice(3))
+      : undefined;
+  if (
+    process.argv[2] === "--version" &&
+    process.argv.length === 3 &&
+    process.env.T3_SSH_VERSION_QUERY === "1"
+  ) {
+    process.stdout.write(`t3 v${packageJson.version}\n`);
+  } else if (reuse !== undefined) {
+    await reuse();
+  } else if (launcher !== undefined && launcherOptions !== undefined) {
     await launcher.runServiceLauncherCli(launcherOptions);
   } else if (process.argv[2] === "__codex-host") {
     const { runCodexHost } = await import("./process/codexHost.ts");

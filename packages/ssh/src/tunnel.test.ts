@@ -904,14 +904,34 @@ describe("ssh tunnel scripts", () => {
         );
         NodeFS.writeFileSync(
           NodePath.join(bin, "t3"),
-          `#!/bin/sh\ncase "$1" in --version) echo "t3 v${installed}"; exit ${status} ;; *) echo "host t3 $*" ;; esac\n`,
+          `#!/bin/sh
+if [ "$1" = --version ]; then
+  echo "t3 v${installed}"
+  if [ "$T3_SSH_VERSION_QUERY" = 1 ]; then exit 0; fi
+  exit ${status}
+fi
+[ -z "$T3_SSH_VERSION_QUERY" ] || exit 3
+echo "host t3 $*"
+`,
           { mode: 0o755 },
         );
         const runner = NodePath.join(root, "run-t3.sh");
         NodeFS.writeFileSync(runner, SshTunnel.buildRemoteT3RunnerScript(ARCHIVE));
+        const env = { HOME: NodePath.join(root, "home"), PATH: `${bin}:${process.env.PATH ?? ""}` };
+        if (installed === ARCHIVE.archiveVersion && status !== 0) {
+          // A partial install can still run the two probes, but not the full CLI.
+          for (const probe of ["runtime-port", "wait-ready"]) {
+            const result = NodeChildProcess.spawnSync("sh", [runner, "__ssh-helper", probe], {
+              encoding: "utf8",
+              env,
+            });
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(result.stdout, `host t3 __ssh-helper ${probe}\n`);
+          }
+        }
         const result = NodeChildProcess.spawnSync("sh", [runner, "serve"], {
           encoding: "utf8",
-          env: { HOME: NodePath.join(root, "home"), PATH: `${bin}:${process.env.PATH ?? ""}` },
+          env,
         });
         if (reuses) {
           assert.equal(result.status, 0);

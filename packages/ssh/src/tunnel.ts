@@ -734,7 +734,16 @@ if [ -z "$T3_ARCHIVE_VERSION" ]; then
   exit 1
 fi
 T3_SYSTEM_EXECUTABLE="$(command -v t3 2>/dev/null || true)"
-if [ -n "$T3_SYSTEM_EXECUTABLE" ] && T3_SYSTEM_VERSION="$("$T3_SYSTEM_EXECUTABLE" --version 2>/dev/null)" && [ "$T3_SYSTEM_VERSION" = "t3 v$T3_ARCHIVE_VERSION" ]; then
+# A partial install can still run the launcher probes. For anything else, prove
+# the whole CLI loads before preferring it to a working release archive.
+t3_system_version() {
+  case "\${1:-}:\${2:-}" in
+    __ssh-helper:runtime-port|__ssh-helper:wait-ready)
+      T3_SSH_VERSION_QUERY=1 "$T3_SYSTEM_EXECUTABLE" --version ;;
+    *) "$T3_SYSTEM_EXECUTABLE" --version ;;
+  esac
+}
+if [ -n "$T3_SYSTEM_EXECUTABLE" ] && T3_SYSTEM_VERSION="$(t3_system_version "$@" 2>/dev/null)" && [ "$T3_SYSTEM_VERSION" = "t3 v$T3_ARCHIVE_VERSION" ]; then
   # A matching host-provided runtime supports platforms such as musl Linux,
   # where the portable release archive cannot run.
   if [ "\${T3_RUNNER_PREPARE_ONLY:-}" = "1" ]; then exit 0; fi
@@ -886,7 +895,7 @@ if [ "$T3_ARCHIVE_MODE" = "1" ]; then
   if [ "$(cat "$MANAGED_FILE" 2>/dev/null || true)" = "managed" ] && [ -x "$RUNNER_FILE" ] && [ -n "$RECORDED_PID" ] && kill -0 "$RECORDED_PID" 2>/dev/null; then
     RUNNER="$RUNNER_FILE"
   else
-    T3_RUNNER_PREPARE_ONLY=1 "$RUNNER_NEXT"
+    T3_RUNNER_PREPARE_ONLY=1 "$RUNNER_NEXT" __ssh-helper runtime-port
   fi
 elif ! ensure_remote_node_path; then
   if ! command -v node >/dev/null 2>&1; then
@@ -1163,8 +1172,9 @@ if [ -z "$REMOTE_PORT" ] && [ -z "$DEFAULT_RUNTIME_INFO" ]; then
   done
 fi
 if [ -z "$REMOTE_PORT" ]; then
-  if [ "$RUNNER" != "$RUNNER_NEXT" ]; then
-    # A new launch needs the current helpers to check the home before starting.
+  if [ "$T3_ARCHIVE_MODE" = "1" ]; then
+    # Preparation for reuse only checked the lightweight probes. Surface any
+    # install failure here before the home and update checks suppress stderr.
     T3_RUNNER_PREPARE_ONLY=1 "$RUNNER_NEXT"
     RUNNER="$RUNNER_NEXT"
   fi
