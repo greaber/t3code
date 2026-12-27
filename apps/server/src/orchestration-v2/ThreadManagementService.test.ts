@@ -1355,17 +1355,15 @@ it.effect.each([
           Layer.mergeAll(
             Layer.mock(Orchestrator.OrchestratorV2)({
               getThreadRecords: (_id, fields, filter) => {
-                const includeProvider = fields.some((field) => field === "providerThreads");
-                if (includeProvider) {
-                  expect(filter?.providerThreadIds).toEqual([providerThreadId]);
-                }
+                expect(fields).toEqual(["providerThreads"]);
+                expect(filter?.providerThreadIds).toBe("active");
                 return Effect.succeed({
                   thread: {
                     id: threadId,
                     deletedAt: null,
                     activeProviderThreadId: providerThreadId,
                   },
-                  providerThreads: includeProvider ? [providerThread] : [],
+                  providerThreads: [providerThread],
                 } as unknown as OrchestrationV2ThreadProjection);
               },
             }),

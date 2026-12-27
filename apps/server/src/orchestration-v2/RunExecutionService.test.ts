@@ -3895,7 +3895,14 @@ it.effect("does not interrupt a provider when ingestion fails before the root tu
   }),
 );
 
-it.effect.each(["clean", "read failed", "interrupt refused", "storage unavailable"] as const)(
+it.effect.each([
+  "clean",
+  "read failed",
+  "interrupt refused",
+  "ended after refusal",
+  "storage unavailable",
+  "pending Stop read unavailable",
+] as const)(
   "interrupts a provider turn that starts after Stop settled its attempt (%s)",
   (scenario) =>
     Effect.gen(function* () {
@@ -3923,8 +3930,17 @@ it.effect.each(["clean", "read failed", "interrupt refused", "storage unavailabl
                 cause: "database unavailable",
               });
             }
-            return false;
+            return scenario === "pending Stop read unavailable";
           }),
+        hasUnpairedRunInterruptRequest: () =>
+          scenario === "pending Stop read unavailable"
+            ? Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({
+                  threadId: ids.threadId,
+                  cause: "pending Stop unavailable",
+                }),
+              )
+            : Effect.succeed(false),
         ingestNormalized: ({ event }) =>
           Effect.sync(() => {
             if (event.type === "provider_turn.updated") stored.push(event.providerTurn.id);
@@ -3967,7 +3983,12 @@ it.effect.each(["clean", "read failed", "interrupt refused", "storage unavailabl
           Effect.gen(function* () {
             attempts += 1;
             assert.include(stored, ids.rootProviderTurnId);
-            if (scenario === "interrupt refused" && attempts === 1) {
+            call = input;
+            if (scenario === "ended after refusal") yield* Deferred.succeed(finished, undefined);
+            if (
+              (scenario === "interrupt refused" || scenario === "ended after refusal") &&
+              attempts === 1
+            ) {
               return yield* new ProviderAdapter.ProviderAdapterInterruptError({
                 driver,
                 providerThreadId: input.providerThread.id,
@@ -3975,7 +3996,6 @@ it.effect.each(["clean", "read failed", "interrupt refused", "storage unavailabl
                 cause: "provider busy",
               });
             }
-            call = input;
             yield* Deferred.succeed(finished, undefined);
           }),
         afterStart: () =>
@@ -3990,6 +4010,10 @@ it.effect.each(["clean", "read failed", "interrupt refused", "storage unavailabl
       );
       assert.equal(attempts, scenario === "interrupt refused" ? 2 : 1);
       assert.isDefined(call);
+      assert.equal(
+        call.requestRuntimeRestart === true,
+        scenario === "storage unavailable" || scenario === "pending Stop read unavailable",
+      );
       assert.equal(call.providerTurnId, ids.rootProviderTurnId);
       assert.equal(call.providerThread.id, ids.providerThreadId);
     }),
@@ -4203,7 +4227,7 @@ function captureRootRunTermination(input: {
   readonly key: string;
   readonly shouldFinalizeRun: () => Effect.Effect<boolean, ProjectionStore.ProjectionStoreV2Error>;
   readonly rejectTerminalWrite?: boolean;
-  readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
+  readonly hasUnpairedRunInterruptRequest?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["hasUnpairedRunInterruptRequest"];
   readonly hasWorkspaceMoved?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
   readonly loadDroppedInlineHandoffs?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["loadDroppedInlineHandoffs"];

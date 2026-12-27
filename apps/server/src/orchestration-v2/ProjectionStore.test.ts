@@ -499,6 +499,11 @@ it.effect("record reads restrict provider histories to delivery identities", () 
     const threadId = yield* addRolledBackRecoveryCandidate("delivery-identities");
     const sql = yield* SqlClient.SqlClient;
     const now = yield* DateTime.now;
+    const readActive = () =>
+      store.getThreadRecords(threadId, ["providerThreads"], {
+        providerThreadIds: "active",
+      });
+    assert.isEmpty((yield* readActive()).providerThreads);
     for (const suffix of ["selected", "history"]) {
       const id = ProviderThreadId.make(`provider-thread:${suffix}`);
       yield* store.apply({
@@ -572,6 +577,15 @@ it.effect("record reads restrict provider histories to delivery identities", () 
         providerThreadIds: [],
       })).providerThreads,
       [],
+    );
+    const active = yield* readActive();
+    assert.equal(
+      active.thread.activeProviderThreadId,
+      ProviderThreadId.make("provider-thread:history"),
+    );
+    assert.deepEqual(
+      active.providerThreads.map((row) => row.id),
+      [active.thread.activeProviderThreadId],
     );
     const ownerNodeId = NodeId.make("node:delivery-identities:owner");
     yield* store.apply({
@@ -2705,6 +2719,11 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     ["acknowledged", "running"],
   );
   assert.lengthOf(progress.providerThreads, 2);
+  const shared = yield* store.getThreadRecords(threadId, ["providerThreads"], {
+    providerThreadsWithPendingBackgroundTasksOnly: true,
+    omitSettledSubagentRecords: true,
+  });
+  assert.deepEqual(shared.providerThreads, progress.providerThreads);
   // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
   // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
   yield* sql`ANALYZE orchestration_v2_projection_provider_threads`;
