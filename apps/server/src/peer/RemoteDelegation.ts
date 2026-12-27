@@ -675,13 +675,11 @@ const make = Effect.gen(function* () {
     task: OrchestrationV2Subagent,
     remote: OrchestrationV2RemoteTaskChild,
   ) => {
-    // A parent Stop interrupts each open task. A thread Stop alone only holds queued
-    // follow-ups, which would then run on Resume. The original task also stops the thread.
-    if (
-      remote.delivery === "queued" ||
-      (remote.delivery === undefined && task.status === "interrupted")
-    )
-      return stopTaskThere;
+    // Before delivery was recorded, only a new thread launch stored a title. Treat
+    // every other old record as possibly queued. A thread Stop alone lets Resume run it.
+    const mayHaveQueued =
+      remote.delivery === undefined ? remote.title === undefined : remote.delivery === "queued";
+    if (mayHaveQueued) return stopTaskThere;
     // An old result need not describe the Stop owed now. Older records only have the status.
     const pending = remote.pendingStop ?? (task.status === "cancelled" ? "task" : "thread");
     return pending === "task" ? stopTaskThere : stopThere;

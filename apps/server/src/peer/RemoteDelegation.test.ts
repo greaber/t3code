@@ -3124,6 +3124,7 @@ const cancelCases = [
   "older than the page",
   "parent Stop",
   "repeated parent Stop before delivery",
+  "parent Stop after an offline cancellation on an older server",
 ] as const;
 
 const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
@@ -3228,10 +3229,32 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
           threadId: remoteId,
         })
         .pipe(Effect.andThen(box_.orchestrator.getThreadProjection(remoteId)));
-      if (scenario === "parent Stop" || scenario === "repeated parent Stop before delivery") {
+      const upgraded = scenario === "parent Stop after an offline cancellation on an older server";
+      if (
+        scenario === "parent Stop" ||
+        scenario === "repeated parent Stop before delivery" ||
+        upgraded
+      ) {
         const repeated = scenario === "repeated parent Stop before delivery";
         const resumeFollower = yield* Deferred.make<void>();
-        if (repeated) yield* Ref.set(beforeFollow, Deferred.await(resumeFollower));
+        if (repeated || upgraded) yield* Ref.set(beforeFollow, Deferred.await(resumeFollower));
+        if (upgraded) {
+          yield* a.threads.dispatch({
+            type: "delegated_task.remote.complete",
+            parentThreadId,
+            commandId: CommandId.make("command:cancel:while-offline"),
+            taskId: queuedTask.id,
+            status: "cancelled",
+            result: "Cancelled.",
+          });
+          // Older servers saved the cancellation without the delivery or pending Stop fields.
+          const sql = Context.get(database, SqlClient.SqlClient);
+          yield* sql`
+            UPDATE orchestration_v2_projection_subagents
+            SET payload_json = json_remove(payload_json, '$.remoteChild.delivery', '$.remoteChild.pendingStop')
+            WHERE thread_id = ${parentThreadId}
+          `;
+        }
         yield* a.threads.stopDelegatedTasks({
           threadId: parentThreadId,
           commandId: CommandId.make("command:stop:while-queued"),
@@ -3241,11 +3264,11 @@ const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
             threadId: parentThreadId,
             commandId: CommandId.make("command:stop:while-queued-again"),
           });
-          yield* Deferred.succeed(resumeFollower, undefined);
         }
+        yield* Deferred.succeed(resumeFollower, undefined);
         yield* stoppedThere(a, delegated.taskId, repeated ? 2 : 1);
         yield* stoppedThere(a, busySent.taskId!, repeated ? 1 : null);
-        yield* stoppedThere(a, queuedTask.id, repeated ? 1 : null);
+        yield* stoppedThere(a, queuedTask.id, repeated || upgraded ? 1 : null);
         const resumed = yield* resume;
         expect(resumed.runs.find((run) => run.id === busySent.runId)?.status).toBe("interrupted");
         expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
