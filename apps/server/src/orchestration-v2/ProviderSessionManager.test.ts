@@ -3380,11 +3380,16 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
       // Output on the retry's thread proves the provider is alive, so a new window starts.
       yield* offerOutput(threadId);
       yield* TestClock.adjust("1 minute");
+      // Only activity since waking can extend the fresh stall window.
+      yield* TestClock.adjust("5 minutes");
+      yield* offerOutput(threadId);
+      yield* host.sleep;
       // Another thread's output lets the timer start its next wait and does not count.
       yield* offerOutput(ThreadId.make("thread-provider-session-manager-retry-stall-other"));
       yield* TestClock.adjust("15 minutes");
       assert.equal((yield* Ref.get(state)).interruptCount, 0);
       yield* TestClock.adjust("1 minute");
+      assert.equal((yield* Ref.get(state)).interruptCount, 1);
       yield* Deferred.await(interrupted);
       yield* Queue.offer(adapterQueue!, {
         type: "turn_item.updated",

@@ -62,5 +62,6 @@ test("Opening a failed thread keeps its sidebar status", WEB, async ({ t3, app, 
   await screen.getByRole("button", /^Other task,/).tap();
   await screen.getByRole("heading", "Other task").waitFor();
   await app.screenshot("visited-failure");
+  await expect(screen.getByText("Failed", { exact: true })).toBeVisible();
   await expect(screen.getByRole("button", /^New checkout, Failed,/)).toBeVisible();
 });

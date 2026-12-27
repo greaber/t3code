@@ -14838,7 +14838,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           );
         }
-        if (response === "closed") yield* host.sleep;
+        if (response === "closed") {
+          yield* TestClock.adjust("5 minutes");
+          yield* host.sleep;
+        }
         yield* TestClock.adjust("9 minutes");
         assert.lengthOf(harness.terminalEvents(), 0);
         yield* TestClock.adjust("1 minute");
@@ -19014,7 +19017,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("releases the silence watch once Claude answers each request", () =>
+  it.effect("releases retry and silence watches once Claude answers each request", () =>
     Effect.gen(function* () {
       // Counts pending sleeps of the silence watch: each one holds the whole turn context.
       const clock = yield* Clock.Clock;
@@ -19056,6 +19059,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             session_id: WAKE_NATIVE_SESSION,
           }),
         );
+        yield* offerApiRetry(harness, "00000000-0000-4000-8000-0000000007af");
         for (let index = 1; index <= 5; index++) {
           yield* harness.offerAndWait(
             claudeSdkFrame({
@@ -19076,7 +19080,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             }),
           );
         }
-        assert.strictEqual(pendingWatches, 0, "answered requests left silence watches running");
+        assert.strictEqual(pendingWatches, 0, "answered requests left watches running");
       }).pipe(Effect.provideService(Clock.Clock, countingClock));
     }).pipe(
       Effect.provide(

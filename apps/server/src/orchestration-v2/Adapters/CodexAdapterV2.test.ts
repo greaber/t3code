@@ -8687,9 +8687,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       }
       if (outcome === "stall") {
         assert.equal((yield* Queue.take(milestones)).type, "turn_item.updated");
-        yield* TestClock.adjust(10 * 60_000 - 1_000);
+        // The two seconds spent backing off count toward the same ten-minute retry window.
+        yield* TestClock.adjust(10 * 60_000 - 2_000 - 1_000);
         assert.isEmpty(harness.terminalEvents());
         yield* TestClock.adjust("1 second");
+        assert.lengthOf(harness.terminalEvents(), 1);
       }
       yield* harness.awaitTerminal(1);
       if (outcome === "new-run") {
@@ -11282,8 +11284,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             willRetry: true,
             error: {
               message: `Reconnecting... ${attempt}/5`,
-              additionalDetails: "exceeded retry limit, last status: 429 Too Many Requests",
-              codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } },
+              additionalDetails:
+                attempt === 1
+                  ? "Connection failed: error sending request"
+                  : "exceeded retry limit, last status: 429 Too Many Requests",
+              codexErrorInfo: {
+                responseStreamDisconnected: { httpStatusCode: attempt === 1 ? null : 429 },
+              },
             },
           },
         },

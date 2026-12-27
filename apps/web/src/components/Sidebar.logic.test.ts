@@ -361,7 +361,6 @@ describe("sidebar run outcomes", () => {
     const opened = { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
     expect(resolveSidebarFolderDot([opened])).toBe("failed");
     expect(hasUnseenCompletion(opened)).toBe(false);
-    // A runtime failure without a failed run has no date, so a visit cannot settle it.
     expect(resolveSidebarFolderDot([{ ...opened, latestRun: null }])).toBe("failed");
   });
 
@@ -684,7 +683,7 @@ describe("resolveThreadStatusPill", () => {
     ).toMatchObject({ label: "Failed" });
   });
 
-  it("keeps the failed pill after the thread is opened", () => {
+  it("drops the failed pill once the failure has been seen", () => {
     expect(
       resolveThreadStatusPill({
         thread: {
@@ -695,7 +694,7 @@ describe("resolveThreadStatusPill", () => {
           runtime: { ...baseThread.runtime, status: "failed", activeRunId: null },
         },
       }),
-    ).toMatchObject({ label: "Failed" });
+    ).toBeNull();
   });
 });
 

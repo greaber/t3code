@@ -616,7 +616,10 @@ private fun ThreadRowCard(
         it <= System.currentTimeMillis() && it > (thread.lastVisitedAt ?: 0L) &&
             it > (thread.sidebar.completedAt ?: 0L)
     } == true
-    val failed = thread.runtime == "failed" && !woke && row.shelf != Shelf.Settled && row.shelf != Shelf.Archived
+    val failed = thread.runtime == "failed" && !woke && when (row.shelf) {
+        Shelf.Settled, Shelf.Archived, Shelf.Snoozed, Shelf.Offline -> false
+        else -> true
+    }
     val borderColor = when {
         attention -> T3Colors.Warning.copy(alpha = 0.65f)
         isLive -> T3Colors.Accent.copy(alpha = 0.45f)

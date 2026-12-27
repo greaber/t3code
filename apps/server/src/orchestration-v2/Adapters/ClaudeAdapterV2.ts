@@ -5,7 +5,7 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
-import { waitForProviderInactivity } from "../providerInactivity.ts";
+import { clearProviderRetryWatch, waitForProviderInactivity } from "../providerInactivity.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import { CLAUDE_GROUP_WATCH_SCRIPT } from "../../process/claudeGroupWatch.ts";
@@ -6101,6 +6101,7 @@ function formatClaudeUsageLimitWait(waitMs: number): string {
 }
 
 interface ActiveClaudeTurnContext {
+  retryWatch?: Fiber.Fiber<unknown> | undefined;
   retryBudgetFailure?: OrchestrationV2ProviderFailure;
   // Set when the prompt starts or a request goes out; cleared by the turn's next frame.
   unansweredRequestSince?: DateTime.Utc | undefined;
@@ -7999,6 +8000,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (providerRetry === undefined) {
             return;
           }
+          yield* clearProviderRetryWatch(context);
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CLAUDE_PROVIDER,
@@ -8038,6 +8040,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
           },
         );
+
+        // Shares the session span. Only a timeout that fires needs its own span.
+        const watchProviderRetry = Effect.fnUntraced(function* (
+          context: ActiveClaudeTurnContext,
+          startedAt: DateTime.Utc,
+        ) {
+          context.retryWatch = yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
+            Effect.andThen(
+              failExpiredProviderRetry(context, startedAt).pipe(Effect.forkIn(sessionScope)),
+            ),
+            Effect.forkIn(sessionScope),
+          );
+        });
 
         // Partial messages are on, so a started prompt or a sent request streams within seconds.
         // A gateway can hold the request open without ever letting the CLI time out and retry.
@@ -11315,6 +11330,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
           }
 
+          yield* clearProviderRetryWatch(input.context);
           const providerRetry = yield* Ref.modify(providerRetries, (current) => {
             const retry = current.get(input.context.providerTurnId);
             if (retry === undefined) {
@@ -13322,6 +13338,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               updated.set(context.providerTurnId, state);
               return updated;
             });
+            if (previous === undefined) yield* watchProviderRetry(context, state.startedAt);
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CLAUDE_PROVIDER,
@@ -13340,12 +13357,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 updatedAt,
               }),
             });
-            if (previous === undefined) {
-              yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
-                Effect.andThen(failExpiredProviderRetry(context, state.startedAt)),
-                Effect.forkIn(sessionScope),
-              );
-            }
             return;
           }
 
@@ -17121,10 +17132,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const retry =
             turn === null ? undefined : (yield* Ref.get(providerRetries)).get(turn.providerTurnId);
           if (turn !== null && retry !== undefined)
-            yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
-              Effect.andThen(failExpiredProviderRetry(turn, retry.startedAt)),
-              Effect.forkIn(sessionScope),
-            );
+            yield* watchProviderRetry(turn, retry.startedAt);
           // Claude has listed what it still waits for. It withdrew the rest while no server was reading.
           yield* Effect.sleep("5 seconds").pipe(
             Effect.andThen(Effect.suspend(() => closeWithdrawnRequests(saved.updates))),

@@ -8,7 +8,7 @@ import {
 } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
-import { waitForProviderInactivity } from "../providerInactivity.ts";
+import { clearProviderRetryWatch, waitForProviderInactivity } from "../providerInactivity.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import {
   mcpToolPresentation,
@@ -1744,6 +1744,7 @@ const matchesParkedValue = (saved: unknown, current: unknown) =>
   Equal.equals(saved, parkedValue(current));
 
 interface ActiveCodexTurnContext {
+  retryWatch?: Fiber.Fiber<unknown> | undefined;
   promptPending?: boolean;
   /** Set when an earlier continuation started before the initial user prompt was recorded. */
   unrecordedUserPrompt?: boolean;
@@ -1801,6 +1802,8 @@ interface ActiveCodexTurnContext {
 }
 
 interface ActiveCodexProviderRetry {
+  // A continuation inherits the awake retry budget. The row keeps its original start time.
+  readonly budget: { sinceMs: number };
   readonly context?: ActiveCodexTurnContext;
   /** Retry row carried into a continuation turn for UI continuity, not new turn failure evidence. */
   readonly carriedOver?: true;
@@ -3692,6 +3695,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (providerRetry === undefined) {
             return;
           }
+          yield* clearProviderRetryWatch(context);
           context.recoveredProviderRetries = (context.recoveredProviderRetries ?? 0) + 1;
           if (context.cyberPolicyRecovery !== undefined && !context.cyberPolicyRecovery.recorded) {
             context.cyberPolicyRecovery.modelOutputObserved = true;
@@ -7003,6 +7007,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               retry,
               failure,
               startedAt: previous?.startedAt ?? updatedAt,
+              budget: previous?.budget ?? { sinceMs: DateTime.toEpochMillis(updatedAt) },
               itemOrdinal,
             };
             yield* Ref.update(providerRetries, (current) => {
@@ -7012,8 +7017,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             });
             // One timer per native retry episode. Later notices update the failure, not the deadline.
             if (previous === undefined || previous.carriedOver) {
-              yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
-                Effect.andThen(failStalledProviderRetry(context, state.startedAt)),
+              context.retryWatch = yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS, {
+                sinceMs: state.budget.sinceMs,
+                onWake: (nowMs) => {
+                  state.budget.sinceMs = nowMs;
+                },
+              }).pipe(
+                Effect.andThen(
+                  failStalledProviderRetry(context, state.startedAt).pipe(Effect.forkIn(scope)),
+                ),
                 Effect.forkIn(scope, { startImmediately: true }),
               );
             }
@@ -8725,6 +8737,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   },
                 };
               }
+              yield* clearProviderRetryWatch(input.context);
               input.context.fileChangeKindsByItem.clear();
               const providerRetry = yield* Ref.modify(providerRetries, (current) => {
                 const retry = current.get(input.context.providerTurnId);
@@ -9318,6 +9331,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   (yield* resolveItemOrdinal(context, codexFailureItemKey(context))),
                 id: previous === undefined ? codexFailureItemId(context) : previous.id,
                 startedAt: previous?.startedAt ?? now,
+                budget: previous?.budget ?? { sinceMs: DateTime.toEpochMillis(now) },
               };
               yield* Ref.update(providerRetries, (current) =>
                 new Map(current).set(context.providerTurnId, state),

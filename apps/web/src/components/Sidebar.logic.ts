@@ -1345,7 +1345,7 @@ export function resolveThreadStatusPill(input: {
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) return waiting;
 
   // A failed run goes to the inbox even while background work holds the thread.
-  if (thread.runtime?.status === "failed" || thread.latestRun?.status === "failed") {
+  if (hasUnseenRunFailure(thread)) {
     return {
       label: msg("Failed"),
       colorClass: "text-red-600 dark:text-red-300/90",
