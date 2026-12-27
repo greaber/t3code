@@ -195,6 +195,18 @@ describe("handoff budget", () => {
     });
     assert.equal(omittedTool?.text, "Tool: t3-code.pull_request_read\nOutput: [omitted]");
 
+    const redactedSecretTool = historicalMessageWithToolActivity({
+      ...base,
+      status: "completed",
+      type: "dynamic_tool",
+      toolName: "t3-code.tool_call",
+      input: { name: "request_secret", arguments: { value: "SUPER_SECRET_TOKEN" } },
+      output: { secretRef: "sec_123" },
+    });
+    assert.equal(redactedSecretTool?.text, "Tool: t3-code.tool_call\nDetails: [redacted]");
+    assert.notInclude(redactedSecretTool!.text, "SUPER_SECRET_TOKEN");
+    assert.notInclude(redactedSecretTool!.text, "sec_123");
+
     const subagentItem = {
       ...base,
       status: "completed" as const,

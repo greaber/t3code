@@ -158,6 +158,36 @@ export const HANDOFF_COMMAND_OUTPUT_CHARS = 2_000;
 const HANDOFF_TOOL_INPUT_CHARS = 600;
 const HANDOFF_TOOL_OUTPUT_CHARS = 2_000;
 
+const SENSITIVE_HANDOFF_TOOL_KEYS = new Set(["requestsecret", "t3mcpserverupdate", "scheduletask"]);
+
+function normalizeHandoffToolKey(toolName: string): string {
+  const base = toolName.split(/\.|__/u).at(-1) ?? toolName;
+  return base.toLowerCase().replaceAll(/[\s_-]/g, "");
+}
+
+function isSensitiveHandoffTool(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
+): boolean {
+  const rawName = item.toolName ?? "";
+  const rawKey = rawName === "" ? "" : normalizeHandoffToolKey(rawName);
+  if (SENSITIVE_HANDOFF_TOOL_KEYS.has(rawKey)) return true;
+  if (
+    rawKey === "toolcall" &&
+    item.input !== null &&
+    typeof item.input === "object" &&
+    !Array.isArray(item.input)
+  ) {
+    const wrapped = Reflect.get(item.input, "name");
+    if (
+      typeof wrapped === "string" &&
+      SENSITIVE_HANDOFF_TOOL_KEYS.has(normalizeHandoffToolKey(wrapped))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function truncateHandoffHead(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const end = maxChars;
@@ -238,11 +268,15 @@ function formatHistoricalMessage(
       if (item.title && item.title !== rawName) {
         lines.push(`Title: ${truncateHandoffHead(item.title, HANDOFF_TOOL_INPUT_CHARS)}`);
       }
-      const inputSummary = formatHandoffValue(item.input, HANDOFF_TOOL_INPUT_CHARS);
-      if (inputSummary !== null) lines.push(`Input: ${inputSummary}`);
-      const outputSummary = formatHandoffValue(item.output, HANDOFF_TOOL_OUTPUT_CHARS);
-      if (outputSummary !== null) lines.push(`Output: ${outputSummary}`);
-      else if (item.outputOmitted) lines.push("Output: [omitted]");
+      if (isSensitiveHandoffTool(item)) {
+        lines.push("Details: [redacted]");
+      } else {
+        const inputSummary = formatHandoffValue(item.input, HANDOFF_TOOL_INPUT_CHARS);
+        if (inputSummary !== null) lines.push(`Input: ${inputSummary}`);
+        const outputSummary = formatHandoffValue(item.output, HANDOFF_TOOL_OUTPUT_CHARS);
+        if (outputSummary !== null) lines.push(`Output: ${outputSummary}`);
+        else if (item.outputOmitted) lines.push("Output: [omitted]");
+      }
       text = lines.join("\n");
       break;
     }

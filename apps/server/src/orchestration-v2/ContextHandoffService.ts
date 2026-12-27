@@ -57,8 +57,6 @@ export interface ContextHandoffServiceV2Shape {
     readonly createdAt: DateTime.Utc;
     /** The target model's window when known; preparation keeps no more history than it can use. */
     readonly modelContextWindow?: number | undefined;
-    /** Opt-in compact serialization for dynamic_tool, subagent, and web_search items. */
-    readonly includeToolActivity?: boolean;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   readonly prepareForkDelta: (input: {
     readonly sourceThreadId: ThreadId;

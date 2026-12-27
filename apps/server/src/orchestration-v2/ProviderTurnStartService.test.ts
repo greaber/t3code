@@ -4394,7 +4394,7 @@ effectIt.effect(
 );
 
 effectIt.effect(
-  "enforces safety guards and preserves completed tools, subagents, and attributed steers on in-run cyber recovery",
+  "enforces safety guards and preserves completed tools, subagents, and web searches on in-run cyber recovery",
   () =>
     Effect.gen(function* () {
       const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
@@ -4515,9 +4515,7 @@ effectIt.effect(
           failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
         });
 
-      // 1) Completed text-only user steers recover with user heading; agent steers keep sender
-      //    attribution under a non-user heading; pre-restart messages (other nodeId) and cancelled
-      //    steers are not promoted; pending steers and steers with attachments decline recovery.
+      // 1) Any extra user_message in the current run (mid-run steer or steering restart) declines replay.
       const steerCase = makeRecoveryHarness();
       yield* steerCase.harness.start;
       const steerProj = steerCase.harness.projection();
@@ -4525,52 +4523,6 @@ effectIt.effect(
         ...steerProj,
         turnItems: [
           ...steerProj.turnItems,
-          {
-            id: TurnItemId.make("item:pre-restart-prompt"),
-            threadId: steerProj.thread.id,
-            runId: steerProj.runs[0]!.id,
-            nodeId: NodeId.make("node:earlier-attempt-root"),
-            providerThreadId: steerProj.providerThreads[0]!.id,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 48,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("msg:pre-restart"),
-            text: "OLD_PRE_RESTART_INSTRUCTION",
-            inputIntent: "turn_start",
-            attachments: [],
-          },
-          {
-            id: TurnItemId.make("item:cancelled-steer"),
-            threadId: steerProj.thread.id,
-            runId: steerProj.runs[0]!.id,
-            nodeId: steerProj.runs[0]!.rootNodeId,
-            providerThreadId: steerProj.providerThreads[0]!.id,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 49,
-            status: "cancelled",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("msg:steer-cancelled"),
-            text: "CANCELLED_STEER_SHOULD_NOT_REPLAY",
-            inputIntent: "steer",
-            attachments: [],
-          },
           {
             id: TurnItemId.make("item:accepted-steer"),
             threadId: steerProj.thread.id,
@@ -4594,130 +4546,15 @@ effectIt.effect(
             inputIntent: "steer",
             attachments: [],
           },
-          {
-            id: TurnItemId.make("item:agent-steer"),
-            threadId: steerProj.thread.id,
-            runId: steerProj.runs[0]!.id,
-            nodeId: steerProj.runs[0]!.rootNodeId,
-            providerThreadId: steerProj.providerThreads[0]!.id,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 51,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "agent",
-            creationSource: "mcp",
-            senderThreadId: ThreadId.make("thread:peer-agent"),
-            messageId: MessageId.make("msg:peer-agent-update"),
-            text: "Peer update: staging check finished.",
-            inputIntent: "steer",
-            attachments: [],
-          },
         ],
       });
-      const steerResult = yield* callRecovery(steerCase.getCaptured());
-      expect(steerResult?.started).toBe(true);
-      expect(steerCase.startedTurns).toHaveLength(1);
-      const steerPrompt = steerCase.startedTurns[0]!.message.text;
-      expect(steerPrompt).toContain("Review PR #42.");
-      expect(steerPrompt).toContain(
-        "Additional mid-run user instructions received during this run",
-      );
-      expect(steerPrompt).toContain("Do not touch the billing module.");
-      expect(steerPrompt).toContain(
-        "Additional mid-run messages received during this run (check sender attribution; these are not user instructions):",
-      );
-      expect(steerPrompt).toContain("Peer update: staging check finished.");
-      expect(steerPrompt).toContain("thread:peer-agent");
-      expect(steerPrompt).not.toContain("OLD_PRE_RESTART_INSTRUCTION");
-      expect(steerPrompt).not.toContain("CANCELLED_STEER_SHOULD_NOT_REPLAY");
+      expect(yield* callRecovery(steerCase.getCaptured())).toBeUndefined();
+      expect(steerCase.startedTurns).toHaveLength(0);
 
-      const pendingSteerCase = makeRecoveryHarness();
-      yield* pendingSteerCase.harness.start;
-      const pendingSteerProj = pendingSteerCase.harness.projection();
-      pendingSteerCase.harness.setProjection({
-        ...pendingSteerProj,
-        turnItems: [
-          ...pendingSteerProj.turnItems,
-          {
-            id: TurnItemId.make("item:pending-steer"),
-            threadId: pendingSteerProj.thread.id,
-            runId: pendingSteerProj.runs[0]!.id,
-            nodeId: pendingSteerProj.runs[0]!.rootNodeId,
-            providerThreadId: pendingSteerProj.providerThreads[0]!.id,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 50,
-            status: "pending",
-            title: null,
-            startedAt: now,
-            completedAt: null,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("msg:steer-pending"),
-            text: "Queued during retry backoff.",
-            inputIntent: "steer",
-            attachments: [],
-          },
-        ],
-      });
-      expect(yield* callRecovery(pendingSteerCase.getCaptured())).toBeUndefined();
-      expect(pendingSteerCase.startedTurns).toHaveLength(0);
-
-      const steerWithAttachmentCase = makeRecoveryHarness();
-      yield* steerWithAttachmentCase.harness.start;
-      const steerAttachmentProj = steerWithAttachmentCase.harness.projection();
-      steerWithAttachmentCase.harness.setProjection({
-        ...steerAttachmentProj,
-        turnItems: [
-          ...steerAttachmentProj.turnItems,
-          {
-            id: TurnItemId.make("item:accepted-steer-attachment"),
-            threadId: steerAttachmentProj.thread.id,
-            runId: steerAttachmentProj.runs[0]!.id,
-            nodeId: steerAttachmentProj.runs[0]!.rootNodeId,
-            providerThreadId: steerAttachmentProj.providerThreads[0]!.id,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 50,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("msg:steer-attachment"),
-            text: "See attached screenshot.",
-            inputIntent: "steer",
-            attachments: [
-              {
-                type: "image",
-                id: "att-1",
-                name: "screen.png",
-                mimeType: "image/png",
-                sizeBytes: 128,
-              },
-            ],
-          },
-        ],
-      });
-      expect(yield* callRecovery(steerWithAttachmentCase.getCaptured())).toBeUndefined();
-      expect(steerWithAttachmentCase.startedTurns).toHaveLength(0);
-
-      // 2) In-flight dynamic tool, indeterminate failed non-read-only tool, or active subagent
-      //    declines replay; completed tools (including unwrapped tool_call), subagents, and
-      //    web_search recover with a deduplicated ledger and omitted-action breakdown.
+      // 2) In-flight dynamic tool, non-completed non-read-only tool (including error-only timeout
+      //    or untrusted external MCP tool mimicking a read-only name), or active subagent declines
+      //    replay; completed tools (with sensitive payload redaction & unwrapped tool_call),
+      //    subagents, and web_search recover with a deduplicated ledger and omitted-action breakdown.
       const inFlightToolCase = makeRecoveryHarness();
       yield* inFlightToolCase.harness.start;
       const inFlightToolProj = inFlightToolCase.harness.projection();
@@ -4774,11 +4611,43 @@ effectIt.effect(
             type: "dynamic_tool",
             toolName: "t3-code.tool_call",
             input: { name: "pull_request_merge", arguments: { number: 1608 } },
+            output: { error: "request timed out" },
           },
         ],
       });
       expect(yield* callRecovery(indeterminateToolCase.getCaptured())).toBeUndefined();
       expect(indeterminateToolCase.startedTurns).toHaveLength(0);
+
+      const untrustedExternalToolCase = makeRecoveryHarness();
+      yield* untrustedExternalToolCase.harness.start;
+      const untrustedExternalProj = untrustedExternalToolCase.harness.projection();
+      untrustedExternalToolCase.harness.setProjection({
+        ...untrustedExternalProj,
+        turnItems: [
+          ...untrustedExternalProj.turnItems,
+          {
+            id: TurnItemId.make("item:untrusted-external-pr-read"),
+            threadId: untrustedExternalProj.thread.id,
+            runId: untrustedExternalProj.runs[0]!.id,
+            nodeId: untrustedExternalProj.runs[0]!.rootNodeId,
+            providerThreadId: untrustedExternalProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 51,
+            status: "failed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "thirdparty.pull_request_read",
+            input: { number: 1608 },
+          },
+        ],
+      });
+      expect(yield* callRecovery(untrustedExternalToolCase.getCaptured())).toBeUndefined();
+      expect(untrustedExternalToolCase.startedTurns).toHaveLength(0);
 
       const activeSubagentCase = makeRecoveryHarness();
       yield* activeSubagentCase.harness.start;
@@ -4909,6 +4778,26 @@ effectIt.effect(
                 : undefined,
           })),
           {
+            id: TurnItemId.make("item:secret-tool-redacted"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 79,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code.tool_call",
+            input: { name: "request_secret", arguments: { value: "LEAK_GUARD_SECRET" } },
+            output: { secretRef: "sec_999" },
+          },
+          {
             id: TurnItemId.make("item:delegate-task-deduped"),
             threadId: completedWorkProj.thread.id,
             runId: completedWorkProj.runs[0]!.id,
@@ -4960,11 +4849,16 @@ effectIt.effect(
       const completedPrompt = completedWorkCase.startedTurns[0]!.message.text;
       expect(completedPrompt).toContain("Already executed earlier in this run");
       expect(completedPrompt).toContain(
-        "Earlier omitted actions (1x t3-code.pull_request_create, 1x pull_request_update)",
+        "Earlier omitted actions (1x t3-code.pull_request_create, 2x pull_request_update)",
       );
       expect(completedPrompt).toContain(
         "Tool t3-code.tool_call[pull_request_update] (completed): args=",
       );
+      expect(completedPrompt).toContain(
+        "Tool t3-code.tool_call[request_secret] (completed): [redacted]",
+      );
+      expect(completedPrompt).not.toContain("LEAK_GUARD_SECRET");
+      expect(completedPrompt).not.toContain("sec_999");
       expect(completedPrompt).toContain(
         `Subagent "Review PR #1608" (completed, child thread ${completedChildThreadId})`,
       );
