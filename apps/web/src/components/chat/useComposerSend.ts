@@ -81,7 +81,11 @@ import {
   outboxSendDecision,
   type OutboxMessage,
 } from "../../threadOutbox.logic";
-import { enqueueInterruptedTurn, threadOutboxStore } from "../../threadOutboxDelivery";
+import {
+  enqueueOutboxTurn,
+  releaseOutboxPreviews,
+  threadOutboxStore,
+} from "../../threadOutboxDelivery";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -513,7 +517,6 @@ export function useComposerSend(input: ComposerSendInput) {
       isServerThread &&
       activeEnvironmentWillConnect &&
       (activeEnvironmentUnavailable ||
-        navigator.onLine === false ||
         !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope));
     if (
       (waitingForConnection
@@ -558,13 +561,18 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     // A cold start can show a cached thread before IndexedDB has returned its waiting messages.
-    if (isServerThread && !waitingForConnection) await threadOutboxStore.loaded.catch(() => {});
+    if (isServerThread && !waitingForConnection && !threadOutboxStore.getState().initialized) {
+      sendInFlightRef.current = true;
+      await threadOutboxStore.load().catch(() => {});
+      sendInFlightRef.current = false;
+    }
     const isTurn =
       isServerThread &&
       sendCtx !== undefined &&
       sendCtx.multipleModelSelections === null &&
       (keepsDraft || !queuedRunEdit.isEditing) &&
       sideChatCommand === null &&
+      (freshSessionAvailable || !isClearComposerCommand(promptAtSend)) &&
       parseCodexFeedbackCommand(promptAtSend) === null &&
       sendCtx.shownPendingApprovalIds.length === 0 &&
       !answeringQuestion;
@@ -884,7 +892,11 @@ export function useComposerSend(input: ComposerSendInput) {
       ? null
       : (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null);
     const promptForSend = withReplyReference(draftPrompt, replyTo);
-    if (warnStrandedThreadContext(promptForSend, composerThreadContexts)) return;
+    if (
+      outboxDecision !== "queue" &&
+      warnStrandedThreadContext(promptForSend, composerThreadContexts)
+    )
+      return;
     if (queuedRunEdit.isEditing && !keepsDraft) {
       // A queued message stays in its thread, so saving `/side` would send it to main.
       if (!directAnnotation && parseSideChatCommand(promptAtSend)) {
@@ -1106,7 +1118,7 @@ export function useComposerSend(input: ComposerSendInput) {
     if (outboxDecision === "queue" && outboxMessage) {
       const finishWatching = keepsDraft ? null : watchComposerSendEdits(composerDraftTarget);
       sendInFlightRef.current = true;
-      const saved = await settlePromise(() => threadOutboxStore.getState().enqueue(outboxMessage));
+      const saved = await settlePromise(() => enqueueOutboxTurn(outboxMessage));
       sendInFlightRef.current = false;
       const draftStatus = finishWatching?.();
       if (saved._tag === "Failure") {
@@ -1120,6 +1132,7 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
       if (draftStatus === "ready") {
+        releaseOutboxPreviews(outboxMessage);
         clearComposerDraftContent(composerDraftTarget);
         if (isCurrentRouteThread()) {
           promptRef.current = "";
@@ -1862,7 +1875,7 @@ export function useComposerSend(input: ComposerSendInput) {
           error: squashAtomCommandFailure(failure),
         }) === "retry"
       ) {
-        const saved = await settlePromise(() => enqueueInterruptedTurn(recoverable));
+        const saved = await settlePromise(() => enqueueOutboxTurn(recoverable));
         if (saved._tag === "Success") {
           if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
           failure = null;

@@ -1,7 +1,10 @@
 import { MessageId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 
-import { browserThreadOutboxStorage as storage } from "./threadOutboxStorage";
+import {
+  browserThreadOutboxStorage as storage,
+  readStoredOutboxMessage,
+} from "./threadOutboxStorage";
 
 it("moves waiting text into IndexedDB once without changing retry IDs or unblocking refusals", async () => {
   const key = "t3code:thread-outbox:v1";
@@ -23,7 +26,11 @@ it("moves waiting text into IndexedDB once without changing retry IDs or unblock
     expect(await storage.load()).toContainEqual(message);
     expect(localStorage.getItem(key)).toBeNull();
     expect(await storage.load()).toContainEqual(message);
-    await storage.remove(message.messageId);
+    await storage.updateFailure(message.messageId, null);
+    expect(await readStoredOutboxMessage(message.messageId)).toEqual({ ...message, failure: null });
+    expect(await storage.remove(message.messageId)).toEqual({ ...message, failure: null });
+    await storage.updateFailure(message.messageId, "Too late");
+    expect(await readStoredOutboxMessage(message.messageId)).toBeUndefined();
     expect(await storage.load()).not.toContainEqual(message);
   } finally {
     localStorage.removeItem(key);

@@ -4,6 +4,9 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { threadContextsOutsideEnvironment } from "@t3tools/shared/composerContextReferences";
+import * as Effect from "effect/Effect";
+import { AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
 import { useStore } from "zustand";
 
@@ -16,20 +19,21 @@ import {
   readEnvironmentScope,
   readEnvironmentScopeDenied,
 } from "./state/session";
-import { threadEnvironment } from "./state/threads";
+import { environmentShell, environmentSnapshotAtom } from "./state/shell";
+import { threadEnvironment, threadFamilies } from "./state/threads";
 import {
   createThreadOutboxStore,
   startThreadOutboxDelivery,
   type ThreadOutboxState,
 } from "./threadOutbox";
 import { type OutboxMessage } from "./threadOutbox.logic";
-import { browserThreadOutboxStorage } from "./threadOutboxStorage";
+import { browserThreadOutboxStorage, readStoredOutboxMessage } from "./threadOutboxStorage";
 import { toastManager } from "./components/ui/toast";
 
 const storageError = () => m(msg("Could not update waiting messages on this device."));
 export const threadOutboxStore = createThreadOutboxStore(browserThreadOutboxStorage, storageError);
 
-void threadOutboxStore.loaded.catch(() => {
+void threadOutboxStore.load().catch(() => {
   toastManager.add({ type: "error", title: storageError() });
 });
 
@@ -37,14 +41,14 @@ export function useThreadOutbox<T>(selector: (state: ThreadOutboxState) => T): T
   return useStore(threadOutboxStore, selector);
 }
 
-function releasePreviews(message: OutboxMessage) {
+export function releaseOutboxPreviews(message: OutboxMessage) {
   for (const image of message.snapshot?.images ?? []) {
     if (image.previewUrl.startsWith("blob:")) URL.revokeObjectURL(image.previewUrl);
   }
 }
 
-/** Optimistic previews can be revoked as soon as the user leaves the thread. */
-export async function enqueueInterruptedTurn(message: OutboxMessage) {
+/** Composer edits and optimistic rows own their own preview URLs. */
+export async function enqueueOutboxTurn(message: OutboxMessage) {
   const snapshot = message.snapshot;
   const waiting = snapshot
     ? {
@@ -61,17 +65,18 @@ export async function enqueueInterruptedTurn(message: OutboxMessage) {
   try {
     await threadOutboxStore.getState().enqueue(waiting);
   } catch (error) {
-    releasePreviews(waiting);
+    releaseOutboxPreviews(waiting);
     throw error;
   }
 }
 
 export async function takeOutboxMessage(message: OutboxMessage) {
   const state = threadOutboxStore.getState();
-  if (state.busy.includes(message.messageId) || !state.messages.includes(message)) return false;
-  if (!(await state.remove(message.messageId))) return false;
-  releasePreviews(message);
-  return true;
+  if (state.busy.includes(message.messageId) || !state.messages.includes(message)) return undefined;
+  const removed = await state.remove(message.messageId);
+  if (!threadOutboxStore.getState().messages.some((entry) => entry.messageId === message.messageId))
+    releaseOutboxPreviews(message);
+  return removed;
 }
 
 export async function discardOutboxMessage(message: OutboxMessage) {
@@ -92,13 +97,67 @@ function isConnected(environmentId: EnvironmentId) {
     environment?.entry.enabled === true &&
     environment.connection.phase === "connected" &&
     environment.serverConfig !== null &&
+    appAtomRegistry.get(environmentShell.statusAtom(environmentId)) === "live" &&
     (readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
       readEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope))
   );
 }
 
+async function checkThreadSettings(message: OutboxMessage) {
+  const { environmentId, threadId } = message;
+  const currentThread = () =>
+    appAtomRegistry
+      .get(environmentSnapshotAtom(environmentId))
+      ?.threads.find((thread) => thread.id === threadId);
+  let thread = currentThread();
+  if (!thread) {
+    // Older settled threads and children can be absent from a synchronized shell.
+    threadFamilies.refresh(appAtomRegistry, environmentId, threadId);
+    const family = await Effect.runPromise(
+      AtomRegistry.getResult(appAtomRegistry, threadFamilies.familyAtom(environmentId, threadId), {
+        suspendOnWaiting: true,
+      }),
+    );
+    thread = currentThread() ?? family.threads.find((entry) => entry.id === threadId);
+  }
+  if (!thread) throw new Error(m(msg("This thread is no longer available.")));
+  // Existing turns inherit the server's settings. Never overwrite another device's changes.
+  if (
+    thread.runtimeMode !== message.runtimeMode ||
+    thread.interactionMode !== message.interactionMode
+  ) {
+    throw new Error(m(msg("Thread settings changed. Edit this message and send it again.")));
+  }
+}
+
+async function checkLinkedThreads(message: OutboxMessage) {
+  const { environmentId, snapshot } = message;
+  if (!snapshot?.threadContexts.length) return;
+  const external = threadContextsOutsideEnvironment({
+    text: snapshot.messageText,
+    records: snapshot.threadContexts,
+    environmentId,
+    linkedEnvironments: new Map(),
+  });
+  if (!external.length) return;
+  const { peerLinkEnvironment, offersLinkedEnvironmentsAtom } = await import("./state/peerLinks");
+  if (appAtomRegistry.get(offersLinkedEnvironmentsAtom(environmentId))) {
+    const atom = peerLinkEnvironment.names({ environmentId, input: {} });
+    appAtomRegistry.refresh(atom);
+    const { links } = await Effect.runPromise(
+      AtomRegistry.getResult(appAtomRegistry, atom, { suspendOnWaiting: true }),
+    );
+    if (
+      external.every((record) => links.some((link) => link.environmentId === record.environmentId))
+    )
+      return;
+  }
+  throw new Error(m(msg("Attached thread is on another machine")));
+}
+
 async function prepareMessage(message: OutboxMessage) {
   const { environmentId, snapshot, text, messageId } = message;
+  await checkLinkedThreads(message);
   const base = { messageId, role: "user" as const, text };
   if (!snapshot) return { ...base, attachments: [] };
   const {
@@ -127,8 +186,8 @@ async function prepareMessage(message: OutboxMessage) {
   };
 }
 
-export function startAppThreadOutboxDelivery(): void {
-  startThreadOutboxDelivery({
+export function startAppThreadOutboxDelivery() {
+  return startThreadOutboxDelivery({
     store: threadOutboxStore,
     isConnected,
     subscribeConnection: (environmentId, onChange) => {
@@ -140,7 +199,9 @@ export function startAppThreadOutboxDelivery(): void {
         environmentSession.sessionStateAtom(environmentId),
         onChange,
       );
+      const shell = appAtomRegistry.subscribe(environmentShell.statusAtom(environmentId), onChange);
       return () => {
+        shell();
         connection();
         session();
       };
@@ -150,10 +211,18 @@ export function startAppThreadOutboxDelivery(): void {
       if (readEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope)) {
         throw new Error(m(msg("This connection cannot change threads.")));
       }
-      const prepared = await prepareMessage(message).catch((error: unknown) => {
-        if (!isConnected(environmentId)) return null;
-        throw error;
-      });
+      const stored = await readStoredOutboxMessage(message.messageId);
+      if (!stored) return { ok: true };
+      if (stored.failure !== null) throw new Error(stored.failure);
+      const prepared = await prepareMessage(stored)
+        .then(async (turn) => {
+          await checkThreadSettings(stored);
+          return turn;
+        })
+        .catch((error: unknown) => {
+          if (!isConnected(environmentId)) return null;
+          throw error;
+        });
       if (
         !prepared ||
         !isConnected(environmentId) ||
@@ -193,7 +262,7 @@ export function startAppThreadOutboxDelivery(): void {
     },
     onDelivered: (message) => {
       releaseDraftAttachments(message.snapshot?.attachments ?? []);
-      releasePreviews(message);
+      releaseOutboxPreviews(message);
     },
     describeError: (error) => (error instanceof Error ? error.message : "The server refused it."),
   });

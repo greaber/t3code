@@ -46,7 +46,13 @@ function setup() {
       saved.set(message.messageId, message);
     },
     remove: async (id: MessageId) => {
+      const message = saved.get(id);
       saved.delete(id);
+      return message;
+    },
+    updateFailure: async (id: MessageId, failure: string | null) => {
+      const message = saved.get(id);
+      if (message) saved.set(id, { ...message, failure });
     },
   };
   const store = createThreadOutboxStore(storage, () => "storage failed");
@@ -159,6 +165,15 @@ describe("thread outbox delivery", () => {
     }
   });
 
+  it("recovers from a transient failure reading the queue at startup", async () => {
+    const { storage, store, stop } = setup();
+    vi.spyOn(storage, "load").mockRejectedValueOnce(new Error("could not open"));
+    await expect(store.load()).rejects.toThrow("could not open");
+    await store.getState().enqueue(outboxMessage("a"));
+    expect(store.getState().messages).toEqual([outboxMessage("a")]);
+    stop();
+  });
+
   it("does not publish an unsaved message or send it on reconnect", async () => {
     const { storage, store, sends, connect, stop } = setup();
     vi.spyOn(storage, "save").mockRejectedValueOnce(new Error("quota"));
@@ -198,7 +213,7 @@ describe("thread outbox delivery", () => {
     stop();
 
     const reopened = createThreadOutboxStore(storage, () => "storage failed");
-    await reopened.loaded;
+    await reopened.load();
     expect(reopened.getState().messages).toEqual([message]);
   });
 });

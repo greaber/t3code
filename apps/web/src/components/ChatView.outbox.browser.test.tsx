@@ -1,5 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { CommandId, MessageId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
@@ -12,7 +13,7 @@ import "~/components/ChatView";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
-import { threadOutboxStore } from "~/threadOutboxDelivery";
+import { startAppThreadOutboxDelivery, threadOutboxStore } from "~/threadOutboxDelivery";
 import {
   ENVIRONMENT_ID,
   disconnectFakeEnvironment,
@@ -55,6 +56,31 @@ it("shows a message sent while disconnected in the thread until it is edited bac
     router: false,
   });
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+
+  // The fake server's thread runs with full access. A queued supervised send must not inherit it.
+  const stop = startAppThreadOutboxDelivery();
+  try {
+    await act(() =>
+      threadOutboxStore.getState().enqueue({
+        environmentId: ENVIRONMENT_ID,
+        threadId: thread.id,
+        messageId: MessageId.make("message:supervised"),
+        commandId: CommandId.make("command:supervised"),
+        modelSelection: thread.modelSelection!,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        text: "Ask before running",
+        draftText: "Ask before running",
+        failure: null,
+      }),
+    );
+    await expect.element(page.getByText(/Thread settings changed/)).toBeVisible();
+    await page.getByRole("button", { name: "Remove waiting message" }).click();
+    await expect.element(page.getByText(/Thread settings changed/)).not.toBeInTheDocument();
+  } finally {
+    stop();
+  }
 
   await page.getByRole("button", { name: "Reply to this response" }).first().click();
   const replyTo = useComposerDraftStore.getState().getComposerDraft(threadRef)?.replyTo;

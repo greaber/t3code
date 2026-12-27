@@ -260,7 +260,8 @@ export function QueuedRunsControl({
     editLatest(repeat) {
       const waiting = outboxQueued.at(-1);
       if (waiting && props.editingRunId === null) {
-        if (outboxBusy.includes(waiting.messageId)) return false;
+        if (props.editBlockedReason !== null || outboxBusy.includes(waiting.messageId))
+          return false;
         if (!repeat) props.onEditOutboxMessage(waiting);
         return true;
       }
@@ -365,6 +366,7 @@ export function QueuedRunsControl({
                   <OutboxMessageActions
                     message={item.outbox}
                     busy={outboxBusy.includes(item.outbox.messageId)}
+                    editBlocked={props.editBlockedReason !== null || props.editingRunId !== null}
                     environmentLabel={props.environmentLabel}
                     environmentConnected={props.environmentConnected}
                     onEdit={props.onEditOutboxMessage}
@@ -543,6 +545,7 @@ function outboxPreviewText(message: OutboxMessage) {
 
 function OutboxMessageActions(props: {
   readonly message: OutboxMessage;
+  readonly editBlocked: boolean;
   readonly busy: boolean;
   readonly environmentLabel: string;
   readonly environmentConnected: boolean;
@@ -582,7 +585,7 @@ function OutboxMessageActions(props: {
           size="icon-xs"
           variant="ghost-muted"
           aria-label={gt("Edit waiting message")}
-          disabled={busy}
+          disabled={busy || props.editBlocked}
           onClick={() => props.onEdit(message)}
         >
           <PencilIcon />

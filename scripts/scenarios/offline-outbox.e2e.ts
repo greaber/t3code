@@ -18,6 +18,19 @@ test(
       messages: ["first"],
     });
     await browser.addInitScript(() => {
+      const send = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function (body) {
+        if (sessionStorage.failUpload && body instanceof File && body.name === "notes.txt") {
+          sessionStorage.removeItem("failUpload");
+          XMLHttpRequest.prototype.send = send;
+          sessionStorage.failedUpload = "yes";
+          this.dispatchEvent(new ProgressEvent("error"));
+          return;
+        }
+        send.call(this, body);
+      };
+      // A local server can still be healthy when the OS reports no internet.
+      Object.defineProperty(navigator, "onLine", { get: () => false });
       const NativeWebSocket = window.WebSocket;
       window.WebSocket = class extends NativeWebSocket {
         override send(data: Parameters<WebSocket["send"]>[0]) {
@@ -74,16 +87,7 @@ test(
     await expect(waiting).toHaveCount(2);
     await app.screenshot("after-reload");
     await browser.evaluate(() => {
-      const send = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.send = function (body) {
-        if (body instanceof File && body.name === "notes.txt") {
-          XMLHttpRequest.prototype.send = send;
-          sessionStorage.failedUpload = "yes";
-          this.dispatchEvent(new ProgressEvent("error"));
-          return;
-        }
-        send.call(this, body);
-      };
+      sessionStorage.failUpload = "yes";
       sessionStorage.removeItem("holdConnection");
       window.dispatchEvent(new Event("online"));
       return null;
@@ -101,6 +105,7 @@ test(
     await composer.fill("Lost socket reply");
     await composer.press("Enter");
     await expect(waiting).toHaveCount(1);
+    expect(await browser.evaluate(() => sessionStorage.dropped)).toBe("yes");
     await browser.reload();
     await expect(waiting).toHaveCount(1);
     await browser.evaluate(() => {

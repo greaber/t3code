@@ -469,7 +469,7 @@ export interface ChatComposerProps {
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
   /** Messages wait in the outbox while the environment reconnects. */
-  environmentQueuesSends?: boolean;
+  queueEnvironmentLabel?: string | null;
 
   activePendingApproval: PendingApproval | null;
   pendingApprovals: PendingApproval[];
@@ -617,7 +617,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree,
     canSteer: threadCanSteer,
     environmentUnavailable,
-    environmentQueuesSends = false,
+    queueEnvironmentLabel = null,
     activePendingApproval: incomingPendingApproval,
     pendingApprovals,
     onHeldRequestIdsChange,
@@ -924,7 +924,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     maxFileAttachmentBytes,
   });
   const queuingTurn =
-    environmentQueuesSends && !questionAttachmentTarget && !isEditingQueuedMessage;
+    queueEnvironmentLabel !== null &&
+    !questionAttachmentTarget &&
+    shownPendingApprovalIds.length === 0 &&
+    !isEditingQueuedMessage;
   const fileCapabilityBlockReason =
     queuingTurn && !attachmentUploadsCapabilityKnown
       ? null
@@ -1450,7 +1453,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !composerDraftHasUserContent(composerDraft) &&
     !messageHasPreparingImages &&
     !isEditingQueuedMessage;
-  const environmentBlocksSend = environmentUnavailable !== null && !environmentQueuesSends;
+  const environmentBlocksSend =
+    (environmentUnavailable !== null || queueEnvironmentLabel !== null) && !queuingTurn;
   const providerBlocksSend = noProviderAvailable && !queuingTurn;
   const collapsedComposerPrimaryActionDisabled =
     phase === "running" ||
@@ -4499,11 +4503,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isSendHeld={composerSendHeld}
                     sendDisabledReason={primaryActionSendDisabledReason}
                     isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
-                    reconnectingEnvironmentLabel={
-                      environmentUnavailable !== null && queuingTurn
-                        ? environmentUnavailable.label
-                        : null
-                    }
+                    reconnectingEnvironmentLabel={queuingTurn ? queueEnvironmentLabel : null}
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={hasMessageToSend || voiceInputActive}
                     canResume={showResumeAction}

@@ -37,7 +37,20 @@ export type OutboxMessage = typeof TextMessage.Type & {
   readonly freshContext?: boolean;
 };
 
-const isOutboxMessage = Schema.is(TextMessage);
+const isTextMessage = Schema.is(TextMessage);
+
+function isOutboxMessage(value: unknown): value is OutboxMessage {
+  if (!isTextMessage(value)) return false;
+  const { snapshot } = value as OutboxMessage;
+  return (
+    snapshot === undefined ||
+    (Array.isArray(snapshot?.images) &&
+      snapshot.images.every((image) => image?.file instanceof Blob) &&
+      Array.isArray(snapshot.files) &&
+      Array.isArray(snapshot.attachments) &&
+      Array.isArray(snapshot.threadContexts))
+  );
+}
 
 export function decodeOutboxMessages(value: unknown): OutboxMessage[] {
   return Array.isArray(value) ? value.filter(isOutboxMessage) : [];

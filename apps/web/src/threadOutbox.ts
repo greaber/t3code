@@ -10,15 +10,17 @@ import {
 export interface ThreadOutboxStorage {
   readonly load: () => Promise<OutboxMessage[]>;
   readonly save: (message: OutboxMessage) => Promise<void>;
-  readonly remove: (id: MessageId) => Promise<void>;
+  readonly remove: (id: MessageId) => Promise<OutboxMessage | undefined>;
+  readonly updateFailure: (id: MessageId, failure: string | null) => Promise<void>;
 }
 
 export interface ThreadOutboxState {
+  readonly initialized: boolean;
   readonly messages: ReadonlyArray<OutboxMessage>;
   /** In-flight deliveries and storage changes cannot be edited. */
   readonly busy: ReadonlyArray<MessageId>;
   readonly enqueue: (message: OutboxMessage) => Promise<void>;
-  readonly remove: (messageId: MessageId) => Promise<boolean>;
+  readonly remove: (messageId: MessageId) => Promise<OutboxMessage | undefined>;
   readonly acknowledge: (messageId: MessageId) => Promise<void>;
   readonly setFailure: (messageId: MessageId, reason: string | null) => Promise<void>;
   readonly setBusy: (messageId: MessageId, busy: boolean) => void;
@@ -31,10 +33,11 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
     }));
   }
   const store = createStore<ThreadOutboxState>((set, get) => ({
+    initialized: false,
     messages: [],
     busy: [],
     enqueue: async (message) => {
-      await loaded;
+      await load();
       await storage.save(message);
       set(({ messages }) => ({
         messages: [...messages.filter((item) => item.messageId !== message.messageId), message],
@@ -50,25 +53,25 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
     },
     remove: async (id) => {
       const message = get().messages.find((item) => item.messageId === id);
-      if (!message) return false;
+      if (!message) return undefined;
       get().setBusy(id, true);
       try {
-        await storage.remove(id);
+        const removed = await storage.remove(id);
         set(({ messages }) => ({ messages: messages.filter((item) => item.messageId !== id) }));
+        return removed;
       } catch {
         markFailure(message, storageError());
-        return false;
+        return undefined;
       } finally {
         get().setBusy(id, false);
       }
-      return true;
     },
     setFailure: async (id, failure) => {
       const message = get().messages.find((item) => item.messageId === id);
       if (!message) return;
       get().setBusy(id, true);
       try {
-        await storage.save({ ...message, failure });
+        await storage.updateFailure(id, failure);
         markFailure(message, failure);
       } catch {
         markFailure(message, failure ?? storageError());
@@ -83,8 +86,16 @@ export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageErr
           : state.busy.filter((entry) => entry !== id),
       })),
   }));
-  const loaded = storage.load().then((messages) => store.setState({ messages }));
-  return Object.assign(store, { loaded });
+  let loading: Promise<void> | undefined;
+  const load = (): Promise<void> =>
+    (loading ??= storage.load().then(
+      (messages) => store.setState({ messages, initialized: true }),
+      (error: unknown) => {
+        loading = undefined;
+        throw error;
+      },
+    ));
+  return Object.assign(store, { load });
 }
 
 export type OutboxSendResult =
@@ -158,6 +169,7 @@ export function startThreadOutboxDelivery(input: {
     if (!stopped) {
       retryLater(message.messageId, () => {
         waiting.delete(message.messageId);
+        if (!store.getState().messages.includes(message)) retryAttempts.delete(message.messageId);
         pump();
       });
       waiting.add(message.messageId);
@@ -179,7 +191,7 @@ export function startThreadOutboxDelivery(input: {
       do {
         pumpAgain = false;
         pumpOnce();
-      } while (pumpAgain);
+      } while (pumpAgain && !stopped);
     } finally {
       pumping = false;
     }

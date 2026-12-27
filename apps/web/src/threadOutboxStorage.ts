@@ -1,3 +1,4 @@
+import type { MessageId } from "@t3tools/contracts";
 import { decodeOutboxMessages, type OutboxMessage } from "./threadOutbox.logic";
 import type { ThreadOutboxStorage } from "./threadOutbox";
 
@@ -23,7 +24,7 @@ async function transaction<A>(
   return new Promise<A>((resolve, reject) => {
     const request = run(tx.objectStore(STORE));
     tx.oncomplete = () => resolve(request.result);
-    tx.onabort = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -34,6 +35,11 @@ function legacyMessages(value: string) {
   } catch {
     return [];
   }
+}
+
+// Only a read after the write commits returns independent bytes for a File picked from disk.
+export function readStoredOutboxMessage(id: MessageId) {
+  return transaction<OutboxMessage | undefined>("readonly", (store) => store.get(id));
 }
 
 export const browserThreadOutboxStorage: ThreadOutboxStorage = {
@@ -48,7 +54,7 @@ export const browserThreadOutboxStorage: ThreadOutboxStorage = {
       });
       localStorage.removeItem(LEGACY_KEY);
     }
-    const messages = await transaction<OutboxMessage[]>("readonly", (store) => store.getAll());
+    const messages = decodeOutboxMessages(await transaction("readonly", (store) => store.getAll()));
     for (const { snapshot } of messages) {
       for (const image of snapshot?.images ?? []) {
         image.previewUrl = URL.createObjectURL(image.file);
@@ -60,6 +66,19 @@ export const browserThreadOutboxStorage: ThreadOutboxStorage = {
     await transaction("readwrite", (store) => store.put(message));
   },
   async remove(id) {
-    await transaction("readwrite", (store) => store.delete(id));
+    return transaction<OutboxMessage | undefined>("readwrite", (store) => {
+      const row = store.get(id);
+      store.delete(id);
+      return row;
+    });
+  },
+  async updateFailure(id, failure) {
+    await transaction("readwrite", (store) => {
+      const row: IDBRequest<OutboxMessage | undefined> = store.get(id);
+      row.onsuccess = () => {
+        if (row.result) store.put({ ...row.result, failure });
+      };
+      return row;
+    });
   },
 };

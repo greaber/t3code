@@ -498,6 +498,7 @@ export function prepareTurnAttachments(input: {
               detail: state.status === "failed" ? state.reason : m(msg("Upload failed")),
             });
           }
+          if (state?.status === "failed") throw new Error(state.reason);
           throw new Error(
             m(msg("Attachment ''{name}'' failed to upload.", { name: attachment.name })),
           );

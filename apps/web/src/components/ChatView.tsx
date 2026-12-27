@@ -1352,11 +1352,7 @@ export default function ChatView(props: ChatViewProps) {
     !operateDenied;
   const canSubmitMessage = canQueueLocally || (canOperateThread && !threadDetailLoading);
   const activeEnvironmentUnavailableState = (() => {
-    if (
-      (!activeEnvironmentUnavailable && !canQueueLocally) ||
-      !activeEnvironmentUnavailableLabel ||
-      !activeEnvironment
-    ) {
+    if (!activeEnvironmentUnavailable || !activeEnvironmentUnavailableLabel || !activeEnvironment) {
       return null;
     }
 
@@ -3375,7 +3371,8 @@ export default function ChatView(props: ChatViewProps) {
       .some((id) => id !== "" && !previousIds.has(id));
     if (hasNewMessage && timelineLiveFollowEnabled) scrollToEnd(true);
   }, [routeThreadKey, pendingGuestMessageKey, timelineLiveFollowEnabled, scrollToEnd]);
-  const editOutboxMessage = async (message: OutboxMessage) => {
+  const editOutboxMessage = async (waiting: OutboxMessage) => {
+    if (queuedRunEdit.isEditing || pendingUserInputs.length > 0) return;
     const draftStore = useComposerDraftStore.getState();
     if (composerDraftHasUserContent(draftStore.getComposerDraft(composerDraftTarget))) {
       toastManager.add(
@@ -3387,19 +3384,22 @@ export default function ChatView(props: ChatViewProps) {
       );
       return;
     }
-    if (!(await takeOutboxMessage(message))) return;
+    const message = await takeOutboxMessage(waiting);
+    if (!message) return;
     if (message.snapshot) {
       restoreComposerDraft(composerDraftTarget, message.snapshot);
     } else {
-      draftStore.setPrompt(composerDraftTarget, message.draftText);
+      const current = draftStore.getComposerDraft(composerDraftTarget)?.prompt;
+      draftStore.setPrompt(
+        composerDraftTarget,
+        current?.trim() ? `${current}\n\n${message.draftText}` : message.draftText,
+      );
     }
     if (message.freshContext) armFreshSession(routeThreadKey);
     if (currentRouteThreadKeyRef.current !== routeThreadKey) return;
-    promptRef.current = message.draftText;
-    composerRef.current?.resetCursorState({
-      cursor: message.draftText.length,
-      prompt: message.draftText,
-    });
+    const prompt = draftStore.getComposerDraft(composerDraftTarget)?.prompt ?? message.draftText;
+    promptRef.current = prompt;
+    composerRef.current?.resetCursorState({ cursor: prompt.length, prompt });
     scheduleComposerFocusStable();
   };
   const editOutboxMessageStable = useStableCallback(editOutboxMessage);
@@ -4165,7 +4165,9 @@ export default function ChatView(props: ChatViewProps) {
                                     : undefined
                                 }
                                 environmentUnavailable={activeEnvironmentUnavailableState}
-                                environmentQueuesSends={canQueueLocally}
+                                queueEnvironmentLabel={
+                                  canQueueLocally ? activeEnvironmentUnavailableLabel : null
+                                }
                                 activePendingApproval={activePendingApproval}
                                 pendingApprovals={pendingApprovals}
                                 onHeldRequestIdsChange={onHeldRequestIdsChange}
