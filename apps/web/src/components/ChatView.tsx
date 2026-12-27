@@ -238,7 +238,7 @@ import { shortcutLabelForCommand } from "../keybindings";
 import { cn } from "~/lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 import { stackedThreadToast, toastManager } from "./ui/toast";
-import { threadOutboxStore, useThreadOutbox } from "../threadOutboxDelivery";
+import { takeOutboxMessage, useThreadOutbox } from "../threadOutboxDelivery";
 import { environmentWillConnect, type OutboxMessage } from "../threadOutbox.logic";
 import { projectScriptIdFromCommand } from "~/projectScripts";
 import { newMessageId } from "~/lib/utils";
@@ -290,7 +290,7 @@ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../termina
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useEnvironmentQueryRefresh } from "../state/query";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
-import { useEnvironmentScope } from "~/state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { environmentThreadDetails, threadEnvironment } from "../state/threads";
@@ -435,7 +435,11 @@ import {
 } from "./chat/useSystemComposerBanners";
 import { useDraftHeroLayoutTransition } from "./chat/useDraftHeroLayoutTransition";
 import { useLocalDispatchState } from "./chat/useLocalDispatchState";
-import { draftFanoutSelectionsAtom, draftSendState } from "./chat/chatViewSend";
+import {
+  draftFanoutSelectionsAtom,
+  draftSendState,
+  restoreComposerDraft,
+} from "./chat/chatViewSend";
 import {
   isCompactCommandMessage,
   type LocalThreadErrorEntry,
@@ -1340,8 +1344,19 @@ export default function ChatView(props: ChatViewProps) {
       phase: activeEnvironment.connection.phase,
       enabled: activeEnvironment.entry.enabled,
     });
+  const operateDenied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope);
+  const canQueueLocally =
+    isServerThread &&
+    activeEnvironmentWillConnect &&
+    (activeEnvironmentUnavailable || !canOperateThread) &&
+    !operateDenied;
+  const canSubmitMessage = canQueueLocally || (canOperateThread && !threadDetailLoading);
   const activeEnvironmentUnavailableState = (() => {
-    if (!activeEnvironmentUnavailable || !activeEnvironmentUnavailableLabel || !activeEnvironment) {
+    if (
+      (!activeEnvironmentUnavailable && !canQueueLocally) ||
+      !activeEnvironmentUnavailableLabel ||
+      !activeEnvironment
+    ) {
       return null;
     }
 
@@ -3360,7 +3375,7 @@ export default function ChatView(props: ChatViewProps) {
       .some((id) => id !== "" && !previousIds.has(id));
     if (hasNewMessage && timelineLiveFollowEnabled) scrollToEnd(true);
   }, [routeThreadKey, pendingGuestMessageKey, timelineLiveFollowEnabled, scrollToEnd]);
-  const editOutboxMessage = (message: OutboxMessage) => {
+  const editOutboxMessage = async (message: OutboxMessage) => {
     const draftStore = useComposerDraftStore.getState();
     if (composerDraftHasUserContent(draftStore.getComposerDraft(composerDraftTarget))) {
       toastManager.add(
@@ -3372,9 +3387,15 @@ export default function ChatView(props: ChatViewProps) {
       );
       return;
     }
-    threadOutboxStore.getState().remove(message.messageId);
+    if (!(await takeOutboxMessage(message))) return;
+    if (message.snapshot) {
+      restoreComposerDraft(composerDraftTarget, message.snapshot);
+    } else {
+      draftStore.setPrompt(composerDraftTarget, message.draftText);
+    }
+    if (message.freshContext) armFreshSession(routeThreadKey);
+    if (currentRouteThreadKeyRef.current !== routeThreadKey) return;
     promptRef.current = message.draftText;
-    draftStore.setPrompt(composerDraftTarget, message.draftText);
     composerRef.current?.resetCursorState({
       cursor: message.draftText.length,
       prompt: message.draftText,
@@ -4019,11 +4040,7 @@ export default function ChatView(props: ChatViewProps) {
                               : null
                         }
                         canDismiss={canOperateThread}
-                        onSend={
-                          canOperateThread && !threadDetailLoading && !isSendBusy
-                            ? sendSuggestionStable
-                            : null
-                        }
+                        onSend={canSubmitMessage && !isSendBusy ? sendSuggestionStable : null}
                         onEdit={
                           canOperateThread &&
                           !queuedRunEdit.isEditing &&
@@ -4111,7 +4128,7 @@ export default function ChatView(props: ChatViewProps) {
                                 canResume={canResume}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
-                                  !canOperateThread
+                                  !canOperateThread && !canQueueLocally
                                     ? gt("This connection cannot change threads.")
                                     : (threadHandoffSendBlockReason(activeThreadShell, messages) ??
                                       (isEnvironmentChanging
@@ -4120,7 +4137,7 @@ export default function ChatView(props: ChatViewProps) {
                                           ? gt("Rewinding conversation")
                                           : feedbackUploading
                                             ? gt("Sending feedback")
-                                            : threadDetailLoading
+                                            : threadDetailLoading && !canQueueLocally
                                               ? gt("Messages loading")
                                               : worktreeSetupBlocksSend
                                                 ? gt("Preparing worktree")
@@ -4148,9 +4165,7 @@ export default function ChatView(props: ChatViewProps) {
                                     : undefined
                                 }
                                 environmentUnavailable={activeEnvironmentUnavailableState}
-                                environmentQueuesSends={
-                                  activeEnvironmentWillConnect && isServerThread
-                                }
+                                environmentQueuesSends={canQueueLocally}
                                 activePendingApproval={activePendingApproval}
                                 pendingApprovals={pendingApprovals}
                                 onHeldRequestIdsChange={onHeldRequestIdsChange}

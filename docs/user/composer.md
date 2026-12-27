@@ -23,9 +23,9 @@ Attach up to **100 files** per message:
 - **Images**: Up to 10 MiB each, 80 MiB total per message. HEIC/HEIF photos are converted to JPEG, and oversized photos are resized automatically.
 - **Other files (including videos)**: Up to 50 MiB each (subject to environment limits). Video attachments pass a file path; only [Antigravity](./providers-antigravity.md#skills-and-attachments) sends supported videos natively to Gemini models.
 
-Files upload to the environment's machine as soon as you attach them, and all uploads must finish before sending. Provider and model limits still apply. Files uploaded to an unsent draft stay on the environment for 30 days from when the draft was last opened. On web and desktop, the app also refreshes them about once a day while connected to that environment, so an unopened draft keeps its files while you use the app.
+When connected, files start uploading to the environment as soon as you attach them. The message reaches the server after all its files finish uploading. Provider and model limits still apply. Files uploaded to an unsent draft stay on the environment for 30 days from when the draft was last opened. On web and desktop, the app also refreshes them about once a day while connected to that environment, so an unopened draft keeps its files while you use the app.
 
-- **Web and desktop**: Drag, paste, or pick files. Reloading before an upload finishes requires re-attaching.
+- **Web and desktop**: Drag, paste, or pick files. If you reload with an unfinished upload in an unsent draft, you may need to attach it again.
 - **Mobile**: Pick files, share into T3 Code via the system share sheet, or drag images in Android split screen.
 
 In the desktop app, when the thread's environment runs on this computer, drag a
@@ -61,7 +61,9 @@ Slash commands (such as `/compact` or `/context`) wait for the current turn to f
 
 ## Send while disconnected
 
-On web and desktop, a text message you send to an existing thread while its environment is not connected (including while it first connects after the app starts) waits at the end of the thread, marked with the environment it is waiting for. Messages to an environment you switched off are not kept. Queued messages send automatically in order once the environment connects and survive reloading the app; use the pencil to move one back to the composer, or the X to drop it. If the server refuses it, it stays there with the reason until you retry or remove it. Messages with attachments or added context still need a connection to send.
+On web and desktop, press Send in an existing thread even while the environment is connecting. Your message waits at the end of the thread, including replies, attachments and added context. This device keeps it through reloads and sends waiting messages in order when the app is open and connected. Environments you switched off cannot accept new messages.
+
+Use the pencil to edit a waiting message or the X to remove it. If the server refuses a message, the reason appears beside it. Retry, edit or remove it to let later messages through.
 
 Mobile also keeps local copies of draft attachments so you can preview them and queue messages with attachments offline. Uploads resume on reconnect, and drafts/queued messages survive app restarts and T3 Connect sign-out (restored when signing back into the same account).
 

@@ -933,6 +933,12 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
         Effect.andThen(
           Effect.ignore(browserThreadTriageOutboxStore.clearEnvironment(environmentId)),
         ),
+        Effect.andThen(
+          Effect.tryPromise(async () => {
+            const { clearEnvironmentOutbox } = await import("../threadOutboxDelivery");
+            await clearEnvironmentOutbox(environmentId);
+          }).pipe(Effect.ignore),
+        ),
       );
     }),
   }),

@@ -56,21 +56,29 @@ it("shows a message sent while disconnected in the thread until it is edited bac
   });
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
 
+  await page.getByRole("button", { name: "Reply to this response" }).first().click();
+  const replyTo = useComposerDraftStore.getState().getComposerDraft(threadRef)?.replyTo;
+  expect(replyTo).toBeTruthy();
   await act(() => disconnectFakeEnvironment());
   const send = page.getByRole("button", { name: /^Send when .+ connects$/ });
   await act(() => useComposerDraftStore.getState().setPrompt(threadRef, "Wait for the link"));
   await send.click();
 
   // The message leaves the composer and waits, visibly, at the end of the thread.
-  await expect.element(page.getByText("Wait for the link")).toBeVisible();
+  await expect.element(page.getByText(/Wait for the link/)).toBeVisible();
   await expect.element(page.getByText(/^Sends when .+ connects$/)).toBeVisible();
   expect(threadOutboxStore.getState().messages.map((message) => message.draftText)).toEqual([
     "Wait for the link",
   ]);
 
+  expect(threadOutboxStore.getState().messages[0]?.snapshot?.replyTo).toEqual(replyTo);
   await page.getByRole("button", { name: "Edit waiting message" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Edit waiting message" }))
+    .not.toBeInTheDocument();
   await expect.element(page.getByText(/^Sends when .+ connects$/)).not.toBeInTheDocument();
   expect(threadOutboxStore.getState().messages).toEqual([]);
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.replyTo).toEqual(replyTo);
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe(
     "Wait for the link",
   );
