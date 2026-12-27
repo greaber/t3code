@@ -168,7 +168,7 @@ function truncateHandoffHead(text: string, maxChars: number): string {
 
 function formatHandoffValue(value: unknown, maxChars: number): string | null {
   if (value === null || value === undefined) return null;
-  let text: string;
+  let text: string | undefined;
   if (typeof value === "string") {
     text = value.trim();
   } else {
@@ -177,7 +177,7 @@ function formatHandoffValue(value: unknown, maxChars: number): string | null {
     } catch {
       text = String(value);
     }
-    if (text === "{}" || text === "[]") return null;
+    if (text === undefined || text === "{}" || text === "[]") return null;
   }
   if (text === "") return null;
   return truncateHandoffHead(text, maxChars);
@@ -191,8 +191,9 @@ export function limitCommandOutput(item: OrchestrationV2TurnItem): Orchestration
   return { ...item, output: `[truncated]\n${tail}` };
 }
 
-export function historicalMessage(
+function formatHistoricalMessage(
   item: OrchestrationV2TurnItem,
+  includeToolActivity: boolean,
 ): OrchestrationV2HistoricalMessage | null {
   let text: string;
   switch (item.type) {
@@ -231,9 +232,10 @@ export function historicalMessage(
       text = item.markdown;
       break;
     case "dynamic_tool": {
-      const name = item.toolName ?? item.title ?? "unknown";
-      const lines = [`Tool: ${name}`];
-      if (item.title && item.title !== name) {
+      if (!includeToolActivity) return null;
+      const rawName = item.toolName ?? item.title ?? "unknown";
+      const lines = [`Tool: ${truncateHandoffHead(rawName, HANDOFF_TOOL_INPUT_CHARS)}`];
+      if (item.title && item.title !== rawName) {
         lines.push(`Title: ${truncateHandoffHead(item.title, HANDOFF_TOOL_INPUT_CHARS)}`);
       }
       const inputSummary = formatHandoffValue(item.input, HANDOFF_TOOL_INPUT_CHARS);
@@ -245,6 +247,7 @@ export function historicalMessage(
       break;
     }
     case "subagent": {
+      if (!includeToolActivity) return null;
       const label = item.title ?? item.subagentId;
       const lines = [`Subagent: ${truncateHandoffHead(label, HANDOFF_TOOL_INPUT_CHARS)}`];
       if (item.childThreadId !== null) lines.push(`Child thread: ${item.childThreadId}`);
@@ -257,7 +260,10 @@ export function historicalMessage(
       break;
     }
     case "web_search": {
-      const lines = [`Web search: ${item.title ?? "search"}`];
+      if (!includeToolActivity) return null;
+      const lines = [
+        `Web search: ${truncateHandoffHead(item.title ?? "search", HANDOFF_TOOL_INPUT_CHARS)}`,
+      ];
       if (item.patterns?.length) {
         lines.push(
           `Queries: ${truncateHandoffHead(item.patterns.join("; "), HANDOFF_TOOL_INPUT_CHARS)}`,
@@ -292,6 +298,19 @@ export function historicalMessage(
     status: item.status,
     kind: item.type,
   };
+}
+
+export function historicalMessage(
+  item: OrchestrationV2TurnItem,
+): OrchestrationV2HistoricalMessage | null {
+  return formatHistoricalMessage(item, false);
+}
+
+/** Formats turn items including compact dynamic_tool, subagent, and web_search activity. */
+export function historicalMessageWithToolActivity(
+  item: OrchestrationV2TurnItem,
+): OrchestrationV2HistoricalMessage | null {
+  return formatHistoricalMessage(item, true);
 }
 
 function renderHistoricalMessage(message: OrchestrationV2HistoricalMessage): string {

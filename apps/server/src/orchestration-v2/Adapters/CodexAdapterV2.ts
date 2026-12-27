@@ -9231,7 +9231,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ) {
                     yield* Ref.update(providerRetries, (current) => {
                       const existing = current.get(context.providerTurnId);
-                      if (existing === undefined) return current;
+                      if (existing === undefined || existing.recoveryKind !== "cyberPolicy") {
+                        return current;
+                      }
                       const cappedMax = Math.min(
                         existing.retry.maxAttempts ?? existing.retry.attempt,
                         existing.retry.attempt,
