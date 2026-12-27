@@ -255,7 +255,7 @@ async function prepareMessage(message: OutboxMessage) {
                 attachments: snapshot.attachments,
                 usesAttachmentUploads: capabilities.supportsAttachmentUploads,
               }),
-            catch: (error) => error,
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           }),
         );
   return {
