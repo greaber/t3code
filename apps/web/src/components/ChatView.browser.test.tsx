@@ -280,7 +280,7 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   expect(badge.element()).toHaveTextContent("123");
   expect(badge.element()).not.toHaveTextContent("#");
   const prBadge = page.getByRole("link", { name: "PR #124, status pending" });
-  await expect.element(prBadge).toHaveTextContent("124");
+  await expect.element(prBadge).toHaveTextContent("#124");
   for (const control of [badge, prBadge]) {
     expect(control.element().querySelector("span")).toHaveClass(
       "contents",

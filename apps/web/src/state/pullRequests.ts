@@ -15,6 +15,7 @@ import {
   type PullRequestPendingEdit,
 } from "@t3tools/client-runtime/state/pull-requests";
 
+import { threadPullRequestOverview } from "../components/pullRequest/threadPullRequestOverview";
 export { newestPullRequestSummary };
 import {
   PullRequestListResult,
@@ -35,7 +36,6 @@ import {
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import {
-  resolveThreadPullRequestBadge,
   threadPullRequestKeyOf,
   visibleThreadPullRequests,
 } from "@t3tools/client-runtime/thread-pull-requests";
@@ -793,10 +793,9 @@ const threadPullRequestBadges = Atom.family((key: string) => {
     ReadonlyArray<ThreadPullRequestLink>,
   ];
   return Atom.make((get) =>
-    resolveThreadPullRequestBadge(
+    threadPullRequestOverview(
       links,
-      (link) =>
-        get(linkedThreadPullRequestSummaryAtom(environmentId, projectId, link)) ?? link.snapshot,
+      (link) => get(linkedThreadPullRequestSummaryAtom(environmentId, projectId, link))?.state,
     ),
   ).pipe(Atom.withEquality((previous, next) => JSON.stringify(previous) === JSON.stringify(next)));
 });

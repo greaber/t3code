@@ -75,6 +75,16 @@ Customize presets in **Settings → Threads → Snooze options** (durations like
 
 The server automatically links open PRs matching an unsettled thread's branch. On web/desktop, right-click any PR link in a thread and choose **Link to thread** or **Unlink from thread** to override it. Linked PRs participate in auto-settlement.
 
+On web and desktop, **#** marks a single PR number. When a thread has several PRs, the green count includes open PRs and drafts, and the purple count shows merges. A question mark marks PRs still waiting for status. Closed PRs appear in gray in the list and get a sidebar count when all are closed.
+
+Hover over the badge for a short list, or click the counts for all **Linked items**. Open work comes first. Stacked PRs stay together in dependency order. Hover over a title or focus its link to preview the description.
+
+## Review remaining work
+
+When an agent ends its reply with a **Remaining work** or **Optional follow-ups** list, expand the summary above the web or desktop composer. Select the follow-ups you want and choose **Draft follow-up**. Review or edit the draft before sending it. Settling keeps the report in the conversation.
+
+The summary reads the latest completed reply. Agents can use the Markdown headings `## Remaining work` and `## Optional follow-ups` with one bullet per item. A final line of `Ready to settle.` is the agent’s recommendation. It doesn’t change the thread’s status.
+
 ## Find and reference work
 
 - **Command palette** (`Cmd/Ctrl+K`): Searches threads across connected environments by title, branch, PR, project, and message contents (use `"exact phrase"` for exact matches; the palette shows the best few message matches). Sidebar search (web/desktop) and thread list search (mobile; `Cmd+K` on iPad with a keyboard) list every match, with **Search older messages** to load earlier history (up to 2,000 threads with matching messages).

@@ -2,6 +2,8 @@ import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+import { ThreadWorkReport } from "./chat/ThreadWorkReport";
+import { finalReportItem } from "./chat/threadWorkReport.logic";
 import { ThreadSuggestionCard } from "./chat/ThreadSuggestionCard";
 import { resolveComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
 import { readLocalApi } from "../localApi";
@@ -3406,6 +3408,19 @@ export default function ChatView(props: ChatViewProps) {
     scheduleComposerFocusStable();
   };
   const editSuggestionStable = useStableCallback(editSuggestion);
+  const reportItem =
+    serverProjection &&
+    serverThread &&
+    !isWorking &&
+    !threadDetailLoading &&
+    !queuedRunEdit.isEditing &&
+    !hasHeldQueuedRuns &&
+    !pendingBackgroundTasks.length &&
+    !pendingApprovals.length &&
+    !pendingUserInputs.length &&
+    !activeRuntime?.lastError
+      ? finalReportItem(serverProjection, serverThread, serverLatestRun)
+      : null;
   const onExpandTimelineImage = (preview: ExpandedImagePreview) => {
     openExpandedImagePreview(routeThreadKey, preview);
   };
@@ -3982,6 +3997,14 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {reportItem && activeThreadRef ? (
+                      <ThreadWorkReport
+                        key={reportItem}
+                        threadRef={activeThreadRef}
+                        itemId={reportItem}
+                        onEdit={canOperateThread ? editSuggestionStable : null}
+                      />
+                    ) : null}
                     {isServerThread && activeThreadRef !== null ? (
                       <ThreadSuggestionCard
                         key={activeThreadKey}

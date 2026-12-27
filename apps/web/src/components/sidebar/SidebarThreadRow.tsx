@@ -118,6 +118,7 @@ import {
   LINKED_ITEMS_PREVIEW_LIMIT,
   LinkedItemsOverflow,
   ThreadLinkBadge,
+  ThreadLinkNumber,
   ThreadPullRequestBadgeControl,
   ThreadPullRequestsMiniList,
   ThreadWorktreeIndicator,
@@ -1266,7 +1267,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     if (!props.isRouteThread) onThreadActivate(threadRef);
   };
   const prBadge =
-    prBadgeShape?.kind === "stack" || pr || currentLinkedPr ? (
+    prBadgeShape || pr || currentLinkedPr ? (
       <ThreadPullRequestBadgeControl
         render={<InlineButton />}
         badge={prBadgeShape}
@@ -1312,9 +1313,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           }}
         />
       }
-      Icon={issueStatus?.Icon ?? IssueGlyph.issue}
-      toneClassName={issueStatus?.toneClassName ?? "text-muted-foreground"}
-      text={issueCount === 1 ? firstIssue.displayKey.replace(/^#/, "") : `+${issueCount}`}
+      indicator={
+        <ThreadLinkNumber
+          Icon={issueStatus?.Icon ?? IssueGlyph.issue}
+          toneClassName={issueStatus?.toneClassName ?? "text-muted-foreground"}
+          text={issueCount === 1 ? firstIssue.displayKey.replace(/^#/, "") : `+${issueCount}`}
+        />
+      }
       side="right"
     >
       <ThreadDetailsIssueRows

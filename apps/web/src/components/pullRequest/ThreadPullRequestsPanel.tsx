@@ -1,9 +1,10 @@
-import { useAtomValue } from "@effect/atom-react";
-import { Atom } from "effect/reactivity";
+import { useEnvironmentQuery } from "~/state/query";
+import { pullRequestPanelReference } from "./usePullRequestDetail";
+import { pullRequestDescriptionPreview } from "./pullRequestMarkdown.logic";
+import { orderedPullRequestLines, pullRequestCountsLabel } from "./threadPullRequestOverview";
 import type {
   PullRequestRef,
   EnvironmentId,
-  PullRequestSummary,
   ScopedThreadRef,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
@@ -13,8 +14,6 @@ import {
 } from "@t3tools/client-runtime/source-control-clients";
 import {
   type PullRequestListLine,
-  pullRequestListLines,
-  resolveThreadPullRequestChains,
   visibleThreadPullRequests,
 } from "@t3tools/client-runtime/thread-pull-requests";
 import { canStartThreadPullRequestWatch } from "@t3tools/client-runtime/thread-pull-request-compatibility";
@@ -40,7 +39,8 @@ import { useClientSettings } from "~/hooks/useSettings";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import {
   linkedThreadPullRequestReference,
-  sharedPullRequestSummaryAtom,
+  pullRequestEnvironment,
+  useSharedThreadPullRequestBadge,
   useSharedPullRequestSummary,
 } from "~/state/pullRequests";
 import { usePullRequestIntentPrefetch } from "./usePullRequestIntentPrefetch";
@@ -106,6 +106,36 @@ function ChecksGlyph({
   );
 }
 
+function LinkedRequestPreview({
+  environmentId,
+  reference,
+  title,
+}: {
+  environmentId: EnvironmentId;
+  reference: PullRequestRef | null;
+  title: string;
+}) {
+  const { data } = useEnvironmentQuery(
+    reference === null
+      ? null
+      : pullRequestEnvironment.detail({
+          environmentId,
+          input: { ...pullRequestPanelReference(reference), allowStale: false },
+        }),
+  );
+  const description = data ? pullRequestDescriptionPreview(data.body, data.provider) : "";
+  return (
+    <div className="space-y-1">
+      <div className="line-clamp-2 font-medium">{data?.title ?? title}</div>
+      {description ? (
+        <div className="line-clamp-6 text-xs leading-relaxed text-muted-foreground">
+          {description}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function LinkRowImpl({
   line,
   threadRef,
@@ -139,6 +169,7 @@ function LinkRowImpl({
     restoreDetail: true,
   });
   const status = summary ?? snapshot;
+  const title = status?.title ?? link.repository;
   const isDraft = status?.isDraft ?? snapshot?.isDraft ?? false;
   const open = status === null || status.state === "open";
   const watching = link.watch !== undefined;
@@ -191,28 +222,42 @@ function LinkRowImpl({
           baseBranch={status.baseBranch}
         />
       )}
-      <a
-        href={link.url}
-        onClick={(event) => openPrLink(event, link.url, threadRef)}
-        // Outside drops use the URL; the composer uses this context-chip payload.
-        onDragStart={
-          snapshot === null
-            ? undefined
-            : (event) =>
-                event.dataTransfer.setData(
-                  COMPOSER_PULL_REQUEST_DRAG_TYPE,
-                  encodePullRequestDragPayload({
-                    number: link.number,
-                    title: snapshot.title,
-                    url: link.url,
-                    headBranch: snapshot.headBranch,
-                    baseBranch: snapshot.baseBranch,
-                    state: status?.state ?? snapshot.state,
-                    isDraft,
-                  }),
-                )
+      <SharedTooltipTrigger
+        side="left"
+        variant="glass"
+        className="w-80 max-w-[calc(100vw-2rem)] text-left whitespace-normal wrap-anywhere"
+        label={
+          <LinkedRequestPreview
+            title={title}
+            environmentId={threadRef.environmentId}
+            reference={reference}
+          />
         }
-        className="flex min-w-0 flex-1"
+        render={
+          <a
+            href={link.url}
+            onClick={(event) => openPrLink(event, link.url, threadRef)}
+            // Outside drops use the URL; the composer uses this context-chip payload.
+            onDragStart={
+              snapshot === null
+                ? undefined
+                : (event) =>
+                    event.dataTransfer.setData(
+                      COMPOSER_PULL_REQUEST_DRAG_TYPE,
+                      encodePullRequestDragPayload({
+                        number: link.number,
+                        title: snapshot.title,
+                        url: link.url,
+                        headBranch: snapshot.headBranch,
+                        baseBranch: snapshot.baseBranch,
+                        state: status?.state ?? snapshot.state,
+                        isDraft,
+                      }),
+                    )
+            }
+            className="flex min-w-0 flex-1"
+          />
+        }
       >
         <PullRequestRowLines
           number={
@@ -227,7 +272,7 @@ function LinkRowImpl({
               #{link.number}
             </SharedTooltipTrigger>
           }
-          title={snapshot?.title ?? link.repository}
+          title={title}
           signals={
             open || watching ? (
               <>
@@ -326,7 +371,7 @@ function LinkRowImpl({
           }
           updatedAt={snapshot?.updatedAt}
         />
-      </a>
+      </SharedTooltipTrigger>
       {actionEntry !== null ? (
         <PullRequestSpeedActions
           entry={actionEntry}
@@ -433,21 +478,6 @@ export function ThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
   return <EnabledThreadPullRequestsPanel threadRef={threadRef} />;
 }
 
-const linkedOpenCountAtom = Atom.family((key: string) => {
-  const [environmentId, entries] = JSON.parse(key) as [
-    EnvironmentId,
-    ReadonlyArray<readonly [PullRequestRef | null, PullRequestSummary["state"]]>,
-  ];
-  return Atom.make(
-    (get) =>
-      entries.filter(
-        ([reference, fallback]) =>
-          (get(sharedPullRequestSummaryAtom(environmentId, reference, true))?.state ?? fallback) ===
-          "open",
-      ).length,
-  );
-});
-
 function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThreadRef }) {
   const gt = useGT();
   const thread = useThreadShell(threadRef);
@@ -456,7 +486,13 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
   // Derive lines before later hooks to preserve compiler caching and avoid LegendList renders.
   const rawLinks = thread?.pullRequests ?? [];
   const links = visibleThreadPullRequests(rawLinks);
-  const lines = pullRequestListLines(resolveThreadPullRequestChains(rawLinks));
+  const resolve = useMessages();
+  const overview = useSharedThreadPullRequestBadge(
+    threadRef.environmentId,
+    thread?.projectId,
+    rawLinks,
+  );
+  const lines = orderedPullRequestLines(rawLinks, overview);
   const lastSynced = latestSyncedAt(links);
   const linkCount = links.length;
   const modifiers = useShortcutModifierState(true);
@@ -478,14 +514,6 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
             link,
           ),
     ]),
-  );
-  const openCount = useAtomValue(
-    linkedOpenCountAtom(
-      JSON.stringify([
-        threadRef.environmentId,
-        links.map((link) => [references.get(link) ?? null, link.snapshot?.state ?? "open"]),
-      ]),
-    ),
   );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const opensInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
@@ -625,12 +653,7 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
         />
         <footer className="flex items-center justify-between border-t border-border/60 px-2 py-1.5 text-2xs text-muted-foreground">
           <span>
-            {linkCount > 0
-              ? gt(
-                  "{openCount, plural, one {{openCount} open} other {{openCount} open}} · {linkCount, plural, one {{linkCount} linked} other {{linkCount} linked}}",
-                  { openCount, linkCount },
-                )
-              : null}
+            {overview ? pullRequestCountsLabel(overview, resolve) : null}
             {lastSynced ? (
               <>
                 {" · "}
