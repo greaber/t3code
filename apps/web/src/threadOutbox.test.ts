@@ -7,7 +7,6 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { createMemoryStorage } from "./lib/storage";
 import {
   createThreadOutboxStore,
   startThreadOutboxDelivery,
@@ -40,8 +39,26 @@ function outboxMessage(id: string, overrides: Partial<OutboxMessage> = {}): Outb
 }
 
 function setup() {
-  const storage = createMemoryStorage();
-  const store = createThreadOutboxStore(storage);
+  const saved = new Map<MessageId, OutboxMessage>();
+  const storage = {
+    load: async () => [...saved.values()],
+    save: async (message: OutboxMessage) => {
+      saved.set(message.messageId, message);
+    },
+    update: async (
+      id: MessageId,
+      change: (message: OutboxMessage) => OutboxMessage | undefined,
+    ) => {
+      const message = saved.get(id);
+      if (message) {
+        const next = change(message);
+        if (next) saved.set(id, next);
+        else saved.delete(id);
+      }
+      return message;
+    },
+  };
+  const store = createThreadOutboxStore(storage, () => "storage failed");
   const connected = new Set<EnvironmentId>();
   const listeners = new Map<EnvironmentId, () => void>();
   const sends: Array<{ message: OutboxMessage; finish: (result: OutboxSendResult) => void }> = [];
@@ -81,10 +98,10 @@ describe("thread outbox delivery", () => {
     const second = outboxMessage("bb");
     const otherThread = outboxMessage("c", { threadId: ThreadId.make("thread:b") });
     const otherEnvironment = outboxMessage("d", { environmentId: laptop });
-    store.getState().enqueue(second);
-    store.getState().enqueue(first);
-    store.getState().enqueue(otherThread);
-    store.getState().enqueue(otherEnvironment);
+    await store.getState().enqueue(second);
+    await store.getState().enqueue(first);
+    await store.getState().enqueue(otherThread);
+    await store.getState().enqueue(otherEnvironment);
     expect(sends).toHaveLength(0);
 
     connect(devbox, true);
@@ -114,8 +131,8 @@ describe("thread outbox delivery", () => {
       const { store, sends, connect, settle, stop } = setup();
       const first = outboxMessage("a");
       const second = outboxMessage("bb");
-      store.getState().enqueue(first);
-      store.getState().enqueue(second);
+      await store.getState().enqueue(first);
+      await store.getState().enqueue(second);
       connect(devbox, true);
 
       // The socket dropped mid-send: the server may or may not have the message.
@@ -125,6 +142,7 @@ describe("thread outbox delivery", () => {
         () => expect(vi.getTimerCount()).toBe(1),
       );
       expect(sends).toHaveLength(1);
+      expect(store.getState().busy).toEqual([]);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(sends).toHaveLength(2);
       expect(sends[1]!.message.commandId).toBe(first.commandId);
@@ -142,8 +160,78 @@ describe("thread outbox delivery", () => {
       await vi.advanceTimersByTimeAsync(60_000);
       expect(sends).toHaveLength(2);
 
-      store.getState().remove(first.messageId);
+      await store.getState().remove(first.messageId);
       expect(sends.at(-1)?.message.messageId).toBe(second.messageId);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("serializes dispatch against an edit or removal in another tab", async () => {
+    const { store, storage, stop } = setup();
+    const first = outboxMessage("a");
+    const second = outboxMessage("b");
+    await store.getState().enqueue(first);
+    await store.getState().enqueue(second);
+    const other = createThreadOutboxStore(storage, () => "storage failed");
+    await other.load();
+
+    // Removed during preparation: the original send must stop before dispatch.
+    expect(await other.getState().remove(first.messageId)).toEqual(first);
+    expect(await store.getState().beginDispatch(first.messageId)).toBe(false);
+
+    // Already dispatched: even a stale tab must not offer a fresh command for the same send.
+    expect(await store.getState().beginDispatch(second.messageId)).toBe(true);
+    expect(await other.getState().remove(second.messageId)).toBeUndefined();
+    expect(other.getState().messages[0]?.awaitingReceipt).toBe(true);
+    const reopened = createThreadOutboxStore(storage, () => "storage failed");
+    await reopened.load();
+    expect(await reopened.getState().remove(second.messageId)).toBeUndefined();
+    await reopened.getState().setFailure(second.messageId, "replay unavailable");
+    expect(await reopened.getState().remove(second.messageId)).toBeUndefined();
+    expect(await reopened.getState().remove(second.messageId, true)).toMatchObject({
+      failure: "replay unavailable",
+      awaitingReceipt: true,
+    });
+    stop();
+  });
+
+  it("recovers from a transient failure reading the queue at startup", async () => {
+    const { storage, store, stop } = setup();
+    vi.spyOn(storage, "load").mockRejectedValueOnce(new Error("could not open"));
+    await expect(store.load()).rejects.toThrow("could not open");
+    await store.getState().enqueue(outboxMessage("a"));
+    expect(store.getState().messages).toEqual([outboxMessage("a")]);
+    stop();
+  });
+
+  it("does not publish an unsaved message or send it on reconnect", async () => {
+    const { storage, store, sends, connect, stop } = setup();
+    vi.spyOn(storage, "save").mockRejectedValueOnce(new Error("quota"));
+    await expect(store.getState().enqueue(outboxMessage("a"))).rejects.toThrow("quota");
+    connect(devbox, true);
+    expect(store.getState().messages).toEqual([]);
+    expect(sends).toHaveLength(0);
+    stop();
+  });
+
+  it("retries only local cleanup when deletion fails after a receipt", async () => {
+    vi.useFakeTimers();
+    try {
+      const { storage, store, sends, connect, settle, stop } = setup();
+      const first = outboxMessage("a");
+      const second = outboxMessage("bb");
+      await store.getState().enqueue(first);
+      await store.getState().enqueue(second);
+      vi.spyOn(storage, "update").mockRejectedValueOnce(new Error("quota"));
+      connect(devbox, true);
+      await settle(0, { ok: true }, () => expect(vi.getTimerCount()).toBe(1));
+      expect(store.getState().messages).toEqual([second]);
+      expect(sends[1]?.message).toEqual(second);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await storage.load()).toEqual([second]);
+      expect(sends).toHaveLength(2);
       stop();
     } finally {
       vi.useRealTimers();
@@ -153,43 +241,23 @@ describe("thread outbox delivery", () => {
   it("keeps queued messages across a restart", async () => {
     const { storage, store, stop } = setup();
     const message = outboxMessage("a");
-    store.getState().enqueue(message);
+    await store.getState().enqueue(message);
     stop();
 
-    const reopened = createThreadOutboxStore(storage);
-    await vi.waitFor(() => expect(reopened.getState().messages).toEqual([message]));
+    const reopened = createThreadOutboxStore(storage, () => "storage failed");
+    await reopened.load();
+    expect(reopened.getState().messages).toEqual([message]);
   });
 });
 
 describe("outboxSendDecision", () => {
-  // unavailable, will connect, outbox waiting, plain text, provider available, catalog pending
   it.each([
-    ["queues plain text while reconnecting", true, true, false, true, true, false, "queue"],
-    [
-      "queues before the environment sends its providers",
-      true,
-      true,
-      false,
-      true,
-      false,
-      true,
-      "queue",
-    ],
-    ["rejects a provider the environment lacks", true, true, false, true, false, false, "reject"],
-    ["rejects attachments while reconnecting", true, true, false, false, true, false, "reject"],
-    ["rejects while switched off", true, false, false, true, true, false, "reject"],
-    [
-      "queues behind waiting messages once connected",
-      false,
-      false,
-      true,
-      true,
-      true,
-      false,
-      "queue",
-    ],
-    ["sends attachments directly once connected", false, false, true, false, true, false, "send"],
-    ["sends directly with nothing waiting", false, false, false, true, true, false, "send"],
+    // unavailable, will connect, waiting, ordinary turn, decision
+    ["queues any message while reconnecting", true, true, false, true, "queue"],
+    ["rejects a live action while reconnecting", true, true, false, false, "reject"],
+    ["rejects while switched off", true, false, false, true, "reject"],
+    ["queues behind waiting messages once connected", false, false, true, true, "queue"],
+    ["sends directly with nothing waiting", false, false, false, true, "send"],
   ] as const)(
     "%s",
     (
@@ -197,9 +265,7 @@ describe("outboxSendDecision", () => {
       environmentUnavailable,
       environmentWillConnect,
       threadHasOutboxMessages,
-      plainTextToServerThread,
-      providerAvailable,
-      providerCatalogPending,
+      isTurn,
       expected,
     ) => {
       expect(
@@ -207,9 +273,7 @@ describe("outboxSendDecision", () => {
           environmentUnavailable,
           environmentWillConnect,
           threadHasOutboxMessages,
-          plainTextToServerThread,
-          providerAvailable,
-          providerCatalogPending,
+          isTurn,
         }),
       ).toBe(expected);
     },

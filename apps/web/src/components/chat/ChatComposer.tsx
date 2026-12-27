@@ -1,8 +1,4 @@
-import {
-  forgetVoiceRecording,
-  readVoiceRecording,
-  saveVoiceRecording,
-} from "../../lib/voiceRecordingStore";
+import { forgetDraftFile, readDraftFile, saveDraftFile } from "../../lib/draftFileStore";
 import { copySnapshot } from "./copySnapshot";
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
@@ -410,8 +406,6 @@ export interface ChatComposerHandle {
     multipleModelSelections: ReadonlyArray<ModelSelection> | null;
     providerAvailable: boolean;
     providerSendBlockReason: string | null;
-    /** The environment has not sent its providers yet, so none can be selected. */
-    providerCatalogPending: boolean;
     selectedProvider: ProviderDriverKind;
     selectedModel: string;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
@@ -470,8 +464,8 @@ export interface ChatComposerProps {
     readonly label: string;
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
-  /** Plain messages wait in the outbox while the environment reconnects. */
-  environmentQueuesSends?: boolean;
+  /** Messages wait in the outbox while the environment reconnects. */
+  queueEnvironmentLabel?: string | null;
 
   activePendingApproval: PendingApproval | null;
   pendingApprovals: PendingApproval[];
@@ -619,7 +613,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree,
     canSteer: threadCanSteer,
     environmentUnavailable,
-    environmentQueuesSends = false,
+    queueEnvironmentLabel = null,
     activePendingApproval: incomingPendingApproval,
     pendingApprovals,
     onHeldRequestIdsChange,
@@ -925,15 +919,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     supportsAttachmentUploads,
     maxFileAttachmentBytes,
   });
-  const fileCapabilityBlockReason = fileAttachmentCapabilityBlockReason(
-    {
-      files: composerFiles,
-      attachmentUploadsCapabilityKnown,
-      supportsAttachmentUploads,
-      maxFileAttachmentBytes,
-    },
-    m,
-  );
+  const queuingTurn =
+    queueEnvironmentLabel !== null &&
+    !questionAttachmentTarget &&
+    shownPendingApprovalIds.length === 0 &&
+    !isEditingQueuedMessage;
+  const fileCapabilityBlockReason =
+    queuingTurn && !attachmentUploadsCapabilityKnown
+      ? null
+      : fileAttachmentCapabilityBlockReason(
+          {
+            files: composerFiles,
+            attachmentUploadsCapabilityKnown,
+            supportsAttachmentUploads,
+            maxFileAttachmentBytes,
+          },
+          m,
+        );
   const attachmentBlockReason =
     (questionAttachmentTarget &&
     !supportsQuestionAttachments &&
@@ -941,7 +943,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? gt("Update this server to send files with question answers")
       : null) ??
     fileCapabilityBlockReason ??
-    (supportsAttachmentUploads
+    (supportsAttachmentUploads || queuingTurn
       ? needsReattachFileCount > 0
         ? needsReattachFileCount === 1
           ? gt("Attach the interrupted file again or remove it")
@@ -993,9 +995,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const cancel = () => {
       cancelled = true;
     };
-    // In-app recordings keep their bytes in IndexedDB, so a reload restores them instead of asking to reattach.
+    // Voice notes and files moved from the outbox can restore their bytes after a reload.
     for (const file of composerFiles.filter(composerFileNeedsReattach)) {
-      void readVoiceRecording(file).then((recovered) => {
+      void readDraftFile(file).then((recovered) => {
         if (!cancelled && recovered) {
           restoreComposerDraftFileBytes(attachmentDraftTarget, file.id, recovered);
         }
@@ -1081,7 +1083,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
-  const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
+  const providerCatalogPending = noProviderAvailable && (!providerCatalogKnown || queuingTurn);
   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
   const providerSetupInstanceId = noProviderAvailable
     ? (unavailableProviderInstanceId ??
@@ -1447,11 +1449,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !composerDraftHasUserContent(composerDraft) &&
     !messageHasPreparingImages &&
     !isEditingQueuedMessage;
-  const environmentBlocksSend = environmentUnavailable !== null && !environmentQueuesSends;
-  // Until the environment connects it has sent no providers, and a text message can still wait.
-  const providerBlocksSend =
-    noProviderAvailable &&
-    !(environmentUnavailable !== null && environmentQueuesSends && providerCatalogPending);
+  const environmentBlocksSend =
+    (environmentUnavailable !== null || queueEnvironmentLabel !== null) && !queuingTurn;
+  const providerBlocksSend = noProviderAvailable && !queuingTurn;
   const collapsedComposerPrimaryActionDisabled =
     phase === "running" ||
     isSendBusy ||
@@ -1974,11 +1974,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     for (const fileId of attachmentChanges.filesToRemove) {
       const file = composerFiles.find((candidate) => candidate.id === fileId);
-      if (file?.mimeType === "audio/wav") {
-        // Keep Undo in memory without leaving deleted recordings on disk.
-        if (!retained.recordings.has(fileId))
-          retained.recordings.set(fileId, readVoiceRecording(file));
-        forgetVoiceRecording(fileId);
+      if (file) {
+        // Keep Undo in memory without leaving deleted files on disk.
+        if (!retained.recordings.has(fileId)) retained.recordings.set(fileId, readDraftFile(file));
+        forgetDraftFile(fileId);
       }
       removeComposerDraftFile(attachmentDraftTarget, fileId);
     }
@@ -1994,7 +1993,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             !getComposerDraft(attachmentDraftTarget)?.files.some((item) => item.id === id)
           )
             return;
-          saveVoiceRecording(id, file);
+          saveDraftFile(id, file);
           restoreComposerDraftFileBytes(attachmentDraftTarget, id, file);
         });
       }
@@ -2192,7 +2191,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             );
             if (!committedIds.includes(id))
               throw new Error(gt("Could not finish voice recording."));
-            saveVoiceRecording(id, file);
+            saveDraftFile(id, file);
           },
           // The route, not the draft target: a queued-message edit has a draft id but no route.
           open: () =>
@@ -2600,7 +2599,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return false;
     }
-    if (submissionBlocked || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+    if (
+      submissionBlocked ||
+      (!queuingTurn && !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
+    ) {
       event?.preventDefault();
       return false;
     }
@@ -3887,7 +3889,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           multipleModelSelections !== null ||
           (!noProviderAvailable && providerSendBlockReason === null),
         providerSendBlockReason,
-        providerCatalogPending,
         selectedProvider,
         selectedModel,
         selectedProviderModels,
@@ -3955,7 +3956,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       setMultipleModelSelections,
       routeKind,
       noProviderAvailable,
-      providerCatalogPending,
       providerSendBlockReason,
       selectedPromptEffort,
       selectedProvider,
@@ -4498,11 +4498,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isSendHeld={composerSendHeld}
                     sendDisabledReason={primaryActionSendDisabledReason}
                     isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
-                    reconnectingEnvironmentLabel={
-                      environmentUnavailable !== null && environmentQueuesSends
-                        ? environmentUnavailable.label
-                        : null
-                    }
+                    reconnectingEnvironmentLabel={queuingTurn ? queueEnvironmentLabel : null}
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={hasMessageToSend || voiceInputActive}
                     canResume={showResumeAction}

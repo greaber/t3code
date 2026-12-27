@@ -11,9 +11,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import type { ComposerSendSnapshot } from "./components/ChatView.logic";
 
 /** A message written while its environment was unreachable, sent once it connects. */
-export const OutboxMessage = Schema.Struct({
+const TextMessage = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
   messageId: MessageId,
@@ -30,9 +31,28 @@ export const OutboxMessage = Schema.Struct({
   /** Why the server refused it; a refused message waits for the user. */
   failure: Schema.NullOr(Schema.String),
 });
-export type OutboxMessage = typeof OutboxMessage.Type;
+export type OutboxMessage = typeof TextMessage.Type & {
+  /** Old text-only entries have no composer snapshot. */
+  readonly snapshot?: ComposerSendSnapshot;
+  readonly freshContext?: boolean;
+  /** A dispatch may already have reached the server. Only its original command can be retried. */
+  readonly awaitingReceipt?: boolean;
+};
 
-const isOutboxMessage = Schema.is(OutboxMessage);
+const isTextMessage = Schema.is(TextMessage);
+
+function isOutboxMessage(value: unknown): value is OutboxMessage {
+  if (!isTextMessage(value)) return false;
+  const { snapshot } = value as OutboxMessage;
+  return (
+    snapshot === undefined ||
+    (Array.isArray(snapshot?.images) &&
+      snapshot.images.every((image) => image?.file instanceof Blob) &&
+      Array.isArray(snapshot.files) &&
+      Array.isArray(snapshot.attachments) &&
+      Array.isArray(snapshot.threadContexts))
+  );
+}
 
 export function decodeOutboxMessages(value: unknown): OutboxMessage[] {
   return Array.isArray(value) ? value.filter(isOutboxMessage) : [];
@@ -93,29 +113,16 @@ export function environmentWillConnect(environment: {
   return environment.enabled && environment.phase !== "unsupported";
 }
 
-/**
- * Whether a send goes to the outbox. Messages queue while their environment is not connected
- * but will be, including its first connection after the app starts, and keep queueing behind
- * earlier queued ones after it connects so a thread keeps its order. Only plain text queues:
- * attachments upload and context resolves against a live server.
- */
+/** A turn must not overtake an earlier message, even after the connection is back. */
 export function outboxSendDecision(input: {
   readonly environmentUnavailable: boolean;
   readonly environmentWillConnect: boolean;
   readonly threadHasOutboxMessages: boolean;
-  /** An existing server thread sending one plain-text message to one model. */
-  readonly plainTextToServerThread: boolean;
-  readonly providerAvailable: boolean;
-  /**
-   * The environment has not sent its providers since the app started, so a queued message
-   * goes to the thread's own model and the server checks it on delivery.
-   */
-  readonly providerCatalogPending: boolean;
+  /** A message to an existing conversation, as opposed to an action on a live request. */
+  readonly isTurn: boolean;
 }): "queue" | "reject" | "send" {
-  const queueable =
-    input.plainTextToServerThread && (input.providerAvailable || input.providerCatalogPending);
   if (!input.environmentUnavailable) {
-    return input.threadHasOutboxMessages && queueable ? "queue" : "send";
+    return input.threadHasOutboxMessages && input.isTurn ? "queue" : "send";
   }
-  return input.environmentWillConnect && queueable ? "queue" : "reject";
+  return input.environmentWillConnect && input.isTurn ? "queue" : "reject";
 }

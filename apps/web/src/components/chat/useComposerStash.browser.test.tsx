@@ -13,7 +13,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { dismissContextMenu, showContextMenuFallback } from "../../contextMenuFallback";
-import { readVoiceRecording, saveVoiceRecording } from "../../lib/voiceRecordingStore";
+import { readDraftFile, saveDraftFile } from "../../lib/draftFileStore";
 import { useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
 import { removeLocalStorageItem } from "../../hooks/useLocalStorage";
 import { isMacPlatform } from "../../lib/utils";
@@ -1000,8 +1000,8 @@ it("deletes a stashed voice recording's saved bytes with its stash entry", async
     type: "audio/wav",
   });
   const saved = { id: "recording", name: recording.name, sizeBytes: recording.size };
-  saveVoiceRecording(saved.id, recording);
-  await vi.waitFor(async () => expect(await readVoiceRecording(saved)).not.toBeNull());
+  saveDraftFile(saved.id, recording);
+  await vi.waitFor(async () => expect(await readDraftFile(saved)).not.toBeNull());
   usePromptStashStore.getState().stashEntry({
     id: "stash-recording",
     createdAt: "2026-12-19T00:00:00.000Z",
@@ -1031,5 +1031,5 @@ it("deletes a stashed voice recording's saved bytes with its stash entry", async
   });
 
   expect(usePromptStashStore.getState().entries).toEqual([]);
-  await vi.waitFor(async () => expect(await readVoiceRecording(saved)).toBeNull());
+  await vi.waitFor(async () => expect(await readDraftFile(saved)).toBeNull());
 });

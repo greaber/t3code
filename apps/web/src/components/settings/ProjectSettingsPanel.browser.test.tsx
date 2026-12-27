@@ -133,11 +133,7 @@ vi.mock(import("../files/projectFilesQueryState"), async (original) => ({
 
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
-import {
-  saveVoiceRecording,
-  readVoiceRecording,
-  forgetVoiceRecording,
-} from "../../lib/voiceRecordingStore";
+import { saveDraftFile, readDraftFile, forgetDraftFile } from "../../lib/draftFileStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
@@ -455,9 +451,9 @@ describe("project settings permissions", () => {
       mimeType: file.type,
     };
     drafts.addFiles(draftId, [{ ...ref, type: "file", file }]);
-    saveVoiceRecording(ref.id, file);
-    using _cleanup = { [Symbol.dispose]: () => forgetVoiceRecording(ref.id) };
-    expect(await readVoiceRecording(ref)).not.toBeNull();
+    saveDraftFile(ref.id, file);
+    using _cleanup = { [Symbol.dispose]: () => forgetDraftFile(ref.id) };
+    expect(await readDraftFile(ref)).not.toBeNull();
     await using screen = await mountPanel();
 
     await userEvent.click(removeCheckout(screen, "/work/remote"));
@@ -471,7 +467,7 @@ describe("project settings permissions", () => {
       "keep this prompt",
     );
     expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files[0]?.id).toBe(ref.id);
-    expect(await readVoiceRecording(ref)).not.toBeNull();
+    expect(await readDraftFile(ref)).not.toBeNull();
   });
 
   it("rechecks every removal target after confirmation before deleting or clearing drafts", async () => {

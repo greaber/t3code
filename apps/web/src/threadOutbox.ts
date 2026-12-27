@@ -1,78 +1,138 @@
 import type { EnvironmentId, MessageId } from "@t3tools/contracts";
 import { createStore, type StoreApi } from "zustand";
-import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 
 import {
-  decodeOutboxMessages,
   outboxFailureAction,
   outboxMessagesToSend,
   type OutboxMessage,
 } from "./threadOutbox.logic";
 
+export interface ThreadOutboxStorage {
+  readonly load: () => Promise<OutboxMessage[]>;
+  readonly save: (message: OutboxMessage) => Promise<void>;
+  /** Change an existing row atomically and return its previous contents. */
+  readonly update: (
+    id: MessageId,
+    change: (row: OutboxMessage) => OutboxMessage | undefined,
+  ) => Promise<OutboxMessage | undefined>;
+}
+
 export interface ThreadOutboxState {
+  readonly initialized: boolean;
   readonly messages: ReadonlyArray<OutboxMessage>;
-  /** Messages sending or waiting to retry; the user cannot change them meanwhile. */
+  /** In-flight deliveries and storage changes cannot be edited. */
   readonly busy: ReadonlyArray<MessageId>;
-  readonly enqueue: (message: OutboxMessage) => void;
-  readonly remove: (messageId: MessageId) => void;
-  readonly refuse: (messageId: MessageId, reason: string) => void;
-  readonly retry: (messageId: MessageId) => void;
+  readonly enqueue: (message: OutboxMessage) => Promise<void>;
+  readonly remove: (
+    messageId: MessageId,
+    forgetUnconfirmed?: boolean,
+  ) => Promise<OutboxMessage | undefined>;
+  readonly beginDispatch: (messageId: MessageId) => Promise<boolean>;
+  readonly acknowledge: (messageId: MessageId) => Promise<void>;
+  readonly setFailure: (messageId: MessageId, reason: string | null) => Promise<void>;
   readonly setBusy: (messageId: MessageId, busy: boolean) => void;
 }
 
-export function createThreadOutboxStore(storage: StateStorage): StoreApi<ThreadOutboxState> {
-  return createStore<ThreadOutboxState>()(
-    persist(
-      (set) => ({
-        messages: [],
-        busy: [],
-        enqueue: (message) =>
-          set((state) => ({
-            messages: [
-              ...state.messages.filter((entry) => entry.messageId !== message.messageId),
-              message,
-            ],
-          })),
-        remove: (messageId) =>
-          set((state) => ({
-            messages: state.messages.filter((entry) => entry.messageId !== messageId),
-          })),
-        refuse: (messageId, reason) =>
-          set((state) => ({
-            messages: state.messages.map((entry) =>
-              entry.messageId === messageId ? { ...entry, failure: reason } : entry,
-            ),
-          })),
-        retry: (messageId) =>
-          set((state) => ({
-            messages: state.messages.map((entry) =>
-              entry.messageId === messageId ? { ...entry, failure: null } : entry,
-            ),
-          })),
-        setBusy: (messageId, busy) =>
-          set((state) => ({
-            busy: busy
-              ? [...state.busy.filter((id) => id !== messageId), messageId]
-              : state.busy.filter((id) => id !== messageId),
-          })),
-      }),
-      {
-        name: "t3code:thread-outbox:v1",
-        version: 1,
-        storage: createJSONStorage(() => storage),
-        partialize: ({ messages }) => ({ messages }),
-        merge: (persisted, current) => ({
-          ...current,
-          messages: decodeOutboxMessages((persisted as { messages?: unknown } | null)?.messages),
-        }),
+export function createThreadOutboxStore(storage: ThreadOutboxStorage, storageError: () => string) {
+  function patch(
+    id: MessageId,
+    fields: Partial<Pick<OutboxMessage, "failure" | "awaitingReceipt">>,
+  ) {
+    store.setState(({ messages }) => ({
+      messages: messages.map((item) => (item.messageId === id ? { ...item, ...fields } : item)),
+    }));
+  }
+  const store = createStore<ThreadOutboxState>((set, get) => ({
+    initialized: false,
+    messages: [],
+    busy: [],
+    enqueue: async (message) => {
+      await load();
+      await storage.save(message);
+      set(({ messages }) => ({
+        messages: [...messages.filter((item) => item.messageId !== message.messageId), message],
+      }));
+    },
+    acknowledge: async (id) => {
+      // Only local deletion can be retried after a receipt. Never offer to edit or send it again.
+      set(({ messages, busy }) => ({
+        messages: messages.filter((item) => item.messageId !== id),
+        busy: busy.filter((entry) => entry !== id),
+      }));
+      await storage.update(id, () => undefined);
+    },
+    beginDispatch: async (id) => {
+      // Serialize the last check against an edit or removal in another tab during upload.
+      const current = await storage.update(id, (row) =>
+        row.failure !== null || row.awaitingReceipt ? row : { ...row, awaitingReceipt: true },
+      );
+      if (!current) return false;
+      if (current.failure !== null) throw new Error(current.failure);
+      if (!get().messages.find((item) => item.messageId === id)?.awaitingReceipt)
+        patch(id, { awaitingReceipt: true });
+      return true;
+    },
+    remove: async (id, forgetUnconfirmed = false) => {
+      const message = get().messages.find((item) => item.messageId === id);
+      if (!message || get().busy.includes(id)) return undefined;
+      get().setBusy(id, true);
+      try {
+        const locked = (row: OutboxMessage) =>
+          row.awaitingReceipt && !(forgetUnconfirmed && row.failure !== null);
+        const removed = await storage.update(id, (row) => (locked(row) ? row : undefined));
+        if (removed && locked(removed)) {
+          patch(id, { awaitingReceipt: true, failure: removed.failure });
+          return undefined;
+        }
+        set(({ messages }) => ({ messages: messages.filter((item) => item.messageId !== id) }));
+        return removed;
+      } catch {
+        patch(id, { failure: storageError() });
+        return undefined;
+      } finally {
+        get().setBusy(id, false);
+      }
+    },
+    setFailure: async (id, failure) => {
+      const message = get().messages.find((item) => item.messageId === id);
+      if (!message) return;
+      get().setBusy(id, true);
+      try {
+        // A replay error cannot tell us whether the original command already committed.
+        const before = await storage.update(id, (row) => ({ ...row, failure }));
+        patch(id, { ...(before?.awaitingReceipt ? { awaitingReceipt: true } : {}), failure });
+      } catch {
+        patch(id, { failure: failure ?? storageError() });
+      } finally {
+        get().setBusy(id, false);
+      }
+    },
+    setBusy: (id, busy) =>
+      set((state) => ({
+        busy: busy
+          ? [...state.busy.filter((entry) => entry !== id), id]
+          : state.busy.filter((entry) => entry !== id),
+      })),
+  }));
+  let loading: Promise<void> | undefined;
+  const load = (): Promise<void> =>
+    (loading ??= storage.load().then(
+      (messages) => store.setState({ messages, initialized: true }),
+      (error: unknown) => {
+        loading = undefined;
+        throw error;
       },
-    ),
-  );
+    ));
+  return Object.assign(store, { load });
 }
 
 export type OutboxSendResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly error: unknown; readonly interrupted: boolean };
+  | {
+      readonly ok: false;
+      readonly error: unknown;
+      readonly interrupted: boolean;
+    };
 
 const RETRY_BASE_DELAY_MS = 1_000;
 const RETRY_MAX_DELAY_MS = 30_000;
@@ -88,12 +148,34 @@ export function startThreadOutboxDelivery(input: {
   readonly subscribeConnection: (environmentId: EnvironmentId, onChange: () => void) => () => void;
   readonly send: (message: OutboxMessage) => Promise<OutboxSendResult>;
   readonly describeError: (error: unknown) => string;
+  readonly onRemoved?: (message: OutboxMessage) => void;
 }): () => void {
   const { store } = input;
   const connections = new Map<EnvironmentId, () => void>();
   const retryAttempts = new Map<MessageId, number>();
+  const waiting = new Set<MessageId>();
   const retryTimers = new Set<ReturnType<typeof setTimeout>>();
   let stopped = false;
+
+  const retryLater = (id: MessageId, retry: () => void) => {
+    const attempt = (retryAttempts.get(id) ?? 0) + 1;
+    retryAttempts.set(id, attempt);
+    const delayMs = Math.min(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), RETRY_MAX_DELAY_MS);
+    const timer = setTimeout(() => {
+      retryTimers.delete(timer);
+      retry();
+    }, delayMs);
+    retryTimers.add(timer);
+  };
+
+  const cleanUpDelivered = async (id: MessageId) => {
+    try {
+      await store.getState().acknowledge(id);
+      retryAttempts.delete(id);
+    } catch {
+      if (!stopped) retryLater(id, () => void cleanUpDelivered(id));
+    }
+  };
 
   const deliver = async (message: OutboxMessage) => {
     const state = store.getState();
@@ -107,25 +189,25 @@ export function startThreadOutboxDelivery(input: {
     const current = store.getState();
     if (result.ok) {
       retryAttempts.delete(message.messageId);
-      current.remove(message.messageId);
-      current.setBusy(message.messageId, false);
+      input.onRemoved?.(message);
+      await cleanUpDelivered(message.messageId);
       return;
     }
     if (outboxFailureAction(result) === "refused") {
       retryAttempts.delete(message.messageId);
-      current.refuse(message.messageId, input.describeError(result.error));
-      current.setBusy(message.messageId, false);
+      await current.setFailure(message.messageId, input.describeError(result.error));
       return;
     }
-    // A dropped connection resumes on reconnect; a live one backs off before retrying.
-    const attempt = (retryAttempts.get(message.messageId) ?? 0) + 1;
-    retryAttempts.set(message.messageId, attempt);
-    const delayMs = Math.min(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), RETRY_MAX_DELAY_MS);
-    const timer = setTimeout(() => {
-      retryTimers.delete(timer);
-      store.getState().setBusy(message.messageId, false);
-    }, delayMs);
-    retryTimers.add(timer);
+    if (!stopped) {
+      retryLater(message.messageId, () => {
+        waiting.delete(message.messageId);
+        if (!store.getState().messages.some((entry) => entry.messageId === message.messageId))
+          retryAttempts.delete(message.messageId);
+        pump();
+      });
+      waiting.add(message.messageId);
+    }
+    current.setBusy(message.messageId, false);
   };
 
   let pumping = false;
@@ -162,7 +244,11 @@ export function startThreadOutboxDelivery(input: {
         connections.set(environmentId, input.subscribeConnection(environmentId, pump));
       }
     }
-    for (const message of outboxMessagesToSend(messages, input.isConnected, new Set(busy))) {
+    for (const message of outboxMessagesToSend(
+      messages,
+      input.isConnected,
+      new Set([...busy, ...waiting]),
+    )) {
       void deliver(message);
     }
   };

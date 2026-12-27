@@ -38,9 +38,15 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
+import { collectInlineContextIds } from "../../lib/composerContextReferences";
+import { fileContextReference } from "../../lib/composerContextRecords";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { threadOutboxMessages, type OutboxMessage } from "../../threadOutbox.logic";
-import { threadOutboxStore, useThreadOutbox } from "../../threadOutboxDelivery";
+import {
+  discardOutboxMessage,
+  retryOutboxMessage,
+  useThreadOutbox,
+} from "../../threadOutboxDelivery";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
@@ -196,13 +202,13 @@ export function QueuedRunsControl({
       message: undefined,
       runId: null,
       messageId: null,
-      freshContext: false,
+      freshContext: message.freshContext ?? false,
       stopBlocksPromotion: false,
       serverIndex: null,
-      text: message.draftText,
+      text: outboxPreviewText(message),
       editable: true,
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
-      thumbnails: [] as ReadonlyArray<ChatImageAttachment>,
+      thumbnails: message.snapshot?.images ?? [],
       pending: false,
       outbox: message,
     })),
@@ -252,6 +258,17 @@ export function QueuedRunsControl({
     },
     // Leave the key to caret navigation while editing.
     editLatest(repeat) {
+      const waiting = outboxQueued.at(-1);
+      if (waiting && props.editingRunId === null) {
+        if (
+          (waiting.awaitingReceipt && waiting.failure === null) ||
+          props.editBlockedReason !== null ||
+          outboxBusy.includes(waiting.messageId)
+        )
+          return false;
+        if (!repeat) props.onEditOutboxMessage(waiting);
+        return true;
+      }
       const latest = queued.at(-1);
       if (
         !latest ||
@@ -353,6 +370,7 @@ export function QueuedRunsControl({
                   <OutboxMessageActions
                     message={item.outbox}
                     busy={outboxBusy.includes(item.outbox.messageId)}
+                    editBlocked={props.editBlockedReason !== null || props.editingRunId !== null}
                     environmentLabel={props.environmentLabel}
                     environmentConnected={props.environmentConnected}
                     onEdit={props.onEditOutboxMessage}
@@ -521,8 +539,17 @@ export function QueuedRunsControl({
   );
 }
 
+function outboxPreviewText(message: OutboxMessage) {
+  const snapshot = message.snapshot;
+  if (!snapshot) return message.draftText;
+  const inline = new Set(collectInlineContextIds(snapshot.messageText));
+  const names = snapshot.files.filter((file) => !inline.has(fileContextReference(file).contextId));
+  return [snapshot.messageText, ...names.map((file) => file.name)].filter(Boolean).join("\n");
+}
+
 function OutboxMessageActions(props: {
   readonly message: OutboxMessage;
+  readonly editBlocked: boolean;
   readonly busy: boolean;
   readonly environmentLabel: string;
   readonly environmentConnected: boolean;
@@ -530,8 +557,13 @@ function OutboxMessageActions(props: {
 }) {
   const gt = useGT();
   const { message, busy } = props;
-  const status =
-    message.failure !== null
+  const uncertain = message.awaitingReceipt === true;
+  const stopRetrying = uncertain && message.failure !== null;
+  const status = uncertain
+    ? message.failure === null
+      ? gt("Waiting for delivery confirmation")
+      : gt("Delivery unconfirmed: {reason}", { reason: message.failure })
+    : message.failure !== null
       ? gt("Not sent: {reason}", { reason: message.failure })
       : busy
         ? gt("Sending")
@@ -548,7 +580,8 @@ function OutboxMessageActions(props: {
         <Button
           size="xs"
           variant="ghost-muted"
-          onClick={() => threadOutboxStore.getState().retry(message.messageId)}
+          disabled={busy}
+          onClick={() => void retryOutboxMessage(message)}
         >
           <T>Retry</T>
         </Button>
@@ -561,7 +594,7 @@ function OutboxMessageActions(props: {
           size="icon-xs"
           variant="ghost-muted"
           aria-label={gt("Edit waiting message")}
-          disabled={busy}
+          disabled={busy || (uncertain && !stopRetrying) || props.editBlocked}
           onClick={() => props.onEdit(message)}
         >
           <PencilIcon />
@@ -572,12 +605,12 @@ function OutboxMessageActions(props: {
           <Button
             size="icon-xs"
             variant="ghost-muted"
-            aria-label={gt("Remove waiting message")}
-            disabled={busy}
-            onClick={() => threadOutboxStore.getState().remove(message.messageId)}
+            aria-label={stopRetrying ? gt("Stop retrying") : gt("Remove waiting message")}
+            disabled={busy || (uncertain && !stopRetrying)}
+            onClick={() => void discardOutboxMessage(message)}
           />
         }
-        label={<T>Don't send</T>}
+        label={stopRetrying ? gt("Stop retrying") : <T>Don't send</T>}
       >
         <XIcon />
       </SharedTooltipTrigger>

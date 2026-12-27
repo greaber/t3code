@@ -7,7 +7,10 @@ import {
   type EnvironmentId,
 } from "@t3tools/contracts";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import {
+  errorDisplayMessage,
+  shouldRetryThreadOutboxDelivery,
+} from "@t3tools/client-runtime/errors";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   attachmentUploadError,
@@ -34,10 +37,11 @@ import {
 } from "../composerDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentCatalog } from "../connection/catalog";
-import { forgetVoiceRecording, readVoiceRecording } from "./voiceRecordingStore";
+import { forgetDraftFile, readDraftFile } from "./draftFileStore";
 import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
 import { m } from "../i18n/messages";
 
@@ -164,11 +168,23 @@ function uploadBytes(input: {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve();
       } else {
-        reject(new Error(m(msg("Upload rejected ({status})", { status: xhr.status }))));
+        const reason = m(msg("Upload rejected ({status})", { status: xhr.status }));
+        const transient = xhr.status === 408 || xhr.status === 429 || xhr.status >= 500;
+        reject(
+          transient
+            ? new ConnectionTransientError({ reason: "network", detail: reason })
+            : new Error(reason),
+        );
       }
     });
-    xhr.addEventListener("error", () => reject(new Error(m(msg("Upload failed")))));
-    xhr.addEventListener("timeout", () => reject(new Error(m(msg("Upload timed out")))));
+    xhr.addEventListener("error", () =>
+      reject(new ConnectionTransientError({ reason: "network", detail: m(msg("Upload failed")) })),
+    );
+    xhr.addEventListener("timeout", () =>
+      reject(
+        new ConnectionTransientError({ reason: "network", detail: m(msg("Upload timed out")) }),
+      ),
+    );
     xhr.addEventListener("abort", () => reject(new Error(m(msg("Upload cancelled")))));
     input.signal.addEventListener("abort", () => xhr.abort(), { once: true });
     xhr.send(input.file);
@@ -184,13 +200,19 @@ const uploadFailureReason = (reasonMessage: string) => ({
 });
 
 /** Records the failure the composer shows, then fails the upload with it. */
-const failUpload = (job: UploadJob, reasonMessage: string, attachmentId?: string) =>
+const failUpload = (
+  job: UploadJob,
+  reasonMessage: string,
+  attachmentId?: string,
+  retryable = false,
+) =>
   Effect.sync(() =>
     setUploadState(job.image.id, {
       status: "failed",
       environmentId: job.environmentId,
       reason: m(reasonMessage),
       reasonMessage,
+      ...(retryable ? { retryable: true } : {}),
       ...(attachmentId ? { attachmentId } : {}),
       ...(job.previous ? { previous: job.previous } : {}),
     }),
@@ -224,7 +246,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
       return job.persistedAttachmentId;
     }
     if (verification.status === "missing" && !file && job.image.type === "file") {
-      file = yield* Effect.promise(() => readVoiceRecording(job.image));
+      file = yield* Effect.promise(() => readDraftFile(job.image));
     }
     if (verification.status === "missing" && !file && job.image.type === "file") {
       const draftTarget = resolveCurrentFileDraftTarget(job);
@@ -251,6 +273,8 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
         verification.status === "missing"
           ? msg("Uploaded file expired. Remove it and attach it again.")
           : msg("Uploaded file could not be verified. Retry when the server reconnects."),
+        undefined,
+        verification.status === "failed" && shouldRetryThreadOutboxDelivery(verification.error),
       );
     }
   }
@@ -263,7 +287,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
         );
   if (!mimeType) return yield* failUpload(job, msg("Unsupported image type"));
   if (!file && job.image.type === "file") {
-    file = yield* Effect.promise(() => readVoiceRecording(job.image));
+    file = yield* Effect.promise(() => readDraftFile(job.image));
   }
   if (!file) return yield* failUpload(job, msg("Original file is no longer available"));
   if (!canOperate(job.environmentId)) {
@@ -339,6 +363,10 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
             })
           : msg("Upload failed"),
     result.attachmentId ?? undefined,
+    (result.error instanceof Error && shouldRetryThreadOutboxDelivery(result.error.cause)) ||
+      (result.step === "mint" && !readPreparedConnection(job.environmentId)) ||
+      (result.step === "resolve-url" && canOperate(job.environmentId)) ||
+      shouldRetryThreadOutboxDelivery(result.error),
   );
 });
 
@@ -593,9 +621,7 @@ export async function refreshExpiredAttachmentUploads(input: {
       const retryWithBytes =
         verification.status === "missing" || verification.status === "unchecked";
       const recovered =
-        retryWithBytes && !image.file && image.type === "file"
-          ? await readVoiceRecording(image)
-          : null;
+        retryWithBytes && !image.file && image.type === "file" ? await readDraftFile(image) : null;
       if (readAttachmentUpload(image.id) !== upload) return;
       if (retryWithBytes && (image.file || recovered)) {
         if (verification.status === "missing") clearUploadState(image.id);
@@ -611,6 +637,9 @@ export async function refreshExpiredAttachmentUploads(input: {
         status: "failed",
         environmentId: input.environmentId,
         previous: upload,
+        ...(verification.status === "failed" && shouldRetryThreadOutboxDelivery(verification.error)
+          ? { retryable: true }
+          : {}),
         ...uploadFailureReason(
           verification.status === "unchecked"
             ? msg("Uploaded attachment could not be verified. Attach the file again.")
@@ -650,8 +679,7 @@ export function getUploadedAttachments(input: {
 export function releaseDraftAttachment(
   attachment: ComposerImageAttachment | ComposerFileAttachment,
 ): void {
-  if (attachment.type === "file" && attachment.mimeType === "audio/wav")
-    forgetVoiceRecording(attachment.id);
+  if (attachment.type === "file") forgetDraftFile(attachment.id);
   releaseDraftAttachmentUpload(attachment);
 }
 

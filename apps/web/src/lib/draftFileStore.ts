@@ -1,15 +1,15 @@
 import { referencedComposerDraftFileIds } from "../composerDraftStore";
 import { referencedPromptStashFileIds } from "../promptStashStore";
 
-// A voice note has no original file to reattach. Keep the bytes out of localStorage and
-// key them by the draft attachment id, which survives reloads, moves and stashing.
+// Keep the original database name for existing voice notes. Edited outbox files use
+// the same draft attachment IDs, which survive reloads, moves and stashing.
 const DATABASE_NAME = "t3code:voice-recordings";
 const STORE_NAME = "recordings";
 // Taking a stash entry precedes the debounced draft write in the restoring tab.
 // Start the grace period when a reference disappears, even for an old recording.
 const UNREFERENCED_GRACE_MS = 60 * 60 * 1000;
 
-interface StoredRecording {
+interface StoredFile {
   readonly file: File;
   readonly unreferencedSince?: number;
 }
@@ -54,18 +54,18 @@ async function withStore<A>(
   return request?.result;
 }
 
-async function pruneRecordings(savedId: string, now: number): Promise<void> {
+async function pruneFiles(savedIds: readonly string[], now: number): Promise<void> {
   const keep = referencedComposerDraftFileIds();
   const stashed = referencedPromptStashFileIds();
   if (!keep || !stashed) return;
-  keep.add(savedId);
+  for (const id of savedIds) keep.add(id);
   for (const id of stashed) keep.add(id);
   await withStore("readwrite", (store) => {
     const request = store.openCursor();
     request.addEventListener("success", () => {
       const cursor = request.result;
       if (!cursor) return;
-      const entry = cursor.value as StoredRecording;
+      const entry = cursor.value as StoredFile;
       if (keep.has(String(cursor.key))) {
         if (entry.unreferencedSince !== undefined) cursor.update({ file: entry.file });
       } else if (entry.unreferencedSince === undefined) {
@@ -78,28 +78,35 @@ async function pruneRecordings(savedId: string, now: number): Promise<void> {
   });
 }
 
-export async function saveVoiceRecording(id: string, file: File): Promise<void> {
-  if (typeof indexedDB === "undefined") return;
-  const entry: StoredRecording = { file };
-  await withStore("readwrite", (store) => store.put(entry, id))
-    .then(() => pruneRecordings(id, Date.now()))
-    .catch(() => undefined);
+/** An outbox edit cannot release its original copy until the draft owns the bytes. */
+export async function saveDraftFiles(
+  files: readonly { readonly id: string; readonly file: File | null }[],
+) {
+  const local = files.filter((entry) => entry.file !== null);
+  if (!local.length) return;
+  await withStore("readwrite", (store) => {
+    for (const { id, file } of local) store.put({ file }, id);
+  });
+  await pruneFiles(
+    local.map((entry) => entry.id),
+    Date.now(),
+  ).catch(() => undefined);
 }
 
-export async function readVoiceRecording(file: {
+export async function saveDraftFile(id: string, file: File): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  await saveDraftFiles([{ id, file }]).catch(() => undefined);
+}
+
+export async function readDraftFile(file: {
   readonly id: string;
   readonly name: string;
   readonly sizeBytes: number;
-  readonly mimeType?: string;
 }): Promise<File | null> {
-  if (
-    typeof indexedDB === "undefined" ||
-    (file.mimeType !== undefined && file.mimeType !== "audio/wav")
-  )
-    return null;
+  if (typeof indexedDB === "undefined") return null;
   try {
     const entry = (await withStore("readonly", (store) => store.get(file.id))) as
-      | StoredRecording
+      | StoredFile
       | undefined;
     return entry?.file instanceof File &&
       entry.file.name === file.name &&
@@ -111,7 +118,7 @@ export async function readVoiceRecording(file: {
   }
 }
 
-export function forgetVoiceRecording(id: string): void {
+export function forgetDraftFile(id: string): void {
   if (typeof indexedDB === "undefined") return;
   void withStore("readwrite", (store) => store.delete(id)).catch(() => undefined);
 }

@@ -16,11 +16,19 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
+import { environmentServerConfigsAtom } from "../../state/server";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { buildMessageContext } from "../../lib/composerContextRecords";
 import { m } from "../../i18n/messages";
 import { readLocalApi } from "../../localApi";
 import {
   getUploadedAttachments,
   refreshExpiredAttachmentUploads,
+  readAttachmentUpload,
+  retryAttachmentUpload,
+  startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
 import { findRevertCheckpoint } from "../../session-logic";
 import { type ChatMessage } from "../../types";
@@ -416,6 +424,51 @@ export function resolveMultipleModelTargets(input: {
   });
 }
 
+export function liveAttachmentCapabilities(
+  environmentId: EnvironmentId,
+  files: ReadonlyArray<ComposerFileAttachment>,
+) {
+  const config = appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId) ?? null;
+  const supportsAttachmentUploads = config !== null;
+  return {
+    supportsAttachmentUploads,
+    fileBlockReason: fileAttachmentCapabilityBlockReason({
+      files,
+      attachmentUploadsCapabilityKnown: config !== null,
+      supportsAttachmentUploads,
+      maxFileAttachmentBytes:
+        config?.environment.capabilities.fileAttachments?.maxUploadBytes ?? null,
+    }),
+  };
+}
+
+export function startDraftAttachmentUploads(
+  environmentId: EnvironmentId,
+  attachments: ComposerSendSnapshot["attachments"],
+  draftTarget?: ComposerThreadTarget,
+) {
+  for (const image of attachments) {
+    const upload =
+      readAttachmentUpload(image.id)?.status === "failed"
+        ? retryAttachmentUpload
+        : startAttachmentUpload;
+    upload({ environmentId, image, ...(draftTarget === undefined ? {} : { draftTarget }) });
+  }
+}
+
+export function turnMessageContext(
+  snapshot: ComposerSendSnapshot,
+  attachmentIds: ReadonlyArray<string>,
+) {
+  return buildMessageContext({
+    ...snapshot,
+    attachments: snapshot.attachments.map((attachment, index) => ({
+      attachment,
+      attachmentId: attachmentIds[index] ?? attachment.id,
+    })),
+  });
+}
+
 /**
  * The attachments a turn sends: the server's upload records when it takes uploads, otherwise
  * images inlined as data URLs. Waits for in-flight uploads; rejects when one cannot go out.
@@ -424,7 +477,7 @@ export function prepareTurnAttachments(input: {
   readonly environmentId: EnvironmentId;
   readonly attachments: ReadonlyArray<ComposerImageAttachment | ComposerFileAttachment>;
   readonly usesAttachmentUploads: boolean;
-  readonly draftTarget: ComposerThreadTarget;
+  readonly draftTarget?: ComposerThreadTarget;
 }) {
   const { environmentId, usesAttachmentUploads, draftTarget } = input;
   return Promise.all(
@@ -433,10 +486,19 @@ export function prepareTurnAttachments(input: {
         await refreshExpiredAttachmentUploads({
           environmentId,
           images: [attachment],
-          draftTarget,
+          ...(draftTarget === undefined ? {} : { draftTarget }),
         });
         const uploaded = getUploadedAttachments({ environmentId, images: [attachment] })?.[0];
         if (!uploaded) {
+          const state = readAttachmentUpload(attachment.id);
+          // The upload watcher may already have restarted the transfer on a new connection.
+          if (state?.status === "uploading" || (state?.status === "failed" && state.retryable)) {
+            throw new ConnectionTransientError({
+              reason: "network",
+              detail: state.status === "failed" ? state.reason : m(msg("Upload failed")),
+            });
+          }
+          if (state?.status === "failed") throw new Error(state.reason);
           throw new Error(
             m(msg("Attachment ''{name}'' failed to upload.", { name: attachment.name })),
           );

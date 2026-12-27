@@ -21,6 +21,7 @@ export type AttachmentUploadState =
       readonly status: "failed";
       readonly environmentId: EnvironmentId;
       readonly reason: string;
+      readonly retryable?: true;
       /** `reason` as a `msg()`, so the composer shows it in the current language. */
       readonly reasonMessage?: string;
       /** Retry/release deletes this id; never use a persisted draft attachment id. */

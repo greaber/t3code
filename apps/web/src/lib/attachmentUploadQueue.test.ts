@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
   readEnvironmentScope: vi.fn(),
   readPreparedConnection: vi.fn(),
-  readVoiceRecording: vi.fn(),
+  readDraftFile: vi.fn(),
   // Verification and minting run as Effects; tests steer them with the settled results above.
   settledEffect: (
     Effect: typeof import("effect/Effect"),
@@ -80,9 +80,9 @@ vi.mock("../state/session", () => ({
   readPreparedConnection: mocks.readPreparedConnection,
 }));
 
-vi.mock("./voiceRecordingStore", () => ({
-  forgetVoiceRecording: vi.fn(),
-  readVoiceRecording: mocks.readVoiceRecording,
+vi.mock("./draftFileStore", () => ({
+  forgetDraftFile: vi.fn(),
+  readDraftFile: mocks.readDraftFile,
 }));
 
 import {
@@ -209,7 +209,7 @@ describe("attachmentUploadQueue", () => {
     mocks.runAtomCommand.mockReset();
     mocks.readEnvironmentScope.mockReset().mockReturnValue(true);
     mocks.readPreparedConnection.mockReset();
-    mocks.readVoiceRecording.mockReset().mockResolvedValue(null);
+    mocks.readDraftFile.mockReset().mockResolvedValue(null);
     mocks.readPreparedConnection.mockReturnValue({ httpBaseUrl: "https://environment.test/" });
     mocks.runAtomCommand.mockImplementation(
       async (
@@ -298,7 +298,7 @@ describe("attachmentUploadQueue", () => {
         uploadedAttachmentId: "pending-expired-wav",
         uploadEnvironmentId: firstEnvironment,
       };
-      mocks.readVoiceRecording.mockResolvedValue(bytes);
+      mocks.readDraftFile.mockResolvedValue(bytes);
       if (prior === "unreadable") {
         mocks.readEnvironmentScope.mockImplementation(
           (_environmentId, scope) => scope !== "orchestration:read",
@@ -320,7 +320,7 @@ describe("attachmentUploadQueue", () => {
         });
         await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(1));
         expect(mocks.executeAtomQuery).toHaveBeenCalledTimes(prior === "unreadable" ? 0 : 1);
-        expect(mocks.readVoiceRecording).toHaveBeenCalledWith(file);
+        expect(mocks.readDraftFile).toHaveBeenCalledWith(file);
         expect(mocks.runAtomCommand.mock.calls.some(([, cmd]) => cmd === mocks.removeUpload)).toBe(
           false,
         );
@@ -441,7 +441,7 @@ describe("attachmentUploadQueue", () => {
       mimeType: bytes.type,
       file: null,
     };
-    mocks.readVoiceRecording.mockResolvedValue(bytes);
+    mocks.readDraftFile.mockResolvedValue(bytes);
     mocks.readEnvironmentScope.mockImplementation(
       (_environmentId, scope) => scope !== "orchestration:read",
     );
@@ -609,6 +609,25 @@ describe("attachmentUploadQueue", () => {
       expect.anything(),
     );
   });
+
+  it.each([
+    [503, true],
+    [413, false],
+  ] as const)(
+    "reports whether a failed HTTP %i transfer can be retried automatically",
+    async (status, retryable) => {
+      const image = makeImage("retry-" + status);
+      startAttachmentUpload({ environmentId: firstEnvironment, image });
+      await Promise.resolve();
+      const settled = awaitAttachmentUploads([image.id]);
+      TestXmlHttpRequest.requests[0]!.complete(status);
+      await settled;
+      const upload = readAttachmentUpload(image.id);
+      expect(upload?.status).toBe("failed");
+      expect(upload?.status === "failed" && Boolean(upload.retryable)).toBe(retryable);
+      releaseAttachmentUpload(image.id);
+    },
+  );
 
   it("uploads images immediately and sends attachment references", async () => {
     const image = {

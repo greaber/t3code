@@ -284,7 +284,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         : shortcutModifiers.ctrlKey,
     }) === "queue";
   const alternateAction = alternateComposerDispatchAction(followUpBehavior);
-  const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
+  const isSendDisabled =
+    (!canOperateThread && reconnectingEnvironmentLabel === null) || sendDisabledReason !== null;
   const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (

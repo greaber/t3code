@@ -31,11 +31,7 @@ import { AppRoot } from "~/AppRoot";
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
 import { composerFileNeedsReattach, DraftId, useComposerDraftStore } from "~/composerDraftStore";
-import {
-  forgetVoiceRecording,
-  readVoiceRecording,
-  saveVoiceRecording,
-} from "~/lib/voiceRecordingStore";
+import { forgetDraftFile, readDraftFile, saveDraftFile } from "~/lib/draftFileStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -1608,10 +1604,10 @@ it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", a
     type: "audio/wav",
   });
   const ref = { id: "voice-reload-1", name: recording.name, sizeBytes: recording.size };
-  saveVoiceRecording(ref.id, recording);
-  using _cleanup = { [Symbol.dispose]: () => forgetVoiceRecording("voice-reload-1") };
-  await vi.waitFor(async () => expect(await readVoiceRecording(ref)).not.toBeNull());
-  expect(await readVoiceRecording({ ...ref, id: "another-draft" })).toBeNull();
+  saveDraftFile(ref.id, recording);
+  using _cleanup = { [Symbol.dispose]: () => forgetDraftFile("voice-reload-1") };
+  await vi.waitFor(async () => expect(await readDraftFile(ref)).not.toBeNull());
+  expect(await readDraftFile({ ...ref, id: "another-draft" })).toBeNull();
 
   useComposerDraftStore.getState().addFiles(
     threadRef,
@@ -1657,7 +1653,7 @@ it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", a
 
   await page.getByTestId("composer-editor").click();
   await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
-  await vi.waitFor(async () => expect(await readVoiceRecording(ref)).toBeNull());
+  await vi.waitFor(async () => expect(await readDraftFile(ref)).toBeNull());
   await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
-  await vi.waitFor(async () => expect(await readVoiceRecording(ref)).toBeInstanceOf(File));
+  await vi.waitFor(async () => expect(await readDraftFile(ref)).toBeInstanceOf(File));
 });

@@ -2,11 +2,7 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
 import { PROMPT_STASH_STORAGE_KEY } from "../promptStashStore";
-import {
-  forgetVoiceRecording,
-  readVoiceRecording,
-  saveVoiceRecording,
-} from "./voiceRecordingStore";
+import { forgetDraftFile, readDraftFile, saveDraftFile } from "./draftFileStore";
 
 it("prunes abandoned audio but keeps drafts another tab saved after this one loaded", async () => {
   const name = "recording-1700000000000.wav";
@@ -33,11 +29,11 @@ it("prunes abandoned audio but keeps drafts another tab saved after this one loa
   try {
     using clock = vi.spyOn(Date, "now").mockReturnValue(now - hour);
     writeDraft([held, lost, stashed]);
-    await saveVoiceRecording(held.id, file);
-    await saveVoiceRecording(lost.id, file);
-    await saveVoiceRecording(stashed.id, file);
-    expect(await readVoiceRecording(held)).not.toBeNull();
-    expect(await readVoiceRecording(lost)).not.toBeNull();
+    await saveDraftFile(held.id, file);
+    await saveDraftFile(lost.id, file);
+    await saveDraftFile(stashed.id, file);
+    expect(await readDraftFile(held)).not.toBeNull();
+    expect(await readDraftFile(lost)).not.toBeNull();
     writeDraft([held]);
     localStorage.setItem(
       PROMPT_STASH_STORAGE_KEY,
@@ -57,35 +53,35 @@ it("prunes abandoned audio but keeps drafts another tab saved after this one loa
       }),
     );
     clock.mockReturnValue(now);
-    await saveVoiceRecording("new-wav", file);
-    expect(await readVoiceRecording(lost)).not.toBeNull();
-    expect(await readVoiceRecording(stashed)).not.toBeNull();
+    await saveDraftFile("new-wav", file);
+    expect(await readDraftFile(lost)).not.toBeNull();
+    expect(await readDraftFile(stashed)).not.toBeNull();
 
     // The other tab took the stash entry but hasn't flushed its debounced draft write.
     localStorage.removeItem(PROMPT_STASH_STORAGE_KEY);
     clock.mockReturnValue(now + hour);
-    await saveVoiceRecording("new-wav", file);
-    expect(await readVoiceRecording(lost)).toBeNull();
-    expect(await readVoiceRecording(held)).not.toBeNull();
-    expect(await readVoiceRecording(stashed)).not.toBeNull();
+    await saveDraftFile("new-wav", file);
+    expect(await readDraftFile(lost)).toBeNull();
+    expect(await readDraftFile(held)).not.toBeNull();
+    expect(await readDraftFile(stashed)).not.toBeNull();
 
     writeDraft([held, stashed]);
     clock.mockReturnValue(now + 2 * hour);
-    await saveVoiceRecording("new-wav", file);
-    expect(await readVoiceRecording(stashed)).not.toBeNull();
+    await saveDraftFile("new-wav", file);
+    expect(await readDraftFile(stashed)).not.toBeNull();
     writeDraft([held]);
     clock.mockReturnValue(now + 3 * hour);
-    await saveVoiceRecording("new-wav", file);
-    expect(await readVoiceRecording(stashed)).not.toBeNull();
+    await saveDraftFile("new-wav", file);
+    expect(await readDraftFile(stashed)).not.toBeNull();
     clock.mockReturnValue(now + 4 * hour);
-    await saveVoiceRecording("new-wav", file);
-    expect(await readVoiceRecording(stashed)).toBeNull();
-    expect(await readVoiceRecording(held)).not.toBeNull();
+    await saveDraftFile("new-wav", file);
+    expect(await readDraftFile(stashed)).toBeNull();
+    expect(await readDraftFile(held)).not.toBeNull();
   } finally {
     if (oldStash === null) localStorage.removeItem(PROMPT_STASH_STORAGE_KEY);
     else localStorage.setItem(PROMPT_STASH_STORAGE_KEY, oldStash);
     if (previous === null) localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
     else localStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, previous);
-    for (const id of [held.id, lost.id, stashed.id, "new-wav"]) forgetVoiceRecording(id);
+    for (const id of [held.id, lost.id, stashed.id, "new-wav"]) forgetDraftFile(id);
   }
 });
