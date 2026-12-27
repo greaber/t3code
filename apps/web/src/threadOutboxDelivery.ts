@@ -1,3 +1,4 @@
+import { attachmentUploadError } from "@t3tools/client-runtime/state/attachment-uploads";
 import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import {
   AuthOrchestrationOperateScope,
@@ -11,6 +12,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { threadContextsOutsideEnvironment } from "@t3tools/shared/composerContextReferences";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
 import { useStore } from "zustand";
@@ -36,6 +38,7 @@ import { type OutboxMessage } from "./threadOutbox.logic";
 import { browserThreadOutboxStorage, readStoredOutboxMessage } from "./threadOutboxStorage";
 import { toastManager } from "./components/ui/toast";
 
+const isConnectionTransientError = Schema.is(ConnectionTransientError);
 const storageError = () => m(msg("Could not update waiting messages on this device."));
 export const threadOutboxStore = createThreadOutboxStore(browserThreadOutboxStorage, storageError);
 
@@ -255,7 +258,8 @@ async function prepareMessage(message: OutboxMessage) {
                 attachments: snapshot.attachments,
                 usesAttachmentUploads: capabilities.supportsAttachmentUploads,
               }),
-            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+            catch: (error) =>
+              isConnectionTransientError(error) ? error : attachmentUploadError(error),
           }),
         );
   return {
