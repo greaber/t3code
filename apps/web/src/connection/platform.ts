@@ -934,10 +934,17 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
           Effect.ignore(browserThreadTriageOutboxStore.clearEnvironment(environmentId)),
         ),
         Effect.andThen(
-          Effect.tryPromise(async () => {
-            const { clearEnvironmentOutbox } = await import("../threadOutboxDelivery");
-            await clearEnvironmentOutbox(environmentId);
-          }).pipe(Effect.ignore),
+          Effect.tryPromise({
+            try: async () => {
+              const { clearEnvironmentOutbox } = await import("../threadOutboxDelivery");
+              await clearEnvironmentOutbox(environmentId);
+            },
+            catch: (cause) =>
+              new Persistence.ConnectionPersistenceError({
+                operation: "clear-environment",
+                message: String(cause),
+              }),
+          }).pipe(Effect.ignore({ log: true })),
         ),
       );
     }),
