@@ -20,7 +20,10 @@ it("drafts only the selected items from the expanded report", async () => {
   await userEvent.click(screen.getByText("Remaining work (1)"));
   const draft = screen.getByRole("button", { name: "Draft follow-up" });
   await expect.element(draft).toBeDisabled();
-  await userEvent.click(screen.getByRole("checkbox", { name: "Benchmark large files." }));
+  await userEvent.click(screen.getByText("Benchmark large files."));
+  await expect
+    .element(screen.getByRole("checkbox", { name: "Benchmark large files." }))
+    .toBeChecked();
   expect(edit).not.toHaveBeenCalled();
   await userEvent.click(draft);
   expect(edit).toHaveBeenCalledExactlyOnceWith(
