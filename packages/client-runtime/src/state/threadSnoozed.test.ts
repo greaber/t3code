@@ -1,6 +1,6 @@
 // @effect-diagnostics globalDate:off -- Tests exercise local calendar snooze boundaries.
 import * as DateTime from "effect/DateTime";
-import { RuntimeRequestId } from "@t3tools/contracts";
+import { RunId, RuntimeRequestId } from "@t3tools/contracts";
 import { ThreadId } from "@t3tools/contracts";
 import { TurnId } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
@@ -10,12 +10,14 @@ import {
   canSnooze,
   effectiveSnoozed,
   hasQueuedTurnStart,
+  hasUnseenRunFailure,
   pickSnoozePreset,
   INDEFINITE_SNOOZE_UNTIL,
   resolveSnoozePresets,
   snoozeWakeLabel,
   threadRaisedHandWhileSnoozed,
   threadWokeAt,
+  wakeFollowsFailure,
   isThreadWokeUnseen,
   type ThreadSnoozeShell,
 } from "./threadSettled.ts";
@@ -216,6 +218,31 @@ describe("effectiveSnoozed", () => {
   });
 });
 
+describe("hasUnseenRunFailure", () => {
+  it("dates a failure by its run, falling back to the run's start when it never completed", () => {
+    const run = {
+      runId: RunId.make("run-failed"),
+      status: "failed" as const,
+      requestedAt: "2026-04-10T09:00:00.000Z",
+      startedAt: "2026-04-10T09:01:00.000Z",
+      completedAt: "2026-04-10T09:05:00.000Z",
+      assistantMessageId: null,
+    };
+    const visitedAt = "2026-04-10T09:06:00.000Z";
+
+    expect(hasUnseenRunFailure({ latestRun: run, lastVisitedAt: null })).toBe(true);
+    expect(hasUnseenRunFailure({ latestRun: run, lastVisitedAt: visitedAt })).toBe(false);
+    const failedAgain = { ...run, completedAt: "2026-04-10T09:10:00.000Z" };
+    expect(hasUnseenRunFailure({ latestRun: failedAgain, lastVisitedAt: visitedAt })).toBe(true);
+
+    const undated = { ...run, completedAt: null };
+    expect(hasUnseenRunFailure({ latestRun: undated, lastVisitedAt: visitedAt })).toBe(false);
+    expect(
+      hasUnseenRunFailure({ latestRun: undated, lastVisitedAt: "2026-04-10T09:00:30.000Z" }),
+    ).toBe(true);
+  });
+});
+
 describe("threadRaisedHandWhileSnoozed", () => {
   it("is true for approvals, input, and failures", () => {
     expect(
@@ -299,6 +326,17 @@ describe("hasQueuedTurnStart", () => {
 });
 
 describe("threadWokeAt", () => {
+  it("shows a later snooze reminder over an old failure, but keeps a new failure visible", () => {
+    const shell = {
+      ...makeShell({ snoozedUntil: PAST_WAKE }),
+      runtime: { status: "failed", updatedAt: NOW },
+      latestRun: { status: "failed", completedAt: "2026-04-10T08:00:00.000Z" },
+    };
+    expect(wakeFollowsFailure(shell, threadWokeAt(shell, { now: NOW }))).toBe(true);
+    const fresh = { ...shell, latestRun: { status: "failed", completedAt: NOW } };
+    expect(wakeFollowsFailure(fresh, threadWokeAt(fresh, { now: NOW }))).toBe(false);
+  });
+
   it("reports the timer wake even after an already-requested run completes", () => {
     expect(threadWokeAt(makeShell({ snoozedUntil: PAST_WAKE }), { now: NOW })).toBe(PAST_WAKE);
     const shell = makeShell({

@@ -16,6 +16,7 @@ import { CSS } from "@dnd-kit/utilities";
 import {
   canSnooze,
   hasQueuedTurnStart,
+  wakeFollowsFailure,
   QUEUED_TURN_START_GRACE_MS,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
@@ -884,7 +885,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const isWoke =
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
-    thread.settledOverride !== "settled";
+    thread.settledOverride !== "settled" &&
+    (status !== "failed" || wakeFollowsFailure(thread, props.wokeAt));
   const shouldRecede =
     props.need === undefined &&
     shouldRecedeSidebarThread({
@@ -936,7 +938,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     icon: "failed" as const,
                     className: "text-warning-foreground",
                   }
-                : status === "failed"
+                : status === "failed" && !isWoke
                   ? {
                       label: gt("Failed", { $context: "thread status" }),
                       icon: "failed" as const,

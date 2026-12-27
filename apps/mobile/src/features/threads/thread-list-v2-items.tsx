@@ -32,7 +32,11 @@ import {
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
-import { canSnooze, type SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  canSnooze,
+  wakeFollowsFailure,
+  type SnoozePreset,
+} from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation } from "@react-navigation/native";
@@ -1025,7 +1029,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const status = resolveThreadListV2Status(thread);
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
-  const showsWoke = status === "ready" && props.wokeAt !== null;
+  const showsWoke =
+    (status === "ready" && props.wokeAt !== null) ||
+    (status === "failed" && wakeFollowsFailure(thread, props.wokeAt));
   const statusEntry = threadRowStatusLabel(status, {
     goalActive: thread.goal?.status === "active",
     unread: isUnread,

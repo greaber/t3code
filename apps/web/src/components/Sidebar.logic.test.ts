@@ -365,6 +365,20 @@ describe("sidebar run outcomes", () => {
     expect(resolveSidebarFolderDot([{ ...opened, latestRun: null }])).toBe("failed");
   });
 
+  it("gives new activity the folder dot ahead of an already visited failure", () => {
+    const opened = { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
+    const working = { ...failed, runtime: { ...failedRuntime, status: "running" as const } };
+    const unread = {
+      ...failed,
+      runtime: null,
+      latestRun: makeLatestRun(),
+      lastVisitedAt: "2026-03-09T10:01:00.000Z",
+    };
+    expect(resolveSidebarFolderDot([opened, working])).toBe("working");
+    expect(resolveSidebarFolderDot([unread, opened])).toBe("unread");
+    expect(resolveSidebarFolderDot([unread, failed])).toBe("failed");
+  });
+
   it("does not show a stopped run as an unseen completion", () => {
     for (const status of ["interrupted", "cancelled"] as const) {
       const stopped = {

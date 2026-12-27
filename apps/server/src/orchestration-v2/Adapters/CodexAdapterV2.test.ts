@@ -8194,6 +8194,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     },
     { name: "disconnect", outcome: "draft", error: disconnected },
     { name: "disconnect", outcome: "exhaust", error: disconnected },
+    { name: "disconnect", outcome: "stall", error: disconnected },
     { name: "disconnect", outcome: "completion-only", error: disconnected },
     {
       name: "connect",
@@ -8454,6 +8455,32 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }
         }
         if (outcome === "exhaust") entries.push(...failureEntries(attempt));
+        if (outcome === "stall") {
+          const turnId = nativeTurnId(attempt);
+          entries.push(
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "error",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId,
+                  willRetry: true,
+                  error: { ...disconnected, message: "Reconnecting... waiting for network" },
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: startId + 1,
+                method: "turn/interrupt",
+                params: { threadId: nativeThreadId, turnId },
+              },
+            },
+            { type: "emit_inbound", frame: { id: startId + 1, result: {} } },
+          );
+        }
         if (outcome === "draft") {
           entries.push({
             type: "emit_inbound",
@@ -8657,6 +8684,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             providerTurnId,
           });
         }
+      }
+      if (outcome === "stall") {
+        assert.equal((yield* Queue.take(milestones)).type, "turn_item.updated");
+        yield* TestClock.adjust(10 * 60_000 - 1_000);
+        assert.isEmpty(harness.terminalEvents());
+        yield* TestClock.adjust("1 second");
       }
       yield* harness.awaitTerminal(1);
       if (outcome === "new-run") {
