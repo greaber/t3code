@@ -75,12 +75,12 @@ internal fun Flow<JsonElement>.watchThreadSync(
                 onTimeout(if (current) 30_000L else 12_000L) { null }
             }
             if (next == null) {
+                if (frameParts() == before) probe()
                 if (frameParts() != before) {
                     silentIntervals = 0
-                    continue
+                } else if (!current && ++silentIntervals >= 5) {
+                    throw java.net.SocketTimeoutException("Waiting for conversation sync")
                 }
-                if (!current && ++silentIntervals >= 5) throw java.net.SocketTimeoutException("Waiting for conversation sync")
-                probe()
                 continue
             }
             silentIntervals = 0

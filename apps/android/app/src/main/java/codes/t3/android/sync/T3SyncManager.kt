@@ -301,11 +301,17 @@ class T3SyncManager(private val appContext: Context) {
                 object : ConnectivityManager.NetworkCallback() {
                     private var current: Network? = null
                     private var validated: Boolean? = null
+                    private var transports: List<Int>? = null
 
                     override fun onAvailable(network: Network) {
                         val changed = current != null
                         current = network
                         validated = null
+                        transports = null
+                        rebind(changed)
+                    }
+
+                    private fun rebind(changed: Boolean) {
                         // Migrate the embedded QUIC socket in place across Wi-Fi <-> cellular handoffs
                         // and refresh tsnet DNS. Keep `t3link:` loopback sockets open instead of bouncing them.
                         T3LinkNative.rebindNetwork()
@@ -338,9 +344,17 @@ class T3SyncManager(private val appContext: Context) {
                         if (current != network) return
                         val wasValidated = validated
                         validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                        if (wasValidated == false && validated == true) {
-                            T3LinkNative.rebindNetwork()
-                            sessions.values.forEach { it.networkChanged() }
+                        // A VPN can keep its Network while switching the underlying transport.
+                        val previous = transports
+                        transports = listOf(
+                            NetworkCapabilities.TRANSPORT_WIFI,
+                            NetworkCapabilities.TRANSPORT_CELLULAR,
+                            NetworkCapabilities.TRANSPORT_ETHERNET,
+                        ).filter(caps::hasTransport)
+                        if (previous != null && previous != transports) {
+                            rebind(changed = true)
+                        } else if (wasValidated == false && validated == true) {
+                            rebind(changed = false)
                         }
                     }
                 },

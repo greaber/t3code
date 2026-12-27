@@ -511,7 +511,9 @@ internal class EnvironmentSyncSession(
         fun markInterrupted() {
             needsCatchUp = true
             shellReady = false
-            markOffline(socket)
+            // The thread stream monitors its own route. Restarting it here
+            // would let a healthy thread continually reset the list's backoff.
+            if (activeSocket === socket && focus.value?.ready != true) destinationOffline = true
             onConnectionCountChanged()
         }
         shellRefresh.collect(

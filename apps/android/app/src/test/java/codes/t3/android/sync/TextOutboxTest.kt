@@ -10,6 +10,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -72,9 +74,15 @@ class TextOutboxTest {
     @Test
     fun aStalledAnswerDoesNotBlockAnotherConversationOrAllowSameThreadOvertaking() = runTest {
         rows.upsert(first.copy(answer = answer))
-        val check = CompletableDeferred<QuestionState>()
+        val stopped = CompletableDeferred<Unit>()
         val sent = mutableListOf<String>()
-        start(checkQuestion = { check.await() }) {
+        start(checkQuestion = {
+            try {
+                awaitCancellation()
+            } finally {
+                stopped.complete(Unit)
+            }
+        }) {
             sent.add(it.commandId)
             accepted
         }
@@ -84,8 +92,8 @@ class TextOutboxTest {
         testScheduler.runCurrent()
         assertEquals(listOf("other"), sent)
         assertEquals(1, rows.discard("one", "pending"))
-        check.complete(QuestionState.Current)
         testScheduler.runCurrent()
+        assertTrue(stopped.isCompleted)
         assertEquals(listOf("other", "two"), sent)
     }
 
@@ -396,9 +404,13 @@ class TextOutboxTest {
 
     private class MemoryOutbox(vararg initial: OutboxEntity) : OutboxDao {
         val entries = initial.associateByTo(linkedMapOf()) { it.commandId }
+        private val snapshots = MutableStateFlow(entries.values.toList())
         val removed = Channel<String>(Channel.UNLIMITED)
         val echoes = mutableSetOf<String>()
-        override suspend fun upsert(entry: OutboxEntity) { entries[entry.commandId] = entry }
+        override suspend fun upsert(entry: OutboxEntity) {
+            entries[entry.commandId] = entry
+            snapshots.value = entries.values.toList()
+        }
         override suspend fun getAnswers(envId: String, threadId: String) = entries.values.filter { it.answer != null }
         override suspend fun stopRetrying(commandId: String, status: String) = error("Unexpected stop")
         override suspend fun hasEntries(envId: String, threadId: String) = entries.isNotEmpty()
@@ -410,6 +422,7 @@ class TextOutboxTest {
         }
         override suspend fun deleteConfirmed(envId: String) {
             entries.values.removeAll { it.messageId in echoes }
+            snapshots.value = entries.values.toList()
         }
         override suspend fun acknowledge(envId: String, threadId: String, messageIds: List<String>) =
             error("Unexpected projection write")
@@ -424,15 +437,17 @@ class TextOutboxTest {
         override suspend fun discard(commandId: String, status: String): Int {
             if (entries[commandId]?.status != status) return 0
             entries.remove(commandId)
+            snapshots.value = entries.values.toList()
             return 1
         }
         override suspend fun deleteSent(commandId: String): Int {
             if (entries.remove(commandId) == null) return 0
+            snapshots.value = entries.values.toList()
             removed.send(commandId)
             return 1
         }
         override suspend fun deleteByEnvironment(envId: String) = error("Unexpected server removal")
         override fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>> =
-            error("Unexpected UI subscription")
+            snapshots.map { rows -> rows.filter { it.environmentId == envId && it.threadId == threadId } }
     }
 }

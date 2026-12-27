@@ -19,6 +19,10 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
@@ -134,7 +138,13 @@ internal suspend fun runTextOutbox(
     suspend fun drain(items: List<OutboxEntity>): Boolean {
         for (item in items) {
             val question = if (item.answer == null) null else try {
-                checkQuestion(item)
+                // Removing a waiting answer also interrupts its snapshot read,
+                // so the next message in this conversation can proceed.
+                outbox.observeForThread(envId, item.threadId)
+                    .map { rows -> rows.any { it.commandId == item.commandId && it.status == item.status } }
+                    .distinctUntilChanged()
+                    .mapLatest { present -> if (present) checkQuestion(item) else null }
+                    .first() ?: continue
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 QuestionState.Unknown

@@ -64,6 +64,19 @@ class LiveSubscriptionTest {
     }
 
     @Test
+    fun progressDuringAProbeAlsoResetsTheSilenceDeadline() = runTest {
+        var frames = 0L
+        val values = flow {
+            repeat(6) {
+                delay(16_900)
+                frames++
+            }
+            emit(marker)
+        }.watchThreadSync({ frames }) { delay(5_000) }.toList()
+        assertEquals(listOf(marker), values)
+    }
+
+    @Test
     fun slowSnapshotAndEventAtTheProbeDeadlineBothReachTheConsumer() = runTest {
         val snapshot = Json.parseToJsonElement("""{"kind":"snapshot","snapshotSequence":4}""")
         val event = Json.parseToJsonElement("""{"kind":"event","sequence":5}""")
