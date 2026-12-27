@@ -1134,6 +1134,8 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
    * one owed, so each reaches the thread there once however often it is sent.
    */
   stopCount: Schema.optional(NonNegativeInt),
+  /** A parent Stop owns the thread. A raced cancellation may only own a queued run. */
+  pendingStop: Schema.optional(Schema.Literals(["thread", "task"])),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 

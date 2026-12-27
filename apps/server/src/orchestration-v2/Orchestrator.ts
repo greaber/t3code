@@ -11400,10 +11400,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.stopCount ?? 0) !== (task.remoteChild?.stopCount ?? 0)
     )
       return;
-    const remoteChild =
+    const remoteChild: OrchestrationV2RemoteTaskChild =
       command.stoppedThere === undefined
-        ? task.remoteChild
-        : { ...task.remoteChild!, stoppedThere: true };
+        ? {
+            ...task.remoteChild!,
+            pendingStop:
+              command.status === "interrupted"
+                ? "thread"
+                : command.status === "cancelled"
+                  ? "task"
+                  : undefined,
+          }
+        : { ...task.remoteChild!, stoppedThere: true, pendingStop: undefined };
     // The first result stands; a repeated follower report records nothing, which
     // the dispatcher refuses. A stop there after the result is still recorded, but
     // a run that ended by itself does not settle a stop the task here still owes.
@@ -11573,6 +11581,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...remoteChild,
           stoppedThere: false,
           stopCount: (remoteChild.stopCount ?? 0) + 1,
+          // A later cancellation cannot narrow an outstanding parent Stop.
+          pendingStop:
+            command.type === "delegated_task.remote.complete" &&
+            command.status === "cancelled" &&
+            remoteChild.pendingStop !== "thread"
+              ? "task"
+              : "thread",
         },
         updatedAt: now,
       },

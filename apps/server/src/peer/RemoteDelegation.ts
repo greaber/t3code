@@ -667,6 +667,12 @@ const make = Effect.gen(function* () {
       );
   };
 
+  // An old result need not describe the Stop owed now. Older records only have the status.
+  const stopAfterResult = (task: OrchestrationV2Subagent, remote: OrchestrationV2RemoteTaskChild) =>
+    (remote.pendingStop ?? (task.status === "cancelled" ? "task" : "thread")) === "task"
+      ? stopTaskThere
+      : stopThere;
+
   /**
    * The last reply `runId` gave on the task's thread there, which is its
    * result, read whole however long it is. A failed run prefers its error
@@ -874,9 +880,7 @@ const make = Effect.gen(function* () {
         const count = remote.stopCount === undefined ? "stop" : `stop-${remote.stopCount}`;
         // Named for its run too: a follow-up task shares the thread there and counts its own stops.
         const key = remote.runId === undefined ? count : `${count}:${remote.runId}`;
-        // A parent Stop covers the thread even after the original run ages off the page.
-        // A cancellation can still owe a run-specific stop if the result won the race.
-        const stop = task.status === "cancelled" ? stopTaskThere : stopThere;
+        const stop = stopAfterResult(task, remote);
         yield* stop(scope, remote, key).pipe(
           // Its thread there now runs above what this side may touch, say
           // because the parent here was lowered since; no retry changes that.
@@ -1057,7 +1061,7 @@ const make = Effect.gen(function* () {
       }`;
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        const stop = task.status === "cancelled" ? stopTaskThere : stopThere;
+        const stop = stopAfterResult(task, remote);
         yield* stop(there, remote, key, reason).pipe(
           Effect.andThen(
             complete(

@@ -355,6 +355,52 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
     }),
   );
 
+  it.effect("keeps the scope of a pending parent Stop across a racing cancellation", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("stop-scope");
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("command:remote-delegate:stop-scope"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parent.rootNodeId,
+        task: "Run a check.",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild,
+      });
+      const task = (yield* orchestrator.getThreadProjection(parent.threadId)).subagents[0]!;
+      const pending = orchestrator
+        .getThreadProjection(parent.threadId)
+        .pipe(Effect.map((state) => state.subagents[0]?.remoteChild?.pendingStop));
+      const cancel = {
+        type: "delegated_task.remote.complete" as const,
+        parentThreadId: parent.threadId,
+        taskId: task.id,
+        status: "cancelled" as const,
+        result: "Cancelled.",
+      };
+      yield* orchestrator.dispatch({
+        ...cancel,
+        commandId: CommandId.make("command:parent-stop:stop-scope"),
+        status: "interrupted",
+        result: "Stopped with its parent.",
+      });
+      yield* orchestrator.dispatch({ ...cancel, commandId: CommandId.make("command:cancel:1") });
+      assert.equal(yield* pending, "thread");
+      yield* orchestrator.dispatch({
+        ...cancel,
+        commandId: CommandId.make("command:stop-ack:1"),
+        stoppedThere: "stopped",
+        stopCount: 1,
+      });
+      assert.isUndefined(yield* pending);
+      yield* orchestrator.dispatch({ ...cancel, commandId: CommandId.make("command:cancel:2") });
+      assert.equal(yield* pending, "task");
+    }),
+  );
+
   it.effect("wakes its parent with the result when it completes there", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
