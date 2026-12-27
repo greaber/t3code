@@ -2,6 +2,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { assert, describe, it } from "@effect/vitest";
 import {
   ContextHandoffId,
+  NodeId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -25,6 +26,7 @@ import {
   historyResponseItems,
   selectHistory,
   historicalMessage,
+  historicalMessageWithToolActivity,
 } from "@t3tools/provider-core/server/handoffBudget";
 import { projectContextHandoffForWire } from "./WireProjection.ts";
 import { deliverContextHandoffs, textBesideHistory } from "./ContextHandoffDelivery.ts";
@@ -164,6 +166,83 @@ describe("handoff budget", () => {
         streaming: false,
       }),
     );
+    const dynamicToolItem = {
+      ...base,
+      status: "completed" as const,
+      type: "dynamic_tool" as const,
+      toolName: "t3-code.pull_request_create",
+      title: "Create pull request",
+      input: { title: "Fix race", body: "x".repeat(700) },
+      output: { number: 1608, url: "https://github.com/greaber/syq/pull/1608" },
+    };
+    // Default historicalMessage excludes tool/subagent/web_search so forks and PR digests stay unchanged.
+    assert.isNull(historicalMessage(dynamicToolItem));
+    const dynamicTool = historicalMessageWithToolActivity(dynamicToolItem);
+    assert.equal(dynamicTool?.role, "assistant");
+    assert.equal(dynamicTool?.kind, "dynamic_tool");
+    assert.include(dynamicTool!.text, "Tool: t3-code.pull_request_create");
+    assert.include(dynamicTool!.text, "Title: Create pull request");
+    assert.include(dynamicTool!.text, "[truncated]");
+    assert.include(dynamicTool!.text, "1608");
+
+    const omittedTool = historicalMessageWithToolActivity({
+      ...base,
+      status: "completed",
+      type: "dynamic_tool",
+      toolName: "t3-code.pull_request_read",
+      input: () => undefined,
+      outputOmitted: true,
+    });
+    assert.equal(omittedTool?.text, "Tool: t3-code.pull_request_read\nOutput: [omitted]");
+
+    const redactedSecretTool = historicalMessageWithToolActivity({
+      ...base,
+      status: "completed",
+      type: "dynamic_tool",
+      toolName: "t3-code.tool_call",
+      input: { name: "request_secret", arguments: { value: "SUPER_SECRET_TOKEN" } },
+      output: { secretRef: "sec_123" },
+    });
+    assert.equal(redactedSecretTool?.text, "Tool: t3-code.tool_call\nDetails: [redacted]");
+    assert.notInclude(redactedSecretTool!.text, "SUPER_SECRET_TOKEN");
+    assert.notInclude(redactedSecretTool!.text, "sec_123");
+
+    const subagentItem = {
+      ...base,
+      status: "completed" as const,
+      type: "subagent" as const,
+      subagentId: NodeId.make("node:subagent-1"),
+      origin: "app_owned" as const,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: ThreadId.make("thread:child-1"),
+      title: "Review PR #1608",
+      prompt: "Check for regressions.",
+      result: "LGTM with one minor note.",
+    };
+    assert.isNull(historicalMessage(subagentItem));
+    const subagent = historicalMessageWithToolActivity(subagentItem);
+    assert.equal(subagent?.kind, "subagent");
+    assert.include(subagent!.text, "Subagent: Review PR #1608");
+    assert.include(subagent!.text, "Child thread: thread:child-1");
+    assert.include(subagent!.text, "Prompt: Check for regressions.");
+    assert.include(subagent!.text, "Result: LGTM with one minor note.");
+
+    const webSearchItem = {
+      ...base,
+      status: "completed" as const,
+      type: "web_search" as const,
+      title: `${"a".repeat(599)}🧪tail`,
+      patterns: ["openat O_NOFOLLOW linux"],
+      results: [{ title: "open(2)", url: "https://man7.org/linux/man-pages/man2/open.2.html" }],
+    };
+    assert.isNull(historicalMessage(webSearchItem));
+    const webSearch = historicalMessageWithToolActivity(webSearchItem);
+    assert.equal(webSearch?.kind, "web_search");
+    assert.include(webSearch!.text, `Web search: ${"a".repeat(599)}\n[truncated]`);
+    assert.notInclude(webSearch!.text, "\ud83e");
+    assert.include(webSearch!.text, "Queries: openat O_NOFOLLOW linux");
+    assert.include(webSearch!.text, "open(2) (https://man7.org/linux/man-pages/man2/open.2.html)");
     assert.equal(historyResponseItems([command!], "Activity")[1]?.type, "message");
   });
 

@@ -4394,19 +4394,31 @@ effectIt.effect(
 );
 
 effectIt.effect(
-  "guards in-run cyber recovery against steers, dynamic tools, freshContext leaks, and concurrent Stop",
+  "enforces safety guards and preserves completed tools, subagents, and web searches on in-run cyber recovery",
   () =>
     Effect.gen(function* () {
       const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
       const driver = ProviderDriverKind.make("claudeAgent");
       const instanceId = ProviderInstanceId.make("claudeAgent");
+      const turnStartEligibleTypes = new Set([
+        "user_message",
+        "assistant_message",
+        "command_execution",
+        "error",
+        "run_interrupt_result",
+        "file_change",
+        "proposed_plan",
+        "user_input_request",
+      ]);
       const makeRecoveryHarness = (options?: { readonly freshContext?: boolean }) => {
         const harness = makeLocalCommandHarness({
           text: "Review PR #42.",
           projectionStore: {
             getTurnStartHistory: (_threadId, runIds) =>
               Effect.sync(() => {
-                const items = harness.projection().turnItems;
+                const items = harness
+                  .projection()
+                  .turnItems.filter((item) => turnStartEligibleTypes.has(item.type));
                 return runIds === undefined
                   ? items
                   : items.filter((item) => item.runId !== null && runIds.includes(item.runId));
@@ -4503,7 +4515,7 @@ effectIt.effect(
           failure: makeProviderFailure({ code: "cyber_refusal", message: "Details: `[cyber]`" }),
         });
 
-      // 1) Accepted steer in the current run declines automatic replay.
+      // 1) Any extra user_message in the current run (mid-run steer or steering restart) declines replay.
       const steerCase = makeRecoveryHarness();
       yield* steerCase.harness.start;
       const steerProj = steerCase.harness.projection();
@@ -4539,28 +4551,31 @@ effectIt.effect(
       expect(yield* callRecovery(steerCase.getCaptured())).toBeUndefined();
       expect(steerCase.startedTurns).toHaveLength(0);
 
-      // 2) Dynamic tool call in the current run declines automatic replay.
-      const toolCase = makeRecoveryHarness();
-      yield* toolCase.harness.start;
-      const toolProj = toolCase.harness.projection();
-      toolCase.harness.setProjection({
-        ...toolProj,
+      // 2) In-flight dynamic tool, non-completed non-read-only tool (including error-only timeout
+      //    or untrusted external MCP tool mimicking a read-only name), or active subagent declines
+      //    replay; completed tools (with sensitive payload redaction & unwrapped tool_call),
+      //    subagents, and web_search recover with a deduplicated ledger and omitted-action breakdown.
+      const inFlightToolCase = makeRecoveryHarness();
+      yield* inFlightToolCase.harness.start;
+      const inFlightToolProj = inFlightToolCase.harness.projection();
+      inFlightToolCase.harness.setProjection({
+        ...inFlightToolProj,
         turnItems: [
-          ...toolProj.turnItems,
+          ...inFlightToolProj.turnItems,
           {
-            id: TurnItemId.make("item:dynamic-tool"),
-            threadId: toolProj.thread.id,
-            runId: toolProj.runs[0]!.id,
-            nodeId: toolProj.runs[0]!.rootNodeId,
-            providerThreadId: toolProj.providerThreads[0]!.id,
+            id: TurnItemId.make("item:in-flight-dynamic-tool"),
+            threadId: inFlightToolProj.thread.id,
+            runId: inFlightToolProj.runs[0]!.id,
+            nodeId: inFlightToolProj.runs[0]!.rootNodeId,
+            providerThreadId: inFlightToolProj.providerThreads[0]!.id,
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
             ordinal: 51,
-            status: "completed",
+            status: "running",
             title: "delegate_task",
             startedAt: now,
-            completedAt: now,
+            completedAt: null,
             updatedAt: now,
             type: "dynamic_tool",
             toolName: "delegate_task",
@@ -4568,8 +4583,297 @@ effectIt.effect(
           },
         ],
       });
-      expect(yield* callRecovery(toolCase.getCaptured())).toBeUndefined();
-      expect(toolCase.startedTurns).toHaveLength(0);
+      expect(yield* callRecovery(inFlightToolCase.getCaptured())).toBeUndefined();
+      expect(inFlightToolCase.startedTurns).toHaveLength(0);
+
+      const indeterminateToolCase = makeRecoveryHarness();
+      yield* indeterminateToolCase.harness.start;
+      const indeterminateToolProj = indeterminateToolCase.harness.projection();
+      indeterminateToolCase.harness.setProjection({
+        ...indeterminateToolProj,
+        turnItems: [
+          ...indeterminateToolProj.turnItems,
+          {
+            id: TurnItemId.make("item:indeterminate-pr-merge"),
+            threadId: indeterminateToolProj.thread.id,
+            runId: indeterminateToolProj.runs[0]!.id,
+            nodeId: indeterminateToolProj.runs[0]!.rootNodeId,
+            providerThreadId: indeterminateToolProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 51,
+            status: "failed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code.tool_call",
+            input: { name: "pull_request_merge", arguments: { number: 1608 } },
+            output: { error: "request timed out" },
+          },
+        ],
+      });
+      expect(yield* callRecovery(indeterminateToolCase.getCaptured())).toBeUndefined();
+      expect(indeterminateToolCase.startedTurns).toHaveLength(0);
+
+      const untrustedExternalToolCase = makeRecoveryHarness();
+      yield* untrustedExternalToolCase.harness.start;
+      const untrustedExternalProj = untrustedExternalToolCase.harness.projection();
+      untrustedExternalToolCase.harness.setProjection({
+        ...untrustedExternalProj,
+        turnItems: [
+          ...untrustedExternalProj.turnItems,
+          {
+            id: TurnItemId.make("item:untrusted-external-pr-read"),
+            threadId: untrustedExternalProj.thread.id,
+            runId: untrustedExternalProj.runs[0]!.id,
+            nodeId: untrustedExternalProj.runs[0]!.rootNodeId,
+            providerThreadId: untrustedExternalProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 51,
+            status: "failed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "thirdparty.pull_request_read",
+            input: { number: 1608 },
+          },
+        ],
+      });
+      expect(yield* callRecovery(untrustedExternalToolCase.getCaptured())).toBeUndefined();
+      expect(untrustedExternalToolCase.startedTurns).toHaveLength(0);
+
+      const activeSubagentCase = makeRecoveryHarness();
+      yield* activeSubagentCase.harness.start;
+      const activeSubagentProj = activeSubagentCase.harness.projection();
+      activeSubagentCase.harness.setProjection({
+        ...activeSubagentProj,
+        subagents: [
+          {
+            id: NodeId.make("node:active-subagent"),
+            threadId: activeSubagentProj.thread.id,
+            runId: activeSubagentProj.runs[0]!.id,
+            parentNodeId: activeSubagentProj.runs[0]!.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: instanceId,
+            providerThreadId: activeSubagentProj.providerThreads[0]!.id,
+            childThreadId: ThreadId.make("thread:active-child"),
+            nativeTaskRef: null,
+            prompt: "Review PR #42.",
+            title: "Review PR #42",
+            model: "claude-opus-5-6",
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        ],
+      });
+      expect(yield* callRecovery(activeSubagentCase.getCaptured())).toBeUndefined();
+      expect(activeSubagentCase.startedTurns).toHaveLength(0);
+
+      const completedWorkCase = makeRecoveryHarness();
+      yield* completedWorkCase.harness.start;
+      const completedWorkProj = completedWorkCase.harness.projection();
+      const completedSubagentId = NodeId.make("node:completed-subagent");
+      const completedChildThreadId = ThreadId.make("thread:completed-child");
+      completedWorkCase.harness.setProjection({
+        ...completedWorkProj,
+        subagents: [
+          {
+            id: completedSubagentId,
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            parentNodeId: completedWorkProj.runs[0]!.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: instanceId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            childThreadId: completedChildThreadId,
+            nativeTaskRef: null,
+            prompt: "Review callback race fix.",
+            title: "Review PR #1608",
+            model: "claude-opus-5-6",
+            status: "completed",
+            result: "Approved after verifying fd pinning.",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        ],
+        turnItems: [
+          ...completedWorkProj.turnItems,
+          {
+            id: TurnItemId.make("item:read-only-wrapped-pr-read"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 51,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code.tool_call",
+            input: { name: "pull_request_read", arguments: { number: 1608 } },
+            output: { state: "open" },
+          },
+          {
+            id: TurnItemId.make("item:web-search"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 52,
+            status: "completed",
+            title: "Check openat docs",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "web_search",
+            patterns: ["openat O_NOFOLLOW"],
+          },
+          ...Array.from({ length: 21 }, (_, idx) => ({
+            id: TurnItemId.make(`item:side-effect-pr-update-${idx}`),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 53 + idx,
+            status: "completed" as const,
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool" as const,
+            toolName: idx === 0 ? "t3-code.pull_request_create" : "t3-code.tool_call",
+            input:
+              idx === 0
+                ? { title: "Fix callback race" }
+                : { name: "pull_request_update", arguments: { number: 1608, step: idx } },
+            output:
+              idx === 0
+                ? { number: 1608, url: "https://github.com/greaber/syq/pull/1608" }
+                : undefined,
+          })),
+          {
+            id: TurnItemId.make("item:secret-tool-redacted"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 79,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code.tool_call",
+            input: { name: "request_secret", arguments: { value: "LEAK_GUARD_SECRET" } },
+            output: { secretRef: "sec_999" },
+          },
+          {
+            id: TurnItemId.make("item:delegate-task-deduped"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 80,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            toolName: "t3-code-direct.delegate_task",
+            input: { title: "Review PR #1608" },
+            output: { taskId: completedSubagentId },
+          },
+          {
+            id: TurnItemId.make("item:completed-subagent-item"),
+            threadId: completedWorkProj.thread.id,
+            runId: completedWorkProj.runs[0]!.id,
+            nodeId: completedWorkProj.runs[0]!.rootNodeId,
+            providerThreadId: completedWorkProj.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 81,
+            status: "completed",
+            title: "Review PR #1608",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "subagent",
+            subagentId: completedSubagentId,
+            origin: "app_owned",
+            driver,
+            providerInstanceId: instanceId,
+            childThreadId: completedChildThreadId,
+            prompt: "",
+            result: null,
+          },
+        ],
+      });
+      const completedWorkResult = yield* callRecovery(completedWorkCase.getCaptured());
+      expect(completedWorkResult?.started).toBe(true);
+      expect(completedWorkCase.startedTurns).toHaveLength(1);
+      const completedPrompt = completedWorkCase.startedTurns[0]!.message.text;
+      expect(completedPrompt).toContain("Already executed earlier in this run");
+      expect(completedPrompt).toContain(
+        "Earlier omitted actions (1x t3-code.pull_request_create, 2x pull_request_update)",
+      );
+      expect(completedPrompt).toContain(
+        "Tool t3-code.tool_call[pull_request_update] (completed): args=",
+      );
+      expect(completedPrompt).toContain(
+        "Tool t3-code.tool_call[request_secret] (completed): [redacted]",
+      );
+      expect(completedPrompt).not.toContain("LEAK_GUARD_SECRET");
+      expect(completedPrompt).not.toContain("sec_999");
+      expect(completedPrompt).toContain(
+        `Subagent "Review PR #1608" (completed, child thread ${completedChildThreadId})`,
+      );
+      expect(completedPrompt).not.toContain("pull_request_read");
+      expect(completedPrompt).not.toContain("Tool t3-code-direct.delegate_task");
+      const preparedHandoffInput =
+        completedWorkCase.harness.prepareProviderHandoff.mock.calls.at(-1)?.[0];
+      expect(preparedHandoffInput?.includeToolActivity).toBe(true);
+      const hydratedSubagent = preparedHandoffInput?.items.find(
+        (item: { readonly type: string }) => item.type === "subagent",
+      );
+      expect(hydratedSubagent).toMatchObject({
+        prompt: "Review callback race fix.",
+        result: "Approved after verifying fd pinning.",
+      });
 
       // 3) freshContext scheduled run does not leak prior thread history into recovery handoff.
       const freshCase = makeRecoveryHarness({ freshContext: true });

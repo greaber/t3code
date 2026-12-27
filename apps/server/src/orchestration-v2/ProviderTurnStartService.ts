@@ -71,6 +71,7 @@ import {
   estimateTextTokens,
   contextUsageForHandoff,
   historicalMessage,
+  historicalMessageWithToolActivity,
   latestNativeContextUsage,
 } from "@t3tools/provider-core/server/handoffBudget";
 import {
@@ -1571,7 +1572,10 @@ export const layer: Layer.Layer<
           }
         }
       }
-      const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
+      const handoffContextForThread = (
+        loadedProviderThread: OrchestrationV2ProviderThread,
+        promptTextOverride?: string,
+      ) => {
         const measuredContext = latestNativeContextUsage(projection, providerThread);
         const previousSelection =
           measuredContext?.modelSelection ??
@@ -1707,7 +1711,7 @@ export const layer: Layer.Layer<
               tokenCap,
               modelContextWindow,
               userText: textBesideHistory({
-                userText,
+                userText: promptTextOverride ?? userText,
                 restartNote,
                 // Counted even on turns that defer it; over-reserving only shrinks history.
                 sideChatContext: sideChatHandoff?.summaryText ?? "",
@@ -3011,15 +3015,31 @@ export const layer: Layer.Layer<
                 readonly providerTurnOrdinal: number;
                 readonly failure: OrchestrationV2ProviderFailure;
               }) {
+                const skipRecovery = (reason: string) =>
+                  Effect.logInfo("Skipping in-run cyber-block fresh-session recovery", {
+                    driver: session.driver,
+                    providerThreadId: providerThread.id,
+                    runId,
+                    reason,
+                    failureCode: recovery.failure.code,
+                  }).pipe(Effect.as(undefined));
+                if (!(yield* isCurrentAttemptInStatus("running"))) {
+                  return yield* skipRecovery("attempt_not_running");
+                }
+                if (yield* runControls.hasUnpairedRunInterruptRequest()) {
+                  return yield* skipRecovery("interrupt_requested");
+                }
+                if (yield* hasPendingWork(recovery.providerThread)) {
+                  return yield* skipRecovery("pending_background_work");
+                }
+                if (recovery.providerThread.goal?.status === "active") {
+                  return yield* skipRecovery("active_goal");
+                }
                 if (
-                  !(yield* isCurrentAttemptInStatus("running")) ||
-                  (yield* runControls.hasUnpairedRunInterruptRequest()) ||
-                  (yield* hasPendingWork(recovery.providerThread)) ||
-                  recovery.providerThread.goal?.status === "active" ||
-                  (recovery.turnInput.message.createdBy === "agent" &&
-                    recovery.turnInput.message.creationSource === "provider")
+                  recovery.turnInput.message.createdBy === "agent" &&
+                  recovery.turnInput.message.creationSource === "provider"
                 ) {
-                  return undefined;
+                  return yield* skipRecovery("provider_continuation");
                 }
                 const currentRunState = yield* projectionStore.getThreadRecords(
                   input.threadId,
@@ -3029,25 +3049,170 @@ export const layer: Layer.Layer<
                 const currentRunAllItems = currentRunState.turnItems.filter(
                   (item) => item.runId === run.id,
                 );
-                // Read-only Claude inspection built-ins map to dynamic_tool; allow replay after them,
-                // while declining side-effecting MCP/delegation/web tools, subagents, or accepted steers.
-                const safeReadOnlyTools = new Set(["read", "grep", "glob", "ls", "toolsearch"]);
-                const isReplaySafeDynamicTool = (toolName: string | null | undefined) =>
-                  session.driver === "claudeAgent" &&
-                  toolName != null &&
-                  safeReadOnlyTools.has(toolName.toLowerCase().replaceAll(/[\s_-]/g, ""));
-                const hasUnreplayableRunState =
-                  currentRunState.subagents.some((subagent) => subagent.runId === run.id) ||
+                const isTerminalSubagentStatus = (status: string) =>
+                  status === "completed" ||
+                  status === "failed" ||
+                  status === "cancelled" ||
+                  status === "interrupted";
+                const isInFlightItemStatus = (status: OrchestrationV2TurnItem["status"]) =>
+                  status === "pending" || status === "running" || status === "waiting";
+                const hasActiveSubagent =
+                  currentRunState.subagents.some(
+                    (subagent) =>
+                      subagent.runId === run.id && !isTerminalSubagentStatus(subagent.status),
+                  ) ||
+                  currentRunAllItems.some(
+                    (item) => item.type === "subagent" && isInFlightItemStatus(item.status),
+                  );
+                if (hasActiveSubagent) {
+                  return yield* skipRecovery("active_subagent");
+                }
+                const readOnlyBuiltinTools = new Set([
+                  "read",
+                  "grep",
+                  "glob",
+                  "ls",
+                  "toolsearch",
+                  "listresources",
+                  "readresource",
+                  "websearch",
+                  "webfetch",
+                ]);
+                const readOnlyT3McpTools = new Set([
+                  "toolsearch",
+                  "pullrequestread",
+                  "pullrequestlist",
+                  "listthreadpullrequests",
+                  "readpullrequestguide",
+                  "cilogs",
+                  "t3threadread",
+                  "t3threadlist",
+                  "t3threadsearch",
+                  "t3threadwait",
+                  "t3backgroundwait",
+                  "orchestratorcapabilities",
+                  "taskstatus",
+                  "listscheduledtasks",
+                  "t3projectlist",
+                  "t3projectread",
+                  "t3environmentlinks",
+                  "t3environmentread",
+                  "t3mcpserversread",
+                  "t3themeread",
+                  "t3worktreelist",
+                  "t3worktreestatus",
+                  "devicelist",
+                  "devicescreenshot",
+                  "previewstatus",
+                  "t3previewlist",
+                  "previewsnapshot",
+                  "listissues",
+                  "readissue",
+                  "listthreadissues",
+                ]);
+                const sensitiveTools = new Set([
+                  "requestsecret",
+                  "t3mcpserverupdate",
+                  "scheduletask",
+                ]);
+                const normalizeToolKey = (toolName: string) =>
+                  toolName.toLowerCase().replaceAll(/[\s_-]/g, "");
+                const splitToolNamespace = (toolName: string) => {
+                  const mcpMatch = /^mcp__([^_](?:.*[^_])?)__(.+)$/u.exec(toolName);
+                  if (mcpMatch !== null) {
+                    return { server: mcpMatch[1]!, base: mcpMatch[2]! };
+                  }
+                  const dotIndex = toolName.indexOf(".");
+                  if (dotIndex !== -1) {
+                    return {
+                      server: toolName.slice(0, dotIndex),
+                      base: toolName.slice(dotIndex + 1),
+                    };
+                  }
+                  return { server: null, base: toolName };
+                };
+                const isTrustedT3McpServer = (server: string | null) =>
+                  server === "t3-code" || server === "t3-code-direct";
+                const resolveDynamicTool = (
+                  item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
+                ) => {
+                  const rawName = item.toolName ?? item.title ?? "unknown";
+                  if (item.toolName == null) {
+                    return {
+                      server: null,
+                      effectiveKey: "",
+                      displayName: rawName,
+                      summaryName: rawName,
+                      wrapped: false,
+                    };
+                  }
+                  const { server, base } = splitToolNamespace(item.toolName);
+                  const rawKey = normalizeToolKey(base);
+                  if (
+                    isTrustedT3McpServer(server) &&
+                    rawKey === "toolcall" &&
+                    item.input !== null &&
+                    typeof item.input === "object" &&
+                    !Array.isArray(item.input)
+                  ) {
+                    const wrapped = Reflect.get(item.input, "name");
+                    if (typeof wrapped === "string" && wrapped.trim() !== "") {
+                      const trimmed = wrapped.trim();
+                      return {
+                        server,
+                        effectiveKey: normalizeToolKey(trimmed),
+                        displayName: `${rawName}[${trimmed}]`,
+                        summaryName: trimmed,
+                        wrapped: true,
+                      };
+                    }
+                  }
+                  return {
+                    server,
+                    effectiveKey: rawKey,
+                    displayName: rawName,
+                    summaryName: rawName,
+                    wrapped: false,
+                  };
+                };
+                const isReadOnlyDynamicTool = (
+                  item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
+                ) => {
+                  const resolved = resolveDynamicTool(item);
+                  if (resolved.effectiveKey === "") return false;
+                  if (resolved.server === null) {
+                    return readOnlyBuiltinTools.has(resolved.effectiveKey);
+                  }
+                  return (
+                    isTrustedT3McpServer(resolved.server) &&
+                    readOnlyT3McpTools.has(resolved.effectiveKey)
+                  );
+                };
+                if (
+                  currentRunAllItems.some(
+                    (item) => item.type === "dynamic_tool" && isInFlightItemStatus(item.status),
+                  )
+                ) {
+                  return yield* skipRecovery("in_flight_dynamic_tool");
+                }
+                if (
                   currentRunAllItems.some(
                     (item) =>
-                      (item.type === "dynamic_tool" && !isReplaySafeDynamicTool(item.toolName)) ||
-                      item.type === "subagent" ||
-                      item.type === "web_search" ||
-                      (item.type === "user_message" &&
-                        item.messageId !== recovery.turnInput.message.messageId),
-                  );
-                if (hasUnreplayableRunState) {
-                  return undefined;
+                      item.type === "dynamic_tool" &&
+                      !isReadOnlyDynamicTool(item) &&
+                      item.status !== "completed",
+                  )
+                ) {
+                  return yield* skipRecovery("indeterminate_dynamic_tool");
+                }
+                if (
+                  currentRunAllItems.some(
+                    (item) =>
+                      item.type === "user_message" &&
+                      item.messageId !== recovery.turnInput.message.messageId,
+                  )
+                ) {
+                  return yield* skipRecovery("mid_run_user_message");
                 }
                 yield* Effect.logWarning("Recovering provider context in a fresh native session", {
                   driver: session.driver,
@@ -3077,7 +3242,7 @@ export const layer: Layer.Layer<
                   replacement.nativeThreadRef.nativeId ===
                     recovery.providerThread.nativeThreadRef?.nativeId
                 ) {
-                  return undefined;
+                  return yield* skipRecovery("same_native_thread");
                 }
                 const createdAt = yield* DateTime.now;
                 const history = yield* projectionStore.getTurnStartHistory(input.threadId);
@@ -3092,16 +3257,23 @@ export const layer: Layer.Layer<
                     turnItems: history,
                   });
                   from = Math.max(1, boundary);
+                  const isExcludedPriorToolItem = (item: OrchestrationV2TurnItem) =>
+                    item.type === "dynamic_tool" ||
+                    item.type === "subagent" ||
+                    item.type === "web_search";
                   priorCleanItems = [
                     ...(boundary === 0
                       ? (yield* ContextHandoffService.readInheritedHandoffItems(
                           projectionStore,
                           projection.thread,
-                        )).filter((item) => !isCyberRefusalTurnItem(item))
+                        )).filter(
+                          (item) => !isCyberRefusalTurnItem(item) && !isExcludedPriorToolItem(item),
+                        )
                       : []),
                     ...history.filter(
                       (item) =>
                         !isCyberRefusalTurnItem(item) &&
+                        !isExcludedPriorToolItem(item) &&
                         (item.runId === null
                           ? boundary === 0
                           : projection.runs.some(
@@ -3114,14 +3286,48 @@ export const layer: Layer.Layer<
                     ),
                   ];
                 }
-                const currentRunCleanItems = history.filter(
-                  (item) => item.runId === run.id && !isCyberRefusalTurnItem(item),
+                const subagentById = new Map(
+                  currentRunState.subagents.map((subagent) => [subagent.id, subagent]),
+                );
+                const currentRunHistoryById = new Map(
+                  history
+                    .filter((item) => item.runId === run.id && !isCyberRefusalTurnItem(item))
+                    .map((item) => [item.id, item]),
+                );
+                const seenCurrentRunItemIds = new Set<string>();
+                const currentRunCleanItems: Array<OrchestrationV2TurnItem> = [];
+                for (const item of currentRunAllItems) {
+                  if (isCyberRefusalTurnItem(item)) continue;
+                  seenCurrentRunItemIds.add(item.id);
+                  const baseItem = currentRunHistoryById.get(item.id) ?? item;
+                  if (baseItem.type === "subagent") {
+                    const record = subagentById.get(baseItem.subagentId);
+                    currentRunCleanItems.push(
+                      record === undefined
+                        ? baseItem
+                        : {
+                            ...baseItem,
+                            prompt: baseItem.prompt || record.prompt,
+                            result: baseItem.result ?? record.result,
+                          },
+                    );
+                  } else {
+                    currentRunCleanItems.push(baseItem);
+                  }
+                }
+                for (const [itemId, item] of currentRunHistoryById) {
+                  if (!seenCurrentRunItemIds.has(itemId)) {
+                    currentRunCleanItems.push(item);
+                  }
+                }
+                currentRunCleanItems.sort(
+                  (a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id),
                 );
                 const hasCurrentRunProgress = currentRunCleanItems.some(
                   (item) =>
                     item.type !== "user_message" &&
                     item.type !== "error" &&
-                    historicalMessage(item) !== null,
+                    historicalMessageWithToolActivity(item) !== null,
                 );
                 const handoffItems = hasCurrentRunProgress
                   ? [...priorCleanItems, ...currentRunCleanItems]
@@ -3151,6 +3357,7 @@ export const layer: Layer.Layer<
                     runs: projection.runs,
                     items: handoffItems,
                     createdAt,
+                    includeToolActivity: true,
                   });
                   const handoffTurnItemId = idAllocator.derive.runSignalTurnItem({
                     runId,
@@ -3238,7 +3445,127 @@ export const layer: Layer.Layer<
                     },
                   );
                 }
-                const freshContext = handoffContextForThread(replacement);
+                const compactInline = (value: string, maxChars = 200) => {
+                  const singleLine = value.replace(/\s+/g, " ").trim();
+                  if (singleLine.length <= maxChars) return singleLine;
+                  const end = maxChars - 3;
+                  const last = singleLine.charCodeAt(end - 1);
+                  const safeEnd = last >= 0xd800 && last <= 0xdbff ? end - 1 : end;
+                  return `${singleLine.slice(0, safeEnd)}...`;
+                };
+                const compactValueSnippet = (value: unknown, maxChars = 200) => {
+                  if (value === undefined || value === null) return "";
+                  try {
+                    const raw = typeof value === "string" ? value : JSON.stringify(value);
+                    return raw !== undefined && raw !== "" && raw !== "{}" && raw !== "[]"
+                      ? compactInline(raw, maxChars)
+                      : "";
+                  } catch {
+                    return "";
+                  }
+                };
+                const subagentItemIds = new Set(
+                  currentRunCleanItems.flatMap((item) =>
+                    item.type === "subagent" ? [String(item.subagentId)] : [],
+                  ),
+                );
+                // Keep a compact ledger of already-executed non-read-only tools and subagents inside
+                // the recovery prompt so tight handoff budgets cannot evict them on long threads.
+                const executedActionEntries = currentRunCleanItems.flatMap(
+                  (item): Array<{ readonly key: string; readonly line: string }> => {
+                    if (item.type === "dynamic_tool" && !isReadOnlyDynamicTool(item)) {
+                      const resolved = resolveDynamicTool(item);
+                      if (
+                        resolved.effectiveKey === "delegatetask" &&
+                        item.output !== null &&
+                        typeof item.output === "object" &&
+                        !Array.isArray(item.output)
+                      ) {
+                        const taskId = Reflect.get(item.output, "taskId");
+                        if (typeof taskId === "string" && subagentItemIds.has(taskId)) {
+                          return [];
+                        }
+                      }
+                      const detailParts: Array<string> = [];
+                      if (item.title && item.title !== item.toolName) {
+                        detailParts.push(compactInline(item.title, 100));
+                      }
+                      if (sensitiveTools.has(resolved.effectiveKey)) {
+                        detailParts.push("[redacted]");
+                      } else {
+                        const outputSnippet = compactValueSnippet(item.output, 200);
+                        if (outputSnippet !== "") {
+                          detailParts.push(outputSnippet);
+                        } else {
+                          const inputSource =
+                            resolved.wrapped &&
+                            item.input !== null &&
+                            typeof item.input === "object" &&
+                            !Array.isArray(item.input)
+                              ? (Reflect.get(item.input, "arguments") ?? item.input)
+                              : item.input;
+                          const inputSnippet = compactValueSnippet(inputSource, 160);
+                          if (inputSnippet !== "") {
+                            detailParts.push(`args=${inputSnippet}`);
+                          }
+                        }
+                      }
+                      const detail = detailParts.length > 0 ? `: ${detailParts.join(" | ")}` : "";
+                      return [
+                        {
+                          key: resolved.summaryName,
+                          line: `- Tool ${resolved.displayName} (${item.status})${detail}`,
+                        },
+                      ];
+                    }
+                    if (item.type === "subagent") {
+                      const label = compactInline(item.title ?? item.subagentId, 120);
+                      const child =
+                        item.childThreadId === null ? "" : `, child thread ${item.childThreadId}`;
+                      return [
+                        {
+                          key: "subagent",
+                          line: `- Subagent "${label}" (${item.status}${child})`,
+                        },
+                      ];
+                    }
+                    return [];
+                  },
+                );
+                const maxLedgerLines = 20;
+                const trimmedLedger = (() => {
+                  if (executedActionEntries.length <= maxLedgerLines) {
+                    return executedActionEntries.map((entry) => entry.line);
+                  }
+                  const omittedCounts = new Map<string, number>();
+                  for (const entry of executedActionEntries.slice(0, -maxLedgerLines)) {
+                    omittedCounts.set(entry.key, (omittedCounts.get(entry.key) ?? 0) + 1);
+                  }
+                  const breakdown = [...omittedCounts.entries()]
+                    .map(([key, count]) => `${count}x ${key}`)
+                    .join(", ");
+                  return [
+                    `- Earlier omitted actions (${breakdown}); see thread activity if needed`,
+                    ...executedActionEntries.slice(-maxLedgerLines).map((entry) => entry.line),
+                  ];
+                })();
+                const ledgerSection =
+                  trimmedLedger.length > 0
+                    ? [
+                        "Already executed earlier in this run (do not duplicate completed side effects such as creating pull requests, merging, sending messages, or launching delegated tasks):",
+                        ...trimmedLedger,
+                      ].join("\n")
+                    : "";
+                const recoveryTextOverride = hasCurrentRunProgress
+                  ? [
+                      "The previous session hit a safeguard block before finishing. Continue the original request below using the handed-off progress above, taking a different step without repeating the blocked step verbatim; skip any sub-step that cannot run and note what was skipped.",
+                      ledgerSection,
+                      userText,
+                    ]
+                      .filter((part) => part !== "")
+                      .join("\n\n")
+                  : undefined;
+                const freshContext = handoffContextForThread(replacement, recoveryTextOverride);
                 const { nativeMetadata: _lostMetadata, ...running } = recovery.providerThread;
                 const recoveredThread: OrchestrationV2ProviderThread = {
                   ...running,
@@ -3323,7 +3650,9 @@ export const layer: Layer.Layer<
                     )),
                   ],
                 });
-                if (!recoveryWrite.committed) return undefined;
+                if (!recoveryWrite.committed) {
+                  return yield* skipRecovery("recovery_write_not_committed");
+                }
                 if (cyberHandoff !== undefined) {
                   resumeFellBack = true;
                   const ownProviderThreadIds = new Set(
@@ -3361,14 +3690,6 @@ export const layer: Layer.Layer<
                     promptDroppedOnTerminal = false;
                   }),
                 );
-                const recoveryTextOverride = hasCurrentRunProgress
-                  ? [
-                      "The previous session hit a safeguard block before finishing. Continue the original request below using the handed-off progress above, taking a different step without repeating the blocked step verbatim; skip any sub-step that cannot run and note what was skipped.",
-                      userText,
-                    ]
-                      .filter((part) => part !== "")
-                      .join("\n\n")
-                  : undefined;
                 const { restartContinuationOfRunId: _ignoredRestart, ...baseTurnInput } =
                   recovery.turnInput;
                 const started = yield* startWithHandoffsInternal(

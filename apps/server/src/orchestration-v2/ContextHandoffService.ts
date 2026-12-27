@@ -20,6 +20,7 @@ import {
   preparationTokenCap,
   handoffCoverage,
   historicalMessage,
+  historicalMessageWithToolActivity,
   limitCommandOutput,
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
@@ -92,6 +93,8 @@ export interface ContextHandoffServiceV2Shape {
     readonly createdAt: DateTime.Utc;
     /** The target model's window when known; preparation keeps no more history than it can use. */
     readonly modelContextWindow?: number | undefined;
+    /** Opt-in compact serialization for dynamic_tool, subagent, and web_search items. */
+    readonly includeToolActivity?: boolean;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   /** Parent activity after the fork point, prepended to a side chat's first provider turn. */
   readonly prepareSideChatContext: (input: {
@@ -579,6 +582,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
       readonly createdAt: DateTime.Utc;
       readonly modelContextWindow?: number | undefined;
+      readonly includeToolActivity?: boolean;
     }) {
       const handoffId = yield* idAllocator.allocate
         .contextHandoff({
@@ -603,9 +607,11 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         ...input,
         threadId: input.sourceThreadId ?? input.threadId,
       });
+      const toHistorical =
+        input.includeToolActivity === true ? historicalMessageWithToolActivity : historicalMessage;
       const selected = selectHistory({
         messages: input.items.flatMap((item) => {
-          const message = historicalMessage(limitCommandOutput(item));
+          const message = toHistorical(limitCommandOutput(item));
           return message === null
             ? []
             : [

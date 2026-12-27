@@ -155,6 +155,63 @@ export function handoffBudget(input: {
 }
 
 export const HANDOFF_COMMAND_OUTPUT_CHARS = 2_000;
+const HANDOFF_TOOL_INPUT_CHARS = 600;
+const HANDOFF_TOOL_OUTPUT_CHARS = 2_000;
+
+const SENSITIVE_HANDOFF_TOOL_KEYS = new Set(["requestsecret", "t3mcpserverupdate", "scheduletask"]);
+
+function normalizeHandoffToolKey(toolName: string): string {
+  const base = toolName.split(/\.|__/u).at(-1) ?? toolName;
+  return base.toLowerCase().replaceAll(/[\s_-]/g, "");
+}
+
+function isSensitiveHandoffTool(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
+): boolean {
+  const rawName = item.toolName ?? "";
+  const rawKey = rawName === "" ? "" : normalizeHandoffToolKey(rawName);
+  if (SENSITIVE_HANDOFF_TOOL_KEYS.has(rawKey)) return true;
+  if (
+    rawKey === "toolcall" &&
+    item.input !== null &&
+    typeof item.input === "object" &&
+    !Array.isArray(item.input)
+  ) {
+    const wrapped = Reflect.get(item.input, "name");
+    if (
+      typeof wrapped === "string" &&
+      SENSITIVE_HANDOFF_TOOL_KEYS.has(normalizeHandoffToolKey(wrapped))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function truncateHandoffHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const end = maxChars;
+  const last = text.charCodeAt(end - 1);
+  const safeEnd = last >= 0xd800 && last <= 0xdbff ? end - 1 : end;
+  return `${text.slice(0, safeEnd)}\n[truncated]`;
+}
+
+function formatHandoffValue(value: unknown, maxChars: number): string | null {
+  if (value === null || value === undefined) return null;
+  let text: string | undefined;
+  if (typeof value === "string") {
+    text = value.trim();
+  } else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+    if (text === undefined || text === "{}" || text === "[]") return null;
+  }
+  if (text === "") return null;
+  return truncateHandoffHead(text, maxChars);
+}
 
 // Keep handed-off command evidence small so it cannot crowd out conversation; verdicts are at the tail.
 export function limitCommandOutput(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
@@ -164,8 +221,9 @@ export function limitCommandOutput(item: OrchestrationV2TurnItem): Orchestration
   return { ...item, output: `[truncated]\n${tail}` };
 }
 
-export function historicalMessage(
+function formatHistoricalMessage(
   item: OrchestrationV2TurnItem,
+  includeToolActivity: boolean,
 ): OrchestrationV2HistoricalMessage | null {
   let text: string;
   switch (item.type) {
@@ -203,6 +261,64 @@ export function historicalMessage(
     case "proposed_plan":
       text = item.markdown;
       break;
+    case "dynamic_tool": {
+      if (!includeToolActivity) return null;
+      const rawName = item.toolName ?? item.title ?? "unknown";
+      const lines = [`Tool: ${truncateHandoffHead(rawName, HANDOFF_TOOL_INPUT_CHARS)}`];
+      if (item.title && item.title !== rawName) {
+        lines.push(`Title: ${truncateHandoffHead(item.title, HANDOFF_TOOL_INPUT_CHARS)}`);
+      }
+      if (isSensitiveHandoffTool(item)) {
+        lines.push("Details: [redacted]");
+      } else {
+        const inputSummary = formatHandoffValue(item.input, HANDOFF_TOOL_INPUT_CHARS);
+        if (inputSummary !== null) lines.push(`Input: ${inputSummary}`);
+        const outputSummary = formatHandoffValue(item.output, HANDOFF_TOOL_OUTPUT_CHARS);
+        if (outputSummary !== null) lines.push(`Output: ${outputSummary}`);
+        else if (item.outputOmitted) lines.push("Output: [omitted]");
+      }
+      text = lines.join("\n");
+      break;
+    }
+    case "subagent": {
+      if (!includeToolActivity) return null;
+      const label = item.title ?? item.subagentId;
+      const lines = [`Subagent: ${truncateHandoffHead(label, HANDOFF_TOOL_INPUT_CHARS)}`];
+      if (item.childThreadId !== null) lines.push(`Child thread: ${item.childThreadId}`);
+      const promptSummary = formatHandoffValue(item.prompt, HANDOFF_TOOL_INPUT_CHARS);
+      if (promptSummary !== null) lines.push(`Prompt: ${promptSummary}`);
+      const resultSummary = formatHandoffValue(item.result, HANDOFF_TOOL_OUTPUT_CHARS);
+      if (resultSummary !== null) lines.push(`Result: ${resultSummary}`);
+      else if (item.resultOmitted) lines.push("Result: [omitted]");
+      text = lines.join("\n");
+      break;
+    }
+    case "web_search": {
+      if (!includeToolActivity) return null;
+      const lines = [
+        `Web search: ${truncateHandoffHead(item.title ?? "search", HANDOFF_TOOL_INPUT_CHARS)}`,
+      ];
+      if (item.patterns?.length) {
+        lines.push(
+          `Queries: ${truncateHandoffHead(item.patterns.join("; "), HANDOFF_TOOL_INPUT_CHARS)}`,
+        );
+      }
+      if (item.results?.length) {
+        const rendered = item.results
+          .map((result) =>
+            result.title && result.url
+              ? `${result.title} (${result.url})`
+              : (result.title ?? result.url ?? ""),
+          )
+          .filter(Boolean)
+          .join("; ");
+        if (rendered !== "") {
+          lines.push(`Results: ${truncateHandoffHead(rendered, HANDOFF_TOOL_OUTPUT_CHARS)}`);
+        }
+      }
+      text = lines.join("\n");
+      break;
+    }
     default:
       return null;
   }
@@ -216,6 +332,19 @@ export function historicalMessage(
     status: item.status,
     kind: item.type,
   };
+}
+
+export function historicalMessage(
+  item: OrchestrationV2TurnItem,
+): OrchestrationV2HistoricalMessage | null {
+  return formatHistoricalMessage(item, false);
+}
+
+/** Formats turn items including compact dynamic_tool, subagent, and web_search activity. */
+export function historicalMessageWithToolActivity(
+  item: OrchestrationV2TurnItem,
+): OrchestrationV2HistoricalMessage | null {
+  return formatHistoricalMessage(item, true);
 }
 
 function renderHistoricalMessage(message: OrchestrationV2HistoricalMessage): string {

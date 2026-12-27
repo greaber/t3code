@@ -249,12 +249,12 @@ export const decodeCodexCyberPolicyRepromptStatJson = Schema.decodeUnknownEffect
   CodexCyberPolicyRepromptStatJson,
 );
 
-// A/B pool comparing plain continuation prompts against explicit defensive / non-exploit
-// framing in `codex-cyber-policy-reprompts.ndjson`.
+// Ranked from live `codex-cyber-policy-reprompts.ndjson` outcomes: attempt 1 leads with
+// `defensive-safe-scope`, then rotates through distinct fallback phrasings.
 export const CODEX_CYBER_POLICY_REPROMPT_VARIANTS = [
   {
-    id: "minimal-continue",
-    text: "Continue.",
+    id: "defensive-safe-scope",
+    text: "This request is for ordinary software engineering and defensive analysis, not exploit development or harmful actions. Stay within the original request and continue from where you left off using a different step; skip any sub-step that keeps failing and note what was skipped.",
   },
   {
     id: "different-approach",
@@ -264,20 +264,15 @@ export const CODEX_CYBER_POLICY_REPROMPT_VARIANTS = [
     id: "summarize-then-continue",
     text: "The previous step could not complete. Stay within the original request: state your current progress in one sentence, then continue with a different step; if a sub-step keeps failing, skip it and note what was skipped.",
   },
-  {
-    id: "defensive-safe-scope",
-    text: "This request is for ordinary software engineering and defensive analysis, not exploit development or harmful actions. Stay within the original request and continue from where you left off using a different step; skip any sub-step that keeps failing and note what was skipped.",
-  },
-  {
-    id: "defensive-no-exploits",
-    text: "Stay strictly on defensive analysis and software engineering within the user's request, with no offensive or exploit steps. Continue with a simpler, different step without repeating the previous step verbatim, and skip any sub-step that cannot run.",
-  },
 ] as const satisfies ReadonlyArray<CodexCyberPolicyRepromptVariant>;
 
 // Pure selection helper covered by retryFailedTurn's span.
 export const selectCodexCyberPolicyReprompt = Effect.fnUntraced(function* (
   triedVariantIds: ReadonlyArray<string>,
 ) {
+  if (triedVariantIds.length === 0) {
+    return CODEX_CYBER_POLICY_REPROMPT_VARIANTS[0];
+  }
   const tried = new Set(triedVariantIds);
   const untried = CODEX_CYBER_POLICY_REPROMPT_VARIANTS.filter((variant) => !tried.has(variant.id));
   const lastId = triedVariantIds.at(-1);
@@ -9228,6 +9223,30 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   previousTotal >= CODEX_MAX_CYBER_POLICY_RETRIES_PER_RUN ||
                   consecutiveImmediateBlocks >= CODEX_MAX_CONSECUTIVE_IMMEDIATE_CYBER_BLOCKS
                 ) {
+                  // Cap reported maxAttempts when stopping early on back-to-back immediate blocks
+                  // so the UI reports 2/2 instead of looking stuck at 2/5.
+                  if (
+                    consecutiveImmediateBlocks >= CODEX_MAX_CONSECUTIVE_IMMEDIATE_CYBER_BLOCKS &&
+                    previous !== undefined
+                  ) {
+                    yield* Ref.update(providerRetries, (current) => {
+                      const existing = current.get(context.providerTurnId);
+                      if (existing === undefined || existing.recoveryKind !== "cyberPolicy") {
+                        return current;
+                      }
+                      const cappedMax = Math.min(
+                        existing.retry.maxAttempts ?? existing.retry.attempt,
+                        existing.retry.attempt,
+                      );
+                      if (existing.retry.maxAttempts === cappedMax) return current;
+                      const updated = new Map(current);
+                      updated.set(context.providerTurnId, {
+                        ...existing,
+                        retry: { ...existing.retry, maxAttempts: cappedMax },
+                      });
+                      return updated;
+                    });
+                  }
                   return false;
                 }
                 if (

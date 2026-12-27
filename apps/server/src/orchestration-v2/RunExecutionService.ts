@@ -2063,21 +2063,47 @@ export const layer: Layer.Layer<
           if (event.type === "turn.terminal") {
             const recoverCyberBlockedSession = input.recoverCyberBlockedSession;
             const currentTurnInput = activeTurnInput;
+            let cyberSkipReason: string | null = null;
+            if (
+              event.status === "failed" &&
+              event.failure != null &&
+              isCyberBlockFailure(event.failure)
+            ) {
+              if (cyberSessionRecovered) cyberSkipReason = "already_recovered";
+              else if (recoverCyberBlockedSession === undefined) cyberSkipReason = "unsupported";
+              else if (currentTurnInput === undefined) cyberSkipReason = "missing_turn_input";
+              else if (yield* Ref.get(rootRunFinalized)) cyberSkipReason = "run_already_finalized";
+              else if (
+                rootSnapshotPendingWork ||
+                childSnapshotPendingWork.size > 0 ||
+                pendingBackgroundProviderTurns.size > 0 ||
+                (yield* Ref.get(activeBackgroundTurnItems)).size > 0 ||
+                (yield* threadHasPendingBackgroundWork)
+              ) {
+                cyberSkipReason = "pending_background_work";
+              } else if (
+                (yield* Ref.get(activeChildSubagents)).size > 0 ||
+                (yield* Ref.get(activeChildProviderTurns)).size > 0
+              ) {
+                cyberSkipReason = "active_children";
+              }
+            }
             const canRecoverCyberBlock =
-              !cyberSessionRecovered &&
+              cyberSkipReason === null &&
               recoverCyberBlockedSession !== undefined &&
               currentTurnInput !== undefined &&
               event.status === "failed" &&
               event.failure != null &&
-              isCyberBlockFailure(event.failure) &&
-              !(yield* Ref.get(rootRunFinalized)) &&
-              !rootSnapshotPendingWork &&
-              childSnapshotPendingWork.size === 0 &&
-              pendingBackgroundProviderTurns.size === 0 &&
-              (yield* Ref.get(activeBackgroundTurnItems)).size === 0 &&
-              (yield* Ref.get(activeChildSubagents)).size === 0 &&
-              (yield* Ref.get(activeChildProviderTurns)).size === 0 &&
-              !(yield* threadHasPendingBackgroundWork);
+              isCyberBlockFailure(event.failure);
+            if (cyberSkipReason !== null && event.status === "failed" && event.failure != null) {
+              yield* Effect.logInfo("Skipping in-run cyber-block fresh-session recovery", {
+                driver: event.driver,
+                providerThreadId: event.providerThreadId,
+                runId: input.run.id,
+                reason: cyberSkipReason,
+                failureCode: event.failure.code,
+              });
+            }
             let settledEvent: ProviderTerminalEvent = event;
             if (
               canRecoverCyberBlock &&
