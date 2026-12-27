@@ -42,7 +42,6 @@ import {
   resolveThreadListV2SwipeActions,
   resolveThreadListV2SnoozePresets,
   resolveThreadListV2SnoozePresetsByEnvironment,
-  resolveThreadListV2RowStatus,
   resolveThreadListV2Status,
   resolveThreadListV2WokeAt,
   threadListV2ListItemsAreEqual,
@@ -264,7 +263,7 @@ describe("resolveThreadListV2Status", () => {
     );
   });
 
-  it("settles a failure the user opened to ready in the row, keeping the raw status", () => {
+  it("keeps the failure status in place of the time after a visit", () => {
     const failed = presentThreadShell(
       environmentId,
       makeRawThreadShell({
@@ -276,8 +275,8 @@ describe("resolveThreadListV2Status", () => {
     );
 
     expect(resolveThreadListV2Status(failed)).toBe("failed");
-    expect(resolveThreadListV2RowStatus(failed)).toBe("ready");
-    expect(resolveThreadListV2RowStatus({ ...failed, lastVisitedAt: null })).toBe("failed");
+    expect(buildTickList([failed], BASE_MS, [])[0]).toMatchObject({ timeLabel: "" });
+    expect(threadHasUnseenCompletion(failed)).toBe(false);
   });
 
   it("shows a waiting guest message as Request, after the agent's own requests", () => {

@@ -612,8 +612,7 @@ private fun ThreadRowCard(
     val attention = row.shelf != Shelf.Offline && (row.needsAttention || row.childRequest)
     val working = row.remoteWorking || thread.runtime in setOf("running", "starting", "preparing", "waiting", "queued", "idle")
     val isLive = working && env?.connectionState == "connected" && row.shelf != Shelf.Offline
-    val unseenFailure = thread.runtime == "failed" && (thread.sidebar.completedAt ?: thread.updatedAt) >
-        (thread.lastVisitedAt ?: 0L)
+    val failed = thread.runtime == "failed"
     val borderColor = when {
         attention -> T3Colors.Warning.copy(alpha = 0.65f)
         isLive -> T3Colors.Accent.copy(alpha = 0.45f)
@@ -648,7 +647,7 @@ private fun ThreadRowCard(
                     val statusColor = when {
                         attention -> T3Colors.Warning
                         isLive -> T3Colors.Accent
-                        unseenFailure -> T3Colors.Destructive
+                        failed -> T3Colors.Destructive
                         else -> T3Colors.Subtle
                     }
                     Box(
@@ -746,7 +745,7 @@ private fun ThreadRowCard(
                 thread.runtime == "preparing" -> "Preparing"
                 thread.runtime == "idle" || thread.sidebar.blockedOnThreadWait == true -> "Waiting"
                 isLive -> "Working"
-                unseenFailure -> "Failed"
+                failed -> "Failed"
                 thread.settledOverride != "settled" && thread.sidebar.snoozedUntil?.let {
                     it <= System.currentTimeMillis() && it > (thread.lastVisitedAt ?: 0L) &&
                         it > (thread.sidebar.completedAt ?: 0L)

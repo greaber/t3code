@@ -44,6 +44,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
+import { makeSleepingHost } from "./testkit/DeterministicRuntime.ts";
 import { HttpServer } from "effect/http";
 
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
@@ -3272,6 +3273,7 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
     const interrupted = yield* Deferred.make<void>();
+    const host = makeSleepingHost();
     const effect = Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -3371,6 +3373,7 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
             updatedAt: now,
           },
         }).pipe(Effect.andThen(Queue.take(published)));
+      yield* host.sleep;
       // The stall window is 15 minutes plus the provider's announced retry delay.
       yield* TestClock.adjust("15 minutes");
       assert.equal((yield* Ref.get(state)).interruptCount, 0);
@@ -3454,6 +3457,7 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
           interruptTurn: Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid),
         }),
       ),
+      host.provide,
     );
   }),
 );

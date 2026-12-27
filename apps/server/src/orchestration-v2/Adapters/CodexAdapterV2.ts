@@ -8,6 +8,7 @@ import {
 } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { waitForProviderInactivity } from "../providerInactivity.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import {
   mcpToolPresentation,
@@ -1834,6 +1835,7 @@ const decodeLostInterruptSocket = Schema.decodeUnknownOption(
 // Codex 0.177 also uses "other" for these transport failures. Usage and policy
 // errors can start with the same "stream disconnected" prefix.
 const CODEX_DISCONNECT_MESSAGES = new Set([
+  "Connection failed: error sending request",
   "stream disconnected before completion: stream closed before response.completed",
   "stream disconnected before completion: error sending request",
   "stream disconnected before completion: Transport error: network error: error decoding response body",
@@ -7008,17 +7010,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updated.set(context.providerTurnId, state);
               return updated;
             });
-            yield* failStalledProviderRetry(context, state, payload.error.codexErrorInfo).pipe(
-              // Every notice aims at the same deadline, so repeated notices cannot extend it.
-              Effect.delay(
-                Math.max(
-                  0,
-                  PROVIDER_RETRY_BUDGET_MS -
-                    (DateTime.toEpochMillis(updatedAt) - DateTime.toEpochMillis(state.startedAt)),
-                ),
-              ),
-              Effect.forkIn(scope, { startImmediately: true }),
-            );
+            // One timer per native retry episode. Later notices update the failure, not the deadline.
+            if (previous === undefined || previous.carriedOver) {
+              yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
+                Effect.andThen(failStalledProviderRetry(context, state.startedAt)),
+                Effect.forkIn(scope, { startImmediately: true }),
+              );
+            }
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CODEX_PROVIDER,
@@ -8696,10 +8694,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly continueRun?: boolean;
           readonly continuingRecoveryKind?: "turn" | "cyberPolicy";
           readonly reportedAgentItemIds?: ReadonlySet<string>;
-          readonly stalledRetry?: {
-            readonly state: ActiveCodexProviderRetry;
-            readonly failure: NonNullable<ActiveCodexTurnContext["latestProviderFailure"]>;
-          };
+          readonly stalledRetryStartedAt?: DateTime.Utc;
         }) =>
           // Retry continuation already holds the permit across finalization and restart.
           (input.continueRun ? Function.identity : turnTerminalizationPermit.withPermits(1))(
@@ -8708,15 +8703,26 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (current !== input.context) {
                 return false;
               }
-              if (input.stalledRetry !== undefined) {
-                // Checked under the permit so item/started cannot clear the retry mid-finalize.
-                const retries = yield* Ref.get(providerRetries);
+              if (input.stalledRetryStartedAt !== undefined) {
+                // Check the episode under the permit so recovery or Stop cannot race the timeout.
+                const retry = (yield* Ref.get(providerRetries)).get(input.context.providerTurnId);
                 if (
-                  retries.get(input.context.providerTurnId) !== input.stalledRetry.state ||
+                  retry?.startedAt !== input.stalledRetryStartedAt ||
+                  retry.recoveryKind !== undefined ||
                   (yield* Ref.get(interruptingNativeTurns)).has(input.nativeTurnId)
                 )
                   return false;
-                input.context.latestProviderFailure ??= input.stalledRetry.failure;
+                input.context.latestProviderFailure ??= {
+                  nativeMessage: retry.nativeMessage,
+                  nativeCode: retry.nativeCode,
+                  failure: {
+                    ...retry.failure,
+                    retryable: false,
+                    ...(codexErrorHttpStatus(retry.errorInfo) === 429
+                      ? { class: "usage_limit" }
+                      : {}),
+                  },
+                };
               }
               input.context.fileChangeKindsByItem.clear();
               const providerRetry = yield* Ref.modify(providerRetries, (current) => {
@@ -9119,28 +9125,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         // A retry that ends on 429 is the same exhaustion responseTooManyFailedAttempts reports.
         const failStalledProviderRetry = Effect.fn("CodexAdapterV2.failStalledProviderRetry")(
-          function* (
-            context: ActiveCodexTurnContext,
-            state: ActiveCodexProviderRetry,
-            errorInfo: CodexErrorInfo | null | undefined,
-          ) {
+          function* (context: ActiveCodexTurnContext, startedAt: DateTime.Utc) {
             const finalized = yield* finalizeCodexTurn({
               context,
               nativeTurnId: context.nativeTurnId,
               status: "failed",
               completedAt: yield* DateTime.now,
-              stalledRetry: {
-                state,
-                failure: {
-                  nativeMessage: state.nativeMessage,
-                  nativeCode: state.nativeCode,
-                  failure: {
-                    ...state.failure,
-                    retryable: false,
-                    ...(codexErrorHttpStatus(errorInfo) === 429 ? { class: "usage_limit" } : {}),
-                  },
-                },
-              },
+              stalledRetryStartedAt: startedAt,
             });
             if (!finalized) return;
             const nativeThreadId = yield* getNativeThreadId(context.providerThread);

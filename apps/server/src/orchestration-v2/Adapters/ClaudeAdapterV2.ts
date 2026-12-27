@@ -5,6 +5,7 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { waitForProviderInactivity } from "../providerInactivity.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import { CLAUDE_GROUP_WATCH_SCRIPT } from "../../process/claudeGroupWatch.ts";
@@ -8068,7 +8069,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         ) {
           context.unansweredRequestSince = since;
           // Only the wait is interruptible: a fired failure runs on its own fiber.
-          context.unansweredRequestWatch = yield* Effect.sleep(PROVIDER_RETRY_BUDGET_MS).pipe(
+          context.unansweredRequestWatch = yield* waitForProviderInactivity(
+            PROVIDER_RETRY_BUDGET_MS,
+          ).pipe(
             Effect.andThen(failUnansweredRequest(context, since).pipe(Effect.forkIn(sessionScope))),
             Effect.forkIn(sessionScope),
           );
@@ -13338,8 +13341,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             });
             if (previous === undefined) {
-              yield* failExpiredProviderRetry(context, state.startedAt).pipe(
-                Effect.delay(PROVIDER_RETRY_BUDGET_MS),
+              yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
+                Effect.andThen(failExpiredProviderRetry(context, state.startedAt)),
                 Effect.forkIn(sessionScope),
               );
             }
@@ -17118,8 +17121,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const retry =
             turn === null ? undefined : (yield* Ref.get(providerRetries)).get(turn.providerTurnId);
           if (turn !== null && retry !== undefined)
-            yield* failExpiredProviderRetry(turn, retry.startedAt).pipe(
-              Effect.delay(PROVIDER_RETRY_BUDGET_MS),
+            yield* waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
+              Effect.andThen(failExpiredProviderRetry(turn, retry.startedAt)),
               Effect.forkIn(sessionScope),
             );
           // Claude has listed what it still waits for. It withdrew the rest while no server was reading.
