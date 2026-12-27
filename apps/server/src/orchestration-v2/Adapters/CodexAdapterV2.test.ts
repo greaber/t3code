@@ -14022,88 +14022,110 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   const rootCompletionIndex = interruptSubagentCommandTranscript.entries.findIndex(
     (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
   );
-  it.effect("stops a child command when the root finishes during an overload retry", () =>
-    Effect.gen(function* () {
-      const entries = interruptSubagentCommandTranscript.entries;
-      const response = entries.findIndex(
-        (entry) => entry.type === "emit_inbound" && entry.label === "turn/interrupt/root",
-      );
-      const busy = yield* Deferred.make<void>();
-      const requests: Array<unknown> = [];
-      const harness = yield* makeCodexReplayHarness(
-        makeCodexReplayTranscript({
-          scenario: "overloaded-stop-finished-root",
-          entries: [
-            ...entries.slice(0, response),
+  it.effect.each([1, 15])(
+    "stops a child command when the root finishes during overload backoff %i",
+    (attempts) =>
+      Effect.gen(function* () {
+        const entries = interruptSubagentCommandTranscript.entries;
+        const response = entries.findIndex(
+          (entry) => entry.type === "emit_inbound" && entry.label === "turn/interrupt/root",
+        );
+        const busy = yield* Deferred.make<void>();
+        const requests: Array<unknown> = [];
+        const root = { threadId: INTERRUPT_NATIVE_THREAD, turnId: INTERRUPT_NATIVE_TURN };
+        const refused = (id: number) => ({
+          type: "emit_inbound" as const,
+          label: "busy",
+          frame: { id, error: { code: -32_001, message: "Server overloaded" } },
+        });
+        const rootEnd = entries[rootCompletionIndex]!;
+        if (rootEnd.type !== "emit_inbound") return assert.fail("missing root completion");
+        const retries: Array<CodexReplay.CodexAppServerReplayEntry> = [];
+        for (let i = 1; i < attempts; i++) {
+          const id = 6 + i;
+          retries.push(
             {
-              type: "emit_inbound",
-              label: "busy",
-              frame: { id: 4, error: { code: -32_001, message: "Server overloaded" } },
+              type: "expect_outbound",
+              label: "retry",
+              frame: { id, method: "turn/interrupt", params: root },
             },
-            entries[rootCompletionIndex]!,
-            ...entries.slice(response + 1, rootCompletionIndex),
-            ...entries.slice(rootCompletionIndex + 1),
-          ],
-        }),
-        undefined,
-        (method, params) =>
-          Effect.sync(() => {
-            if (method === "turn/interrupt" || method === "thread/backgroundTerminals/terminate")
-              requests.push(params);
+            refused(id),
+          );
+        }
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "overloaded-stop-finished-root",
+            entries: [
+              ...entries.slice(0, response),
+              refused(4),
+              ...entries.slice(response + 1, rootCompletionIndex),
+              ...retries,
+              { ...rootEnd, afterMs: 500 },
+              ...entries.slice(rootCompletionIndex + 1),
+            ],
           }),
-        undefined,
-        (entry) =>
-          entry.label === "busy"
-            ? Deferred.succeed(busy, undefined).pipe(Effect.asVoid)
-            : Effect.void,
-      );
-      yield* harness.runtime.startTurn(
-        makeCodexTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("attempt-stop-finished-root"),
-          text: INTERRUPT_PROMPT,
-        }),
-      );
-      yield* harness.until(() =>
-        harness.events.some(
-          (event) =>
-            event.type === "turn_item.updated" &&
-            event.turnItem.nativeItemRef?.nativeId === INTERRUPT_CHILD_COMMAND_ITEM &&
-            event.turnItem.status === "running",
-        ),
-      );
-      const stopping = yield* harness.runtime
-        .interruptTurn({
-          providerThread: harness.providerThread,
-          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
-            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
-            nativeTurnId: INTERRUPT_NATIVE_TURN,
+          undefined,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "turn/interrupt" || method === "thread/backgroundTerminals/terminate")
+                requests.push(params);
+            }),
+          undefined,
+          (entry) =>
+            entry.label === "busy"
+              ? Deferred.succeed(busy, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-stop-finished-root"),
+            text: INTERRUPT_PROMPT,
           }),
-        })
-        .pipe(Effect.forkScoped);
-      yield* Deferred.await(busy);
-      yield* TestClock.adjust("1 second");
-      assert.deepEqual(requests, [
-        { threadId: INTERRUPT_NATIVE_THREAD, turnId: INTERRUPT_NATIVE_TURN },
-        { threadId: INTERRUPT_CHILD_NATIVE_THREAD, turnId: INTERRUPT_CHILD_NATIVE_TURN },
-        { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
-      ]);
-      yield* Fiber.join(stopping);
-      yield* harness.awaitTerminal(1);
-      assert.isFalse(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
+        );
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === INTERRUPT_CHILD_COMMAND_ITEM &&
+              event.turnItem.status === "running",
+          ),
+        );
+        const stopping = yield* harness.runtime
+          .interruptTurn({
+            providerThread: harness.providerThread,
+            providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+              driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+              nativeTurnId: INTERRUPT_NATIVE_TURN,
+            }),
+          })
+          .pipe(Effect.timeoutOption("15 seconds"), Effect.forkScoped);
+        yield* Deferred.await(busy);
+        // Finish the root halfway through the backoff, including the last one before the deadline.
+        yield* TestClock.adjust((attempts - 1) * 1000 + 500);
+        yield* TestClock.adjust("500 millis");
+        assert.deepEqual(requests, [
+          root,
+          { threadId: INTERRUPT_CHILD_NATIVE_THREAD, turnId: INTERRUPT_CHILD_NATIVE_TURN },
+          { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
+          ...Array.from({ length: attempts - 1 }, () => root),
+        ]);
+        assert.isTrue(Option.isSome(yield* Fiber.join(stopping)));
+        yield* harness.awaitTerminal(1);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   const interruptLateSubagentTurnTranscript = makeCodexReplayTranscript({
