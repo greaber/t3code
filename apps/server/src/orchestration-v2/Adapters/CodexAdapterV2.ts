@@ -3158,14 +3158,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const turnWaiters = yield* Ref.make(new Map<string, Deferred.Deferred<void, never>>());
         // Codex rejects overload before applying the request. Let the caller's Stop deadline
         // keep the turn open if the server stays busy.
-        const requestTurnInterrupt = (params: CodexSchema.V2TurnInterruptParams) =>
-          client.request("turn/interrupt", params).pipe(
-            Effect.retry({
-              while: (error) => isCodexAppServerRequestError(error) && error.code === -32001,
-              schedule: Schedule.spaced("1 second"),
-              times: 30,
-            }),
-          );
+        const requestTurnInterrupt = Effect.fn("CodexAdapterV2.requestTurnInterrupt")(
+          function* (target: ActiveCodexTurnContext | CodexSchema.V2TurnInterruptParams) {
+            if ("nativeTurnId" in target) {
+              // A turn may finish during backoff. Its children and terminals still need Stop.
+              if ((yield* Ref.get(activeTurns)).get(target.nativeTurnId) !== target) return;
+              yield* client.request("turn/interrupt", {
+                threadId: yield* getNativeThreadId(target.providerThread),
+                turnId: target.nativeTurnId,
+              });
+            } else {
+              yield* client.request("turn/interrupt", target);
+            }
+          },
+          Effect.retry({
+            while: (error) => isCodexAppServerRequestError(error) && error.code === -32001,
+            schedule: Schedule.spaced("1 second"),
+            times: 30,
+          }),
+        );
         const subagentThreads = yield* Ref.make(new Map<string, CodexSubagentThreadContext>());
         const subagentSelections = new Map<string, Omit<ModelSelection, "instanceId">>();
         // A reroute names one turn; until new settings arrive, the thread's model is unknown.
@@ -11565,12 +11576,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     const completed = yield* Effect.forEach(
                       newlyDiscovered,
                       (context) =>
-                        Effect.flatMap(getNativeThreadId(context.providerThread), (threadId) =>
-                          requestTurnInterrupt({
-                            threadId,
-                            turnId: context.nativeTurnId,
-                          }),
-                        ).pipe(
+                        requestTurnInterrupt(context).pipe(
                           Effect.catch((cause) =>
                             Effect.logWarning(
                               "orchestration-v2.codex-remaining-lineage-interrupt-failed",
@@ -11621,17 +11627,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     return lineage;
                   }),
                 );
-                const completed = yield* Effect.forEach(
-                  activeLineage,
-                  (context) =>
-                    Effect.flatMap(getNativeThreadId(context.providerThread), (threadId) =>
-                      requestTurnInterrupt({
-                        threadId,
-                        turnId: context.nativeTurnId,
-                      }),
-                    ),
-                  { concurrency: "unbounded", discard: true },
-                ).pipe(Effect.timeoutOption("10 seconds"));
+                const completed = yield* Effect.forEach(activeLineage, requestTurnInterrupt, {
+                  concurrency: "unbounded",
+                  discard: true,
+                }).pipe(Effect.timeoutOption("10 seconds"));
                 if (Option.isNone(completed)) {
                   yield* Effect.logWarning(
                     "orchestration-v2.codex-late-descendant-interrupt-timeout",
@@ -11792,13 +11791,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       );
                     }
                   }
-                  if ((yield* Ref.get(activeTurns)).get(context.nativeTurnId) !== context) {
-                    continue;
-                  }
-                  yield* requestTurnInterrupt({
-                    threadId: yield* getNativeThreadId(context.providerThread),
-                    turnId: context.nativeTurnId,
-                  });
+                  yield* requestTurnInterrupt(context);
                 }
                 const [, completed] = yield* Effect.all(
                   [

@@ -14022,6 +14022,90 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   const rootCompletionIndex = interruptSubagentCommandTranscript.entries.findIndex(
     (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
   );
+  it.effect("stops a child command when the root finishes during an overload retry", () =>
+    Effect.gen(function* () {
+      const entries = interruptSubagentCommandTranscript.entries;
+      const response = entries.findIndex(
+        (entry) => entry.type === "emit_inbound" && entry.label === "turn/interrupt/root",
+      );
+      const busy = yield* Deferred.make<void>();
+      const requests: Array<unknown> = [];
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "overloaded-stop-finished-root",
+          entries: [
+            ...entries.slice(0, response),
+            {
+              type: "emit_inbound",
+              label: "busy",
+              frame: { id: 4, error: { code: -32_001, message: "Server overloaded" } },
+            },
+            entries[rootCompletionIndex]!,
+            ...entries.slice(response + 1, rootCompletionIndex),
+            ...entries.slice(rootCompletionIndex + 1),
+          ],
+        }),
+        undefined,
+        (method, params) =>
+          Effect.sync(() => {
+            if (method === "turn/interrupt" || method === "thread/backgroundTerminals/terminate")
+              requests.push(params);
+          }),
+        undefined,
+        (entry) =>
+          entry.label === "busy"
+            ? Deferred.succeed(busy, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-stop-finished-root"),
+          text: INTERRUPT_PROMPT,
+        }),
+      );
+      yield* harness.until(() =>
+        harness.events.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === INTERRUPT_CHILD_COMMAND_ITEM &&
+            event.turnItem.status === "running",
+        ),
+      );
+      const stopping = yield* harness.runtime
+        .interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeTurnId: INTERRUPT_NATIVE_TURN,
+          }),
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(busy);
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(requests, [
+        { threadId: INTERRUPT_NATIVE_THREAD, turnId: INTERRUPT_NATIVE_TURN },
+        { threadId: INTERRUPT_CHILD_NATIVE_THREAD, turnId: INTERRUPT_CHILD_NATIVE_TURN },
+        { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
+      ]);
+      yield* Fiber.join(stopping);
+      yield* harness.awaitTerminal(1);
+      assert.isFalse(yield* harness.hasPendingBackgroundWork);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   const interruptLateSubagentTurnTranscript = makeCodexReplayTranscript({
     scenario: "codex-interrupt-late-subagent-turn",
     entries: [
@@ -18156,6 +18240,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "Codex completes it later",
     "its thread is unloaded",
     "Codex completes it after the session's Stop deadline",
+    "Codex stays overloaded through the session's Stop deadline",
     "Codex completes it after a second Stop fails",
   ] as const)("keeps a turn open after an unconfirmed Stop until %s", (ending) =>
     Effect.gen(function* () {
@@ -18168,40 +18253,51 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         outputTokens: 5,
         reasoningOutputTokens: 1,
       };
-      const pastDeadline = ending === "Codex completes it after the session's Stop deadline";
+      const overloaded = ending === "Codex stays overloaded through the session's Stop deadline";
+      const pastDeadline =
+        overloaded || ending === "Codex completes it after the session's Stop deadline";
+      const attempts: Array<CodexReplay.CodexAppServerReplayEntry> = [];
+      // The session deadline allows 15 attempts at one-second intervals.
+      for (let i = 0; i < (overloaded ? 15 : 1); i++) {
+        const id = 4 + i;
+        attempts.push({
+          type: "expect_outbound",
+          label: "turn/interrupt",
+          frame: {
+            id,
+            method: "turn/interrupt",
+            params: { threadId: nativeThreadId, turnId: nativeTurnId },
+          },
+        });
+        if (i === 0)
+          attempts.push({
+            type: "emit_inbound",
+            label: "still working",
+            frame: {
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId,
+                tokenUsage: { total: usage, last: usage, modelContextWindow: 200_000 },
+              },
+            },
+          });
+        attempts.push({
+          type: "emit_inbound",
+          label: "turn/interrupt",
+          // A slow acknowledgement leaves the adapter's own wait running past the deadline.
+          ...(pastDeadline && !overloaded ? { afterMs: 6_000 } : {}),
+          frame: overloaded
+            ? { id, error: { code: -32_001, message: "Server overloaded" } }
+            : { id, result: {} },
+        });
+      }
       const harness = yield* makeCodexReplayHarness(
         makeCodexReplayTranscript({
           scenario: `unconfirmed-stop-${ending.length}`,
           entries: [
             ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }),
-            {
-              type: "expect_outbound",
-              label: "turn/interrupt",
-              frame: {
-                id: 4,
-                method: "turn/interrupt",
-                params: { threadId: nativeThreadId, turnId: nativeTurnId },
-              },
-            },
-            {
-              type: "emit_inbound",
-              label: "still working",
-              frame: {
-                method: "thread/tokenUsage/updated",
-                params: {
-                  threadId: nativeThreadId,
-                  turnId: nativeTurnId,
-                  tokenUsage: { total: usage, last: usage, modelContextWindow: 200_000 },
-                },
-              },
-            },
-            {
-              type: "emit_inbound",
-              label: "turn/interrupt",
-              // A slow acknowledgement leaves the adapter's own wait running past the deadline.
-              ...(pastDeadline ? { afterMs: 6_000 } : {}),
-              frame: { id: 4, result: {} },
-            },
+            ...attempts,
             ...(ending === "its thread is unloaded"
               ? ([
                   {

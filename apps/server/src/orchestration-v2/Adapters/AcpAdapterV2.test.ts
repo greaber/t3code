@@ -13686,8 +13686,8 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.live.each(["refused", "stopped"] as const)(
-    "marks a prompt steer with the flavor's _meta and resends it plain unless stopped (%s)",
+  it.live.each(["refused", "stopped", "finished during lookup"] as const)(
+    "resends a refused prompt steer plain unless stopped and declines an unsent steer (%s)",
     (outcome) =>
       Effect.gen(function* () {
         const instanceId = ProviderInstanceId.make("acp-test-steer-prompt-meta");
@@ -13698,6 +13698,8 @@ describe("AcpAdapterV2", () => {
         const firstGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
         const steerSent = yield* Deferred.make<void>();
         const refuseSteer = yield* Deferred.make<void>();
+        const checking = yield* Deferred.make<void>();
+        const resumeCheck = yield* Deferred.make<void>();
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -13706,6 +13708,17 @@ describe("AcpAdapterV2", () => {
             capabilities: AcpProviderCapabilitiesV2,
             steersWithPrompt: () => true,
             steerPromptMeta: { agent: { steer: true } },
+            watchPromptOutcome: () =>
+              Effect.gen(function* () {
+                if (
+                  outcome === "finished during lookup" &&
+                  (yield* Deferred.isDone(firstStarted))
+                ) {
+                  yield* Deferred.succeed(checking, undefined);
+                  yield* Deferred.await(resumeCheck);
+                }
+                return () => Effect.undefined;
+              }),
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
               mockAgentPath: yield* bundledMockAgentPath,
@@ -13795,6 +13808,19 @@ describe("AcpAdapterV2", () => {
               attachments: [],
             },
           });
+        if (outcome === "finished during lookup") {
+          const pending = yield* steer("Queued").pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(checking);
+          yield* Deferred.succeed(firstGate, { stopReason: "end_turn" });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* Deferred.succeed(resumeCheck, undefined);
+          assert.equal((yield* Fiber.join(pending))._tag, "ProviderAdapterSteerDeclinedError");
+          assert.lengthOf(sent, 1);
+          return;
+        }
         yield* steer("Also say PINEAPPLE");
         yield* Deferred.await(steerSent);
         const stop =
