@@ -612,10 +612,7 @@ private fun ThreadRowCard(
     val attention = row.shelf != Shelf.Offline && (row.needsAttention || row.childRequest)
     val working = row.remoteWorking || thread.runtime in setOf("running", "starting", "preparing", "waiting", "queued", "idle")
     val isLive = working && env?.connectionState == "connected" && row.shelf != Shelf.Offline
-    val woke = thread.settledOverride != "settled" && thread.sidebar.snoozedUntil?.let {
-        it <= System.currentTimeMillis() && it > (thread.lastVisitedAt ?: 0L) &&
-            it > (thread.sidebar.completedAt ?: 0L)
-    } == true
+    val woke = thread.hasUnseenScheduledWake(System.currentTimeMillis())
     val failed = thread.runtime == "failed" && !woke && when (row.shelf) {
         Shelf.Settled, Shelf.Archived, Shelf.Snoozed, Shelf.Offline -> false
         else -> true

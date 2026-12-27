@@ -8195,6 +8195,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     { name: "disconnect", outcome: "draft", error: disconnected },
     { name: "disconnect", outcome: "exhaust", error: disconnected },
     { name: "disconnect", outcome: "stall", error: disconnected },
+    { name: "disconnect", outcome: "stall-after-sleep", error: disconnected },
     { name: "disconnect", outcome: "completion-only", error: disconnected },
     {
       name: "connect",
@@ -8204,9 +8205,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: null } },
       },
     },
-  ] as const)("handles terminal Codex $name failures when retries $outcome", (test) =>
-    Effect.gen(function* () {
+  ] as const)("handles terminal Codex $name failures when retries $outcome", (test) => {
+    const host = makeSleepingHost();
+    return Effect.gen(function* () {
       const { name, outcome, error } = test;
+      const stall = outcome === "stall" || outcome === "stall-after-sleep";
       const scenario = `${name}-${outcome}`;
       const nativeThreadId = `native-${scenario}`;
       const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
@@ -8455,7 +8458,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }
         }
         if (outcome === "exhaust") entries.push(...failureEntries(attempt));
-        if (outcome === "stall") {
+        if (stall) {
           const turnId = nativeTurnId(attempt);
           entries.push(
             {
@@ -8661,7 +8664,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             title: "Renamed",
           });
         }
-        yield* TestClock.adjust(Math.min(2_000 * 2 ** (attempt - 1), 30_000));
+        if (outcome === "stall-after-sleep") yield* host.sleep;
+        else yield* TestClock.adjust(Math.min(2_000 * 2 ** (attempt - 1), 30_000));
         if (outcome === "stop-starting") {
           yield* Deferred.await(retryStarted);
           const stopping = yield* harness.runtime
@@ -8685,10 +8689,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           });
         }
       }
-      if (outcome === "stall") {
+      if (stall) {
         assert.equal((yield* Queue.take(milestones)).type, "turn_item.updated");
-        // The two seconds spent backing off count toward the same ten-minute retry window.
-        yield* TestClock.adjust(10 * 60_000 - 2_000 - 1_000);
+        // Awake backoff counts toward the deadline. Sleep during backoff resets it.
+        const backoff = outcome === "stall-after-sleep" ? 0 : 2_000;
+        yield* TestClock.adjust(10 * 60_000 - backoff - 1_000);
         assert.isEmpty(harness.terminalEvents());
         yield* TestClock.adjust("1 second");
         assert.lengthOf(harness.terminalEvents(), 1);
@@ -9031,6 +9036,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }
     }).pipe(
+      host.provide,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -9039,8 +9045,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           NodeCrypto.layer,
         ),
       ),
-    ),
-  );
+    );
+  });
 
   const predictCyberPolicyRepromptBurst = (seed: number, count: number) =>
     Effect.gen(function* () {

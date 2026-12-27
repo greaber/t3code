@@ -3409,9 +3409,9 @@ export const layerWithOptions = (
               // Only a thread that stayed silent for a whole window has stalled.
               do {
                 activeSinceCheck.delete(item.providerTurnId);
-                yield* waitForProviderInactivity(Duration.toMillis(window), {
-                  onWake: () => activeSinceCheck.delete(item.providerTurnId),
-                });
+                yield* waitForProviderInactivity(Duration.toMillis(window), () =>
+                  activeSinceCheck.delete(item.providerTurnId),
+                );
               } while (activeSinceCheck.has(item.providerTurnId));
               yield* stopStalledRetry(item);
             }).pipe(Effect.forkChild({ startImmediately: true }));
