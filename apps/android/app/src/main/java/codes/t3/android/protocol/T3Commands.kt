@@ -175,9 +175,10 @@ object T3Commands {
         threadId: String,
         requestId: String,
         answers: JsonObject,
+        commandId: String = newCommandId(),
     ): JsonObject = buildJsonObject {
         put("type", "runtime-request.respond")
-        put("commandId", newCommandId())
+        put("commandId", commandId)
         put("threadId", threadId)
         put("requestId", requestId)
         put("answers", answers)

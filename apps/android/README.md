@@ -28,7 +28,9 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 
 ## Drafts, delivery and updates
 
-Each conversation keeps its unsent text, cursor position, dispatch mode and unfinished answers while you switch threads or servers. Drafts stay in memory and can be lost when Android closes the app. After you tap **Send**, the app saves text messages on the phone and retries interrupted sends. **Discard** is available until delivery starts. If the app is waiting for confirmation, check the message status before sending it again.
+Each conversation keeps its unsent text, cursor position, dispatch mode and unfinished answers while you switch threads or servers. Drafts stay in memory and can be lost when Android closes the app. Tap the conversation title to sync again.
+
+The phone saves submitted text messages and question answers and retries interrupted sends. Use **Cancel message** or **Cancel answer** until delivery starts. Before sending an answer, the phone checks that the same question is still open. If the question closed or changed, you can copy or discard your answer. **Stop retrying on this phone** stops local retries once delivery has started. The server or relay may already have the message. Check the conversation before sending it again.
 
 During a run, **Steer** sends instructions to that run. **Queue** saves a follow-up. If steering is unavailable, the composer switches to **Queue**. **Stop run** interrupts the displayed run. A queued follow-up can start next. If another client paused the queue, choose **Resume queue** to continue or **Cancel message** to drop a follow-up. Sending another message also resumes the queue.
 

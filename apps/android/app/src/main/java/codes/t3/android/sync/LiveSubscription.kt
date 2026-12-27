@@ -1,11 +1,17 @@
 package codes.t3.android.sync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.ChannelResult
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -46,6 +52,42 @@ internal fun Flow<JsonElement>.confirmedLinkShell(): Flow<JsonElement> = flow {
                 pending = null
                 emit(obj)
             }
+        }
+    }
+}
+
+// Pongs from the local proxy don't count. An in-progress frame can hold
+// the probe reply behind it on the same socket.
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun Flow<JsonElement>.watchThreadSync(
+    frameParts: () -> Long = { 0L },
+    probe: suspend () -> Unit,
+): Flow<JsonElement> = flow {
+    coroutineScope {
+        val incoming = this@watchThreadSync.produceIn(this)
+        var current = false
+        var silentIntervals = 0
+        while (true) {
+            val before = frameParts()
+            // Timing out a consuming receive can lose a racing event and skip its cursor.
+            val next = select<ChannelResult<JsonElement>?> {
+                incoming.onReceiveCatching { it }
+                onTimeout(if (current) 30_000L else 12_000L) { null }
+            }
+            if (next == null) {
+                if (frameParts() == before) probe()
+                if (frameParts() != before) {
+                    silentIntervals = 0
+                } else if (!current && ++silentIntervals >= 5) {
+                    throw java.net.SocketTimeoutException("Waiting for conversation sync")
+                }
+                continue
+            }
+            silentIntervals = 0
+            next.exceptionOrNull()?.let { throw it }
+            val item = next.getOrNull() ?: break
+            emit(item)
+            if (item.jsonObject["kind"]?.jsonPrimitive?.content == "synchronized") current = true
         }
     }
 }

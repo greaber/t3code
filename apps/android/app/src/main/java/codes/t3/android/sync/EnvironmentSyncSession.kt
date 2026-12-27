@@ -1,5 +1,7 @@
 package codes.t3.android.sync
 
+import android.os.SystemClock
+import android.util.Log
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.ProjectEntity
@@ -131,6 +133,9 @@ internal class EnvironmentSyncSession(
     @Volatile
     private var shellReady = false
 
+    @Volatile
+    private var destinationOffline = false
+
     private val shellRefresh = ShellRefresh { activeSocket?.checkAfterStall() }
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val outboxTrigger = Channel<Unit>(Channel.CONFLATED)
@@ -196,7 +201,51 @@ internal class EnvironmentSyncSession(
     fun reloadThread(threadId: String) {
         refreshBadges(threadId)
         focus.update { if (it?.id == threadId) Focus(threadId, reload = true) else it }
+        wakeNow()
     }
+
+    fun networkChanged() {
+        focus.update { it?.let { current -> Focus(current.id, current.reload) } }
+        shellReady = false
+        shellRefresh.reopen()
+        onConnectionCountChanged()
+        wakeNow()
+    }
+
+    fun networkLost() {
+        activeSocket?.let(::markOffline)
+    }
+
+    private fun markOffline(socket: EffectRpcSocket) {
+        if (socket !== activeSocket || destinationOffline) return
+        destinationOffline = true
+        focus.update { if (it?.ready == true) Focus(it.id, it.reload) else it }
+        if (shellReady) {
+            shellReady = false
+            shellRefresh.reopen()
+        }
+        onConnectionCountChanged()
+    }
+
+    private suspend fun probeDestination(socket: EffectRpcSocket, downloading: Boolean = false) {
+        val before = socket.framePartsReceived
+        try {
+            socket.call("server.probe", timeoutMs = 5_000)
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (error is java.net.SocketTimeoutException && socket.framePartsReceived != before) {
+                if (downloading) return
+                throw error
+            }
+            markOffline(socket)
+            throw error
+        }
+    }
+
+    private fun EffectRpcSocket.threadStream(payload: JsonObject) =
+        subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload).watchThreadSync({ framePartsReceived }) {
+            probeDestination(this, downloading = true)
+        }
 
     private fun refreshBadges(threadId: String? = null, suppressedId: String? = null) {
         badgeChecks.update { it + (threadId to (suppressedId ?: it[threadId])) }
@@ -208,9 +257,9 @@ internal class EnvironmentSyncSession(
         outboxTrigger.trySend(Unit)
     }
 
-    suspend fun callRpc(tag: String, payload: JsonElement): JsonElement {
+    suspend fun callRpc(tag: String, payload: JsonElement, liveOnly: Boolean = false): JsonElement {
         val sock = activeSocket ?: throw IllegalStateException("Server is currently offline")
-        return sock.call(tag, payload)
+        return sock.call(tag, payload, liveOnly = liveOnly)
     }
 
     internal suspend fun readUserCard(threadId: String, id: String): LiveUserCard? {
@@ -280,7 +329,7 @@ internal class EnvironmentSyncSession(
         return result
     }
 
-    fun isConnected(): Boolean = activeSocket != null
+    fun isConnected(): Boolean = activeSocket != null && !destinationOffline
 
     fun hasCurrentList(): Boolean = isConnected() && shellReady
 
@@ -293,7 +342,7 @@ internal class EnvironmentSyncSession(
         if (prior != policy && focus.value?.id == threadId) onConnectionCountChanged()
     }
 
-    fun hasLiveList(): Boolean = shellReady && activeSocket?.hasRecentTraffic() == true
+    fun hasLiveList(): Boolean = hasCurrentList() && activeSocket?.hasRecentTraffic() == true
 
     private suspend fun runLoop() {
         // Android can keep posted notifications after this process has been replaced.
@@ -339,6 +388,7 @@ internal class EnvironmentSyncSession(
                 )
                 socket.connect()
                 shellReady = false
+                destinationOffline = false
                 focus.value?.ready = false
                 liveAudioModels = emptySet()
                 activeSocket = socket
@@ -461,6 +511,9 @@ internal class EnvironmentSyncSession(
         fun markInterrupted() {
             needsCatchUp = true
             shellReady = false
+            // The thread stream monitors its own route. Restarting it here
+            // would let a healthy thread continually reset the list's backoff.
+            if (activeSocket === socket && focus.value?.ready != true) destinationOffline = true
             onConnectionCountChanged()
         }
         shellRefresh.collect(
@@ -486,6 +539,7 @@ internal class EnvironmentSyncSession(
                 // A previous connection may have dropped between saving the list and loading details.
                 if (needsCatchUp) batchSyncTrigger.trySend(Unit)
                 needsCatchUp = false
+                destinationOffline = false
                 shellReady = true
                 refreshBadges()
                 outboxTrigger.trySend(Unit)
@@ -695,16 +749,7 @@ internal class EnvironmentSyncSession(
                     val closed = withTimeoutOrNull(10_000L) {
                         db.refreshRequestBadge(
                             envId, id,
-                            reload = {
-                                val payload = buildJsonObject {
-                                    put("threadId", id)
-                                    put("acceptBoundedSnapshot", true)
-                                    put("requestCompletionMarker", true)
-                                }
-                                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload)
-                                    .first { (it as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull == "snapshot" }
-                                    .jsonObject
-                            },
+                            reload = { socket.questionSnapshot(id) },
                             loadFamily = {
                                 socket.call(T3RpcMethods.GET_THREAD_FAMILY, buildJsonObject { put("threadId", id) })
                                     .jsonObject
@@ -878,9 +923,17 @@ internal class EnvironmentSyncSession(
     private suspend fun runFocusedThreadLoop(socket: EffectRpcSocket) {
         focus.collectLatest { target ->
             val threadId = target?.id ?: return@collectLatest
+            var waitingSince = SystemClock.elapsedRealtime()
             fun setReady(ready: Boolean) {
                 if (target.ready == ready) return
                 target.ready = ready
+                if (ready) {
+                    val elapsed = SystemClock.elapsedRealtime() - waitingSince
+                    if (elapsed >= 5_000) Log.i("T3Sync", "Conversation caught up after $elapsed ms")
+                    outboxTrigger.trySend(Unit)
+                } else {
+                    waitingSince = SystemClock.elapsedRealtime()
+                }
                 onConnectionCountChanged()
             }
             // Loopback pongs only confirm the phone's local proxy. Only the focused
@@ -902,9 +955,15 @@ internal class EnvironmentSyncSession(
                     put("requestCompletionMarker", true)
                     put("acceptBoundedSnapshot", true)
                 }
-                socket.subscribe(T3RpcMethods.SUBSCRIBE_THREAD, payload)
+                socket.threadStream(payload)
             }.collect { obj ->
-                if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) setReady(true)
+                if (handleThreadStreamItem(threadId, obj, cursorAtSubscribe)) {
+                    if (destinationOffline && focus.value === target) {
+                        destinationOffline = false
+                        shellRefresh.reopen()
+                    }
+                    setReady(true)
+                }
                 if (!obj.isCachedSnapshot && obj["kind"]?.jsonPrimitive?.contentOrNull == "snapshot") {
                     target.reload = false
                 }
@@ -1189,12 +1248,47 @@ internal class EnvironmentSyncSession(
         }
     }
 
+    private suspend fun EffectRpcSocket.questionSnapshot(threadId: String): JsonObject {
+        val payload = buildJsonObject {
+            put("threadId", threadId)
+            put("acceptBoundedSnapshot", true)
+            put("requestCompletionMarker", true)
+        }
+        return threadStream(payload)
+            .first {
+                val kind = (it as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull
+                kind == "snapshot" || kind == "synchronized"
+            }
+            .jsonObject
+    }
+
     private suspend fun runOutboxLoop(socket: EffectRpcSocket) {
         runTextOutbox(
             envId, db.outbox(), outboxTrigger,
-            probe = { socket.call("server.probe", timeoutMs = 5_000) },
-            onAccepted = db::acceptText,
-            dispatch = { socket.call(T3RpcMethods.DISPATCH_COMMAND, it) },
+            probe = { probeDestination(socket) },
+            checkQuestion = { item ->
+                val state = try {
+                    checkNotNull(item.answer).checkQuestion(item.threadId, socket.questionSnapshot(item.threadId))
+                } catch (error: RpcFailureException) {
+                    if (!error.confirmsMissingThread(item.threadId)) throw error
+                    QuestionState.Changed
+                }
+                if (state == QuestionState.Changed) refreshBadges(item.threadId)
+                state
+            },
+            onAccepted = { item, sequence ->
+                val answer = item.answer
+                if (answer == null) {
+                    db.acceptText(item)
+                } else {
+                    db.withTransaction {
+                        db.confirmRequest(envId, item.threadId, answer.requestId, "completed", sequence)
+                        db.outbox().deleteSent(item.commandId)
+                    }
+                    clearResolvedAlert(item.threadId, answer.requestId)
+                }
+            },
+            dispatch = { socket.call(T3RpcMethods.DISPATCH_COMMAND, it, liveOnly = true) },
         )
     }
 

@@ -286,10 +286,11 @@ internal fun HomeScreen(
                         )
                         if (environments.isNotEmpty()) {
                             ConnectionDot(
-                                connected = connection.first,
+                                connected = currentLists.size,
+                                reachable = connection.first,
                                 total = connection.second,
                                 refreshing = isRefreshing,
-                                stale = failedServers.isNotEmpty() || currentLists.size < connection.first,
+                                stale = failedServers.isNotEmpty(),
                                 hasAuthError = hasAuthError,
                             )
                         }
@@ -561,14 +562,15 @@ internal fun HomeScreen(
 }
 
 @Composable
-private fun ConnectionDot(connected: Int, total: Int, hasAuthError: Boolean, refreshing: Boolean, stale: Boolean) {
+private fun ConnectionDot(connected: Int, reachable: Int, total: Int, hasAuthError: Boolean, refreshing: Boolean, stale: Boolean) {
     val (dotColor, text) = when {
         refreshing -> T3Colors.Info to "Checking…"
         hasAuthError -> T3Colors.Destructive to "Auth"
-        stale -> T3Colors.Warning to "Cached"
-        connected == total && total > 0 -> T3Colors.Accent to if (total > 1) "$connected/$total" else "Live"
-        connected > 0 -> T3Colors.Warning to "$connected/$total"
-        else -> T3Colors.Warning to "Reconnecting"
+        reachable == 0 -> T3Colors.Warning to "Offline"
+        stale -> T3Colors.Warning to "Out of date"
+        connected == total && total > 0 -> T3Colors.Accent to "Online"
+        connected > 0 && connected < total -> T3Colors.Warning to "$connected/$total online"
+        else -> T3Colors.Warning to "Syncing…"
     }
     Row(
         modifier = Modifier

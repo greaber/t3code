@@ -2,12 +2,16 @@ package codes.t3.android.sync
 
 import codes.t3.android.data.OutboxDao
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.QueuedAnswer
 import codes.t3.android.protocol.RpcFailureException
+import codes.t3.android.protocol.UserQuestion
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -15,6 +19,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,10 +40,153 @@ class TextOutboxTest {
 
     private fun TestScope.start(
         probe: suspend () -> Unit = {},
+        checkQuestion: suspend (OutboxEntity) -> QuestionState = { error("Unexpected question") },
         dispatch: suspend (JsonObject) -> JsonElement,
     ) = backgroundScope.launch {
         wake.trySend(Unit)
-        runTextOutbox("env", rows, wake, probe, { rows.deleteSent(it.commandId) }, dispatch)
+        runTextOutbox("env", rows, wake, probe, checkQuestion,
+            { item, _ -> rows.deleteSent(item.commandId) }, dispatch)
+    }
+
+    private val answer = QueuedAnswer("req", 4, listOf(UserQuestion("q", "", "Choose")),
+        Json.parseToJsonElement("""{"q":"Yes"}""").jsonObject, messageMode = false)
+
+    @Test
+    fun cancellationWinsWhileThePhoneIsCheckingTheDestinationOrQuestion() = runTest {
+        rows.upsert(second.copy(answer = answer))
+        val reachable = CompletableDeferred<Unit>()
+        val checked = CompletableDeferred<QuestionState>()
+        val sent = mutableListOf<String>()
+        start(probe = { reachable.await() }, checkQuestion = { checked.await() }) {
+            sent.add(it.commandId)
+            accepted
+        }
+        testScheduler.runCurrent()
+        assertEquals(1, rows.discard("one", "pending"))
+        reachable.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals(1, rows.discard("two", "pending"))
+        checked.complete(QuestionState.Current)
+        testScheduler.runCurrent()
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun aStalledAnswerDoesNotBlockAnotherConversationOrAllowSameThreadOvertaking() = runTest {
+        rows.upsert(first.copy(answer = answer))
+        val stopped = CompletableDeferred<Unit>()
+        val sent = mutableListOf<String>()
+        start(checkQuestion = {
+            try {
+                awaitCancellation()
+            } finally {
+                stopped.complete(Unit)
+            }
+        }) {
+            sent.add(it.commandId)
+            accepted
+        }
+        testScheduler.runCurrent()
+        rows.upsert(first.copy(commandId = "other", threadId = "another", messageId = "third"))
+        wake.send(Unit)
+        testScheduler.runCurrent()
+        assertEquals(listOf("other"), sent)
+        assertEquals(1, rows.discard("one", "pending"))
+        testScheduler.runCurrent()
+        assertTrue(stopped.isCompleted)
+        assertEquals(listOf("other", "two"), sent)
+    }
+
+    @Test
+    fun staleQuestionIsNeverSubmittedAndTheNextMessageCanStillGoThrough() = runTest {
+        rows.upsert(first.copy(answer = answer))
+        var state: QuestionState = QuestionState.Unknown
+        val sent = mutableListOf<String>()
+        start(checkQuestion = { state }) {
+            sent.add(it.commandId)
+            accepted
+        }
+        testScheduler.runCurrent()
+        assertEquals("pending", rows.entries.getValue("one").status)
+        assertTrue(sent.isEmpty())
+        state = QuestionState.Changed
+        wake.send(Unit)
+        assertEquals("two", rows.removed.receive())
+        assertEquals(listOf("two"), sent)
+        assertEquals("refused", rows.entries.getValue("one").status)
+    }
+
+    @Test
+    fun anAnswerKeepsItsCommandAndQuestionIdsAndRechecksBeforeRetry() = runTest {
+        rows.upsert(first.copy(answer = answer))
+        val sent = mutableListOf<JsonObject>()
+        var checks = 0
+        start(checkQuestion = { checks++; QuestionState.Current }) {
+            sent.add(it)
+            if (sent.size == 1) error("Lost reply")
+            accepted
+        }
+        assertEquals("one", rows.removed.receive())
+        assertEquals(2, checks)
+        assertEquals(sent[0], sent[1])
+        assertEquals("runtime-request.respond", sent[0].getValue("type").jsonPrimitive.content)
+        assertEquals("req", sent[0].getValue("requestId").jsonPrimitive.content)
+        assertEquals(answer.answers, sent[0]["answers"])
+        assertEquals("one", sent[0].commandId)
+    }
+
+    @Test
+    fun onlyACompleteLiveSnapshotOfTheSameQuestionAuthorizesAnAnswer() {
+        val json = """{"snapshotSequence":5,"historyCursor":null,"hasMoreHistory":false,"projection":{
+            "thread":{"id":"thread"},"runtimeRequests":[{"id":"req","kind":"user_input","status":"pending"}],
+            "turnItems":[{"item":{"requestId":"req","questions":[{"id":"q","question":"Choose"}]}}]}}"""
+        fun check(raw: String) = answer.checkQuestion("thread", Json.parseToJsonElement(raw).jsonObject)
+        assertEquals(QuestionState.Current, check(json))
+        assertEquals(QuestionState.Changed, check(json.replace("5", "3")))
+        assertEquals(QuestionState.Unknown, check(json.replace("\"thread\"}", "\"elsewhere\"}")))
+        assertEquals(QuestionState.Unknown, check(json.replace("\"kind\"", "\"cached\":true,\"kind\"")))
+        assertEquals(QuestionState.Unknown, check(json.replace("\"thread\":", "\"offline\":true,\"thread\":")))
+        assertEquals(QuestionState.Changed, check(json.replace("pending", "resolved")))
+        assertEquals(QuestionState.Changed, check(json.replace("Choose", "Changed")))
+        assertEquals(QuestionState.Changed, check(json.replace("\"req\"", "\"replacement\"")))
+        assertEquals(QuestionState.Changed, check(json.replace("\"kind\"",
+            """"responseCapability":{"type":"message"},"kind"""")))
+        val answered = json.replace("pending", "resolved").replace("\"questions\"",
+            """"status":"completed","questionAnswer":{"requestId":"req","answers":{"q":"Yes"}},"questions"""")
+        assertEquals(QuestionState.Answered(5), check(answered))
+        assertEquals(QuestionState.Changed, check(answered.replace("Yes", "No")))
+    }
+
+    @Test
+    fun aLostReceiptCanBeConfirmedFromTheAnswerWithoutResendingIt() = runTest {
+        rows.upsert(first.copy(answer = answer))
+        var attempts = 0
+        start(checkQuestion = {
+            if (attempts == 0) QuestionState.Current else QuestionState.Answered(42)
+        }) {
+            if (it.commandId == "one") {
+                attempts++
+                error("Lost reply")
+            }
+            accepted
+        }
+        assertEquals("one", rows.removed.receive())
+        assertEquals("two", rows.removed.receive())
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun backendUnavailableBeforeHandoffKeepsTheMessageCancellable() = runTest {
+        for (tag in listOf("NodeAsleep", "LocalBackendUnavailable")) {
+            rows.upsert(first)
+            val job = start {
+                val cause = Json.parseToJsonElement("""[{"_tag":"Fail","error":{"_tag":"$tag"}}]""")
+                throw RpcFailureException("1", "Unavailable", cause)
+            }
+            testScheduler.runCurrent()
+            assertEquals(1, rows.discard("one", "pending"))
+            job.cancelAndJoin()
+        }
     }
 
     @Test
@@ -256,17 +404,25 @@ class TextOutboxTest {
 
     private class MemoryOutbox(vararg initial: OutboxEntity) : OutboxDao {
         val entries = initial.associateByTo(linkedMapOf()) { it.commandId }
+        private val snapshots = MutableStateFlow(entries.values.toList())
         val removed = Channel<String>(Channel.UNLIMITED)
         val echoes = mutableSetOf<String>()
-        override suspend fun upsert(entry: OutboxEntity) { entries[entry.commandId] = entry }
+        override suspend fun upsert(entry: OutboxEntity) {
+            entries[entry.commandId] = entry
+            snapshots.value = entries.values.toList()
+        }
+        override suspend fun getAnswers(envId: String, threadId: String) = entries.values.filter { it.answer != null }
+        override suspend fun stopRetrying(commandId: String, status: String) = error("Unexpected stop")
         override suspend fun hasEntries(envId: String, threadId: String) = entries.isNotEmpty()
         override suspend fun getPendingForEnvironment(envId: String) =
             entries.values.filter { it.status in setOf("pending", "confirming", "queued") }
-        override suspend fun recoverInterrupted(envId: String) {
-            entries.values.filter { it.status == "sending" }.forEach { upsert(it.copy(status = "confirming")) }
+        override suspend fun recoverInterrupted(envId: String?) {
+            entries.values.filter { (envId == null || it.environmentId == envId) && it.status == "sending" }
+                .forEach { upsert(it.copy(status = "confirming")) }
         }
         override suspend fun deleteConfirmed(envId: String) {
             entries.values.removeAll { it.messageId in echoes }
+            snapshots.value = entries.values.toList()
         }
         override suspend fun acknowledge(envId: String, threadId: String, messageIds: List<String>) =
             error("Unexpected projection write")
@@ -281,15 +437,17 @@ class TextOutboxTest {
         override suspend fun discard(commandId: String, status: String): Int {
             if (entries[commandId]?.status != status) return 0
             entries.remove(commandId)
+            snapshots.value = entries.values.toList()
             return 1
         }
         override suspend fun deleteSent(commandId: String): Int {
             if (entries.remove(commandId) == null) return 0
+            snapshots.value = entries.values.toList()
             removed.send(commandId)
             return 1
         }
         override suspend fun deleteByEnvironment(envId: String) = error("Unexpected server removal")
         override fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>> =
-            error("Unexpected UI subscription")
+            snapshots.map { rows -> rows.filter { it.environmentId == envId && it.threadId == threadId } }
     }
 }

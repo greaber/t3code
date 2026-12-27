@@ -490,6 +490,9 @@ interface OutboxDao {
     )
     fun observeForThread(envId: String, threadId: String): Flow<List<OutboxEntity>>
 
+    @Query("SELECT * FROM outbox_messages WHERE environmentId = :envId AND threadId = :threadId AND answer IS NOT NULL")
+    suspend fun getAnswers(envId: String, threadId: String): List<OutboxEntity>
+
     @Query("SELECT EXISTS(SELECT 1 FROM outbox_messages WHERE environmentId = :envId AND threadId = :threadId)")
     suspend fun hasEntries(envId: String, threadId: String): Boolean
 
@@ -508,10 +511,11 @@ interface OutboxDao {
     @Query(
         """
         UPDATE outbox_messages SET status = 'confirming'
-        WHERE environmentId = :envId AND (status = 'sending' OR (status = 'pending' AND error IS NOT NULL))
+        WHERE (:envId IS NULL OR environmentId = :envId)
+        AND (status = 'sending' OR (status = 'pending' AND error IS NOT NULL))
         """,
     )
-    suspend fun recoverInterrupted(envId: String)
+    suspend fun recoverInterrupted(envId: String?)
 
     @Query(
         """
@@ -558,6 +562,14 @@ interface OutboxDao {
         """,
     )
     suspend fun discard(commandId: String, status: String): Int
+
+    @Query(
+        """
+        DELETE FROM outbox_messages WHERE commandId = :commandId AND status = :status
+        AND status IN ('confirming', 'queued')
+        """,
+    )
+    suspend fun stopRetrying(commandId: String, status: String): Int
 
     @Query("DELETE FROM outbox_messages WHERE environmentId = :envId")
     suspend fun deleteByEnvironment(envId: String)

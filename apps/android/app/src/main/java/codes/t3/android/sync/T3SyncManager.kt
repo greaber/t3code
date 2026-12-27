@@ -5,11 +5,12 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import androidx.room.withTransaction
 import codes.t3.android.data.EnvironmentEntity
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.PendingRequestEntity
 import codes.t3.android.data.ProjectEntity
+import codes.t3.android.data.QueuedAnswer
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.T3Preferences
 import codes.t3.android.data.ThreadItemEntity
@@ -117,6 +118,8 @@ class T3SyncManager(private val appContext: Context) {
 
     private val _currentLists = MutableStateFlow(emptySet<String>())
     val currentLists = _currentLists.asStateFlow()
+    private val _connectedServers = MutableStateFlow(emptySet<String>())
+    internal val connectedServers = _connectedServers.asStateFlow()
 
     private val _snoozePresets = MutableStateFlow(emptyMap<String, List<SnoozePresetSetting>>())
     internal val snoozePresets = _snoozePresets.asStateFlow()
@@ -139,6 +142,7 @@ class T3SyncManager(private val appContext: Context) {
     @Volatile
     private var started = false
 
+    @Synchronized
     fun start() {
         if (started) return
         started = true
@@ -162,6 +166,9 @@ class T3SyncManager(private val appContext: Context) {
             }
         }
         scope.launch {
+            // After a process death there are no live attempts. Make retries
+            // stoppable even if a session cannot connect or is disabled.
+            db.outbox().recoverInterrupted(envId = null)
             combine(
                 db.environments().observeEnabledIds().distinctUntilChanged(),
                 preferences.flow.map { it.t3LinkConfigJson.isNotBlank() }.distinctUntilChanged(),
@@ -288,19 +295,23 @@ class T3SyncManager(private val appContext: Context) {
 
     private fun registerNetworkCallback() {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         runCatching {
-            cm.registerNetworkCallback(
-                request,
+            // Cellular may already be available and validated when Wi-Fi disappears.
+            cm.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
-                    private var activeNetworkId: Long? = null
+                    private var current: Network? = null
+                    private var validated: Boolean? = null
+                    private var transports: List<Int>? = null
 
                     override fun onAvailable(network: Network) {
-                        val handle = network.networkHandle
-                        val changed = activeNetworkId != null && activeNetworkId != handle
-                        activeNetworkId = handle
+                        val changed = current != null
+                        current = network
+                        validated = null
+                        transports = null
+                        rebind(changed)
+                    }
+
+                    private fun rebind(changed: Boolean) {
                         // Migrate the embedded QUIC socket in place across Wi-Fi <-> cellular handoffs
                         // and refresh tsnet DNS. Keep `t3link:` loopback sockets open instead of bouncing them.
                         T3LinkNative.rebindNetwork()
@@ -310,7 +321,7 @@ class T3SyncManager(private val appContext: Context) {
                             if (changed && !id.startsWith("t3link:")) {
                                 session.triggerReconnectNow()
                             } else {
-                                session.wakeNow()
+                                session.networkChanged()
                             }
                         }
                     }
@@ -322,13 +333,28 @@ class T3SyncManager(private val appContext: Context) {
                         tsnet.updateSystemDns()
                     }
 
+                    override fun onLost(network: Network) {
+                        if (current == network) sessions.values.forEach { it.networkLost() }
+                    }
+
                     override fun onCapabilitiesChanged(
                         network: Network,
                         caps: NetworkCapabilities,
                     ) {
-                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                            T3LinkNative.rebindNetwork()
-                            sessions.values.forEach { it.wakeNow() }
+                        if (current != network) return
+                        val wasValidated = validated
+                        validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        // A VPN can keep its Network while switching the underlying transport.
+                        val previous = transports
+                        transports = listOf(
+                            NetworkCapabilities.TRANSPORT_WIFI,
+                            NetworkCapabilities.TRANSPORT_CELLULAR,
+                            NetworkCapabilities.TRANSPORT_ETHERNET,
+                        ).filter(caps::hasTransport)
+                        if (previous != null && previous != transports) {
+                            rebind(changed = true)
+                        } else if (wasValidated == false && validated == true) {
+                            rebind(changed = false)
                         }
                     }
                 },
@@ -376,8 +402,9 @@ class T3SyncManager(private val appContext: Context) {
     @Synchronized
     private fun updateConnectionSummary() {
         val total = sessions.size
-        val connected = sessions.values.count { it.isConnected() }
-        _connectionSummary.value = connected to total
+        val connected = sessions.filterValues { it.isConnected() }.keys
+        _connectedServers.value = connected
+        _connectionSummary.value = connected.size to total
         _currentLists.value = sessions.filterValues { it.hasCurrentList() }.keys
         _currentThread.value = focusedThread.first?.let { envId ->
             sessions[envId]?.currentThread()
@@ -526,9 +553,16 @@ class T3SyncManager(private val appContext: Context) {
     }
 
     suspend fun cancelOutboxMessage(entry: OutboxEntity) {
-        check(db.outbox().discard(entry.commandId, entry.status) == 1) {
+        val dao = db.outbox()
+        val removed = if (entry.status == "confirming" || entry.status == "queued") {
+            dao.stopRetrying(entry.commandId, entry.status)
+        } else {
+            dao.discard(entry.commandId, entry.status)
+        }
+        check(removed == 1) {
             "The message may already be on its way."
         }
+        sessions[entry.environmentId]?.notifyOutboxChanged()
     }
 
     suspend fun stopRun(envId: String, threadId: String, runId: String) {
@@ -569,14 +603,44 @@ class T3SyncManager(private val appContext: Context) {
         closeRequest(envId, threadId, requestId, "completed", receipt)
     }
 
-    suspend fun respondUserInput(
-        envId: String,
-        threadId: String,
-        requestId: String,
-        answers: JsonObject,
-    ) {
-        val receipt = dispatchCommand(envId, T3Commands.respondUserInput(threadId, requestId, answers))
-        closeRequest(envId, threadId, requestId, "completed", receipt)
+    suspend fun respondUserInput(request: PendingRequestEntity, answers: JsonObject) {
+        val envId = request.environmentId
+        val threadId = request.threadId
+        val questions = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
+        val messageMode = T3ProtocolParser.canDismissQuestion(request.payloadJson)
+        db.withTransaction {
+            check(envId in activeEnvironmentIds.value && db.environments().getById(envId)?.enabled == true) {
+                "This server is unavailable. Check Servers & Settings."
+            }
+            val current = db.pendingRequests().getById(envId, threadId, request.requestId)
+            check(current?.kind == "user_input" && current.status == "pending" && questions.isNotEmpty() &&
+                T3ProtocolParser.canDismissQuestion(current.payloadJson) == messageMode &&
+                T3ProtocolParser.parseQuestionsFromPayload(current.payloadJson) == questions
+            ) { "The question changed. Review it before answering." }
+            check(db.outbox().getAnswers(envId, threadId).none { it.answer?.requestId == request.requestId }) {
+                "This question already has an answer waiting."
+            }
+            val text = questions.mapNotNull { question ->
+                val value = answers[question.id] ?: return@mapNotNull null
+                val values = if (value is JsonArray) value else listOf(value)
+                values.joinToString { option ->
+                    val raw = option.jsonPrimitive.content
+                    question.options.firstOrNull { it.value == raw }?.label ?: raw
+                }
+            }.joinToString("\n")
+            db.outbox().upsert(OutboxEntity(
+                commandId = T3Commands.newCommandId(),
+                environmentId = envId,
+                threadId = threadId,
+                messageId = T3Commands.newMessageId(),
+                text = text,
+                dispatchMode = "answer",
+                targetRunId = null,
+                modelSelectionJson = null,
+                answer = QueuedAnswer(request.requestId, current.observedSequence, questions, answers, messageMode),
+            ))
+        }
+        sessions[envId]?.notifyOutboxChanged()
     }
 
     suspend fun dismissUserInput(envId: String, threadId: String, requestId: String) {
@@ -823,11 +887,12 @@ class T3SyncManager(private val appContext: Context) {
     }
 
     private suspend fun dispatchCommand(envId: String, command: JsonObject): Long {
-        val result = callRpc(envId, T3RpcMethods.DISPATCH_COMMAND, command)
+        val response = command["type"]?.jsonPrimitive?.content in setOf("runtime-request.respond", "thread.user-input.dismiss")
+        val session = sessions[envId] ?: throw IllegalStateException("Server is not connected")
+        val result = session.callRpc(T3RpcMethods.DISPATCH_COMMAND, command, liveOnly = response)
         if ((result as? JsonObject)?.get("queued")?.jsonPrimitive?.booleanOrNull == true) {
             throw CommandQueuedOffline()
         }
-        val response = command["type"]?.jsonPrimitive?.content in setOf("runtime-request.respond", "thread.user-input.dismiss")
         check(
             result.confirmsCommand(command.getValue("commandId").jsonPrimitive.content) &&
                 (!response || result.isLiveReceipt())

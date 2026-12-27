@@ -2,12 +2,44 @@ package codes.t3.android.data
 
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
+import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.sync.acceptText
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class OutboxDaoTest {
+    @Test
+    fun storedAnswerSurvivesTheClaimAndStoppingRetriesCannotRaceAnotherAttempt() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, T3Database::class.java).build()
+        try {
+            val dao = db.outbox()
+            val reply = QueuedAnswer("req", 12L, listOf(UserQuestion("q", "", "Which one?")),
+                JsonObject(mapOf("q" to JsonPrimitive("First"))), messageMode = true)
+            val row = OutboxEntity("one", "env", "thread", "m", "First", "answer", null, null, answer = reply)
+            dao.upsert(row)
+            assertEquals(row, dao.getAnswers("env", "thread").single())
+            assertEquals(1, dao.claim("one", "pending"))
+            assertEquals(0, dao.stopRetrying("one", "sending"))
+            dao.recoverInterrupted("other")
+            assertEquals("sending", dao.getAnswers("env", "thread").single().status)
+            dao.recoverInterrupted(envId = null)
+            assertEquals(row.copy(status = "confirming"), dao.getAnswers("env", "thread").single())
+            assertEquals(1, dao.claim("one", "confirming"))
+            assertEquals(0, dao.stopRetrying("one", "confirming"))
+            dao.finishAttempt("one", "confirming", null)
+            assertEquals(1, dao.stopRetrying("one", "confirming"))
+            assertEquals(0, dao.claim("one", "confirming"))
+            dao.upsert(row.copy(status = "queued"))
+            assertEquals(1, dao.stopRetrying("one", "queued"))
+        } finally {
+            db.close()
+        }
+    }
+
     @Test
     fun aReceiptKeepsThePromptVisibleUntilTheEchoAndCannotReviveACancellation() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

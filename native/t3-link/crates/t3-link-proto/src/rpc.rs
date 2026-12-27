@@ -157,7 +157,21 @@ fn classify_envelope(raw: Value) -> RpcEnvelope {
             let Some(tag) = obj.get("tag").and_then(Value::as_str).map(str::to_owned) else {
                 return RpcEnvelope::Other { raw };
             };
-            let command_id = extract_command_id(&tag, obj.get("payload"));
+            // A client with a cancellable outbox owns retries. Keep the ID in the
+            // command for server deduplication but never spool a second copy.
+            let live_only = obj
+                .get("headers")
+                .and_then(Value::as_array)
+                .is_some_and(|headers| {
+                    headers
+                        .iter()
+                        .any(|pair| pair[0] == "x-t3-live-only" && pair[1] == "1")
+                });
+            let command_id = if live_only {
+                None
+            } else {
+                extract_command_id(&tag, obj.get("payload"))
+            };
             RpcEnvelope::Request {
                 id,
                 tag,
@@ -277,6 +291,20 @@ mod tests {
             out = joiner.push(&part).unwrap();
         }
         assert_eq!(out.as_deref(), Some(msg.as_str()));
+    }
+
+    #[test]
+    fn client_owned_delivery_preserves_the_request_without_a_replay_key() {
+        let text = r#"{"_tag":"Request","id":"7","tag":"orchestration.dispatchCommand","headers":[["x-t3-live-only","1"]],"payload":{"type":"message.dispatch","commandId":"cmd-123"}}"#;
+        let envs = parse_envelopes(text).unwrap();
+        let RpcEnvelope::Request {
+            command_id, raw, ..
+        } = &envs[0]
+        else {
+            panic!("expected request")
+        };
+        assert!(command_id.is_none());
+        assert_eq!(raw["payload"]["commandId"], "cmd-123");
     }
 
     #[test]

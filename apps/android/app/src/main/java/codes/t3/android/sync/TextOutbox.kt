@@ -3,18 +3,29 @@ package codes.t3.android.sync
 import androidx.room.withTransaction
 import codes.t3.android.data.OutboxDao
 import codes.t3.android.data.OutboxEntity
+import codes.t3.android.data.QueuedAnswer
 import codes.t3.android.data.T3Database
 import codes.t3.android.data.ThreadItemEntity
 import codes.t3.android.protocol.RpcFailureException
 import codes.t3.android.protocol.T3Commands
+import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.ThreadSuggestion
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -68,49 +79,93 @@ internal suspend fun T3Database.acceptText(item: OutboxEntity) = withTransaction
     ))
 }
 
+internal sealed interface QuestionState {
+    data object Current : QuestionState
+    data object Changed : QuestionState
+    data object Unknown : QuestionState
+    data class Answered(val sequence: Long) : QuestionState
+}
+
+internal fun QueuedAnswer.checkQuestion(threadId: String, snapshot: JsonObject): QuestionState {
+    if (!snapshot.isBoundedSnapshot() || snapshot.isCachedSnapshot) return QuestionState.Unknown
+    val sequence = (snapshot["snapshotSequence"] as JsonPrimitive).longOrNull ?: return QuestionState.Unknown
+    val projection = snapshot["projection"] as? JsonObject ?: return QuestionState.Unknown
+    if (("threadId" in snapshot && snapshot["threadId"] != JsonPrimitive(threadId)) ||
+        (projection["thread"] as? JsonObject)?.get("id") != JsonPrimitive(threadId)
+    ) return QuestionState.Unknown
+    val raw = projection["runtimeRequests"] as? JsonArray ?: return QuestionState.Unknown
+    val requests = T3ProtocolParser.parseRuntimeRequests(projection)
+    if (!requests.completeRequests(raw)) return QuestionState.Unknown
+    if (sequence < observedSequence) return QuestionState.Changed
+    val request = requests.singleOrNull { it.requestId == requestId } ?: return QuestionState.Changed
+    if (request.status == "resolved") {
+        for (field in listOf("turnItems", "visibleTurnItems")) {
+            for (row in (projection[field] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()) {
+                val item = row["item"] as? JsonObject ?: row
+                if (row.isFallback() || item.isFallback() || item["requestId"] != JsonPrimitive(requestId) ||
+                    item["status"] != JsonPrimitive("completed")
+                ) continue
+                val reply = item["questionAnswer"] as? JsonObject ?: continue
+                if (reply["requestId"] == JsonPrimitive(requestId) && reply["answers"] == answers) {
+                    return QuestionState.Answered(sequence)
+                }
+            }
+        }
+    }
+    if (request.status != "pending" || request.kind != "user_input") return QuestionState.Changed
+    val current = raw.filterIsInstance<JsonObject>().singleOrNull { it["id"] == JsonPrimitive(requestId) }
+    if (current?.get("status") != JsonPrimitive("pending")) return QuestionState.Unknown
+    val capability = (current["responseCapability"] as? JsonObject)?.get("type")
+    if (capability == JsonPrimitive("not_resumable") || (capability != null &&
+        capability != JsonPrimitive(if (messageMode) "message" else "live")) ||
+        T3ProtocolParser.canDismissQuestion(request.payloadJson) != messageMode
+    ) return QuestionState.Changed
+    val form = T3ProtocolParser.parseQuestionsFromPayload(request.payloadJson)
+    return if (form == questions && form.isNotEmpty()) QuestionState.Current else QuestionState.Changed
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
 internal suspend fun runTextOutbox(
     envId: String,
     outbox: OutboxDao,
     wake: ReceiveChannel<Unit>,
     probe: suspend () -> Unit,
-    onAccepted: suspend (OutboxEntity) -> Unit,
+    checkQuestion: suspend (OutboxEntity) -> QuestionState,
+    onAccepted: suspend (OutboxEntity, Long) -> Unit,
     dispatch: suspend (JsonObject) -> JsonElement,
-) {
+) = coroutineScope {
     outbox.recoverInterrupted(envId)
-    var backoffMs = 1_000L
-    wake.receive()
-    while (true) {
-        outbox.deleteConfirmed(envId)
-        val waiting = mutableSetOf<String>()
-        var online: Boolean? = null
-        for (item in outbox.getPendingForEnvironment(envId)) {
-            if (item.threadId in waiting) continue
-            // A live loopback socket can still be offline upstream. Avoid repeatedly
-            // enqueueing at the proxy or hub while the destination is asleep.
-            if (item.status == "queued" && online == null) {
-                online = try {
-                    probe()
-                    true
-                } catch (_: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    false
-                }
+    suspend fun drain(items: List<OutboxEntity>): Boolean {
+        for (item in items) {
+            val question = if (item.answer == null) null else try {
+                // Removing a waiting answer also interrupts its snapshot read,
+                // so the next message in this conversation can proceed.
+                outbox.observeForThread(envId, item.threadId)
+                    .map { rows -> rows.any { it.commandId == item.commandId && it.status == item.status } }
+                    .distinctUntilChanged()
+                    .mapLatest { present -> if (present) checkQuestion(item) else null }
+                    .first() ?: continue
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                QuestionState.Unknown
             }
-            if (online == false) {
-                waiting.add(item.threadId)
-                continue
-            }
+            if (question == QuestionState.Unknown) return false
             if (outbox.claim(item.commandId, item.status) != 1) continue
             try {
                 currentCoroutineContext().ensureActive()
-                val result = item.deliver(dispatch)
-                if (result == null) {
-                    onAccepted(item)
+                if (question is QuestionState.Answered && item.status != "pending") {
+                    onAccepted(item, question.sequence)
                     continue
                 }
+                if (question == QuestionState.Changed || question is QuestionState.Answered) {
+                    val notice = if (item.status == "pending") "Answer not sent. The question closed or changed."
+                        else "The question closed or changed. Check the conversation for your answer."
+                    outbox.finishAttempt(item.commandId, "refused", notice)
+                    continue
+                }
+                val result = item.deliver(dispatch, onAccepted) ?: continue
                 outbox.finishAttempt(item.commandId, result.status, result.error)
-                if (result.status == "queued") online = false
-                if (result.status == "queued" || result.status == "confirming") waiting.add(item.threadId)
+                if (result.status in setOf("queued", "pending", "confirming")) return false
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
                     val status = if (item.status == "queued") "queued" else "confirming"
@@ -119,31 +174,67 @@ internal suspend fun runTextOutbox(
                 throw cancelled
             }
         }
-        if (waiting.isEmpty()) {
-            backoffMs = 1_000L
-            wake.receive()
-        } else {
-            withTimeoutOrNull(backoffMs) { wake.receive() }
-            backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
+        return true
+    }
+
+    // Keep order within a conversation. A long question check must not
+    // suspend the worker for another conversation, including new arrivals.
+    val active = mutableMapOf<String, Deferred<Boolean>>()
+    val waiting = mutableSetOf<String>()
+    var backoffMs = 1_000L
+    wake.receive()
+    while (true) {
+        outbox.deleteConfirmed(envId)
+        val pending = outbox.getPendingForEnvironment(envId).groupBy { it.threadId }
+        waiting.retainAll(pending.keys)
+        val ready = pending.filterKeys { it !in active && it !in waiting }
+        if (ready.isNotEmpty()) {
+            // A local loopback socket can still be offline upstream.
+            try {
+                probe()
+                for ((id, items) in ready) active[id] = async { drain(items) }
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                waiting.addAll(ready.keys)
+            }
+        }
+        if (waiting.isEmpty() && active.isEmpty()) backoffMs = 1_000L
+        select<Unit> {
+            for ((id, job) in active) {
+                job.onAwait { drained ->
+                    active.remove(id)
+                    if (!drained) waiting.add(id)
+                }
+            }
+            wake.onReceive { waiting.clear() }
+            if (waiting.isNotEmpty()) onTimeout(backoffMs) {
+                waiting.clear()
+                backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
+            }
         }
     }
 }
 
 private data class Undelivered(val status: String, val error: String? = null)
 
-private suspend fun OutboxEntity.deliver(dispatch: suspend (JsonObject) -> JsonElement): Undelivered? {
-    val command = T3Commands.messageDispatch(
-        commandId, threadId, messageId, text, dispatchMode, targetRunId, modelSelectionJson,
-    )
+private suspend fun OutboxEntity.deliver(
+    dispatch: suspend (JsonObject) -> JsonElement,
+    onAccepted: suspend (OutboxEntity, Long) -> Unit,
+): Undelivered? {
+    val command = if (answer != null) {
+        T3Commands.respondUserInput(threadId, answer.requestId, answer.answers, commandId)
+    } else {
+        T3Commands.messageDispatch(commandId, threadId, messageId, text, dispatchMode, targetRunId, modelSelectionJson)
+    }
     val receipt = try {
         dispatch(command) as? JsonObject
     } catch (failure: Exception) {
         // A request deadline can expire while the environment worker is still active.
         currentCoroutineContext().ensureActive()
         if (failure !is RpcFailureException) return Undelivered("confirming")
-        val reason = failure.reason(commandId)
+        val reason = failure.reason(commandId, command.getValue("type"))
         return when {
-            reason == "NodeAsleep" -> Undelivered("queued")
+            reason == "NodeAsleep" || reason == "LocalBackendUnavailable" -> Undelivered(status)
             reason in temporaryBackendErrors -> Undelivered("confirming")
             reason == "OrchestratorCommandPreviouslyRejectedError" ||
                 reason == "OrchestratorCommandRejectedError" -> Undelivered("rejected", error ?: failure.message)
@@ -157,7 +248,11 @@ private suspend fun OutboxEntity.deliver(dispatch: suspend (JsonObject) -> JsonE
     }
     val queued = receipt?.get("queued")
     if (queued == JsonPrimitive(true)) return Undelivered("queued")
-    return if (receipt.confirmsCommand(commandId)) null else Undelivered("failed", "Unexpected server receipt")
+    if (receipt == null || !receipt.confirmsCommand(commandId) || (answer != null && !receipt.isLiveReceipt())) {
+        return Undelivered("failed", "Unexpected server receipt")
+    }
+    onAccepted(this, checkNotNull((receipt.getValue("sequence") as JsonPrimitive).longOrNull))
+    return null
 }
 
 internal fun JsonElement?.confirmsCommand(commandId: String): Boolean {
@@ -178,7 +273,7 @@ private val unrecordedRefusals = setOf(
 
 private val temporaryBackendErrors = setOf("LocalBackendDisconnected", "LocalBackendUnavailable", "UpstreamDisconnected")
 
-private fun RpcFailureException.reason(commandId: String): String? {
+private fun RpcFailureException.reason(commandId: String, commandType: JsonElement): String? {
     if (tag == "defect") return null
     val failure = (if (rawCause is JsonArray) rawCause.singleOrNull() else rawCause) as? JsonObject
     if (failure?.get("_tag") != JsonPrimitive("Fail")) return null
@@ -186,7 +281,7 @@ private fun RpcFailureException.reason(commandId: String): String? {
     val name = (error["_tag"] as? JsonPrimitive)?.contentOrNull
     if (name == "NodeAsleep" || name == "EnvironmentAuthorizationError" || name in temporaryBackendErrors) return name
     if (error["_tag"] != JsonPrimitive("OrchestrationV2DispatchCommandError") ||
-        error["commandId"] != JsonPrimitive(commandId) || error["commandType"] != JsonPrimitive("message.dispatch")
+        error["commandId"] != JsonPrimitive(commandId) || error["commandType"] != commandType
     ) return null
     // Schema.Defect encodes a tagged error as { name, message }.
     val cause = error["cause"] as? JsonObject ?: return null
