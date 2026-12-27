@@ -628,10 +628,8 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.asVoid);
 
-  /**
-   * Stops the task there. A follow-up whose run there is still queued shares the thread with
-   * other runs, so only that run is cancelled; anything else is stopped as `stopThere` does.
-   */
+  // A queued follow-up can be older than the page. A failed read must leave the stop
+  // pending, since guessing that the task owns the thread can interrupt unrelated work.
   const stopTaskThere = (
     scope: ThreadScope,
     remote: OrchestrationV2RemoteTaskChild,
@@ -647,12 +645,14 @@ const make = Effect.gen(function* () {
         runLimit: 50,
       })
       .pipe(
-        Effect.map((read) =>
-          read.recentRuns.some((run) => run.runId === runId && run.status === "queued"),
-        ),
-        Effect.orElseSucceed(() => false),
-        Effect.flatMap((queued) =>
-          queued
+        Effect.flatMap((read) => {
+          const run = read.recentRuns.find((candidate) => candidate.runId === runId);
+          // A lost acknowledgement can leave the queued run already cancelled on retry.
+          const runScoped =
+            run?.status === "queued" ||
+            run?.status === "cancelled" ||
+            (run === undefined && read.thread.activeRunId !== runId);
+          return runScoped
             ? forwarding
                 .interruptThread(scope, remote.environmentId, {
                   threadId: remote.threadId,
@@ -661,8 +661,8 @@ const make = Effect.gen(function* () {
                   clientRequestId: `${key}:${remote.threadId}`,
                 })
                 .pipe(Effect.asVoid)
-            : stopThere(scope, remote, key, reason),
-        ),
+            : stopThere(scope, remote, key, reason);
+        }),
       );
   };
 
@@ -792,8 +792,6 @@ const make = Effect.gen(function* () {
       });
       return followOnce(parentThreadId, taskId).pipe(
         Effect.tap(noDefect),
-        // `false` means it is still running there: follow again straight away.
-        Effect.repeat({ while: (done) => !done }),
         Effect.catchTags({
           OrchestratorMcpFailure: Effect.fn("RemoteDelegation.followFailed")(function* (error) {
             const reason = yield* finalReason(parentThreadId, taskId, error);
@@ -812,6 +810,8 @@ const make = Effect.gen(function* () {
         ),
         failOnDefect,
         Effect.retry({ schedule: followRetry, while: () => defects < FOLLOW_MAX_DEFECTS }),
+        // A successful wait starts a fresh backoff for the next outage.
+        Effect.repeat({ while: (done) => done === false }),
         Effect.catch(
           Effect.fn("RemoteDelegation.followGaveUp")(
             function* () {

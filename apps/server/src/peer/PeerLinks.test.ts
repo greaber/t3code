@@ -977,13 +977,14 @@ const setClusterHubEnv = (value: string | undefined): string | undefined => {
   return prev;
 };
 
-const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor) =>
+const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor, status = 200) =>
   Effect.acquireRelease(
     Effect.callback<NodeHttp.Server>((resume) => {
       const server = NodeHttp.createServer((req, res) => {
         res.setHeader("content-type", "application/json");
         res.setHeader("connection", "close");
         if (req.url === "/_cluster/nodes") {
+          res.statusCode = status;
           res.end(
             JSON.stringify({
               nodes: [
@@ -1020,6 +1021,30 @@ const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor) =>
       return `http://127.0.0.1:${addr.port}`;
     }),
   );
+
+it.effect("a t3-link outage leaves manual links usable and other links retryable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const pairing = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+      const hub = yield* serveMockClusterHub(box, 503);
+      const prev = setClusterHubEnv(hub);
+      yield* Effect.addFinalizer(() => Effect.sync(() => void setClusterHubEnv(prev)));
+
+      expect((yield* a.links.resolve(box.environmentId)).url).toBe(b.url);
+      expect(yield* a.links.list).toHaveLength(1);
+      expect(yield* a.links.names).toHaveLength(1);
+      const other = descriptorOf("environment-other", "Other").environmentId;
+      expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unreachable" });
+      expect(yield* Effect.flip(a.links.get(other))).toMatchObject({ reason: "unreachable" });
+      setClusterHubEnv(yield* serveMockClusterHub(box));
+      expect(yield* Effect.flip(a.links.resolve(other))).toMatchObject({ reason: "unknown_link" });
+      expect(yield* a.links.get(other)).toEqual(Option.none());
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
 
 it.effect("prefers a reachable t3-link cluster peer over a stale manual link", () =>
   Effect.scoped(

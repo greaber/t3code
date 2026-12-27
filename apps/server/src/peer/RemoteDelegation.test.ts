@@ -2375,7 +2375,10 @@ it.effect.each(["a still-running wait", "a failed attempt"] as const)(
           ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
         >([]);
         const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const retries = yield* steppedRetries;
+        const backoff: Array<number> = [];
+        const schedule = Schedule.forever.pipe(
+          Schedule.tap(({ attempt }) => Effect.sync(() => backoff.push(attempt))),
+        );
         const attempts = yield* Ref.make(0);
         const defect = Effect.die(new Error("A follow attempt hit a bug."));
         const script = [
@@ -2406,21 +2409,17 @@ it.effect.each(["a still-running wait", "a failed attempt"] as const)(
         // Each wait there answers at once that its run is still running.
         yield* Deferred.succeed(thread.finished, undefined);
         const a = yield* makeLaptop(database, offers, undefined, beforeFollow).pipe(
-          Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+          Effect.provideService(RemoteDelegation.FollowRetrySchedule, schedule),
         );
         yield* linkTo(a.links, b, "full-access");
         yield* seedParent(a);
-        yield* Queue.take(retries.failed).pipe(
-          Effect.andThen(Queue.offer(retries.retry, undefined)),
-          Effect.forever,
-          Effect.forkScoped,
-        );
 
         const delegated = yield* delegateToBox(a);
         expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
           status: "completed",
           result: "All green.",
         });
+        expect(backoff).toEqual(between === "a still-running wait" ? [1, 1, 1] : [1, 2, 3, 4, 5]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -3043,7 +3042,14 @@ it.effect("a project ID alone must resolve locally, not on the linked machine", 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("cancelling a queued follow-up task there cancels only its own run", () =>
+const cancelCases = [
+  "visible",
+  "failed read",
+  "lost acknowledgement",
+  "older than the page",
+] as const;
+
+const cancelQueuedFollowUp = (scenario: (typeof cancelCases)[number]) =>
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
@@ -3107,14 +3113,54 @@ it.effect("cancelling a queued follow-up task there cancels only its own run", (
 
       const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
       const queuedTask = subagents.find((task) => task.id === queuedSent.taskId)!;
-      expect(queuedTask.remoteChild).toMatchObject({ threadId: remoteId, runId: queuedSent.runId });
+      expect(queuedTask.remoteChild).toMatchObject({
+        threadId: remoteId,
+        runId: queuedSent.runId,
+      });
+
+      if (scenario === "older than the page") {
+        for (let i = 0; i < 50; i++) {
+          yield* box_.orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`command:newer:${i}`),
+            messageId: MessageId.make(`message:newer:${i}`),
+            createdBy: "user",
+            creationSource: "web",
+            threadId: remoteId,
+            text: "Newer work",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+        }
+      }
 
       const runsOf = (projection: { runs: ReadonlyArray<OrchestrationV2Run> }) =>
         projection.runs.map(({ id, status, queueHeld }) => ({ id, status, queueHeld }));
       const before = runsOf(yield* box_.orchestrator.getThreadProjection(remoteId));
 
-      yield* a.call("task_cancel", { taskId: queuedTask.id });
-      expect(yield* taskResult(a, queuedTask.id)).toMatchObject({ status: "cancelled" });
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      const fetch: typeof globalThis.fetch = (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+        if (scenario === "failed read" && body.includes('"t3_thread_read"')) {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        if (scenario === "lost acknowledgement" && body.includes('"t3_thread_interrupt"')) {
+          return nativeFetch(input, init).then(async (response) => {
+            await response.arrayBuffer();
+            return new Response(null, { status: 503 });
+          });
+        }
+        return nativeFetch(input, init);
+      };
+      yield* a
+        .call("task_cancel", { taskId: queuedTask.id })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+      const result = yield* taskResult(a, queuedTask.id);
+      expect(result).toMatchObject({ status: "cancelled" });
+      if (scenario === "failed read" || scenario === "lost acknowledgement") {
+        expect(result?.remoteChild?.stoppedThere).not.toBe(true);
+        yield* stoppedThere(a, queuedTask.id, null);
+      }
 
       // Only the task's own queued run ends there; the other turn and the queue are untouched.
       expect(runsOf(yield* box_.orchestrator.getThreadProjection(remoteId))).toEqual(
@@ -3131,5 +3177,9 @@ it.effect("cancelling a queued follow-up task there cancels only its own run", (
       const resumed = yield* box_.orchestrator.getThreadProjection(remoteId);
       expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest));
+
+it.effect.each(cancelCases)(
+  "cancelling a queued follow-up task there cancels only its own run (%s)",
+  cancelQueuedFollowUp,
 );

@@ -295,6 +295,7 @@ const make = Effect.gen(function* () {
     const selfId = yield* environment.getEnvironmentId;
     return yield* ClusterPeerLinks.listClusterPeers(peerHttpClient, selfId, hubOrigin);
   });
+  const listedClusterPeers = discoverClusterPeers.pipe(Effect.orElseSucceed(() => []));
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -682,7 +683,7 @@ const make = Effect.gen(function* () {
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
     const [links, cluster, now] = yield* Effect.all([
       readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink))),
-      discoverClusterPeers,
+      listedClusterPeers,
       DateTime.now,
     ]);
     const clusterIds = new Set(cluster.map((peer) => peer.link.environmentId));
@@ -697,7 +698,7 @@ const make = Effect.gen(function* () {
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
     const [links, cluster, now] = yield* Effect.all([
       readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink))),
-      discoverClusterPeers,
+      listedClusterPeers,
       DateTime.now,
     ]);
     const clusterIds = new Set(cluster.map((peer) => peer.link.environmentId));
@@ -715,21 +716,29 @@ const make = Effect.gen(function* () {
     ];
   });
 
-  const get: PeerLinks["Service"]["get"] = (environmentId) =>
-    discoverClusterPeers.pipe(
-      Effect.flatMap((peers) => {
-        const found = peers.find((peer) => peer.link.environmentId === environmentId);
-        if (found !== undefined) return Effect.succeedSome(found.link);
-        return readRow(environmentId).pipe(
-          Effect.flatMap(
-            Option.match({
-              onNone: () => Effect.succeedNone,
-              onSome: (row) => Effect.asSome(toLink(row)),
-            }),
-          ),
-        );
-      }),
+  // During a hub restart a stored link still works. Without one, only a successful
+  // catalog lookup can tell a task that its link is gone for good.
+  const lookup = Effect.fn("PeerLinks.lookup")(function* (environmentId: EnvironmentId) {
+    const catalog = yield* Effect.result(discoverClusterPeers);
+    const clusterPeer = Result.isSuccess(catalog)
+      ? catalog.success.find((peer) => peer.link.environmentId === environmentId)
+      : undefined;
+    const manual = readRow(environmentId).pipe(
+      Effect.tap((row) =>
+        Option.isNone(row) && Result.isFailure(catalog)
+          ? Effect.fail(catalog.failure)
+          : Effect.void,
+      ),
     );
+    return { clusterPeer, manual };
+  });
+
+  const get: PeerLinks["Service"]["get"] = Effect.fn("PeerLinks.get")(function* (environmentId) {
+    const { clusterPeer, manual } = yield* lookup(environmentId);
+    if (clusterPeer !== undefined) return Option.some(clusterPeer.link);
+    const row = yield* manual;
+    return Option.isSome(row) ? Option.some(yield* toLink(row.value)) : Option.none();
+  });
 
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
@@ -797,9 +806,7 @@ const make = Effect.gen(function* () {
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
-      const clusterPeer = (yield* discoverClusterPeers).find(
-        (peer) => peer.link.environmentId === environmentId,
-      );
+      const { clusterPeer, manual } = yield* lookup(environmentId);
       if (clusterPeer !== undefined && clusterPeer.summary.status === "reachable") {
         const descriptor = yield* ClusterPeerLinks.probeClusterPeerDescriptor(
           peerHttpClient,
@@ -814,7 +821,7 @@ const make = Effect.gen(function* () {
           };
         }
       }
-      const row = yield* readRow(environmentId);
+      const row = yield* manual;
       if (Option.isNone(row)) {
         if (clusterPeer === undefined) return yield* notLinked;
         return yield* new PeerLinkError({

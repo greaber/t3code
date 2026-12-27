@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ExecutionEnvironmentDescriptor,
   type PeerLink,
+  PeerLinkError,
   type PeerLinkSummary,
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
@@ -12,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 /** Sentinel bearer value replaced by the destination `t3-link` spoke with its local server token. */
 export const CLUSTER_HUB_TOKEN_SENTINEL = "t3-link-cluster";
@@ -165,8 +167,7 @@ export const listClusterPeers = Effect.fn("ClusterPeerLinks.listClusterPeers")(
   ) {
     const response = yield* httpClient
       .get(`${hubOrigin}/_cluster/nodes`)
-      .pipe(Effect.timeout(CLUSTER_QUERY_TIMEOUT));
-    if (response.status !== 200) return [] as ReadonlyArray<DiscoveredClusterPeer>;
+      .pipe(Effect.flatMap(HttpClientResponse.filterStatus((status) => status === 200)));
     const text = yield* response.text;
     const parsed = yield* decodeClusterNodes(text);
     const now = yield* DateTime.now;
@@ -201,6 +202,12 @@ export const listClusterPeers = Effect.fn("ClusterPeerLinks.listClusterPeers")(
     }
     return results;
   },
-  // Never break manual peer links if the local t3-link daemon is momentarily restarting.
-  Effect.orElseSucceed((): ReadonlyArray<DiscoveredClusterPeer> => []),
+  Effect.timeout(CLUSTER_QUERY_TIMEOUT),
+  Effect.mapError(
+    () =>
+      new PeerLinkError({
+        reason: "unreachable",
+        message: "The t3-link cluster catalog is temporarily unavailable.",
+      }),
+  ),
 );
