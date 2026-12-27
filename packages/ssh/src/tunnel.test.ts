@@ -904,7 +904,15 @@ describe("ssh tunnel scripts", () => {
         );
         NodeFS.writeFileSync(
           NodePath.join(bin, "t3"),
-          `#!/bin/sh\ncase "$1" in --version) echo "t3 v${installed}"; exit ${status} ;; *) echo "host t3 $*" ;; esac\n`,
+          `#!/bin/sh
+if [ "$1" = --version ]; then
+  [ "$T3_SSH_VERSION_QUERY" = 1 ] || exit 2
+  echo "t3 v${installed}"
+  exit ${status}
+fi
+[ -z "$T3_SSH_VERSION_QUERY" ] || exit 3
+echo "host t3 $*"
+`,
           { mode: 0o755 },
         );
         const runner = NodePath.join(root, "run-t3.sh");
