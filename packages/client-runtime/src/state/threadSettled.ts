@@ -129,6 +129,12 @@ function failureEdgeAt(shell: ThreadSnoozeShell): string | null | undefined {
   return runtime.updatedAt ?? null;
 }
 
+// A new failure can itself wake a snoozed thread. Only a later reminder takes its place.
+export function wakeFollowsFailure(shell: ThreadSnoozeShell, wokeAt: string | null): boolean {
+  const failedAt = failureEdgeAt(shell);
+  return wokeAt !== null && failedAt != null && Date.parse(wokeAt) > Date.parse(failedAt);
+}
+
 export function canSnooze(
   shell: Pick<
     ThreadSnoozeShell,

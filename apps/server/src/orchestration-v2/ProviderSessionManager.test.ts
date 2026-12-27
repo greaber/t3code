@@ -44,6 +44,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
+import { makeSleepingHost } from "./testkit/DeterministicRuntime.ts";
 import { HttpServer } from "effect/http";
 
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
@@ -3272,6 +3273,7 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
     const interrupted = yield* Deferred.make<void>();
+    const host = makeSleepingHost();
     const effect = Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -3371,17 +3373,23 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
             updatedAt: now,
           },
         }).pipe(Effect.andThen(Queue.take(published)));
+      yield* host.sleep;
       // The stall window is 15 minutes plus the provider's announced retry delay.
       yield* TestClock.adjust("15 minutes");
       assert.equal((yield* Ref.get(state)).interruptCount, 0);
       // Output on the retry's thread proves the provider is alive, so a new window starts.
       yield* offerOutput(threadId);
       yield* TestClock.adjust("1 minute");
+      // Only activity since waking can extend the fresh stall window.
+      yield* TestClock.adjust("5 minutes");
+      yield* offerOutput(threadId);
+      yield* host.sleep;
       // Another thread's output lets the timer start its next wait and does not count.
       yield* offerOutput(ThreadId.make("thread-provider-session-manager-retry-stall-other"));
       yield* TestClock.adjust("15 minutes");
       assert.equal((yield* Ref.get(state)).interruptCount, 0);
       yield* TestClock.adjust("1 minute");
+      assert.equal((yield* Ref.get(state)).interruptCount, 1);
       yield* Deferred.await(interrupted);
       yield* Queue.offer(adapterQueue!, {
         type: "turn_item.updated",
@@ -3454,6 +3462,7 @@ it.effect("ProviderSessionManagerV2 fails a turn whose provider retry never resu
           interruptTurn: Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid),
         }),
       ),
+      host.provide,
     );
   }),
 );

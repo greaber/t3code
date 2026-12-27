@@ -17,6 +17,7 @@ import {
   snoozeWakeLabel,
   threadRaisedHandWhileSnoozed,
   threadWokeAt,
+  wakeFollowsFailure,
   isThreadWokeUnseen,
   type ThreadSnoozeShell,
 } from "./threadSettled.ts";
@@ -325,6 +326,17 @@ describe("hasQueuedTurnStart", () => {
 });
 
 describe("threadWokeAt", () => {
+  it("shows a later snooze reminder over an old failure, but keeps a new failure visible", () => {
+    const shell = {
+      ...makeShell({ snoozedUntil: PAST_WAKE }),
+      runtime: { status: "failed", updatedAt: NOW },
+      latestRun: { status: "failed", completedAt: "2026-04-10T08:00:00.000Z" },
+    };
+    expect(wakeFollowsFailure(shell, threadWokeAt(shell, { now: NOW }))).toBe(true);
+    const fresh = { ...shell, latestRun: { status: "failed", completedAt: NOW } };
+    expect(wakeFollowsFailure(fresh, threadWokeAt(fresh, { now: NOW }))).toBe(false);
+  });
+
   it("reports the timer wake even after an already-requested run completes", () => {
     expect(threadWokeAt(makeShell({ snoozedUntil: PAST_WAKE }), { now: NOW })).toBe(PAST_WAKE);
     const shell = makeShell({

@@ -40,6 +40,15 @@ internal fun ThreadListRow.needsAttention(underParent: Boolean = true): Boolean 
 
 private val questionKinds = setOf("user_input", "user_only")
 
+private val ThreadListRow.failureWokeThread: Boolean
+    get() = runtime == "failed" && (sidebar.snoozedAt == null || (sidebar.completedAt ?: updatedAt) > sidebar.snoozedAt)
+
+internal fun ThreadListRow.hasUnseenScheduledWake(now: Long): Boolean {
+    val until = sidebar.snoozedUntil ?: return false
+    return settledOverride != "settled" && until <= now && until > (lastVisitedAt ?: 0L) &&
+        until > (sidebar.completedAt ?: 0L) && !failureWokeThread
+}
+
 private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
     val until = sidebar.snoozedUntil ?: return false
     if (until <= now || childRequest || sidebar.hasGuestRequest == true) return false
@@ -47,7 +56,7 @@ private fun ThreadListRow.snoozed(now: Long, childRequest: Boolean): Boolean {
     if (hasPendingRequest && (pendingRequestKind !in questionKinds ||
             since == null || sidebar.questionAt == null || sidebar.questionAt > since)
     ) return false
-    return runtime != "failed" || (since != null && (sidebar.completedAt ?: updatedAt) <= since)
+    return !failureWokeThread
 }
 
 internal data class SidebarRow(

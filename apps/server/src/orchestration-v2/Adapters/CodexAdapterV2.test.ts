@@ -67,6 +67,7 @@ import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
 import * as PlatformError from "effect/PlatformError";
 import { TestClock } from "effect/testing";
+import { makeSleepingHost } from "../testkit/DeterministicRuntime.ts";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -8152,6 +8153,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         codexErrorInfo: "serverOverloaded",
       },
     })),
+    {
+      name: "network",
+      outcome: "completion-only",
+      error: { message: "Connection failed: error sending request", codexErrorInfo: "other" },
+    },
     { name: "websocket", outcome: "recover", error: lostWebSocket },
     { name: "websocket", outcome: "stop", error: lostWebSocket },
     ...(["steer", "start-fails", "stop"] as const).map((outcome) => ({
@@ -8188,6 +8194,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     },
     { name: "disconnect", outcome: "draft", error: disconnected },
     { name: "disconnect", outcome: "exhaust", error: disconnected },
+    { name: "disconnect", outcome: "stall", error: disconnected },
+    { name: "disconnect", outcome: "stall-after-sleep", error: disconnected },
     { name: "disconnect", outcome: "completion-only", error: disconnected },
     {
       name: "connect",
@@ -8197,9 +8205,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: null } },
       },
     },
-  ] as const)("handles terminal Codex $name failures when retries $outcome", (test) =>
-    Effect.gen(function* () {
+  ] as const)("handles terminal Codex $name failures when retries $outcome", (test) => {
+    const host = makeSleepingHost();
+    return Effect.gen(function* () {
       const { name, outcome, error } = test;
+      const stall = outcome === "stall" || outcome === "stall-after-sleep";
       const scenario = `${name}-${outcome}`;
       const nativeThreadId = `native-${scenario}`;
       const nativeTurnId = (attempt: number) => `${nativeThreadId}-${attempt}`;
@@ -8448,6 +8458,32 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }
         }
         if (outcome === "exhaust") entries.push(...failureEntries(attempt));
+        if (stall) {
+          const turnId = nativeTurnId(attempt);
+          entries.push(
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "error",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId,
+                  willRetry: true,
+                  error: { ...disconnected, message: "Reconnecting... waiting for network" },
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: startId + 1,
+                method: "turn/interrupt",
+                params: { threadId: nativeThreadId, turnId },
+              },
+            },
+            { type: "emit_inbound", frame: { id: startId + 1, result: {} } },
+          );
+        }
         if (outcome === "draft") {
           entries.push({
             type: "emit_inbound",
@@ -8628,7 +8664,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             title: "Renamed",
           });
         }
-        yield* TestClock.adjust(Math.min(2_000 * 2 ** (attempt - 1), 30_000));
+        if (outcome === "stall-after-sleep") yield* host.sleep;
+        else yield* TestClock.adjust(Math.min(2_000 * 2 ** (attempt - 1), 30_000));
         if (outcome === "stop-starting") {
           yield* Deferred.await(retryStarted);
           const stopping = yield* harness.runtime
@@ -8651,6 +8688,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             providerTurnId,
           });
         }
+      }
+      if (stall) {
+        assert.equal((yield* Queue.take(milestones)).type, "turn_item.updated");
+        // Awake backoff counts toward the deadline. Sleep during backoff resets it.
+        const backoff = outcome === "stall-after-sleep" ? 0 : 2_000;
+        yield* TestClock.adjust(10 * 60_000 - backoff - 1_000);
+        assert.isEmpty(harness.terminalEvents());
+        yield* TestClock.adjust("1 second");
+        assert.lengthOf(harness.terminalEvents(), 1);
       }
       yield* harness.awaitTerminal(1);
       if (outcome === "new-run") {
@@ -8990,6 +9036,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }
     }).pipe(
+      host.provide,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -8998,8 +9045,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           NodeCrypto.layer,
         ),
       ),
-    ),
-  );
+    );
+  });
 
   const predictCyberPolicyRepromptBurst = (seed: number, count: number) =>
     Effect.gen(function* () {
@@ -10728,8 +10775,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect("resolves retryable app-server errors on resumed provider activity", () =>
-    Effect.gen(function* () {
+  it.effect("resolves retryable app-server errors on provider activity after host sleep", () => {
+    const host = makeSleepingHost();
+    return Effect.gen(function* () {
       const scenario = "codex-provider-api-retry";
       const nativeThreadId = `native-${scenario}-thread`;
       const nativeTurnId = `native-${scenario}-turn`;
@@ -10782,6 +10830,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           {
             type: "emit_inbound",
             label: "item/started/after-retry",
+            afterMs: 18 * 60_000,
             frame: {
               method: "item/started",
               params: {
@@ -10842,7 +10891,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
         ],
       });
-      const harness = yield* makeCodexReplayHarness(transcript);
+      const waiting = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(transcript, (event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "error" &&
+        event.turnItem.retry?.attempt === 3
+          ? Deferred.succeed(waiting, undefined)
+          : Effect.void,
+      );
       const now = yield* DateTime.now;
       yield* harness.runtime.startTurn(
         makeCodexTestTurnInput({
@@ -10853,7 +10909,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           text: "Open github.com.",
         }),
       );
+      yield* Deferred.await(waiting);
+      yield* host.sleep;
+      yield* TestClock.adjust("1 minute");
       yield* harness.awaitTerminal(1);
+      assert.equal(harness.terminalEvents()[0]?.status, "completed");
 
       const retryItems = harness.events.flatMap((event) =>
         event.type === "turn_item.updated" &&
@@ -10896,6 +10956,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.isAbove(resumedCommandIndex, recoveredIndex);
       assert.isAbove(terminalIndex, resumedCommandIndex);
     }).pipe(
+      host.provide,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -10904,8 +10965,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           NodeCrypto.layer,
         ),
       ),
-    ),
-  );
+    );
+  });
 
   it.effect.each(["retry", "failure"] as const)(
     "orders a later provider %s after progress from the same turn",
@@ -11229,8 +11290,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             willRetry: true,
             error: {
               message: `Reconnecting... ${attempt}/5`,
-              additionalDetails: "exceeded retry limit, last status: 429 Too Many Requests",
-              codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } },
+              additionalDetails:
+                attempt === 1
+                  ? "Connection failed: error sending request"
+                  : "exceeded retry limit, last status: 429 Too Many Requests",
+              codexErrorInfo: {
+                responseStreamDisconnected: { httpStatusCode: attempt === 1 ? null : 429 },
+              },
             },
           },
         },

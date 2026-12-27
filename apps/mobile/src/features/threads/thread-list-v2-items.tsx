@@ -32,7 +32,11 @@ import {
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
-import { canSnooze, type SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  canSnooze,
+  wakeFollowsFailure,
+  type SnoozePreset,
+} from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation } from "@react-navigation/native";
@@ -88,7 +92,6 @@ import {
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2SnoozePresets,
   threadHasUnseenCompletion,
-  resolveThreadListV2RowStatus,
   resolveThreadListV2Status,
   resolveThreadListV2ProviderStack,
   resolveThreadListV2SwipeActions,
@@ -1024,10 +1027,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const selected = props.selected === true;
   const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, selected);
 
-  const rawStatus = resolveThreadListV2Status(thread);
-  const status = resolveThreadListV2RowStatus(thread);
+  const status = resolveThreadListV2Status(thread);
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
-  const showsWoke = status === "ready" && props.wokeAt !== null;
+  const showsWoke =
+    (status === "ready" && props.wokeAt !== null) ||
+    (status === "failed" && Boolean(wakeFollowsFailure(thread, props.wokeAt)));
   const statusEntry = threadRowStatusLabel(status, {
     goalActive: thread.goal?.status === "active",
     unread: isUnread,
@@ -1597,7 +1601,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     },
   };
   const showsError =
-    (rawStatus === "failed" || rawStatus === "limited") && Boolean(thread.runtime?.lastError);
+    (status === "failed" || status === "limited") && Boolean(thread.runtime?.lastError);
   const cardContent = (
     <ThreadRowLines
       content={rowItemContent}

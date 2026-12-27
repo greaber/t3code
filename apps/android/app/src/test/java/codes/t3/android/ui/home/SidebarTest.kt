@@ -22,6 +22,14 @@ class SidebarTest {
     private fun arrange(vararg rows: ThreadListRow, now: Long = 1_000) =
         order.arrange(rows.toList(), routes, routes.activeIds, now)
 
+    @Test fun aFailureThatWokeTheThreadEarlyKeepsItsBadgeAfterTheScheduledWake() {
+        val failed = row.copy(status = "failed", sidebar = SidebarInfo(snoozedAt = 100, snoozedUntil = 500, completedAt = 300))
+        assertEquals(false, failed.hasUnseenScheduledWake(600))
+        val reminded = failed.copy(sidebar = failed.sidebar.copy(completedAt = 50))
+        assertTrue(reminded.hasUnseenScheduledWake(600))
+        assertEquals(false, reminded.copy(lastVisitedAt = 550).hasUnseenScheduledWake(600))
+    }
+
     @Test fun desktopShelvesIgnoreMetadataWritesAndUseTheRightClockForEachSection() {
         val pinned = row.copy(pinnedAt = 25)
         val working = row.copy(status = "running")

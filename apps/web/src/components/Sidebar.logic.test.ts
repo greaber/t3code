@@ -18,7 +18,6 @@ import {
   orderItemsByPreferredIds,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
-  resolveSidebarRowStatus,
   resolveSidebarThreadStatus,
   resolveThreadStatusPill,
   resolveWindowTitleThreadStatus,
@@ -338,7 +337,7 @@ describe("resolveSidebarThreadStatus", () => {
   });
 });
 
-describe("resolveSidebarRowStatus", () => {
+describe("sidebar run outcomes", () => {
   const failedRuntime = {
     status: "failed" as const,
     activeRunId: null,
@@ -356,14 +355,27 @@ describe("resolveSidebarRowStatus", () => {
     latestRun: { ...makeLatestRun(), status: "failed" as const },
   };
 
-  it("settles a failure the user opened to ready, without showing Done", () => {
-    expect(resolveSidebarRowStatus({ ...failed, lastVisitedAt: undefined })).toBe("failed");
+  it("keeps a visited failure visible in collapsed folders without showing Done", () => {
+    expect(resolveSidebarFolderDot([failed])).toBe("failed");
 
     const opened = { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
-    expect(resolveSidebarRowStatus(opened)).toBe("ready");
+    expect(resolveSidebarFolderDot([opened])).toBe("failed");
     expect(hasUnseenCompletion(opened)).toBe(false);
-    // A runtime failure without a failed run has no date, so a visit cannot settle it.
-    expect(resolveSidebarRowStatus({ ...opened, latestRun: null })).toBe("failed");
+    expect(resolveSidebarFolderDot([{ ...opened, latestRun: null }])).toBe("failed");
+  });
+
+  it("gives new activity the folder dot ahead of an already visited failure", () => {
+    const opened = { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
+    const working = { ...failed, runtime: { ...failedRuntime, status: "running" as const } };
+    const unread = {
+      ...failed,
+      runtime: null,
+      latestRun: makeLatestRun(),
+      lastVisitedAt: "2026-03-09T10:01:00.000Z",
+    };
+    expect(resolveSidebarFolderDot([opened, working])).toBe("working");
+    expect(resolveSidebarFolderDot([unread, opened])).toBe("unread");
+    expect(resolveSidebarFolderDot([unread, failed])).toBe("failed");
   });
 
   it("does not show a stopped run as an unseen completion", () => {

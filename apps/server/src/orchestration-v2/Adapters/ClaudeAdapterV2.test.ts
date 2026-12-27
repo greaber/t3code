@@ -79,6 +79,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { makeSleepingHost } from "../testkit/DeterministicRuntime.ts";
 import { Tool } from "effect/ai";
 import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -120,10 +121,8 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import {
-  makeProviderFailure,
-  PROVIDER_RETRY_BUDGET_MS,
-} from "@t3tools/provider-core/server/failure";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { PROVIDER_INACTIVITY_SLICE_MS } from "../providerInactivity.ts";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -14773,8 +14772,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   it.effect.each(["closed", "interrupt-hangs", "unconfirmed", "close-hangs", "synthetic"] as const)(
     "fails a turn whose API retries outlast the retry budget: %s",
-    (response) =>
-      Effect.gen(function* () {
+    (response) => {
+      const host = makeSleepingHost();
+      return Effect.gen(function* () {
         const interruptSent = yield* Deferred.make<void>();
         const closeRequested = yield* Deferred.make<void>();
         const releaseClose = yield* Deferred.make<void>();
@@ -14838,6 +14838,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           );
         }
+        if (response === "closed") {
+          yield* TestClock.adjust("5 minutes");
+          yield* host.sleep;
+        }
         yield* TestClock.adjust("9 minutes");
         assert.lengthOf(harness.terminalEvents(), 0);
         yield* TestClock.adjust("1 minute");
@@ -14854,6 +14858,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.isTrue(yield* Deferred.isDone(closeRequested), "the query must be closed");
       }).pipe(
         Effect.scoped,
+        host.provide,
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
@@ -14862,7 +14867,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             NodeCrypto.layer,
           ),
         ),
-      ),
+      );
+    },
   );
 
   it.effect("keeps a user Stop interrupted when the retry budget passes before it settles", () =>
@@ -19011,9 +19017,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("releases the silence watch once Claude answers each request", () =>
+  it.effect("releases retry and silence watches once Claude answers each request", () =>
     Effect.gen(function* () {
-      // Counts pending sleeps of the silence budget: each one holds the whole turn context.
+      // Counts pending sleeps of the silence watch: each one holds the whole turn context.
       const clock = yield* Clock.Clock;
       let pendingWatches = 0;
       const countingClock: Clock.Clock = {
@@ -19024,7 +19030,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
         monotonicTimeNanos: clock.monotonicTimeNanos,
         sleep: (duration) =>
-          Duration.toMillis(duration) === PROVIDER_RETRY_BUDGET_MS
+          Duration.toMillis(duration) === PROVIDER_INACTIVITY_SLICE_MS
             ? Effect.suspend(() => {
                 pendingWatches += 1;
                 return clock.sleep(duration);
@@ -19053,6 +19059,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             session_id: WAKE_NATIVE_SESSION,
           }),
         );
+        yield* offerApiRetry(harness, "00000000-0000-4000-8000-0000000007af");
         for (let index = 1; index <= 5; index++) {
           yield* harness.offerAndWait(
             claudeSdkFrame({
@@ -19073,7 +19080,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             }),
           );
         }
-        assert.strictEqual(pendingWatches, 0, "answered requests left silence watches running");
+        assert.strictEqual(pendingWatches, 0, "answered requests left watches running");
       }).pipe(Effect.provideService(Clock.Clock, countingClock));
     }).pipe(
       Effect.provide(

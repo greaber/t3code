@@ -8,6 +8,7 @@ import {
 } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { clearProviderRetryWatch, waitForProviderInactivity } from "../providerInactivity.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import {
   mcpToolPresentation,
@@ -1743,6 +1744,7 @@ const matchesParkedValue = (saved: unknown, current: unknown) =>
   Equal.equals(saved, parkedValue(current));
 
 interface ActiveCodexTurnContext {
+  retryWatch?: Fiber.Fiber<unknown> | undefined;
   promptPending?: boolean;
   /** Set when an earlier continuation started before the initial user prompt was recorded. */
   unrecordedUserPrompt?: boolean;
@@ -1800,6 +1802,8 @@ interface ActiveCodexTurnContext {
 }
 
 interface ActiveCodexProviderRetry {
+  // The same timer observes sleep during backoff and across native turn handoffs.
+  readonly budget: Fiber.Fiber<void>;
   readonly context?: ActiveCodexTurnContext;
   /** Retry row carried into a continuation turn for UI continuity, not new turn failure evidence. */
   readonly carriedOver?: true;
@@ -1834,6 +1838,7 @@ const decodeLostInterruptSocket = Schema.decodeUnknownOption(
 // Codex 0.177 also uses "other" for these transport failures. Usage and policy
 // errors can start with the same "stream disconnected" prefix.
 const CODEX_DISCONNECT_MESSAGES = new Set([
+  "Connection failed: error sending request",
   "stream disconnected before completion: stream closed before response.completed",
   "stream disconnected before completion: error sending request",
   "stream disconnected before completion: Transport error: network error: error decoding response body",
@@ -3175,6 +3180,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const providerRetries = yield* Ref.make(
           new Map<ProviderTurnId, ActiveCodexProviderRetry>(),
         );
+        const startRetryBudget = waitForProviderInactivity(PROVIDER_RETRY_BUDGET_MS).pipe(
+          Effect.forkIn(scope, { startImmediately: true }),
+        );
         const planIds = yield* Ref.make(new Map<string, OrchestrationV2PlanArtifact["id"]>());
         const pendingRuntimeRequests = yield* Ref.make(
           new Map<string, PendingCodexRuntimeRequest>(),
@@ -3690,6 +3698,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (providerRetry === undefined) {
             return;
           }
+          yield* clearProviderRetryWatch(context);
+          yield* Fiber.interrupt(providerRetry.budget);
           context.recoveredProviderRetries = (context.recoveredProviderRetries ?? 0) + 1;
           if (context.cyberPolicyRecovery !== undefined && !context.cyberPolicyRecovery.recorded) {
             context.cyberPolicyRecovery.modelOutputObserved = true;
@@ -7001,6 +7011,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               retry,
               failure,
               startedAt: previous?.startedAt ?? updatedAt,
+              budget: previous?.budget ?? (yield* startRetryBudget),
               itemOrdinal,
             };
             yield* Ref.update(providerRetries, (current) => {
@@ -7008,17 +7019,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updated.set(context.providerTurnId, state);
               return updated;
             });
-            yield* failStalledProviderRetry(context, state, payload.error.codexErrorInfo).pipe(
-              // Every notice aims at the same deadline, so repeated notices cannot extend it.
-              Effect.delay(
-                Math.max(
-                  0,
-                  PROVIDER_RETRY_BUDGET_MS -
-                    (DateTime.toEpochMillis(updatedAt) - DateTime.toEpochMillis(state.startedAt)),
+            // One timer per native retry episode. Later notices update the failure, not the deadline.
+            if (previous === undefined || previous.carriedOver) {
+              context.retryWatch = yield* Fiber.join(state.budget).pipe(
+                Effect.andThen(
+                  failStalledProviderRetry(context, state.budget).pipe(Effect.forkIn(scope)),
                 ),
-              ),
-              Effect.forkIn(scope, { startImmediately: true }),
-            );
+                Effect.forkIn(scope, { startImmediately: true }),
+              );
+            }
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CODEX_PROVIDER,
@@ -8696,10 +8705,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly continueRun?: boolean;
           readonly continuingRecoveryKind?: "turn" | "cyberPolicy";
           readonly reportedAgentItemIds?: ReadonlySet<string>;
-          readonly stalledRetry?: {
-            readonly state: ActiveCodexProviderRetry;
-            readonly failure: NonNullable<ActiveCodexTurnContext["latestProviderFailure"]>;
-          };
+          readonly stalledRetryBudget?: Fiber.Fiber<void>;
         }) =>
           // Retry continuation already holds the permit across finalization and restart.
           (input.continueRun ? Function.identity : turnTerminalizationPermit.withPermits(1))(
@@ -8708,16 +8714,29 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (current !== input.context) {
                 return false;
               }
-              if (input.stalledRetry !== undefined) {
-                // Checked under the permit so item/started cannot clear the retry mid-finalize.
-                const retries = yield* Ref.get(providerRetries);
+              if (input.stalledRetryBudget !== undefined) {
+                // Check the episode under the permit so recovery or Stop cannot race the timeout.
+                const retry = (yield* Ref.get(providerRetries)).get(input.context.providerTurnId);
                 if (
-                  retries.get(input.context.providerTurnId) !== input.stalledRetry.state ||
+                  retry?.budget !== input.stalledRetryBudget ||
+                  retry.recoveryKind !== undefined ||
                   (yield* Ref.get(interruptingNativeTurns)).has(input.nativeTurnId)
                 )
                   return false;
-                input.context.latestProviderFailure ??= input.stalledRetry.failure;
+                input.context.latestProviderFailure ??= {
+                  nativeMessage: retry.nativeMessage,
+                  nativeCode: retry.nativeCode,
+                  failure: {
+                    ...retry.failure,
+                    retryable: false,
+                    // Ending on 429 signals exhaustion, as responseTooManyFailedAttempts does.
+                    ...(codexErrorHttpStatus(retry.errorInfo) === 429
+                      ? { class: "usage_limit" }
+                      : {}),
+                  },
+                };
               }
+              yield* clearProviderRetryWatch(input.context);
               input.context.fileChangeKindsByItem.clear();
               const providerRetry = yield* Ref.modify(providerRetries, (current) => {
                 const retry = current.get(input.context.providerTurnId);
@@ -8728,6 +8747,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 updated.delete(input.context.providerTurnId);
                 return [retry, updated] as const;
               });
+              if (providerRetry !== undefined && !input.continueRun)
+                yield* Fiber.interrupt(providerRetry.budget);
               if (
                 input.context.cyberPolicyRecovery !== undefined &&
                 !input.context.cyberPolicyRecovery.recorded &&
@@ -9117,30 +9138,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }),
           );
 
-        // A retry that ends on 429 is the same exhaustion responseTooManyFailedAttempts reports.
         const failStalledProviderRetry = Effect.fn("CodexAdapterV2.failStalledProviderRetry")(
-          function* (
-            context: ActiveCodexTurnContext,
-            state: ActiveCodexProviderRetry,
-            errorInfo: CodexErrorInfo | null | undefined,
-          ) {
+          function* (context: ActiveCodexTurnContext, budget: Fiber.Fiber<void>) {
             const finalized = yield* finalizeCodexTurn({
               context,
               nativeTurnId: context.nativeTurnId,
               status: "failed",
               completedAt: yield* DateTime.now,
-              stalledRetry: {
-                state,
-                failure: {
-                  nativeMessage: state.nativeMessage,
-                  nativeCode: state.nativeCode,
-                  failure: {
-                    ...state.failure,
-                    retryable: false,
-                    ...(codexErrorHttpStatus(errorInfo) === 429 ? { class: "usage_limit" } : {}),
-                  },
-                },
-              },
+              stalledRetryBudget: budget,
             });
             if (!finalized) return;
             const nativeThreadId = yield* getNativeThreadId(context.providerThread);
@@ -9327,6 +9332,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   (yield* resolveItemOrdinal(context, codexFailureItemKey(context))),
                 id: previous === undefined ? codexFailureItemId(context) : previous.id,
                 startedAt: previous?.startedAt ?? now,
+                budget: previous?.budget ?? (yield* startRetryBudget),
               };
               yield* Ref.update(providerRetries, (current) =>
                 new Map(current).set(context.providerTurnId, state),
@@ -9386,6 +9392,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       Effect.catch((cause) =>
                         Effect.gen(function* () {
                           if (yield* Deferred.isDone(pending)) return;
+                          yield* Fiber.interrupt(state.budget);
                           yield* Effect.logWarning(
                             "orchestration-v2.codex-turn-retry-start-failed",
                             {
