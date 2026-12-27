@@ -8718,6 +8718,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   failure: {
                     ...retry.failure,
                     retryable: false,
+                    // Ending on 429 signals exhaustion, as responseTooManyFailedAttempts does.
                     ...(codexErrorHttpStatus(retry.errorInfo) === 429
                       ? { class: "usage_limit" }
                       : {}),
@@ -9123,7 +9124,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }),
           );
 
-        // A retry that ends on 429 is the same exhaustion responseTooManyFailedAttempts reports.
         const failStalledProviderRetry = Effect.fn("CodexAdapterV2.failStalledProviderRetry")(
           function* (context: ActiveCodexTurnContext, startedAt: DateTime.Utc) {
             const finalized = yield* finalizeCodexTurn({

@@ -1,12 +1,39 @@
+import * as NodeFSP from "node:fs/promises";
 import { expect } from "e2e";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 
 import { T3_HOME } from "../e2e.config.ts";
-import { makeState, runPromise, test, WEB } from "./t3.ts";
+import { makeState, rpcClient, runPromise, test, WEB } from "./t3.ts";
 
 test("Opening a failed thread keeps its sidebar status", WEB, async ({ t3, app, screen }) => {
   const project = await t3.project("demo");
+  // t3.thread starts a replay turn, so wait for its model to be available.
+  await runPromise(
+    Effect.gen(function* () {
+      const client = yield* rpcClient(T3_HOME, app.baseUrl!);
+      yield* client.subscribeServerConfig({}).pipe(
+        Stream.filter((event) => {
+          const providers =
+            event.type === "snapshot"
+              ? event.config.providers
+              : event.type === "providerStatuses"
+                ? event.payload.providers
+                : [];
+          return providers.some(
+            (provider) =>
+              provider.instanceId === "devReplay" &&
+              provider.models?.some((model) => model.slug === "multi-turn"),
+          );
+        }),
+        Stream.runHead,
+      );
+    }).pipe(Effect.scoped, Effect.timeout("30 seconds")),
+  );
   await t3.thread({ project, title: "Other task", messages: ["Hello"] });
-  // A missing base ref reliably fails the run without needing a live provider.
+  await NodeFSP.writeFile(`${project}/.git/hooks/post-checkout`, "#!/bin/sh\nexit 1\n", {
+    mode: 0o755,
+  });
   const failed = await runPromise(
     makeState(T3_HOME).cli(
       [
@@ -17,7 +44,7 @@ test("Opening a failed thread keeps its sidebar status", WEB, async ({ t3, app, 
         "--title",
         "New checkout",
         "--worktree",
-        "missing-branch",
+        "main",
         "--provider",
         "devReplay",
         "--model",
@@ -28,6 +55,7 @@ test("Opening a failed thread keeps its sidebar status", WEB, async ({ t3, app, 
       [1],
     ),
   );
+  if (!failed.stdout) throw new Error(failed.stderr);
   await t3.open(JSON.parse(failed.stdout) as { threadId: string });
   await screen.getByText("Workspace preparation failed", { exact: true }).waitFor();
   await screen.getByRole("button", /^Other task,/).tap();
