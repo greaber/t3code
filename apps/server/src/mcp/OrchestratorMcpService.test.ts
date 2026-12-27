@@ -320,6 +320,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       let childRuns = childProjection.runs;
       let childMessages = childProjection.messages;
+      let grandchildren = childProjection.subagents;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -328,7 +329,12 @@ describe("OrchestratorMcpService", () => {
             Effect.succeed(
               threadId === parentThreadId
                 ? parentProjection
-                : { ...childProjection, messages: childMessages, runs: childRuns },
+                : {
+                    ...childProjection,
+                    messages: childMessages,
+                    runs: childRuns,
+                    subagents: grandchildren,
+                  },
             ),
           delegatedTaskResultPending: () =>
             readFails
@@ -452,8 +458,43 @@ describe("OrchestratorMcpService", () => {
           const carried = yield* service.taskStatus(scope, taskId);
           assert.equal(carried.latestTerminalRunId, continuationRunId);
           if (carrier === taskId) assert.equal(carried.status, expected);
+          else assert.equal(carried.status, "interrupted");
           assert.equal(carried.latestTerminalStatus, expected);
         }
+
+        // The later helper recovers the first helper's lost work. Neither has a report yet.
+        const recovery = {
+          ...continuationRun,
+          id: RunId.make("run:shared-recovery"),
+          delegatedTaskId: other,
+          restartContinuationOfRunId: continuationRunId,
+        };
+        childRuns = [...childRuns, recovery];
+        awaitsRestart = true;
+        const recovering = yield* service.taskStatus(scope, taskId);
+        assert.equal(recovering.status, "running");
+        assert.equal(recovering.workState, "working");
+        assert.isNull(recovering.latestTerminalRunId);
+        assert.isNull(recovering.latestTerminalStatus);
+        assert.isNull(recovering.latestTerminalSummary);
+        // Both helpers still have a child. Cancellation must be able to reach them.
+        childRuns = [
+          ...childRuns.slice(0, -1),
+          {
+            ...recovery,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-10-03T10:08:00Z"),
+          },
+        ];
+        grandchildren = [cutRunId, recovery.id].map((runId) => ({
+          ...parentProjection.subagents[0]!,
+          runId,
+        }));
+        const waiting = yield* service.taskStatus(scope, taskId);
+        assert.equal(waiting.workState, "waiting_for_children");
+        assert.equal(waiting.status, "running");
+        grandchildren = [];
+        awaitsRestart = false;
 
         // A grandchild can wake the other helper in a run with no explicit task ID.
         const otherRun = RunId.make("run:other-helper");

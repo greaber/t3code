@@ -726,6 +726,7 @@ it.effect.each([
   "steered delivery",
   "command owner",
   "interrupted carrier",
+  "cut before provider turn",
   "shared commands",
   "two earlier owners",
   "question",
@@ -761,6 +762,7 @@ it.effect.each([
       declined ||
       scenario === "command owner" ||
       scenario === "interrupted carrier" ||
+      scenario === "cut before provider turn" ||
       scenario === "shared commands" ||
       scenario === "two earlier owners";
     const other = run(2);
@@ -768,7 +770,7 @@ it.effect.each([
       3,
       restart
         ? {
-            ...(scenario === "interrupted carrier"
+            ...(scenario === "interrupted carrier" || scenario === "cut before provider turn"
               ? { status: "cancelled", activeAttemptId: "attempt:2" }
               : {}),
             restartCancelledBackgroundWork: [

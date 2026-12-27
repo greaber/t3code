@@ -7227,7 +7227,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
           >(),
         );
-        const interruptedTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
+        // A rejected Stop still interrupts this turn, but leaves the process and later wakes live.
+        const interruptedTurns = new WeakMap<ActiveClaudeTurnContext, Deferred.Deferred<void>>();
+        const stoppingTurn = (context: ActiveClaudeTurnContext) => {
+          const stop = interruptedTurns.get(context);
+          return stop !== undefined && !Deferred.isDoneUnsafe(stop);
+        };
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
         let hostedWith:
@@ -8081,7 +8086,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           stillStalled: Effect.Effect<boolean>,
         ) {
           // A user Stop already in flight keeps its interrupted outcome.
-          if ((yield* Ref.get(interruptedTurns)).has(context.providerTurnId)) return;
+          if (interruptedTurns.has(context)) return;
           context.retryBudgetFailure = failure;
           const liveQuery = yield* Ref.get(queryContext);
           yield* interruptTurn({
@@ -10474,7 +10479,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             input.stopped === true ||
             (toolNonExecutionKind === "user-rejected" &&
               input.context !== null &&
-              (yield* Ref.get(interruptedTurns)).has(input.context.providerTurnId));
+              interruptedTurns.has(input.context));
           yield* stopTaskOutputTail(toolCall.nativeItemId);
           yield* emitToolCallArtifacts(
             buildToolCallArtifacts({
@@ -11154,6 +11159,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly threadDisposition?: "reusable" | "broken";
           readonly result?: SDKResultMessage;
         }) {
+          // Stop can let query exit finish the same turn while buffered replay is suspended.
+          if (requested.context.steersClosed) return;
           // A turn stopped by the retry budget settles as failed with the retry's error.
           const retryBudgetFailure = requested.context.retryBudgetFailure;
           const input =
@@ -11555,11 +11562,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 yield* Ref.update(activeTurn, (current) =>
                   current?.providerTurnId === input.context.providerTurnId ? null : current,
                 );
-                yield* Ref.update(interruptedTurns, (current) => {
-                  const next = new Set(current);
-                  next.delete(input.context.providerTurnId);
-                  return next;
-                });
                 if (input.status === "completed") {
                   settledTurnByNativeThread.set(input.context.nativeThreadId, input.context);
                 } else {
@@ -11664,9 +11666,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               closedQuery.handedOffSubagents.has(subagent),
             ),
             buffered: (yield* Ref.get(wakeBuffers)).get(closedQuery.nativeThreadId)?.messages,
-            interrupted:
-              closedQuery.stopping ||
-              (yield* Ref.get(interruptedTurns)).has(context.providerTurnId),
+            interrupted: closedQuery.stopping || stoppingTurn(context),
           });
         });
 
@@ -11679,17 +11679,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // A replacement query can reuse the native thread id; only this query's turn is ours.
           const context = closedQuery.lastTurn;
           if (context === null) return;
-          const interrupted =
-            closedQuery.stopping || (yield* Ref.get(interruptedTurns)).has(context.providerTurnId);
+          const interrupted = closedQuery.stopping || stoppingTurn(context);
+          const turnInterrupted = closedQuery.stopping || interruptedTurns.has(context);
           // Finalization can yield to a replacement process; capture ownership and outcomes first.
           const subagents = yield* Ref.get(sessionSubagentsByTaskId);
           const buffered = (yield* Ref.get(wakeBuffers)).get(closedQuery.nativeThreadId)?.messages;
           if (current === context) {
             yield* finalizeActiveTurn({
               context,
-              status: interrupted ? "interrupted" : "failed",
+              status: turnInterrupted ? "interrupted" : "failed",
               completedAt: yield* DateTime.now,
-              ...(interrupted
+              ...(turnInterrupted
                 ? {}
                 : {
                     failure: makeProviderFailure({
@@ -11704,7 +11704,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               exitedUnexpectedly: !interrupted,
             });
           }
-          // Preserve buffered outcomes before Stop clears the wake buffer.
+          // A stopped process cannot deliver another wake. Keep the captured workflow
+          // outcomes, and leave a replacement query's buffer alone.
           yield* endSubagentsOfClosedQuery({
             closedQuery,
             context,
@@ -11712,11 +11713,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             buffered,
             interrupted,
           });
-          yield* Ref.update(interruptedTurns, (current) => {
-            const next = new Set(current);
-            next.delete(context.providerTurnId);
-            return next;
-          });
+          if (
+            interrupted &&
+            interruptedTurns.has(context) &&
+            (yield* Ref.get(queryContext)) === null
+          ) {
+            yield* clearWakeStateForNativeThread(closedQuery.nativeThreadId);
+          }
           if (cause !== undefined) {
             yield* Effect.logWarning("orchestration-v2.claude-query-stream-failed", {
               providerSessionId: input.providerSessionId,
@@ -13082,9 +13085,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (message.status === null && message.permissionMode === undefined))
           ) {
             // The CLI reports a compaction it aborted for our interrupt as failed.
-            const failed =
-              message.compact_result === "failed" &&
-              !(yield* Ref.get(interruptedTurns)).has(context.providerTurnId);
+            const failed = message.compact_result === "failed" && !interruptedTurns.has(context);
             if (message.compact_result !== undefined) {
               context.compactionFailure = failed ? { message: message.compact_error } : null;
             }
@@ -14024,7 +14025,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               yield* emitContextUsage(context, contextUsage);
             }
             const completedAt = yield* DateTime.now;
-            const interrupted = (yield* Ref.get(interruptedTurns)).has(context.providerTurnId);
+            const interrupted = interruptedTurns.has(context);
             const wasSteered = (yield* Ref.get(steeredTurns)).has(context.providerTurnId);
             absorbHeldResult(context);
             if (!interrupted && wasSteered && isClaudeActiveSteeringAbortResult(message)) {
@@ -16235,9 +16236,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     return next;
                   });
                 }
+                if (querySession.stopping || (yield* Ref.get(queryContext)) !== querySession)
+                  return;
+                const offerNextWake = Effect.gen(function* () {
+                  if (!leavesLaterWake) return;
+                  // The interrupt can still be in flight when the first result settles.
+                  const stop = interruptedTurns.get(context);
+                  if (stop) yield* Deferred.await(stop);
+                  if (!querySession.stopping && (yield* Ref.get(queryContext)) === querySession)
+                    yield* offerBufferedWake(nativeThreadId);
+                });
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
                   yield* handleSdkMessage({ query: querySession.query, message: lastResult });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  yield* offerNextWake;
                   return;
                 }
                 if (
@@ -16246,8 +16257,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     (hasOpaqueTaskNotification || (querySession.streamEnded && !turnInput.resume)))
                 ) {
                   const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  yield* finalizeActiveTurn({
+                    context,
+                    status: interruptedTurns.has(context) ? "interrupted" : "completed",
+                    completedAt,
+                  });
+                  yield* offerNextWake;
                 } else if (!context.nativeWakeStarted && !turnInput.resume) {
                   yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
                     Effect.andThen(
@@ -16258,7 +16273,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                             (yield* Ref.get(queryContext)) !== querySession ||
                             querySession.stopping ||
                             context.nativeWakeStarted ||
-                            (yield* Ref.get(interruptedTurns)).has(context.providerTurnId)
+                            interruptedTurns.has(context)
                           )
                             return;
                           yield* Effect.logWarning(
@@ -16346,27 +16361,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
               });
             }
-            yield* Ref.update(interruptedTurns, (current) => {
-              const next = new Set(current);
-              next.add(turnInput.providerTurnId);
-              return next;
-            });
-            yield* Deferred.succeed(existing.stopExitWait, undefined);
             const isClosed = Deferred.isDone(existing.closed).pipe(
               Effect.map((closed) => closed || existing.streamEnded),
             );
-            if (!(yield* isClosed)) {
-              yield* existing.query.interrupt.pipe(
-                Effect.timeoutOption("10 seconds"),
-                // Teardown can close the CLI between the check and the write.
-                Effect.catch((error) =>
-                  isClosed.pipe(
-                    Effect.flatMap((closed) => (closed ? Effect.void : Effect.fail(error))),
+            const stop = yield* Deferred.make<void>();
+            // Resolve the decision before close, which may itself wait for replay.
+            const shouldClose = yield* Effect.gen(function* () {
+              interruptedTurns.set(currentTurn, stop);
+              const open = !(yield* isClosed);
+              if (open) {
+                yield* existing.query.interrupt.pipe(
+                  Effect.timeoutOption("10 seconds"),
+                  // Teardown can close the CLI between the check and the write.
+                  Effect.catch((error) =>
+                    isClosed.pipe(
+                      Effect.flatMap((closed) => (closed ? Effect.void : Effect.fail(error))),
+                    ),
                   ),
-                ),
-              );
-              yield* existing.query.close.pipe(Effect.ignore);
-            }
+                );
+              }
+              existing.stopping = true;
+              yield* Deferred.succeed(existing.stopExitWait, undefined);
+              return open;
+            }).pipe(Effect.ensuring(Deferred.succeed(stop, undefined)));
+            if (shouldClose) yield* existing.query.close.pipe(Effect.ignore);
             const closed = yield* Deferred.await(existing.closed).pipe(
               Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
             );
@@ -16762,7 +16780,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return "another turn";
           if (
             turn !== null &&
-            ((yield* Ref.get(interruptedTurns)).has(turn.providerTurnId) ||
+            (interruptedTurns.has(turn) ||
               // A deadline settles this turn unless its wake opens.
               (turn.promptUuid === null && !turn.nativeWakeStarted))
           )
