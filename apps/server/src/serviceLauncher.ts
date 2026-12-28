@@ -1211,6 +1211,10 @@ export async function stateDirOwned(baseDir: string): Promise<boolean> {
   if (lock === null) return false;
   if (lock === undefined) return true;
   lock.close();
+  return legacyOwnerIsLive(stateDir);
+}
+
+async function legacyOwnerIsLive(stateDir: string): Promise<boolean> {
   let record: unknown;
   try {
     record = JSON.parse(
@@ -1270,6 +1274,7 @@ export class Launcher {
   readonly #output: number | undefined;
   readonly #lockPath: string | undefined;
   #servingLock: { readonly close: () => void } | undefined;
+  #rollbackLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
 
   constructor(
@@ -1323,6 +1328,7 @@ export class Launcher {
         }
       }
     } finally {
+      this.#releaseRollbackLock();
       this.#releaseServing();
       process.off("SIGTERM", onSigterm);
       process.off("SIGINT", onSigint);
@@ -1352,6 +1358,11 @@ export class Launcher {
   #releaseServing(): void {
     this.#servingLock?.close();
     this.#servingLock = undefined;
+  }
+
+  #releaseRollbackLock(): void {
+    this.#rollbackLock?.close();
+    this.#rollbackLock = undefined;
   }
 
   #terminate(
@@ -1460,19 +1471,21 @@ export class Launcher {
     // A stop during the probe or the restore must not arm a retry that outlives it.
     if (this.#stopRequested) return;
     this.#clearTimer();
-    this.#releaseServing();
+    if (this.#state.update?.status !== "pending") this.#releaseServing();
     this.#log(`[service-launcher] ${reason} Waiting for free space before retrying.\n`);
-    this.#timer = setInterval(
+    const timer = setInterval(
       () =>
         this.#enqueue(async () => {
-          if (this.#child !== null || this.#stopping) return;
+          if (this.#timer !== timer || this.#child !== null || this.#stopping) return;
           if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) return;
+          if (this.#stopRequested) return;
           this.#clearTimer();
           await this.#claimServing();
           await retry();
         }),
       DISK_SPACE_RETRY_MS,
     );
+    this.#timer = timer;
   }
 
   async #selectState(next: ServiceState): Promise<void> {
@@ -1988,6 +2001,41 @@ export class Launcher {
     else await this.#startChild(this.#state.activeVersion, "active", update);
   }
 
+  // SSH observes the serving lock, but a foreground server takes only the owner lock.
+  // Keep both until the rollback is durable, including across out-of-space retries.
+  async #reserveRollback(pending: PendingServiceUpdate): Promise<boolean> {
+    const backup = databaseBackupDir(this.#baseDir, pending.id);
+    if (!(await pathExists(backup))) return true;
+    const stateDir = NodePath.join(this.#baseDir, "userdata");
+    await NodeFSP.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    this.#rollbackLock ??= await tryAcquireSqliteLock(
+      NodePath.join(stateDir, "server-owner.sqlite"),
+      250,
+    );
+    if (this.#rollbackLock !== undefined && !(await legacyOwnerIsLive(stateDir))) return true;
+    this.#releaseRollbackLock();
+    return false;
+  }
+
+  async #yieldRollbackToOwner(backup: string): Promise<void> {
+    // A server won the home first. Its writes supersede this snapshot, which may
+    // also be the only complete copy after an interrupted restore.
+    const saved = `${backup}.superseded-${NodeCrypto.randomUUID()}`;
+    try {
+      await NodeFSP.rename(backup, saved);
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      // Even if this owner exits before the retry, its writes must survive.
+      this.#waitForDiskSpace("No room to set aside the superseded database backup.", () =>
+        this.#yieldRollbackToOwner(backup),
+      );
+      return;
+    }
+    await syncDirectory(NodePath.dirname(saved));
+    this.#log(`[service-launcher] Preserved the superseded database backup at ${saved}.\n`);
+    await this.#idleWhileStateDirOwned();
+  }
+
   async #returnToPrevious(
     pending: PendingServiceUpdate,
     status: "rolled-back" | "failed",
@@ -2003,8 +2051,11 @@ export class Launcher {
       .then(removeStagedRestore)
       .catch(() => undefined);
     const retry = () => this.#returnToPrevious(pending, status, reason);
-    if (await this.#deferForDiskSpace(retry)) return;
     try {
+      if (!(await this.#reserveRollback(pending))) {
+        return this.#yieldRollbackToOwner(databaseBackupDir(this.#baseDir, pending.id));
+      }
+      if (await this.#deferForDiskSpace(retry)) return;
       await restoreDatabaseBackup(this.#baseDir, pending);
     } catch (error) {
       if (!isOutOfSpace(error)) throw error;
@@ -2021,6 +2072,7 @@ export class Launcher {
       update: outcome,
     };
     await this.#selectState(next);
+    this.#releaseRollbackLock();
     await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
     try {
       await this.#startChild(next.activeVersion, "active", outcome);

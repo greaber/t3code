@@ -1929,6 +1929,69 @@ if (context.update?.status === "pending") {
     }),
   );
 
+  it.effect("does not restore an interrupted rollback over a new owner's writes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-rollback-owner-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const dbPath = path.join(root, "userdata", "statev2.sqlite");
+      const backupRoot = path.join(root, "runtime", "db-backup");
+      const backup = path.join(backupRoot, "update-1");
+      yield* fs.makeDirectory(backup, { recursive: true });
+      yield* fs.writeFileString(path.join(backup, "database"), "before trial");
+      yield* fs.writeFileString(path.join(backup, ".restore-pending"), "");
+      yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+      using owner = new NodeSqlite.DatabaseSync(path.join(root, "userdata", "server-owner.sqlite"));
+      owner.exec("BEGIN EXCLUSIVE");
+      yield* fs.writeFileString(dbPath, "written by new owner");
+      const pending = {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath,
+          status: "pending",
+        },
+      } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, pending));
+      // The new owner exits before there is room even to move the backup aside.
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+      const move = vi
+        .spyOn(NodeFSP, "rename")
+        .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
+      yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
+      const waiting = Promise.withResolvers<void>();
+      const idle = Promise.withResolvers<void>();
+      const log = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        if (String(chunk).includes("Waiting for free space")) waiting.resolve();
+        if (String(chunk).includes("owns this T3 home")) idle.resolve();
+        return true;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => log.mockRestore()));
+      const launcher = new Launcher(root, pending);
+      const running = launcher.run();
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+      yield* Effect.promise(() => Promise.race([waiting.promise, running]));
+      assert.isTrue(yield* fs.exists(backup));
+      owner.close();
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      yield* Effect.promise(() => Promise.race([idle.promise, running]));
+      assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
+      assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+      assert.isFalse(yield* fs.exists(backup));
+      const saved = yield* fs.readDirectory(backupRoot);
+      assert.equal(saved.length, 1);
+      assert.equal(
+        yield* fs.readFileString(path.join(backupRoot, saved[0]!, "database")),
+        "before trial",
+      );
+    }),
+  );
+
   it.effect("waits for space when a rollback cannot copy the database backup back", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -2025,11 +2088,16 @@ process.send("ready");
 
       assert.equal(yield* Effect.promise(() => Promise.race([waiting.promise, ended])), "waiting");
       assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+      // Both SSH and an independently started server must leave the trial database alone.
+      assert.isTrue(yield* Effect.promise(() => serviceLauncherIsServing(root)));
+      assert.isTrue(yield* Effect.promise(() => stateDirOwned(root)));
       full = false;
       const probe = vi.spyOn(NodeFSP, "statfs").mockRejectedValue(new Error("statfs unavailable"));
       yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
       assert.equal(yield* Effect.promise(() => Promise.race([ready.promise, ended])), "ready");
+      // The fake runtime does not take the lock, so it must be free after rollback.
+      assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.0.0");
       assert.equal(state.update?.status, "rolled-back");
