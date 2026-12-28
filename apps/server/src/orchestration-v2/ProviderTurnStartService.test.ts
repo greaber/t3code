@@ -1432,6 +1432,7 @@ function makeLocalCommandHarness(input: {
           getTurnItem: () => Effect.succeed(null),
           getRuntimeRecoveryProjection,
           getRun,
+          hasUnpairedRunInterruptRequest: () => failReadIfRunning.pipe(Effect.as(false)),
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
               ? Effect.succeed([])
@@ -3760,6 +3761,8 @@ effectIt.effect("does not mistake a failed state read for a superseded run", () 
     const finalizeCheck = yield* Effect.flip(controls.shouldFinalizeRun!());
     expect(startCheck._tag).toBe("ProjectionStoreReadError");
     expect(finalizeCheck._tag).toBe("ProjectionStoreReadError");
+    const interruptCheck = yield* Effect.flip(controls.hasUnpairedRunInterruptRequest!());
+    expect(interruptCheck._tag).toBe("ProjectionStoreReadError");
     const child = {
       threadId: ThreadId.make("child"),
       providerThreadId: ProviderThreadId.make("child"),

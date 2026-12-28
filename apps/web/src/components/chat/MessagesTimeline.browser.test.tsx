@@ -2081,6 +2081,70 @@ describe("MessagesTimeline messages", () => {
     expect(Math.abs(viewport.scrollTop - scrollTop)).toBeLessThanOrEqual(1);
     expect(Math.abs(header().getBoundingClientRect().top - headerTop)).toBeLessThanOrEqual(1);
   });
+
+  // regression: a message sent in a thread opened at its tail was pinned to the top over blank space
+  it("keeps a sent message at the end while earlier history is not loaded", async () => {
+    setup();
+    const tail = Array.from({ length: 12 }, (_, index) =>
+      message(
+        `Finding ${index}\n\n${"detail line\n\n".repeat(4)}`,
+        { role: "assistant" },
+        `tail-${index}`,
+      ),
+    );
+    const sent = message("Can you also check the mobile build?", {}, "sent");
+    const props = {
+      ...baseProps(),
+      historyControls: {
+        hasMoreHistory: true,
+        loading: false,
+        error: null,
+        onLoadEarlier: () => {},
+      },
+    };
+    const timeline = (sending: Partial<TimelineProps>, entries: Entry[]) => (
+      <div style={{ height: 480, width: 720 }}>
+        <MessagesTimeline {...props} {...sending} timelineEntries={entries} />
+      </div>
+    );
+    await using screen = await renderElement(timeline({}, tail));
+    const viewport = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+    const distanceFromEnd = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(200);
+      expect(distanceFromEnd()).toBeLessThan(2);
+    });
+    const sending = { isWorking: true, anchorMessageId: MessageId.make("sent") };
+    const expectSentAtEnd = () =>
+      vi.waitFor(() => {
+        const row = screen.container.querySelector('[data-timeline-row-id="entry-sent"]');
+        expect(row).not.toBeNull();
+        const spaceUnderSent =
+          viewport.getBoundingClientRect().bottom - row!.getBoundingClientRect().bottom;
+        expect(spaceUnderSent + distanceFromEnd()).toBeLessThan(viewport.clientHeight / 2);
+        expect(distanceFromEnd()).toBeLessThan(2);
+      });
+    await screen.rerender(timeline(sending, [...tail, sent]));
+    await expectSentAtEnd();
+
+    // Loading an assistant-only page must not turn a follow-up into the first user message.
+    const earlier = Array.from({ length: 6 }, (_, index) =>
+      message(`Earlier result ${index}`, { role: "assistant" }, `earlier-${index}`),
+    );
+    const height = viewport.scrollHeight;
+    await screen.rerender(
+      timeline(
+        {
+          ...sending,
+          historyControls: { ...props.historyControls, hasMoreHistory: false },
+        },
+        [...earlier, ...tail, sent],
+      ),
+    );
+    await vi.waitFor(() => expect(viewport.scrollHeight).toBeGreaterThan(height));
+    await expectSentAtEnd();
+  });
 });
 
 function usageLimitEntries(resetAt: string) {

@@ -1354,15 +1354,18 @@ it.effect.each([
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(Orchestrator.OrchestratorV2)({
-              getThreadRecords: () =>
-                Effect.succeed({
+              getThreadRecords: (_id, fields, filter) => {
+                expect(fields).toEqual(["providerThreads"]);
+                expect(filter?.providerThreadIds).toBe("active");
+                return Effect.succeed({
                   thread: {
                     id: threadId,
                     deletedAt: null,
                     activeProviderThreadId: providerThreadId,
                   },
                   providerThreads: [providerThread],
-                } as unknown as OrchestrationV2ThreadProjection),
+                } as unknown as OrchestrationV2ThreadProjection);
+              },
             }),
             Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
               get: () =>

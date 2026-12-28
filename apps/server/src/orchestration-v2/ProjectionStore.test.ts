@@ -499,6 +499,11 @@ it.effect("record reads restrict provider histories to delivery identities", () 
     const threadId = yield* addRolledBackRecoveryCandidate("delivery-identities");
     const sql = yield* SqlClient.SqlClient;
     const now = yield* DateTime.now;
+    const readActive = () =>
+      store.getThreadRecords(threadId, ["providerThreads"], {
+        providerThreadIds: "active",
+      });
+    assert.isEmpty((yield* readActive()).providerThreads);
     for (const suffix of ["selected", "history"]) {
       const id = ProviderThreadId.make(`provider-thread:${suffix}`);
       yield* store.apply({
@@ -572,6 +577,15 @@ it.effect("record reads restrict provider histories to delivery identities", () 
         providerThreadIds: [],
       })).providerThreads,
       [],
+    );
+    const active = yield* readActive();
+    assert.equal(
+      active.thread.activeProviderThreadId,
+      ProviderThreadId.make("provider-thread:history"),
+    );
+    assert.deepEqual(
+      active.providerThreads.map((row) => row.id),
+      [active.thread.activeProviderThreadId],
     );
     const ownerNodeId = NodeId.make("node:delivery-identities:owner");
     yield* store.apply({
@@ -2652,6 +2666,9 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         providerInstanceId,
         // One settled task ran in a provider session this thread also uses.
         providerSessionId: name === "acknowledged" ? sharedSessionId : null,
+        ...(name === "acknowledged" || name === "running"
+          ? { pendingBackgroundTasks: [{ taskId: name, kind: "command" as const }] }
+          : {}),
         ownerNodeId: null,
         nativeThreadRef: null,
         nativeConversationHeadRef: null,
@@ -2692,7 +2709,25 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     (yield* store.getThreadRecords(threadId, ["providerThreads"])).providerThreads,
     subagents.length,
   );
-  // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
+  const progressTrace = traceSqlStatements();
+  const progress = yield* store
+    .getThreadRecords(threadId, ["providerThreads"], {
+      providerThreadsWithPendingBackgroundTasksOnly: true,
+    })
+    .pipe(Effect.withTracer(progressTrace.tracer));
+  assert.deepEqual(
+    progress.providerThreads.flatMap(
+      (thread) => thread.pendingBackgroundTasks?.map((task) => task.taskId) ?? [],
+    ),
+    ["acknowledged", "running"],
+  );
+  assert.lengthOf(progress.providerThreads, 2);
+  const shared = yield* store.getThreadRecords(threadId, ["providerThreads"], {
+    providerThreadsWithPendingBackgroundTasksOnly: true,
+    omitSettledSubagentRecords: true,
+  });
+  assert.deepEqual(shared.providerThreads, progress.providerThreads);
+  // Command and progress reads must avoid a scan of all nodes or provider threads.
   // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
   yield* sql`ANALYZE orchestration_v2_projection_provider_threads`;
   yield* sql`DELETE FROM sqlite_stat1 WHERE tbl = 'orchestration_v2_projection_provider_threads'`;
@@ -2705,8 +2740,9 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     yield* sql`INSERT INTO sqlite_stat1 VALUES ('orchestration_v2_projection_provider_threads', ${index}, ${stat})`;
   }
   yield* sql`ANALYZE sqlite_schema`;
-  for (const [table, seeks] of [
+  for (const [trace, table, seeks] of [
     [
+      commandTrace,
       "nodes",
       [
         "SEARCH node USING INTEGER PRIMARY KEY",
@@ -2717,6 +2753,12 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       ],
     ],
     [
+      progressTrace,
+      "provider_threads",
+      ["provider_threads_pending_tasks_idx (thread_id=?)", "SEARCH pt USING INTEGER PRIMARY KEY"],
+    ],
+    [
+      commandTrace,
       "provider_threads",
       [
         "SEARCH orchestration_v2_projection_provider_threads USING INTEGER PRIMARY KEY",
@@ -2725,7 +2767,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       ],
     ],
   ] as const) {
-    const query = commandTrace.statements.find((statement) =>
+    const query = trace.statements.find((statement) =>
       statement.includes(`FROM orchestration_v2_projection_${table}`),
     );
     assert.isDefined(query);
