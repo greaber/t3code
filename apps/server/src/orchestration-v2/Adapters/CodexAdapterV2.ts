@@ -11801,33 +11801,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unconfirmed = yield* Effect.gen(function* () {
                 // A busy parent can spend the entire Stop deadline retrying. Its children and
                 // terminals must receive their own requests without waiting behind it.
-                const waitForCompletion = Effect.forEach(
-                  interruptTargets,
-                  (target) => Deferred.await(target.completion),
-                  { concurrency: "unbounded", discard: true },
-                ).pipe(Effect.timeoutOption(CODEX_STOP_CONFIRM_TIMEOUT_MS));
-                const [completed] = yield* Effect.all(
-                  [
-                    interruptTrackedTurns(interruptTargets).pipe(
-                      Effect.andThen(waitForCompletion),
-                      Effect.result,
-                    ),
-                    terminateTrackedTerminals(interruptTargets),
-                  ],
+                const interruptAndWait = Effect.gen(function* () {
+                  const result = yield* Effect.result(interruptTrackedTurns(interruptTargets));
+                  // A rejected child must not cut short an accepted parent's confirmation
+                  // window. A previous Stop already waited on any joined turns.
+                  const waiting =
+                    result._tag === "Success"
+                      ? interruptTargets
+                      : (yield* unconfirmedTurns).filter((target) => !target.joined);
+                  const completed = yield* Effect.forEach(
+                    waiting,
+                    (target) => Deferred.await(target.completion),
+                    { concurrency: "unbounded", discard: true },
+                  ).pipe(Effect.timeoutOption(CODEX_STOP_CONFIRM_TIMEOUT_MS));
+                  return { result, timedOut: Option.isNone(completed) };
+                });
+                const [{ result, timedOut }] = yield* Effect.all(
+                  [interruptAndWait, terminateTrackedTerminals(interruptTargets)],
                   { concurrency: "unbounded" },
                 );
-                const failed = completed._tag === "Failure";
-                // A failed retry of a pending Stop cannot confirm that its turn ended.
                 if (
-                  failed
-                    ? interruptTargets.some((target) => target.joined)
-                    : Option.isNone(completed.success)
+                  timedOut ||
+                  (result._tag === "Failure" && interruptTargets.some((target) => target.joined))
                 ) {
                   const pending = yield* unconfirmedTurns;
                   if (pending.length > 0) return pending;
                 }
                 const pending = yield* settleInterruptedLineage;
-                if (pending.length === 0 && failed) return yield* completed.failure;
+                if (pending.length === 0 && result._tag === "Failure") return yield* result.failure;
                 return pending;
               }).pipe(
                 Effect.onExit((exit) => {

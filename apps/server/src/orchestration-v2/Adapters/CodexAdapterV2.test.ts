@@ -14027,6 +14027,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     { target: "root", attempts: 15, ending: "early" },
     { target: "root", attempts: 15, ending: "late" },
     { target: "child", attempts: 15, ending: "late" },
+    { target: "root", attempts: 1, ending: "child rejected" },
     { target: "root", attempts: 15, ending: "child rejected" },
     { target: "child", attempts: 15, ending: "second Stop" },
   ] as const)(
@@ -14046,7 +14047,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         };
         const overloaded = target === "child" ? child : root;
         const terminal = { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" };
-        const endsAfterDeadline = ending !== "early";
+        const rootAcceptsRetry = ending === "child rejected" && attempts === 1;
+        const endsAfterDeadline = ending !== "early" && !rootAcceptsRetry;
         const refused = (id: number) => ({
           type: "emit_inbound" as const,
           label: "busy",
@@ -14066,6 +14068,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               frame: { id, method: "turn/interrupt", params: overloaded },
             },
             refused(id),
+          );
+        }
+        if (rootAcceptsRetry) {
+          retries.push(
+            {
+              type: "expect_outbound",
+              label: "retry",
+              frame: { id: 7, method: "turn/interrupt", params: root },
+            },
+            { type: "emit_inbound", label: "accepted", frame: { id: 7, result: {} } },
           );
         }
         if (ending === "second Stop") {
@@ -14165,8 +14177,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           child,
           terminal,
           ...Array.from({ length: attempts - 1 }, () => overloaded),
+          ...(rootAcceptsRetry ? [root] : []),
         ]);
-        assert.equal(Option.isNone(yield* Fiber.join(stopping)), endsAfterDeadline);
+        if (rootAcceptsRetry) {
+          assert.isEmpty(harness.terminalEvents());
+          yield* TestClock.adjust("500 millis");
+          const result = yield* Fiber.join(stopping).pipe(Effect.result);
+          assert.equal(
+            result._tag === "Failure" ? result.failure._tag : "success",
+            "ProviderAdapterInterruptError",
+          );
+        } else {
+          assert.equal(Option.isNone(yield* Fiber.join(stopping)), endsAfterDeadline);
+        }
         if (endsAfterDeadline) {
           assert.isEmpty(harness.terminalEvents());
           assert.isTrue(yield* harness.hasPendingBackgroundWork);
