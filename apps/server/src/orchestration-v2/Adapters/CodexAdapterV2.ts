@@ -11585,7 +11585,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }
                 }
                 yield* Effect.raceFirst(requestTurnInterrupt(context), Deferred.await(completion));
-                awaitingInterrupt.delete(context);
+                // Accepted roots still need native completion. Permanently rejected roots
+                // leave the wait set on error, just like rejected children.
+                if (!lineageRoots.includes(context)) awaitingInterrupt.delete(context);
               });
 
               // A child can reject Stop while its parent is retrying. Collect failures only
@@ -11709,7 +11711,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 const registered = yield* Ref.get(activeTurns);
                 return interruptTargets.filter(
                   ({ context }) =>
-                    (lineageRoots.includes(context) || awaitingInterrupt.has(context)) &&
+                    awaitingInterrupt.has(context) &&
                     registered.get(context.nativeTurnId) === context,
                 );
               });

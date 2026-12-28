@@ -14204,6 +14204,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     "terminal also overloaded",
     "parent and late child rejected",
     "parent rejected and late child overloaded",
+    "delayed rejection crosses session deadline",
   ] as const;
   it.effect.each(lateStopOutcomes)(
     "interrupts descendants that start after the initial Stop snapshot (%s)",
@@ -14228,7 +14229,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
           ...interruptSubagentCommandTranscript.entries.slice(rootCompletionIndex, -1),
         ];
+        const sessionDeadline = outcome === "delayed rejection crosses session deadline";
         const parentRejected =
+          sessionDeadline ||
           outcome === "parent and late child rejected" ||
           outcome === "parent rejected and late child overloaded";
         const childRejected = outcome === "parent and late child rejected";
@@ -14242,6 +14245,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           entries.splice(rootReply, 1, lateStart, {
             type: "emit_inbound",
             label: "root rejected",
+            ...(sessionDeadline ? { afterMs: 6_000 } : {}),
             frame: { id: 4, error: rejected },
           });
         }
@@ -14259,7 +14263,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           threadId: INTERRUPT_CHILD_NATIVE_THREAD,
           turnId: INTERRUPT_LATE_CHILD_NATIVE_TURN,
         };
-        const attempts = outcome === "accepted" || childRejected ? 1 : 10;
+        const attempts = outcome === "accepted" || childRejected ? 1 : sessionDeadline ? 9 : 10;
         for (let i = 0; i < attempts; i++) {
           const id = 7 + i;
           entries.push(
@@ -14364,7 +14368,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
         const interruptFiber = yield* harness.runtime
           .interruptTurn({ providerThread: harness.providerThread, providerTurnId })
-          .pipe(Effect.forkScoped);
+          .pipe(
+            Effect.timeoutOrElse({
+              duration: "15 seconds",
+              orElse: () => Effect.fail({ _tag: "SessionStopDeadline" } as const),
+            }),
+            Effect.forkScoped,
+          );
         yield* harness.until(() =>
           harness.events.some(
             (event) =>
@@ -14383,16 +14393,22 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             "rejected requests should finish cleanup",
           );
         } else if (outcome !== "accepted") {
+          if (sessionDeadline) yield* TestClock.adjust("6 seconds");
           yield* Deferred.await(busy);
-          yield* TestClock.adjust("10 seconds");
+          yield* TestClock.adjust(sessionDeadline ? "9 seconds" : "10 seconds");
           const result = yield* Fiber.join(interruptFiber).pipe(Effect.result);
           assert.isTrue(yield* harness.hasPendingBackgroundWork, "the late child is still working");
           assert.isEmpty(harness.terminalEvents());
           assert.equal(
             result._tag === "Failure" ? result.failure._tag : "success",
-            "ProviderAdapterInterruptTimeoutError",
+            sessionDeadline ? "SessionStopDeadline" : "ProviderAdapterInterruptTimeoutError",
           );
           yield* TestClock.adjust("5 seconds");
+          if (sessionDeadline)
+            assert.isFalse(
+              yield* harness.hasPendingBackgroundWork,
+              "the rejected parent cannot send a completion",
+            );
         } else {
           yield* Fiber.join(interruptFiber);
         }
