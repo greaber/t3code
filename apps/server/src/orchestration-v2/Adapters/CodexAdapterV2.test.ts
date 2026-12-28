@@ -14048,6 +14048,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const overloaded = target === "child" ? child : root;
         const terminal = { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" };
         const rootAcceptsRetry = ending === "child rejected" && attempts === 1;
+        const lateChild = {
+          threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+          turnId: INTERRUPT_LATE_CHILD_NATIVE_TURN,
+        };
         const endsAfterDeadline = ending !== "early" && !rootAcceptsRetry;
         const refused = (id: number) => ({
           type: "emit_inbound" as const,
@@ -14073,11 +14077,28 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         if (rootAcceptsRetry) {
           retries.push(
             {
+              type: "emit_inbound",
+              label: "late child",
+              frame: {
+                method: "turn/started",
+                params: {
+                  threadId: lateChild.threadId,
+                  turn: makeCodexReplayTurn({ id: lateChild.turnId, status: "inProgress" }),
+                },
+              },
+            },
+            {
               type: "expect_outbound",
               label: "retry",
               frame: { id: 7, method: "turn/interrupt", params: root },
             },
             { type: "emit_inbound", label: "accepted", frame: { id: 7, result: {} } },
+            {
+              type: "expect_outbound",
+              label: "interrupt late child before parent finishes",
+              frame: { id: 8, method: "turn/interrupt", params: lateChild },
+            },
+            { type: "emit_inbound", label: "accepted", frame: { id: 8, result: {} } },
           );
         }
         if (ending === "second Stop") {
@@ -14177,7 +14198,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           child,
           terminal,
           ...Array.from({ length: attempts - 1 }, () => overloaded),
-          ...(rootAcceptsRetry ? [root] : []),
+          ...(rootAcceptsRetry ? [root, lateChild] : []),
         ]);
         if (rootAcceptsRetry) {
           assert.isEmpty(harness.terminalEvents());

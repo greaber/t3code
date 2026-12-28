@@ -11809,11 +11809,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     result._tag === "Success"
                       ? interruptTargets
                       : (yield* unconfirmedTurns).filter((target) => !target.joined);
-                  const completed = yield* Effect.forEach(
+                  const confirmation = Effect.forEach(
                     waiting,
                     (target) => Deferred.await(target.completion),
                     { concurrency: "unbounded", discard: true },
                   ).pipe(Effect.timeoutOption(CODEX_STOP_CONFIRM_TIMEOUT_MS));
+                  // Children can start during retries. After a partial failure, their
+                  // first interrupt must not depend on the parent confirming Stop.
+                  const completed =
+                    result._tag === "Failure" && waiting.length > 0
+                      ? (yield* Effect.zip(confirmation, finalizeRemainingInterruptLineage, {
+                          concurrent: true,
+                        }))[0]
+                      : yield* confirmation;
                   return { result, timedOut: Option.isNone(completed) };
                 });
                 const [{ result, timedOut }] = yield* Effect.all(
