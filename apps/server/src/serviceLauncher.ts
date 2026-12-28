@@ -58,6 +58,7 @@ const TERMINATE_GRACE_MS = 5_000;
 // Keep SQLite startup and journaling from turning a full filesystem into a restart loop.
 const MIN_SERVICE_START_FREE_BYTES = 64 * 1024 ** 2;
 const DISK_SPACE_RETRY_MS = 30_000;
+const MAX_RESTORE_RETRY_MS = 5 * 60_000;
 // A CLI command that has the database open finishes within the busy timeout servers use.
 const DATABASE_LOCK_WAIT_MS = 5_000;
 // A replacement started by a handoff waits up to two minutes for the stopping launcher.
@@ -338,6 +339,7 @@ async function serviceLogPath(
 
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
+const RETIRED_DATABASE = "retired";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
@@ -726,24 +728,53 @@ async function backupDatabaseOnce(
   }
 }
 
-const restoreMarkerPath = (baseDir: string, updateId: string) =>
-  NodePath.join(databaseBackupDir(baseDir, updateId), RESTORE_MARKER);
-
-const databaseRestorePending = (baseDir: string, pending: PendingServiceUpdate) =>
-  pathExists(restoreMarkerPath(baseDir, pending.id));
-
-// Mark before live writes so recovery cannot boot a partial restore.
-async function markDatabaseRestorePending(backupDir: string): Promise<void> {
-  const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
-  if (!(await pathExists(markerPath))) {
-    const handle = await NodeFSP.open(markerPath, "wx", 0o600);
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await syncDirectory(backupDir);
+// The original empty marker means a restore may be incomplete. A nonempty one
+// means another server took ownership and this snapshot must never go live.
+async function databaseRestoreState(backupDir: string) {
+  if (await pathExists(NodePath.join(backupDir, RETIRED_DATABASE))) return "superseded";
+  try {
+    const marker = await NodeFSP.stat(NodePath.join(backupDir, RESTORE_MARKER));
+    return marker.size === 0 ? "pending" : "superseded";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
+}
+
+async function markDatabaseRestore(
+  backupDir: string,
+  state: "pending" | "superseded",
+): Promise<void> {
+  const current = await databaseRestoreState(backupDir);
+  if (current === "superseded") {
+    if (state === "pending") {
+      throw new Error(`Refusing to restore a superseded database backup at ${backupDir}.`);
+    }
+    return;
+  }
+  if (current === undefined && state === "superseded") {
+    // Retire the existing entry without allocating a marker inode.
+    await NodeFSP.rename(
+      databaseBackupFile(backupDir, ""),
+      NodePath.join(backupDir, RETIRED_DATABASE),
+    );
+    await syncDirectory(backupDir);
+    return;
+  }
+  const marker = await NodeFSP.open(
+    NodePath.join(backupDir, RESTORE_MARKER),
+    current === undefined ? "wx" : "r+",
+    0o600,
+  );
+  try {
+    // On a full volume a sparse extension can still change the existing
+    // marker without allocating another inode or writing a data block.
+    if (state === "superseded") await marker.truncate(1);
+    await marker.sync();
+  } finally {
+    await marker.close();
+  }
+  await syncDirectory(backupDir);
 }
 
 // Resolve symlink targets even if a crashed cp -c left the final target missing.
@@ -773,7 +804,10 @@ async function restoreTarget(path: string): Promise<string> {
 // that is open but has not read yet does not count: under exclusive locking mode, which keeps
 // the lock with no gap, it waits on its busy timeout and continues on the restored file.
 // "busy": another process keeps the database open. undefined: SQLite cannot lock it at all.
-async function lockDatabase(dbPath: string): Promise<(() => void) | "busy" | undefined> {
+async function lockDatabase(
+  dbPath: string,
+  role: "trial" | "staged",
+): Promise<(() => void) | "busy" | undefined> {
   if (!(await pathExists(dbPath))) return undefined;
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
@@ -792,6 +826,9 @@ async function lockDatabase(dbPath: string): Promise<(() => void) | "busy" | und
       db.close();
     } catch (error) {
       db?.close();
+      // Leaving WAL mode checkpoints the failed trial's writes. If that fills
+      // the disk, discard them below. Only the staged copy has to survive.
+      if (role === "staged" && isOutOfSpace(error)) throw error;
       // SQLITE_BUSY and SQLITE_LOCKED; node:sqlite reports extended codes whose low byte is the primary code.
       const code = (error as { readonly errcode?: unknown }).errcode;
       if (typeof code !== "number" || ((code & 0xff) !== 5 && (code & 0xff) !== 6))
@@ -833,6 +870,42 @@ async function applyStagedWal(staged: string): Promise<void> {
   }
 }
 
+const allocatedBytes = ({ size, blocks }: NodeFS.Stats) => Math.min(size, blocks * 512);
+
+function isOutOfSpace(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { code, errcode } = error as { readonly code?: unknown; readonly errcode?: unknown };
+  // SQLite reports a full disk as SQLITE_FULL; extended codes keep the primary code in the low byte.
+  return (
+    code === "ENOSPC" ||
+    code === "EDQUOT" ||
+    (typeof errcode === "number" && (errcode & 0xff) === 13)
+  );
+}
+
+// Avoid repeatedly filling a volume with a copy that cannot fit.
+async function assertRoomToRestore(
+  mainBackup: string,
+  mainTarget: string,
+  reclaimed = 0,
+): Promise<void> {
+  const { canClone, readFreeBytes } = filesystemBackupSpaceProbe;
+  const directory = NodePath.dirname(mainTarget);
+  const files = await statDatabaseFiles(mainBackup);
+  const needed = files.reduce((total, file) => total + allocatedBytes(file), 0) - reclaimed;
+  // An unavailable capacity probe must not prevent a restore. The copy can still report ENOSPC.
+  const free = await readFreeBytes(directory).catch(() => Number.POSITIVE_INFINITY);
+  if (free >= needed) return;
+  // A database symlink can point to a different filesystem with better
+  // compression. Only the copy itself can tell whether it fits there.
+  const target = await NodeFSP.stat(directory).catch(() => undefined);
+  if (files.some((file) => file.dev !== target?.dev)) return;
+  if (await canClone(mainBackup, directory).catch(() => true)) return;
+  throw Object.assign(new Error(`${needed} bytes needed, ${free} bytes available`), {
+    code: "ENOSPC",
+  });
+}
+
 // Copying over files another process holds lets it write stale pages into the restore. Under
 // SQLite's lock no such process exists, so copy in place. Otherwise rename new files into place:
 // the holder keeps the old inodes, and SQLite skips its close-time checkpoint and WAL delete
@@ -844,7 +917,7 @@ async function restoreDatabaseBackup(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (!(await pathExists(backupDir))) return;
 
-  await markDatabaseRestorePending(backupDir);
+  await markDatabaseRestore(backupDir, "pending");
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
   const mainBackup = databaseBackupFile(backupDir, "");
@@ -866,8 +939,14 @@ async function restoreDatabaseBackup(
 
   // Windows file locks are mandatory, and this lock is untested there: copy in place as before.
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
-  const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget);
+  const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget, "trial");
   if (lock !== "busy") {
+    let main: NodeFSP.FileHandle | undefined;
+    let copyingMain = false;
+    const copyMain = async () => {
+      copyingMain = true;
+      await copyDatabaseFile(mainBackup, mainTarget);
+    };
     const copyWal = async () => {
       if (!(await pathExists(walBackup))) return;
       await copyDatabaseFile(walBackup, `${mainTarget}-wal`);
@@ -876,10 +955,16 @@ async function restoreDatabaseBackup(
     };
     try {
       await removeSidecars();
+      const replaced = await NodeFSP.stat(mainTarget).catch(() => undefined);
+      await assertRoomToRestore(
+        mainBackup,
+        mainTarget,
+        replaced === undefined ? 0 : allocatedBytes(replaced),
+      );
       if (lock === undefined) {
         // SQLite could not take a lock (not a database, a full disk), and nothing shows another
         // process: copy in place as before. The rename below needs room for a second copy.
-        await copyDatabaseFile(mainBackup, mainTarget);
+        await copyMain();
         await copyWal();
       } else {
         // The main file goes last: a copy that falls back to this process closes a descriptor
@@ -889,16 +974,33 @@ async function restoreDatabaseBackup(
         // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
         if (process.platform !== "darwin") await runCp(["/dev/null", mainTarget]);
         await copyWal();
-        await copyDatabaseFile(mainBackup, mainTarget);
+        await copyMain();
       }
+      // Closing this descriptor drops SQLite's POSIX lock. Keep it through
+      // cleanup if delayed allocation reports a full disk at sync.
+      main = await NodeFSP.open(mainTarget, "r+");
+      await main.sync();
+    } catch (error) {
+      // Either file can fit on its own and then starve the retry of space.
+      // Truncate only if the failed copy left its destination in place.
+      if (isOutOfSpace(error)) {
+        await removeSidecars().catch(() => undefined);
+        if (main) await main.truncate(0).catch(() => undefined);
+        else if (copyingMain) await NodeFSP.truncate(mainTarget, 0).catch(() => undefined);
+      }
+      throw error;
     } finally {
-      lock?.();
+      try {
+        await main?.close();
+      } finally {
+        lock?.();
+      }
     }
-    await syncFile(mainTarget);
     for (const directory of directories) await syncDirectory(directory);
     return;
   }
 
+  await assertRoomToRestore(mainBackup, mainTarget);
   // Match the live file's mode and btrfs No_COW flag, which a copy in place keeps.
   const { mode } = await NodeFSP.stat(mainTarget);
   await NodeFSP.writeFile(staged, "", { flag: "wx", mode: mode & 0o777 });
@@ -914,7 +1016,7 @@ async function restoreDatabaseBackup(
     await syncFile(staged);
     // The lock follows the file through the rename: a process that opens the restored database
     // waits until the leftovers below are gone, so the cleanup cannot remove a WAL it started.
-    const unlockStaged = await lockDatabase(staged);
+    const unlockStaged = await lockDatabase(staged, "staged");
     if (typeof unlockStaged !== "function") throw new Error(`Could not lock ${staged}.`);
     try {
       // Rename into the symlink target; renaming over the link would replace it. The trial's
@@ -1171,6 +1273,10 @@ export async function stateDirOwned(baseDir: string): Promise<boolean> {
   if (lock === null) return false;
   if (lock === undefined) return true;
   lock.close();
+  return legacyOwnerIsLive(stateDir);
+}
+
+async function legacyOwnerIsLive(stateDir: string): Promise<boolean> {
   let record: unknown;
   try {
     record = JSON.parse(
@@ -1230,6 +1336,7 @@ export class Launcher {
   readonly #output: number | undefined;
   readonly #lockPath: string | undefined;
   #servingLock: { readonly close: () => void } | undefined;
+  #rollbackLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
 
   constructor(
@@ -1283,6 +1390,7 @@ export class Launcher {
         }
       }
     } finally {
+      this.#releaseRollbackLock();
       this.#releaseServing();
       process.off("SIGTERM", onSigterm);
       process.off("SIGINT", onSigint);
@@ -1312,6 +1420,11 @@ export class Launcher {
   #releaseServing(): void {
     this.#servingLock?.close();
     this.#servingLock = undefined;
+  }
+
+  #releaseRollbackLock(): void {
+    this.#rollbackLock?.close();
+    this.#rollbackLock = undefined;
   }
 
   #terminate(
@@ -1412,29 +1525,51 @@ export class Launcher {
   async #deferForDiskSpace(retry: () => Promise<void>): Promise<boolean> {
     const reason = await this.#serviceStartDiskSpaceBlocker();
     if (reason === undefined) return false;
-    // A stop during the probe must not arm a retry that outlives it.
-    if (this.#stopRequested) return true;
+    this.#waitForDiskSpace(reason, retry, { requireStartupSpace: true });
+    return true;
+  }
+
+  #waitForDiskSpace(
+    reason: string,
+    retry: () => Promise<void>,
+    // Saving rollback metadata can succeed long before there is room to start a server.
+    { retryMs = DISK_SPACE_RETRY_MS, requireStartupSpace = false } = {},
+  ): void {
+    // A stop during the probe or the restore must not arm a retry that outlives it.
+    if (this.#stopRequested) return;
     this.#clearTimer();
-    this.#releaseServing();
+    if (this.#state.update?.status !== "pending") this.#releaseServing();
     this.#log(`[service-launcher] ${reason} Waiting for free space before retrying.\n`);
-    this.#timer = setInterval(
+    const timer = setInterval(
       () =>
         this.#enqueue(async () => {
-          if (this.#child !== null || this.#stopping) return;
-          if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) return;
+          if (this.#timer !== timer || this.#child !== null || this.#stopping) return;
+          if (requireStartupSpace && (await this.#serviceStartDiskSpaceBlocker()) !== undefined)
+            return;
+          if (this.#stopRequested) return;
           this.#clearTimer();
           await this.#claimServing();
           await retry();
         }),
-      DISK_SPACE_RETRY_MS,
+      retryMs,
     );
-    return true;
+    this.#timer = timer;
   }
 
   async #selectState(next: ServiceState): Promise<void> {
     const release = await acquireServiceSelectionLock(this.#statePath);
     try {
       const selected = await readServiceState(this.#statePath);
+      // A rollback can run out of space syncing the directory after the rename.
+      if (
+        this.#state.update?.status === "pending" &&
+        (next.update?.status === "rolled-back" || next.update?.status === "failed") &&
+        NodeUtil.isDeepStrictEqual(selected, next)
+      ) {
+        await syncDirectory(NodePath.dirname(this.#statePath));
+        this.#state = next;
+        return;
+      }
       // Local installs replace the selection and clear its update record. An old
       // launcher must not restore its own selection when asked to update again.
       if (
@@ -1494,7 +1629,10 @@ export class Launcher {
       }
       return;
     }
-    if (await databaseRestorePending(this.#baseDir, update)) {
+    const backup = databaseBackupDir(this.#baseDir, update.id);
+    const restore = await databaseRestoreState(backup);
+    if (restore === "superseded") return this.#yieldRollbackToOwner(backup);
+    if (restore === "pending") {
       await this.#returnToPrevious(update, "failed", "rollback-interrupted");
       return;
     }
@@ -1944,11 +2082,82 @@ export class Launcher {
     else await this.#startChild(this.#state.activeVersion, "active", update);
   }
 
+  // SSH observes the serving lock, but a foreground server takes only the owner lock.
+  // Keep both until the rollback is durable, including across out-of-space retries.
+  async #reserveRollback(pending: PendingServiceUpdate): Promise<boolean> {
+    const backup = databaseBackupDir(this.#baseDir, pending.id);
+    if (!(await pathExists(backup))) return true;
+    const stateDir = NodePath.join(this.#baseDir, "userdata");
+    await NodeFSP.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    this.#rollbackLock ??= await tryAcquireSqliteLock(
+      NodePath.join(stateDir, "server-owner.sqlite"),
+      250,
+    );
+    if (this.#rollbackLock !== undefined && !(await legacyOwnerIsLive(stateDir))) return true;
+    this.#releaseRollbackLock();
+    return false;
+  }
+
+  async #yieldRollbackToOwner(backup: string): Promise<void> {
+    // A server won the home first. Its writes supersede this snapshot, which may
+    // also be the only complete copy after an interrupted restore.
+    const saved = `${backup}.superseded-${NodeCrypto.randomUUID()}`;
+    try {
+      // A crash before the parent sync can undo the directory move.
+      await markDatabaseRestore(backup, "superseded");
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      // A rename can still succeed when the volume refuses a marker change.
+      this.#log(
+        `[service-launcher] Cannot mark ${backup} as superseded. Trying to move it aside.\n`,
+      );
+    }
+    try {
+      await NodeFSP.rename(backup, saved);
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      this.#waitForDiskSpace(
+        "No room to set aside the superseded database backup. Free space before stopping the launcher.",
+        () => this.#yieldRollbackToOwner(backup),
+      );
+      return;
+    }
+    await this.#finishSettingAsideBackup(saved);
+  }
+
+  async #finishSettingAsideBackup(saved: string): Promise<void> {
+    try {
+      await syncDirectory(NodePath.dirname(saved));
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      this.#waitForDiskSpace("No room to sync the preserved backup directory.", () =>
+        this.#finishSettingAsideBackup(saved),
+      );
+      return;
+    }
+    // Reunite the preserved database with its WAL for manual recovery.
+    const retired = NodePath.join(saved, RETIRED_DATABASE);
+    const original = databaseBackupFile(saved, "");
+    if ((await pathExists(retired)) && !(await pathExists(original))) {
+      try {
+        await NodeFSP.rename(retired, original);
+        await syncDirectory(saved);
+      } catch (error) {
+        this.#log(
+          `[service-launcher] Check the preserved database filename in ${saved} before recovery: ${String(error)}\n`,
+        );
+      }
+    }
+    this.#log(`[service-launcher] Preserved the superseded database backup at ${saved}.\n`);
+    await this.#idleWhileStateDirOwned();
+  }
+
   async #returnToPrevious(
     pending: PendingServiceUpdate,
     status: "rolled-back" | "failed",
     reason: string,
     child?: ManagedChild,
+    retryMs = DISK_SPACE_RETRY_MS,
   ): Promise<void> {
     if (child !== undefined) {
       this.#child = null;
@@ -1958,17 +2167,60 @@ export class Launcher {
     await stagedRestorePath(pending)
       .then(removeStagedRestore)
       .catch(() => undefined);
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+    // An interrupted copy can itself occupy the space needed for startup.
+    // The restore accounts for those bytes and #startChild still checks free space.
+    const interrupted = reason === "rollback-interrupted";
+    try {
+      if (!(await this.#reserveRollback(pending))) {
+        return this.#yieldRollbackToOwner(databaseBackupDir(this.#baseDir, pending.id));
+      }
+      if (
+        !interrupted &&
+        (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+      )
+        return;
+      await restoreDatabaseBackup(this.#baseDir, pending);
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      this.#waitForDiskSpace(
+        `No room to restore the database after a failed update: ${error instanceof Error ? error.message : String(error)}.`,
+        // A cross-volume copy may fill the disk even after the capacity probe passes.
+        () =>
+          this.#returnToPrevious(
+            pending,
+            status,
+            reason,
+            undefined,
+            Math.min(2 * retryMs, MAX_RESTORE_RETRY_MS),
+          ),
+        { retryMs, requireStartupSpace: !interrupted },
+      );
       return;
-    await restoreDatabaseBackup(this.#baseDir, pending);
-    const outcome = terminalUpdate({ pending, status, reason });
+    }
+    await this.#finishRollback(terminalUpdate({ pending, status, reason }));
+  }
+
+  async #finishRollback(
+    outcome: Exclude<ServiceUpdateRecord, PendingServiceUpdate>,
+  ): Promise<void> {
     const next: ServiceState = {
       ...this.#state,
-      activeVersion: pending.fromVersion,
+      activeVersion: outcome.fromVersion,
       update: outcome,
     };
-    await this.#selectState(next);
-    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    try {
+      await this.#selectState(next);
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      // Only the selection is outstanding. Removing the backup after that
+      // small write can itself free the space needed to start the server.
+      this.#waitForDiskSpace("No room to save the rollback result.", () =>
+        this.#finishRollback(outcome),
+      );
+      return;
+    }
+    this.#releaseRollbackLock();
+    await discardDatabaseBackup(this.#baseDir, outcome.id).catch(() => undefined);
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
     } finally {

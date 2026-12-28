@@ -1929,6 +1929,434 @@ if (context.update?.status === "pending") {
     }),
   );
 
+  const rollbackHome = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-rollback-" });
+    const statePath = path.join(root, "runtime", "service-state.json");
+    const dbPath = path.join(root, "userdata", "statev2.sqlite");
+    yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+    const pending = {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: "1.0.0",
+      update: {
+        id: "update-1",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath,
+        status: "pending",
+      },
+    } as const;
+    yield* Effect.promise(() => writeServiceState(statePath, pending));
+    for (const version of ["1.0.0", "1.1.0"]) {
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(root, "runtime", "versions", version),
+        `
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") process.exit(1);
+process.on("message", () => {});
+process.send("ready");
+`,
+      );
+    }
+    const start = Effect.gen(function* () {
+      const waiting = Promise.withResolvers<"waiting">();
+      const ready = Promise.withResolvers<"ready">();
+      const idle = Promise.withResolvers<"idle">();
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      spawnHook.current = (child) =>
+        child.on("message", (message) => {
+          if (message === "ready") ready.resolve("ready");
+        });
+      const log = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        if (String(chunk).includes("Waiting for free space")) waiting.resolve("waiting");
+        if (String(chunk).includes("owns this T3 home")) idle.resolve("idle");
+        return true;
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          log.mockRestore();
+          spawnHook.current = undefined;
+          vi.useRealTimers();
+        }),
+      );
+      const launcher = new Launcher(root, pending);
+      const running = launcher.run();
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+      return {
+        first: Effect.promise(() =>
+          Promise.race([ready.promise, waiting.promise, idle.promise, running]),
+        ),
+        resumed: Effect.promise(() => Promise.race([ready.promise, idle.promise, running])),
+      };
+    });
+    const backupRoot = path.join(root, "runtime", "db-backup");
+    const backup = path.join(backupRoot, pending.update.id);
+    const interruptRestore = Effect.gen(function* () {
+      yield* fs.makeDirectory(backup, { recursive: true });
+      yield* fs.writeFileString(path.join(backup, "database"), "before trial");
+      yield* fs.writeFileString(path.join(backup, ".restore-pending"), "");
+    });
+    return {
+      fs,
+      path,
+      root,
+      statePath,
+      dbPath,
+      pending,
+      start,
+      backupRoot,
+      backup,
+      interruptRestore,
+    };
+  });
+
+  it.effect("discards the failed trial's WAL when checkpointing it would fill the disk", () =>
+    Effect.gen(function* () {
+      const { fs, dbPath, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(dbPath, "trial");
+      yield* fs.writeFileString(dbPath + "-wal", "discarded writes");
+      const prepare = NodeSqlite.DatabaseSync.prototype.prepare;
+      const checkpoint = vi
+        .spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")
+        .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
+          if (sql === "PRAGMA journal_mode = DELETE") {
+            throw Object.assign(new Error("database or disk is full"), { errcode: 13 });
+          }
+          return prepare.call(this, sql);
+        });
+      yield* Effect.addFinalizer(() => Effect.sync(() => checkpoint.mockRestore()));
+      const { first } = yield* start;
+      assert.equal(yield* first, "ready");
+      expect(checkpoint).toHaveBeenCalledWith("PRAGMA journal_mode = DELETE");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.isFalse(yield* fs.exists(`${dbPath}-wal`));
+    }),
+  );
+
+  it.effect.each(["move", "quota", "full volume", "directory sync", "lost rename"] as const)(
+    "sets aside an unmarked backup without a new inode on %s",
+    (result) =>
+      Effect.gen(function* () {
+        const { fs, path, root, dbPath, backup, backupRoot, start, pending } = yield* rollbackHome;
+        yield* fs.remove(path.join(root, "runtime", "versions", pending.update.targetVersion), {
+          recursive: true,
+        });
+        yield* fs.makeDirectory(backup, { recursive: true });
+        yield* fs.writeFileString(path.join(backup, "database"), "before trial");
+        using owner = new NodeSqlite.DatabaseSync(
+          path.join(root, "userdata", "server-owner.sqlite"),
+        );
+        owner.exec("BEGIN EXCLUSIVE");
+        yield* fs.writeFileString(dbPath, "written by new owner");
+        const open = NodeFSP.open;
+        let failSync = result === "directory sync" || result === "lost rename";
+        const noInodes = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
+          if (file === path.join(backup, ".restore-pending")) {
+            throw Object.assign(new Error("no free inodes"), { code: "ENOSPC" });
+          }
+          const handle = await open(file, flags, mode);
+          if (failSync && file === backupRoot) {
+            failSync = false;
+            vi.spyOn(handle, "sync").mockRejectedValueOnce(
+              Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }),
+            );
+          }
+          return handle;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => noInodes.mockRestore()));
+        if (result === "quota" || result === "full volume") {
+          const rename = NodeFSP.rename;
+          let full = true;
+          const move = vi.spyOn(NodeFSP, "rename").mockImplementation(async (from, to) => {
+            if (full && from === backup) {
+              full = false;
+              throw Object.assign(new Error("quota exceeded"), { code: "EDQUOT" });
+            }
+            if (full && result === "full volume" && from === path.join(backup, "database"))
+              throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+            return rename(from, to);
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
+        }
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { first, resumed } = yield* start;
+            assert.equal(yield* first, result === "move" ? "idle" : "waiting");
+            owner.close();
+            if (result === "full volume" || result === "directory sync") {
+              // Enough to finish the rename or sync, still too little to start the server.
+              const stats = yield* Effect.promise(() => NodeFSP.statfs(root));
+              const space = vi.spyOn(NodeFSP, "statfs").mockImplementation(async () => ({
+                ...stats,
+                bavail: 1,
+                bsize: 1024 ** 2,
+              }));
+              yield* Effect.addFinalizer(() => Effect.sync(() => space.mockRestore()));
+              yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+              assert.equal(yield* resumed, "idle");
+            }
+          }),
+        );
+        noInodes.mockRestore();
+        if (result === "lost rename") {
+          // A reboot can undo the unsynced directory move.
+          const [moved] = yield* fs.readDirectory(backupRoot);
+          yield* fs.rename(path.join(backupRoot, moved!), backup);
+        }
+        const { first } = yield* start;
+        assert.equal(
+          yield* first,
+          result === "quota" || result === "lost rename" ? "idle" : "ready",
+        );
+        assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
+        const saved = yield* fs.readDirectory(backupRoot);
+        assert.equal(saved.length, 1);
+        assert.equal(
+          yield* fs.readFileString(path.join(backupRoot, saved[0]!, "database")),
+          "before trial",
+        );
+      }),
+  );
+
+  it.effect.each(["retry", "restart"] as const)(
+    "does not restore an interrupted rollback over a new owner's writes after %s",
+    (action) =>
+      Effect.gen(function* () {
+        const {
+          fs,
+          path,
+          root,
+          dbPath,
+          statePath,
+          pending,
+          backup,
+          backupRoot,
+          start,
+          interruptRestore,
+        } = yield* rollbackHome;
+        yield* interruptRestore;
+        using owner = new NodeSqlite.DatabaseSync(
+          path.join(root, "userdata", "server-owner.sqlite"),
+        );
+        owner.exec("BEGIN EXCLUSIVE");
+        yield* fs.writeFileString(dbPath, "written by new owner");
+        // The new owner exits before there is room even to move the backup aside.
+        const move = vi
+          .spyOn(NodeFSP, "rename")
+          .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
+        yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
+        const attempt = Effect.gen(function* () {
+          const { first, resumed } = yield* start;
+          assert.equal(yield* first, "waiting");
+          assert.isTrue(yield* fs.exists(backup));
+          owner.close();
+          if (action === "retry") {
+            yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+            assert.equal(yield* resumed, "idle");
+          }
+        });
+        yield* Effect.scoped(attempt);
+        if (action === "restart") {
+          const { first } = yield* start;
+          assert.equal(yield* first, "idle");
+        }
+        assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
+        assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+        assert.isFalse(yield* fs.exists(backup));
+        const saved = yield* fs.readDirectory(backupRoot);
+        assert.equal(saved.length, 1);
+        assert.equal(
+          yield* fs.readFileString(path.join(backupRoot, saved[0]!, "database")),
+          "before trial",
+        );
+      }),
+  );
+
+  it.effect.each(["before", "after"] as const)(
+    "keeps rollback ownership when the quota runs out %s the service-state rename",
+    (when) =>
+      Effect.gen(function* () {
+        const { fs, root, dbPath, backup, statePath, start, interruptRestore } =
+          yield* rollbackHome;
+        yield* interruptRestore;
+        yield* fs.writeFileString(dbPath, "trial");
+        const rename = NodeFSP.rename;
+        const publish = vi.spyOn(NodeFSP, "rename").mockImplementationOnce(async (from, to) => {
+          assert.equal(to, statePath);
+          if (when === "after") await rename(from, to);
+          throw Object.assign(new Error("quota exceeded"), { code: "EDQUOT" });
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => publish.mockRestore()));
+        const { first, resumed } = yield* start;
+        assert.equal(yield* first, "waiting");
+        assert.isTrue(yield* Effect.promise(() => stateDirOwned(root)));
+        assert.isTrue(yield* fs.exists(backup));
+        assert.equal(yield* fs.readFileString(dbPath), "before trial");
+        const checkpoint = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare");
+        yield* Effect.addFinalizer(() => Effect.sync(() => checkpoint.mockRestore()));
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+        assert.equal(yield* resumed, "ready");
+        expect(checkpoint).not.toHaveBeenCalledWith("PRAGMA journal_mode = DELETE");
+        assert.isFalse(yield* fs.exists(backup));
+        assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(state.update?.status, "failed");
+        assert.equal(state.activeVersion, "1.0.0");
+      }),
+  );
+
+  it.effect("reclaims an interrupted copy before requiring startup space", () =>
+    Effect.gen(function* () {
+      const { fs, root, dbPath, backup, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(dbPath, "partial database");
+      const stats = yield* Effect.promise(() => NodeFSP.statfs(root));
+      const probe = vi.spyOn(NodeFSP, "statfs").mockImplementation(async () => ({
+        ...stats,
+        bavail: NodeFS.existsSync(backup) ? 0 : 1024 ** 4,
+        bsize: 1,
+      }));
+      yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
+      const { first } = yield* start;
+      assert.equal(yield* first, "ready");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.isFalse(yield* fs.exists(backup));
+    }),
+  );
+
+  it.effect("reclaims both files when the main database flush exhausts the quota", () =>
+    Effect.gen(function* () {
+      const { fs, path, dbPath, backup, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(path.join(backup, "database-wal"), "saved writes");
+      const trial = new NodeSqlite.DatabaseSync(dbPath);
+      trial.exec("CREATE TABLE trial(n INTEGER)");
+      trial.close();
+      const open = NodeFSP.open;
+      let full = true;
+      let cleanAtClose = false;
+      const flush = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
+        const handle = await open(file, flags, mode);
+        if (full && file === dbPath && flags === "r+") {
+          const close = handle.close.bind(handle);
+          vi.spyOn(handle, "close").mockImplementation(async () => {
+            cleanAtClose = (await handle.stat()).size === 0 && !NodeFS.existsSync(dbPath + "-wal");
+            await close();
+          });
+          vi.spyOn(handle, "sync").mockRejectedValueOnce(
+            Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }),
+          );
+        }
+        return handle;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => flush.mockRestore()));
+      const { first, resumed } = yield* start;
+      assert.equal(yield* first, "waiting");
+      assert.isTrue(cleanAtClose);
+      assert.equal((yield* fs.stat(dbPath)).size, 0n);
+      assert.isFalse(yield* fs.exists(dbPath + "-wal"));
+      assert.equal(yield* fs.readFileString(path.join(backup, "database-wal")), "saved writes");
+      full = false;
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      assert.equal(yield* resumed, "ready");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.equal(yield* fs.readFileString(dbPath + "-wal"), "saved writes");
+    }),
+  );
+
+  it.effect("frees incomplete in-place copies while waiting for room to restore the WAL", () =>
+    Effect.gen(function* () {
+      const { fs, path, root, dbPath, backup, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(path.join(backup, "database-wal"), "saved writes");
+      yield* fs.writeFileString(dbPath, "trial");
+      const bin = path.join(root, "bin");
+      yield* fs.makeDirectory(bin);
+      yield* fs.writeFileString(path.join(bin, "cp"), "#!/bin/sh\nexit 1\n");
+      yield* fs.chmod(path.join(bin, "cp"), 0o755);
+      vi.stubEnv("PATH", `${bin}:${(yield* HostProcess.Environment).PATH ?? ""}`);
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const copyFile = NodeFSP.copyFile;
+      let full = true;
+      const copy = vi.spyOn(NodeFSP, "copyFile").mockImplementation(async (from, to, mode) => {
+        if (full && to === dbPath + "-wal") {
+          await NodeFSP.writeFile(to, "partial");
+          throw Object.assign(new Error("disk full"), { code: "ENOSPC", dest: to });
+        }
+        return copyFile(from, to, mode);
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => copy.mockRestore()));
+      const { first, resumed } = yield* start;
+      assert.equal(yield* first, "waiting");
+      assert.equal((yield* fs.stat(dbPath)).size, 0n);
+      assert.isFalse(yield* fs.exists(dbPath + "-wal"));
+      assert.equal(yield* fs.readFileString(path.join(backup, "database-wal")), "saved writes");
+      full = false;
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(300_000));
+      assert.equal(yield* resumed, "ready");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.equal(yield* fs.readFileString(dbPath + "-wal"), "saved writes");
+    }),
+  );
+
+  it.effect("waits for space when a rollback cannot copy the database backup back", () =>
+    Effect.gen(function* () {
+      const { fs, path, root, dbPath, statePath, pending, start } = yield* rollbackHome;
+      // An open connection makes the restore copy into a second file.
+      const bystander = new NodeSqlite.DatabaseSync(dbPath);
+      yield* Effect.addFinalizer(() => Effect.sync(() => bystander.close()));
+      bystander.exec("PRAGMA journal_mode = WAL; CREATE TABLE events (payload TEXT)");
+      bystander.exec("INSERT INTO events VALUES ('before trial')");
+
+      // Refuse cp for that file, so the launcher copies through node:fs, where the disk is full.
+      const bin = path.join(root, "bin");
+      yield* fs.makeDirectory(bin, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(bin, "cp"),
+        '#!/bin/sh\ncase "$*" in *.restore-*) exit 1 ;; esac\nexec /bin/cp "$@"\n',
+      );
+      yield* fs.chmod(path.join(bin, "cp"), 0o755);
+      vi.stubEnv("PATH", `${bin}:${(yield* HostProcess.Environment).PATH ?? ""}`);
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      let full = true;
+      const copyFile = NodeFSP.copyFile;
+      const copy = vi.spyOn(NodeFSP, "copyFile").mockImplementation(async (from, to, mode) => {
+        if (full && String(to).includes(".restore-")) {
+          throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        }
+        return copyFile(from, to, mode);
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => copy.mockRestore()));
+
+      const { first, resumed } = yield* start;
+      assert.equal(yield* first, "waiting");
+      assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+      // Both SSH and an independently started server must leave the trial database alone.
+      assert.isTrue(yield* Effect.promise(() => serviceLauncherIsServing(root)));
+      assert.isTrue(yield* Effect.promise(() => stateDirOwned(root)));
+      full = false;
+      const probe = vi.spyOn(NodeFSP, "statfs").mockRejectedValue(new Error("statfs unavailable"));
+      yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      assert.equal(yield* resumed, "ready");
+      // The fake runtime does not take the lock, so it must be free after rollback.
+      assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
+      const state = yield* Effect.promise(() => readServiceState(statePath));
+      assert.equal(state.activeVersion, "1.0.0");
+      assert.equal(state.update?.status, "rolled-back");
+      const restored = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        assert.equal(restored.prepare("SELECT payload FROM events").get()?.payload, "before trial");
+      } finally {
+        restored.close();
+      }
+    }),
+  );
+
   const requestRejectedUpdate = (backupSpaceProbe: Partial<BackupSpaceProbe>) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

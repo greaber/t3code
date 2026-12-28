@@ -125,7 +125,7 @@ const makeRepos = Effect.gen(function* () {
     yield* git(repo, ["remote", "set-url", "origin", forgeUrl]);
     yield* git(repo, ["config", `url.${origin}.insteadOf`, forgeUrl]);
   }
-  return { root, laptopRepo, boxRepo };
+  return { root, laptopRepo, boxRepo, origin, forgeUrl };
 });
 
 const projectAt = (id: string, workspaceRoot: string): Project => ({
@@ -629,6 +629,62 @@ it.live("a thread on a branch ending in a nonbreaking space lands on that branch
       expect(yield* git(there.thread.worktreePath!, ["symbolic-ref", "--short", "HEAD"])).toBe(
         `${branch}\n`,
       );
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("picks the active clone of the fork over its upstream and an archived clone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo, origin, forgeUrl } = yield* makeRepos;
+      const oldRepo = path.join(root, "old");
+      yield* git(root, ["clone", "--quiet", origin, oldRepo]);
+      yield* git(oldRepo, ["remote", "set-url", "origin", forgeUrl]);
+      const upstream = path.join(root, "upstream");
+      const upstreamUrl = "https://github.com/company/handoff-app.git";
+      yield* git(laptopRepo, ["remote", "add", "upstream", upstreamUrl]);
+      yield* git(root, ["clone", "--quiet", origin, upstream]);
+      yield* git(upstream, ["remote", "set-url", "origin", upstreamUrl]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const active = projectAt("project:box", boxRepo);
+      const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns, [
+        projectAt("project:upstream", upstream),
+        active,
+        { ...projectAt("project:old", oldRepo), title: "old", archivedAt: active.updatedAt },
+      ]);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+
+      expect(yield* a.handoff.options(threadId)).toMatchObject([
+        { environmentId: box.environmentId, projectId: active.id, reason: null },
+      ]);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a missing handoff destination names the fork to clone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      yield* git(laptopRepo, [
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/company/handoff-app.git",
+      ]);
+      yield* git(boxRepo, ["remote", "set-url", "origin", "https://github.com/acme/unrelated.git"]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+
+      expect(yield* a.handoff.options(threadId)).toMatchObject([
+        { projectId: null, reason: expect.stringContaining("github.com/acme/handoff-app") },
+      ]);
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );

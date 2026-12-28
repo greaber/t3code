@@ -30,6 +30,15 @@ restarts never depend on npm cache eviction or a moving tag.
    snapshot before booting the old version. A CLI process may still hold the trial database.
    If SQLite reports it busy, fold the saved WAL into a separate file and rename it into place
    under lock so the old connection cannot checkpoint stale pages into the restored database.
+   If a restore runs out of space, the launcher keeps the rollback pending and retries in process.
+   Hold the serving and server ownership locks through the wait so a reconnect cannot write to
+   the database about to be replaced. If a different server already owns the home on recovery,
+   mark the old snapshot as superseded before moving it aside for manual recovery. Use an
+   existing backup entry because there may be no free inodes. A crash before the parent
+   directory sync can undo the move, and the other server may be gone by the next start.
+   If the volume refuses the marker change, still try the move. Neither operation needs
+   the full startup margin.
+   Exiting on a full disk could exhaust the service manager’s restart limit.
 
 ## Client acknowledgement
 
