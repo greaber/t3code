@@ -27,6 +27,20 @@ export function profileMissingError(connectionId: string): ConnectionBlockedErro
   });
 }
 
+export function sshSessionRefused(host: string) {
+  return new ConnectionBlockedError({
+    reason: "authentication",
+    hop: "server",
+    via: "ssh",
+    ...translatableDetail(
+      msg(
+        "To restore access to {host}, choose Add route, then SSH, and pair the saved host again.",
+        { host },
+      ),
+    ),
+  });
+}
+
 export function credentialMissingError(connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "authentication",

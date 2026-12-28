@@ -537,7 +537,13 @@ export const disableTailscaleServeTcp = (servePort: number) =>
 
 const TailscaleServeConfigJson = Schema.Struct({
   TCP: Schema.optional(
-    Schema.Record(Schema.String, Schema.Struct({ TCPForward: Schema.optional(Schema.String) })),
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        TCPForward: Schema.optional(Schema.String),
+        HTTPS: Schema.optional(Schema.Boolean),
+      }),
+    ),
   ),
   Web: Schema.optional(
     Schema.Record(
@@ -551,6 +557,7 @@ const TailscaleServeConfigJson = Schema.Struct({
   ),
 });
 const TailscaleServeStatusJson = Schema.Struct({
+  AllowFunnel: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)),
   ...TailscaleServeConfigJson.fields,
   // A Tailscale Service's routes, and those of each `tailscale serve` still running in the foreground.
   Services: Schema.optional(Schema.Record(Schema.String, TailscaleServeConfigJson)),
@@ -672,34 +679,36 @@ export const parseTailscaleServeRoutesTo = (
   ];
 };
 
-const decodePrivateServe = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      TCP: Schema.Record(Schema.String, Schema.Struct({ HTTPS: Schema.optional(Schema.Boolean) })),
-      Web: TailscaleServeConfigJson.fields.Web,
-      AllowFunnel: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)),
-    }),
-  ),
-);
-
 /** Read an existing private root proxy, including one set up by `t3 pair --tailscale`. */
-export const readPrivateTailscaleServePort = Effect.fn("tailscale.readPrivateTailscaleServePort")(
-  function* (magicDnsName: string, localPort: number) {
-    const status = decodePrivateServe(
-      yield* readTailscaleOutput("serve", ["serve", "status", "--json"]),
+export const readPrivateTailscaleServeUrl = Effect.fn("tailscale.readPrivateTailscaleServeUrl")(
+  function* (target: { readonly host: string; readonly port: number }, configuredPort?: number) {
+    const [{ magicDnsName, running }, raw] = yield* Effect.all(
+      [readTailscaleStatus, readTailscaleOutput("serve", ["serve", "status", "--json"])],
+      { concurrency: 2 },
     );
-    if (Option.isNone(status)) return null;
+    if (magicDnsName === null || running === false) return null;
+    const status = decodeTailscaleServeStatusJson(raw);
+    if (Option.isNone(status) || status.value === null) return null;
     const { TCP, Web, AllowFunnel } = status.value;
-    for (const [port, config] of Object.entries(TCP)) {
-      if (!config.HTTPS || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) continue;
-      const key = `${magicDnsName}:${port}`;
-      if (AllowFunnel?.[key]) continue;
-      const proxy = Web?.[key]?.Handlers?.["/"]?.Proxy;
-      if (
-        proxy !== undefined &&
-        expandProxy(proxy).replace(/\/$/u, "") === `http://127.0.0.1:${localPort}`
-      ) {
-        return Number(port);
+    const publicHosts = new Set(
+      Object.entries(AllowFunnel ?? {})
+        .filter(([, allowed]) => allowed)
+        .map(([key]) => key.toLowerCase()),
+    );
+    for (const [key, site] of Object.entries(Web ?? {})) {
+      const port = key.slice(key.lastIndexOf(":") + 1);
+      const servePort = Number(port);
+      if (!TCP?.[port]?.HTTPS || !/^[1-9]\d{0,4}$/u.test(port) || servePort > 65535) continue;
+      if (configuredPort !== undefined && configuredPort !== servePort) continue;
+      const name = key.toLowerCase();
+      if (name !== `${magicDnsName.toLowerCase()}:${port}` || publicHosts.has(name)) continue;
+      // A subpath would let the descriptor and authenticated requests
+      // reach different upstreams on the same origin.
+      const handlers = site.Handlers;
+      if (!handlers || Object.keys(handlers).length !== 1) continue;
+      const proxy = handlers["/"]?.Proxy;
+      if (proxy && reachesTarget(expandProxy(proxy), target)) {
+        return buildTailscaleHttpsBaseUrl({ magicDnsName, servePort });
       }
     }
     return null;

@@ -250,6 +250,85 @@ describe("ConnectionDriver", () => {
       }),
   );
 
+  it.effect(
+    "avoids a new login for a refused shared session but still tries an independent route",
+    () =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const independent = sshTarget("ssh:other");
+        const target = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
+        });
+        const attempted: Array<string> = [];
+        yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [ssh, independent].map((target) => ({
+              target,
+              profile: Option.none(),
+            })),
+          },
+          () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+          (route) => {
+            attempted.push(route.target._tag);
+            if (route.target === target)
+              return Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  hop: "server",
+                  via: "ssh",
+                  detail: "Revoked.",
+                }),
+              );
+            expect(route.target).toBe(independent);
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+        ).pipe(Effect.scoped);
+        expect(attempted).toEqual(["BearerConnectionTarget", "SshConnectionTarget"]);
+      }),
+  );
+
+  it.effect.each(["revoked", "cancelled"] as const)(
+    "stops retries when SSH authentication is %s after a direct socket failure",
+    (reason) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const target = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
+        });
+        const refused = new ConnectionBlockedError({
+          reason: "authentication",
+          ...(reason === "revoked" ? { hop: "server" as const } : {}),
+          detail: reason,
+        });
+        const error = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [{ target: ssh, profile: Option.none() }],
+          },
+          () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+          (route) =>
+            route.target === ssh
+              ? Effect.fail(refused)
+              : Effect.fail(
+                  new ConnectionTransientError({ reason: "transport", detail: "Socket closed." }),
+                ),
+        ).pipe(Effect.scoped, Effect.flip);
+        expect(error).toBe(refused);
+      }),
+  );
+
   it.effect.each(["ready", "silent", "socket-failed"] as const)(
     "tries a high-latency direct route before SSH when it is %s",
     (scenario) =>

@@ -311,7 +311,11 @@ const TAILSCALE_STATUS_JSON = JSON.stringify({
   Self: { DNSName: "bb-1.tail1234.ts.net.", TailscaleIPs: ["100.64.1.2"] },
 });
 
-const layerTailscaleUp = (serveStatus = "null") =>
+const configuredServe = {
+  TCP: { 443: { HTTPS: true } },
+  Web: { "bb-1.tail1234.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:3773" } } } },
+};
+const layerTailscaleUp = (serveStatus = JSON.stringify(configuredServe)) =>
   Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
     ChildProcessSpawner.make((command) =>
@@ -383,13 +387,17 @@ const layerServeConfig = (host = "127.0.0.1", tailscaleServeEnabled = true) =>
     ),
   );
 
-const resolveWithServe = (probeStatus: number, external?: string) =>
+const resolveWithServe = (
+  probeStatus: number,
+  external?: string,
+  configured = external === undefined,
+) =>
   Effect.flatMap(DirectEndpoints.DirectEndpoints, (service) => service.resolve()).pipe(
     Effect.provide(
       DirectEndpoints.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
-            layerServeConfig("127.0.0.1", external === undefined),
+            layerServeConfig("127.0.0.1", configured),
             layerTailscaleUp(external),
             layerServeProbe(probeStatus),
             NodeFileSystem.layer,
@@ -429,6 +437,32 @@ describe("DirectEndpoints Tailscale Serve", () => {
         expect(yield* resolveWithServe(200, status)).toEqual([]);
       }
       expect(yield* resolveWithServe(502, serve())).toEqual([]);
+      expect(
+        yield* resolveWithServe(
+          200,
+          serve().replace("127.0.0.1", "localhost").replace("bb-1", "BB-1"),
+        ),
+      ).toHaveLength(1);
+      expect(yield* resolveWithServe(200, serve({ public: true }).replace("bb-1", "BB-1"))).toEqual(
+        [],
+      );
+      const shared = JSON.stringify({
+        ...configuredServe,
+        Web: {
+          "bb-1.tail1234.ts.net:443": {
+            Handlers: {
+              "/": { Proxy: "http://127.0.0.1:3773" },
+              "/api": { Proxy: "http://127.0.0.1:9000" },
+            },
+          },
+        },
+      });
+      const funnel = JSON.stringify({
+        ...configuredServe,
+        AllowFunnel: { "bb-1.tail1234.ts.net:443": true },
+      });
+      expect(yield* resolveWithServe(200, shared, true)).toEqual([]);
+      expect(yield* resolveWithServe(200, funnel, true)).toEqual([]);
     }),
   );
 
@@ -441,7 +475,7 @@ describe("DirectEndpoints Tailscale Serve", () => {
   );
 
   effectIt.effect(
-    "returns bound endpoints during validation and reuses only a completed Serve result",
+    "withholds partial routes during initial validation and reuses only a completed Serve result",
     () =>
       Effect.gen(function* () {
         const status = yield* Ref.make(200);
@@ -454,7 +488,9 @@ describe("DirectEndpoints Tailscale Serve", () => {
             Layer.mergeAll(
               layerServeConfig("192.168.1.10"),
               NodeFileSystem.layer,
-              layerTailscaleUp(),
+              layerTailscaleUp(
+                JSON.stringify(configuredServe).replace("127.0.0.1", "192.168.1.10"),
+              ),
               Layer.succeed(
                 HttpClient.HttpClient,
                 HttpClient.make((request) =>
@@ -478,7 +514,7 @@ describe("DirectEndpoints Tailscale Serve", () => {
         const resolving = yield* Effect.forkScoped(service.resolve());
         yield* Deferred.await(probeStarted);
         const bound = { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" };
-        expect(yield* service.resolveAvailable()).toEqual([bound]);
+        expect(yield* service.resolveAvailable()).toBeUndefined();
         yield* Deferred.succeed(finishProbe, undefined);
         const validated = yield* Fiber.join(resolving);
         expect(validated).toEqual([
@@ -498,8 +534,8 @@ describe("DirectEndpoints Tailscale Serve", () => {
 
   effectIt.effect.each([
     ["0.0.0.0", undefined],
-    // It needs no list to know that nobody else reaches it.
-    [undefined, []],
+    // A loopback listener may have an existing Tailscale proxy.
+    [undefined, undefined],
   ] as const)("can't tell the addresses of a server on %s without a list", ([host, expected]) =>
     Effect.gen(function* () {
       const service = yield* DirectEndpoints.make.pipe(

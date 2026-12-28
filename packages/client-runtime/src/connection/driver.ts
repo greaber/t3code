@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -22,6 +23,7 @@ import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
   connectionRoutes,
+  credentialConnectionId,
   routeEntry,
   routeHttpBaseUrl,
   routeKeepsItsHost,
@@ -108,10 +110,16 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   // Kept when `transient` is set aside below, so a relay refusal never ends retries.
   let firstTransient: ConnectionAttemptError | undefined;
   let blocked: ConnectionAttemptError | undefined;
+  let sshAuthenticationFailure: ConnectionAttemptError | undefined;
+  const refusedSshSessions = new Set<string>();
   let relayRefused: ConnectionAttemptError | undefined;
   const refusedRouteIds: Array<string> = [];
   // Each route gets its own scope so a half-open session closes before the next try.
   const attempt = Effect.fnUntraced(function* (route: ConnectionRoute) {
+    const credential = credentialConnectionId(connectionRouteId(route.target));
+    if (sshAuthenticationFailure && refusedSshSessions.has(credential)) {
+      return Result.fail(sshAuthenticationFailure);
+    }
     const routeScope = yield* Scope.fork(attemptScope);
     const result = yield* connectRoute(route).pipe(
       Scope.provide(routeScope),
@@ -127,6 +135,15 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       else if (result.failure.hop === "relay" || result.failure.hop === "tunnel")
         relayRefused ??= result.failure;
       else blocked ??= result.failure;
+      // A broken direct socket must not cause another SSH password prompt
+      // after cancellation, or keep retrying a revoked session.
+      if (
+        result.failure.reason === "authentication" &&
+        (route.target._tag === "SshConnectionTarget" || result.failure.via === "ssh")
+      ) {
+        sshAuthenticationFailure ??= result.failure;
+        if (result.failure.via === "ssh") refusedSshSessions.add(credential);
+      }
       if (isHostCredentialRefusal(result.failure))
         refusedRouteIds.push(connectionRouteId(route.target));
     }
@@ -192,6 +209,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if ((blocked ?? relayRefused) !== undefined) transient = undefined;
   }
   return yield* (
+    sshAuthenticationFailure ??
     transient ??
     blocked ??
     firstTransient ??

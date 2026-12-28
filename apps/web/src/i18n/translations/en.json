@@ -524,6 +524,7 @@
   "8f891e9c552021b6": "Trace ID",
   "bc24c300d53d61c5": "{host} did not answer on any saved route.",
   "b0dd3cd876937ca8": "Connection profile {connectionId} is unavailable.",
+  "caba182e32b17422": "To restore access to {host}, choose Add route, then SSH, and pair the saved host again.",
   "5ce46783e79ca9d1": "Connection credential {connectionId} is unavailable.",
   "b39d1428ec8b23f5": "This address now runs a different T3 Code install ({actual}, not {expected}). Remove this connection and add it again.",
   "ea0d3e4e51d5706f": "The environment credential is invalid.",
@@ -7799,6 +7800,7 @@
   "5e11277c0af743da": "Paste a full pairing URL here to fill both fields automatically.",
   "4573320c3e8ab4b7": "This machine is on your T3 Connect account. Use it as a fallback route.",
   "7a790e431eace2aa": "Add T3 Connect",
+  "ecf6034d7dbbc739": "Pair again",
   "5cb52026e1ff75f1": "SSH host or alias",
   "41f365a84e96f8ec": "Loading hosts…",
   "dc77ab3506d3cf5d": [

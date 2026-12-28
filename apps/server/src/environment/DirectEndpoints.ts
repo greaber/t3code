@@ -1,10 +1,5 @@
 import type { ServerDirectEndpoint } from "@t3tools/contracts";
-import {
-  buildTailscaleHttpsBaseUrl,
-  probeTailscaleHttpsEndpoint,
-  readPrivateTailscaleServePort,
-  readTailscaleStatus,
-} from "@t3tools/tailscale";
+import { probeTailscaleHttpsEndpoint, readPrivateTailscaleServeUrl } from "@t3tools/tailscale";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -33,7 +28,7 @@ import {
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
 
-// Stay below the config discovery timeout so slow Tailscale drops only the tailnet name.
+// Stay below the config discovery timeout.
 const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
 
 export class DirectEndpoints extends Context.Service<
@@ -184,8 +179,11 @@ export const make = Effect.gen(function* () {
     : Effect.succeed(false);
   yield* Effect.forkDetach(onCloudVm);
 
-  const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
+  // An incomplete snapshot would remove previously learned routes and lose their saved order.
+  const servedEndpoint = yield* Ref.make<string | null | undefined>(undefined);
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
+    const servedUrl = yield* Ref.get(servedEndpoint);
+    if (servedUrl === undefined) return;
     const listed = isLoopbackHost(config.host)
       ? Option.some({})
       : yield* readNetworkInterfaces.pipe(
@@ -209,8 +207,7 @@ export const make = Effect.gen(function* () {
         ...(isolatedBridges === undefined ? {} : { isolatedBridges }),
       }),
     ];
-    const servedUrl = yield* Ref.get(servedEndpoint);
-    if (Option.isSome(servedUrl)) endpoints.push({ kind: "tailnet", httpBaseUrl: servedUrl.value });
+    if (servedUrl !== null) endpoints.push({ kind: "tailnet", httpBaseUrl: servedUrl });
     return endpoints;
   });
 
@@ -218,18 +215,22 @@ export const make = Effect.gen(function* () {
     // A private proxy can outlive the pairing command that set it up. Only
     // advertise it after verifying that it still reaches this installation.
     const servedUrl = yield* Effect.gen(function* () {
-      const { magicDnsName } = yield* readTailscaleStatus;
-      if (magicDnsName === null) return null;
-      const servePort = config.tailscaleServeEnabled
-        ? config.tailscaleServePort
-        : yield* readPrivateTailscaleServePort(magicDnsName, config.port);
-      if (servePort === null) return null;
-      const baseUrl = buildTailscaleHttpsBaseUrl({ magicDnsName, servePort });
+      const baseUrl = yield* readPrivateTailscaleServeUrl(
+        {
+          host:
+            !config.host || isWildcardHost(config.host) || config.host === "localhost"
+              ? "127.0.0.1"
+              : config.host.replace(/^\[|\]$/gu, ""),
+          port: config.port,
+        },
+        config.tailscaleServeEnabled ? config.tailscaleServePort : undefined,
+      );
+      if (baseUrl === null) return null;
       return (yield* probeTailscaleHttpsEndpoint({ baseUrl, environmentId })) ? baseUrl : null;
     }).pipe(
+      Effect.orElseSucceed(() => null),
       Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
-      Effect.map(Option.flatMap(Option.fromNullishOr)),
-      Effect.orElseSucceed(() => Option.none<string>()),
+      Effect.map(Option.getOrUndefined),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );

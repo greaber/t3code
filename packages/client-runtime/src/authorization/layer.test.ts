@@ -313,6 +313,46 @@ const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBear
 });
 
 describe("RemoteEnvironmentAuthorization", () => {
+  it.effect.each([true, false])(
+    "distinguishes a refused SSH session from natural expiry (expired: %s)",
+    (expired) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          descriptor: DESCRIPTOR,
+          responses: [
+            authInvalid(),
+            Response.json({
+              authenticated: false,
+              ...(expired ? { expired: true } : {}),
+              auth: {
+                policy: "remote-reachable",
+                bootstrapMethods: [],
+                sessionMethods: [],
+                sessionCookieName: "session",
+              },
+            }),
+          ],
+        });
+        const failure = yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          return yield* remote
+            .authorizeBearer({
+              expectedEnvironmentId: ENVIRONMENT_ID,
+              httpBaseUrl: ENDPOINT.httpBaseUrl,
+              wsBaseUrl: ENDPOINT.wsBaseUrl,
+              bearerToken: "saved",
+              connectionMethod: "direct",
+              pairedOverSsh: true,
+            })
+            .pipe(Effect.flip);
+        }).pipe(Effect.provide(harness.layer));
+        expect(failure).toMatchObject({
+          reason: "authentication",
+          via: expired ? "direct" : "ssh",
+        });
+      }),
+  );
+
   it.effect.each([
     { label: "mints a WebSocket ticket by default", directWebSocketHeaders: false },
     {

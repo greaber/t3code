@@ -12,6 +12,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import {
   exchangeRemoteDpopAccessToken,
+  fetchRemoteSessionState,
   type RemoteEnvironmentAuthError,
   resolveDirectBearerWebSocketConnection,
   resolveRemoteDpopWebSocketConnectionUrl,
@@ -23,6 +24,7 @@ import {
   mapManagedRelayError,
   mapRemoteDpopEnvironmentError,
   mapRemoteEnvironmentError,
+  sshSessionRefused,
 } from "../connection/errors.ts";
 import { DpopConnectionCredential } from "../connection/catalog.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
@@ -88,6 +90,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly pairedOverSsh?: boolean;
       /**
        * A descriptor this client read from the same endpoint moment ago over a route it
        * controls, such as its own SSH forward, which saves reading it again.
@@ -264,54 +267,63 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     },
   );
 
-  const authorizeBearer = Effect.fn("clientRuntime.connection.remote.authorizeBearer")(
-    function* (input: {
-      readonly expectedEnvironmentId: Parameters<
-        RemoteEnvironmentAuthorization["Service"]["authorizeBearer"]
-      >[0]["expectedEnvironmentId"];
-      readonly httpBaseUrl: string;
-      readonly wsBaseUrl: string;
-      readonly bearerToken: string;
-      readonly connectionMethod: ClientConnectionMethod;
-      readonly verifiedDescriptor?: ExecutionEnvironmentDescriptor;
-    }) {
-      const descriptor =
-        input.verifiedDescriptor?.environmentId === input.expectedEnvironmentId
-          ? input.verifiedDescriptor
-          : yield* verifyDirectEndpoint(input);
-      const socket =
-        options.directWebSocketHeaders === true
-          ? yield* resolveDirectBearerWebSocketConnection({
+  const authorizeBearer = Effect.fn("clientRuntime.connection.remote.authorizeBearer")(function* (
+    input: Parameters<RemoteEnvironmentAuthorization["Service"]["authorizeBearer"]>[0],
+  ) {
+    const descriptor =
+      input.verifiedDescriptor?.environmentId === input.expectedEnvironmentId
+        ? input.verifiedDescriptor
+        : yield* verifyDirectEndpoint(input);
+    const socket =
+      options.directWebSocketHeaders === true
+        ? yield* resolveDirectBearerWebSocketConnection({
+            wsBaseUrl: input.wsBaseUrl,
+            bearerToken: input.bearerToken,
+            clientMetadata: presentation.metadata,
+            connectionMethod: input.connectionMethod,
+          })
+        : {
+            socketUrl: yield* resolveRemoteWebSocketConnectionUrl({
               wsBaseUrl: input.wsBaseUrl,
+              httpBaseUrl: input.httpBaseUrl,
               bearerToken: input.bearerToken,
               clientMetadata: presentation.metadata,
               connectionMethod: input.connectionMethod,
-            })
-          : {
-              socketUrl: yield* resolveRemoteWebSocketConnectionUrl({
-                wsBaseUrl: input.wsBaseUrl,
-                httpBaseUrl: input.httpBaseUrl,
-                bearerToken: input.bearerToken,
-                clientMetadata: presentation.metadata,
-                connectionMethod: input.connectionMethod,
-              }).pipe(
-                Effect.mapError(mapRemoteEnvironmentError),
-                Effect.provideService(HttpClient.HttpClient, httpClient),
+            }).pipe(
+              Effect.catchIf(
+                (error) =>
+                  input.pairedOverSsh === true && error._tag === "EnvironmentAuthInvalidError",
+                (error) =>
+                  Effect.gen(function* () {
+                    // Only ask after the verified server rejects a ticket. Natural expiry
+                    // needs SSH, while a refused session must not trigger a login prompt.
+                    const state = yield* fetchRemoteSessionState({
+                      ...input,
+                      timeoutMs: 2500,
+                    }).pipe(Effect.option);
+                    if (Option.isSome(state) && !state.value.authenticated && !state.value.expired)
+                      return yield* sshSessionRefused(descriptor.label);
+                    return yield* error;
+                  }),
               ),
-            };
-      return {
-        environmentId: descriptor.environmentId,
-        label: descriptor.label,
-        httpBaseUrl: input.httpBaseUrl,
-        ...socket,
-        descriptor,
-        httpAuthorization: {
-          _tag: "Bearer" as const,
-          token: input.bearerToken,
-        },
-      };
-    },
-  );
+              Effect.mapError((error) =>
+                error._tag === "ConnectionBlockedError" ? error : mapRemoteEnvironmentError(error),
+              ),
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+            ),
+          };
+    return {
+      environmentId: descriptor.environmentId,
+      label: descriptor.label,
+      httpBaseUrl: input.httpBaseUrl,
+      ...socket,
+      descriptor,
+      httpAuthorization: {
+        _tag: "Bearer" as const,
+        token: input.bearerToken,
+      },
+    };
+  });
 
   const createDpopSocketUrl = Effect.fn("clientRuntime.connection.remote.createDpopSocketUrl")(
     function* (

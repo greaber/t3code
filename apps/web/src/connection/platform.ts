@@ -17,6 +17,7 @@ import {
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
+  sshSessionRefused,
   sshTargetKey,
   publishedServerVersion,
   Wakeups,
@@ -413,21 +414,15 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
         catch: sshPreparationError,
       });
       // Direct and SSH share the session. A fallback must not undo revocation.
-      if (!session.authenticated) {
-        return yield* new ConnectionBlockedError({
-          reason: "authentication",
-          hop: "server",
-          detail: m(
-            msg(
-              "This device's sign-in to {host} expired or was revoked. Pair it again with a new pairing link from {host}.",
-              { host: descriptor.label },
-            ),
-          ),
-        });
+      if (!session.authenticated && !session.expired) {
+        return yield* sshSessionRefused(input.target.alias);
       }
-      // Stored grants never widen; re-pair authenticated tokens missing newer standard scopes.
+      // Stored grants never widen; pair again for expired or older grants.
       const granted = session.permissions ?? session.scopes ?? [];
-      if (AuthStandardClientScopes.every((scope) => granted.includes(scope))) {
+      if (
+        session.authenticated &&
+        AuthStandardClientScopes.every((scope) => granted.includes(scope))
+      ) {
         return { bootstrap, bearerToken, descriptor };
       }
     }

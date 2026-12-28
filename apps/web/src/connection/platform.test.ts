@@ -64,6 +64,7 @@ function makeBridge(
   options?: {
     readonly failDescriptor?: boolean;
     readonly savedTokenRejected?: boolean;
+    readonly savedTokenExpired?: boolean;
     readonly savedTokenPermissions?: ReadonlyArray<string>;
   },
 ): DesktopBridge {
@@ -92,7 +93,8 @@ function makeBridge(
     fetchSshSessionState: async () => {
       calls.push("session");
       return {
-        authenticated: options?.savedTokenRejected !== true,
+        authenticated: !options?.savedTokenRejected && !options?.savedTokenExpired,
+        ...(options?.savedTokenExpired ? { expired: true } : {}),
         permissions: options?.savedTokenPermissions ?? AuthStandardClientScopes,
       };
     },
@@ -366,6 +368,22 @@ describe("desktop SSH pairing", () => {
 
       expect(error).toMatchObject({ reason: "authentication", hop: "server" });
       expect(calls).toEqual(["ensure", "descriptor", "session"]);
+    }),
+  );
+
+  it.effect("pairs again over SSH after verified natural expiry", () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const prepared = yield* prepareDesktopSshEnvironment(
+        makeBridge(calls, { savedTokenExpired: true }),
+        {
+          target: TARGET,
+          expectedEnvironmentId: EnvironmentId.make("environment-ssh"),
+          bearerToken: "saved-token",
+        },
+      );
+      expect(prepared.bearerToken).toBe("bearer-token");
+      expect(calls).toEqual(["ensure", "descriptor", "session", "ensure", "descriptor", "token"]);
     }),
   );
 

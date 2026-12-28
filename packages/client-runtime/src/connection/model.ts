@@ -101,7 +101,7 @@ export type ConnectionFailureCause = typeof ConnectionFailureCause.Type;
  */
 const ConnectionFailureFields = {
   hop: Schema.optionalKey(ConnectionHop),
-  via: Schema.optionalKey(Schema.Literals(["relay", "direct"])),
+  via: Schema.optionalKey(Schema.Literals(["relay", "direct", "ssh"])),
   failureCause: Schema.optionalKey(ConnectionFailureCause),
   httpStatus: Schema.optionalKey(Schema.Number),
 };

@@ -424,12 +424,11 @@ export function sendsTokenInClear(
     return false;
   }
   const credentialId = credentialConnectionId(connectionRouteId(route.target));
+  if (credentialId === connectionRouteId(route.target)) return false;
+  const owner = routes.find(({ target }) => connectionRouteId(target) === credentialId);
+  if (!owner) return true;
   const tailnet = tailscale ?? profile.network === "tailscale";
-  if (
-    routes.some(
-      ({ target }) => target._tag === "SshConnectionTarget" && target.connectionId === credentialId,
-    )
-  ) {
+  if (owner.target._tag === "SshConnectionTarget") {
     const url = Option.getOrNull(Option.liftThrowable(() => new URL(profile.httpBaseUrl))());
     return (
       !tailnet ||
@@ -440,9 +439,7 @@ export function sendsTokenInClear(
     );
   }
   if (tailnet || !profile.httpBaseUrl.startsWith("http:")) return false;
-  return (
-    credentialId !== connectionRouteId(route.target) && !tokenAllowsPlainHttp(routes, credentialId)
-  );
+  return !tokenAllowsPlainHttp(routes, credentialId);
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */

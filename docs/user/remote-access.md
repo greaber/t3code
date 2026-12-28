@@ -46,7 +46,7 @@ In the desktop app, open **Settings → Environments → Add environment → SSH
 
 When the server advertises a private Tailscale HTTPS address, the desktop app saves that route and tries it first on the next connection. If the address is unreachable, T3 Code connects over SSH. You can drag SSH above the direct route in **Settings → Environments** to prefer SSH.
 
-Both routes use the session created when you paired over SSH. Revoking it in **Settings → Sharing & access** signs the device out on both routes. Pair again to restore access.
+Both routes use the session created when you paired over SSH. Revoking it in **Settings → Sharing & access** signs the device out on both routes. To restore both, choose **Add route → SSH** and select **Pair again** beside the saved host.
 
 - Provider CLIs must be on a non-interactive login shell's `PATH` (check with `ssh user@example.com 'sh -lc "command -v claude codex"'`).
 - **Server lifecycle**: A server T3 Code launched keeps running when you quit the app so agent work continues, and reconnecting picks it up again. After an app update it stays on its old version until you choose **Update** (which restarts it on the app's version and stops running agent turns). Removing the connection or switching the environment off stops a server T3 Code launched; a server that was already running is left alone.

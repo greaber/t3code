@@ -283,6 +283,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       ),
     );
 
+    it.effect("only reports natural expiry for a known session that was never revoked", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const issue = sessions.issue({ method: "bearer-access-token" });
+        const ordinary = yield* issue;
+        const revoked = yield* issue;
+        yield* sessions.revoke(revoked.sessionId);
+        yield* TestClock.adjust("31 days");
+        const state = (token: string) => serverAuth.getSessionState(makeBearerRequest(token));
+        expect(yield* state(ordinary.token)).toMatchObject({ authenticated: false, expired: true });
+        for (const token of [revoked.token, "unknown"]) {
+          const rejected = yield* state(token);
+          expect(rejected.authenticated).toBe(false);
+          expect(rejected.expired).toBeUndefined();
+        }
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web" }))),
+    );
+
     it.effect("prefers a bearer token over a stale legacy cookie", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

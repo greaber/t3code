@@ -198,6 +198,7 @@ describe("learned routes", () => {
     const updated = entryWithRoutes(entry, routes);
     expect(learn(updated, first)).toBeNull();
     expect(usableRoutes(updated)).toEqual(routes);
+    expect(usableRoutes(entryWithRoutes(updated, [first]))).toEqual([]);
     const unsafe = learned(connectionRouteId(first.target), "http://100.64.1.1/");
     expect(usableRoutes(entryWithRoutes(entry, [unsafe, ssh]))).toEqual([ssh]);
     const unrelated = learned(

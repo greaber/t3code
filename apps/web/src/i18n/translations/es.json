@@ -524,6 +524,7 @@
   "8f891e9c552021b6": "ID de traza",
   "bc24c300d53d61c5": "{host} no respondió en ninguna de las rutas guardadas.",
   "b0dd3cd876937ca8": "El perfil de conexión {connectionId} no está disponible.",
+  "caba182e32b17422": "Para recuperar el acceso a {host}, elige «Añadir ruta», luego «SSH» y vuelve a vincular el host guardado.",
   "5ce46783e79ca9d1": "La credencial de conexión {connectionId} no está disponible.",
   "b39d1428ec8b23f5": "Esta dirección ahora ejecuta otra instalación de T3 Code ({actual}, no {expected}). Elimina esta conexión y vuelve a añadirla.",
   "ea0d3e4e51d5706f": "La credencial del entorno no es válida.",
@@ -7792,6 +7793,7 @@
   "5e11277c0af743da": "Pega aquí una URL de emparejamiento completa para rellenar ambos campos automáticamente.",
   "4573320c3e8ab4b7": "Esta máquina está en tu cuenta de T3 Connect. Úsala como ruta alternativa.",
   "7a790e431eace2aa": "Añadir T3 Connect",
+  "ecf6034d7dbbc739": "Volver a vincular",
   "5cb52026e1ff75f1": "Host o alias SSH",
   "41f365a84e96f8ec": "Cargando hosts…",
   "dc77ab3506d3cf5d": [

@@ -532,6 +532,8 @@ export type AuthCreatePairingCredentialInput = typeof AuthCreatePairingCredentia
 
 export const AuthSessionState = Schema.Struct({
   authenticated: Schema.Boolean,
+  /** Only a known, unrevoked bearer that reached its natural deadline. */
+  expired: Schema.optionalKey(Schema.Boolean),
   auth: ServerAuthDescriptor,
   scopes: Schema.optionalKey(AuthEnvironmentScopes),
   permissions: authScopeResponseFields.permissions,

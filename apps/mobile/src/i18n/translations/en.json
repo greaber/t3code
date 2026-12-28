@@ -524,6 +524,7 @@
   "8f891e9c552021b6": "Trace ID",
   "bc24c300d53d61c5": "{host} did not answer on any saved route.",
   "b0dd3cd876937ca8": "Connection profile {connectionId} is unavailable.",
+  "caba182e32b17422": "To restore access to {host}, choose Add route, then SSH, and pair the saved host again.",
   "5ce46783e79ca9d1": "Connection credential {connectionId} is unavailable.",
   "b39d1428ec8b23f5": "This address now runs a different T3 Code install ({actual}, not {expected}). Remove this connection and add it again.",
   "ea0d3e4e51d5706f": "The environment credential is invalid.",

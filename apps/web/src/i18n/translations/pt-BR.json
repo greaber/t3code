@@ -524,6 +524,7 @@
   "8f891e9c552021b6": "ID de rastreamento",
   "bc24c300d53d61c5": "{host} não respondeu em nenhuma rota salva.",
   "b0dd3cd876937ca8": "O perfil de conexão {connectionId} não está disponível.",
+  "caba182e32b17422": "Para restaurar o acesso a {host}, escolha “Adicionar rota”, depois “SSH” e emparelhe o host salvo novamente.",
   "5ce46783e79ca9d1": "A credencial de conexão {connectionId} não está disponível.",
   "b39d1428ec8b23f5": "Este endereço agora executa outra instalação do T3 Code ({actual}, não {expected}). Remova esta conexão e adicione-a novamente.",
   "ea0d3e4e51d5706f": "A credencial do ambiente é inválida.",
@@ -7792,6 +7793,7 @@
   "5e11277c0af743da": "Cole uma URL de pareamento completa aqui para preencher os dois campos automaticamente.",
   "4573320c3e8ab4b7": "Esta máquina está na sua conta do T3 Connect. Use-a como rota alternativa.",
   "7a790e431eace2aa": "Adicionar T3 Connect",
+  "ecf6034d7dbbc739": "Emparelhar novamente",
   "5cb52026e1ff75f1": "Host ou alias SSH",
   "41f365a84e96f8ec": "Carregando hosts…",
   "dc77ab3506d3cf5d": [

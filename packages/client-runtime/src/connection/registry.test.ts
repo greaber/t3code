@@ -2404,7 +2404,22 @@ describe("EnvironmentRegistry routes", () => {
     "adding a saved SSH host again replaces its route, whatever id it was saved under",
     () =>
       Effect.gen(function* () {
-        const harness = yield* makeHarness([SSH_CONNECTION], [SSH_PROFILE]);
+        const httpBaseUrl = "https://desk.tail1234.ts.net/";
+        const connectionId = `learned:${SSH_CONNECTION.environmentId}:https://desk.tail1234.ts.net@${SSH_CONNECTION.connectionId}`;
+        const identity = {
+          environmentId: SSH_CONNECTION.environmentId,
+          label: SSH_CONNECTION.label,
+          connectionId,
+        };
+        const learned = new BearerConnectionTarget(identity);
+        const profile = new BearerConnectionProfile({
+          ...identity,
+          httpBaseUrl,
+          wsBaseUrl: "wss://desk.tail1234.ts.net/",
+          learned: true,
+          network: "tailscale",
+        });
+        const harness = yield* makeHarness([learned, SSH_CONNECTION], [profile, SSH_PROFILE]);
         yield* Effect.gen(function* () {
           const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
           const again = new SshConnectionTarget({
