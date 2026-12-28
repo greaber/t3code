@@ -14023,13 +14023,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
   );
   it.effect.each([
-    { target: "root", attempts: 1, endsAfterDeadline: false },
-    { target: "root", attempts: 15, endsAfterDeadline: false },
-    { target: "root", attempts: 15, endsAfterDeadline: true },
-    { target: "child", attempts: 15, endsAfterDeadline: true },
-  ])(
-    "stops a child command despite $attempts refusals by the $target (late completion $endsAfterDeadline)",
-    ({ target, attempts, endsAfterDeadline }) =>
+    { target: "root", attempts: 1, ending: "early" },
+    { target: "root", attempts: 15, ending: "early" },
+    { target: "root", attempts: 15, ending: "late" },
+    { target: "child", attempts: 15, ending: "late" },
+    { target: "root", attempts: 15, ending: "child rejected" },
+    { target: "child", attempts: 15, ending: "second Stop" },
+  ] as const)(
+    "stops a child command despite $attempts refusals by the $target ($ending)",
+    ({ target, attempts, ending }) =>
       Effect.gen(function* () {
         const entries = interruptSubagentCommandTranscript.entries;
         const response = entries.findIndex(
@@ -14043,6 +14045,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           turnId: INTERRUPT_CHILD_NATIVE_TURN,
         };
         const overloaded = target === "child" ? child : root;
+        const terminal = { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" };
+        const endsAfterDeadline = ending !== "early";
         const refused = (id: number) => ({
           type: "emit_inbound" as const,
           label: "busy",
@@ -14064,6 +14068,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             refused(id),
           );
         }
+        if (ending === "second Stop") {
+          retries.push(
+            {
+              type: "expect_outbound",
+              label: "second Stop",
+              frame: { id: 21, method: "turn/interrupt", params: child },
+            },
+            refused(21),
+            {
+              type: "expect_outbound",
+              label: "second terminal stop",
+              frame: { id: 22, method: "thread/backgroundTerminals/terminate", params: terminal },
+            },
+            {
+              type: "emit_inbound",
+              label: "terminal stopped",
+              frame: { id: 22, result: { terminated: true } },
+            },
+          );
+        }
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
             scenario: "overloaded-stop-finished-root",
@@ -14071,13 +14095,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               ...entries.slice(0, response),
               target === "root" ? refused(4) : entries[response]!,
               entries[response + 1]!,
-              target === "child" ? refused(5) : entries[response + 2]!,
+              target === "child"
+                ? refused(5)
+                : ending === "child rejected"
+                  ? {
+                      type: "emit_inbound",
+                      label: "child rejected",
+                      frame: {
+                        id: 5,
+                        error: { code: -32_600, message: "no active turn to interrupt" },
+                      },
+                    }
+                  : entries[response + 2]!,
               ...entries.slice(response + 3, rootCompletionIndex),
-              target === "child" ? rootEnd : childEnd,
+              ...(ending === "child rejected" ? [] : [target === "child" ? rootEnd : childEnd]),
               ...retries,
               {
                 ...(target === "child" ? childEnd : rootEnd),
-                afterMs: endsAfterDeadline ? 1500 : 500,
+                afterMs: endsAfterDeadline && ending !== "second Stop" ? 1500 : 500,
               },
               ...entries.slice(rootCompletionIndex + 2),
             ],
@@ -14111,14 +14146,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               event.turnItem.status === "running",
           ),
         );
+        const stopInput = {
+          providerThread: harness.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeTurnId: INTERRUPT_NATIVE_TURN,
+          }),
+          requestRuntimeRestart: true,
+        };
         const stopping = yield* harness.runtime
-          .interruptTurn({
-            providerThread: harness.providerThread,
-            providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
-              driver: CodexAdapterV2.CODEX_DRIVER_KIND,
-              nativeTurnId: INTERRUPT_NATIVE_TURN,
-            }),
-          })
+          .interruptTurn(stopInput)
           .pipe(Effect.timeoutOption("15 seconds"), Effect.forkScoped);
         yield* Deferred.await(busy);
         yield* TestClock.adjust((attempts - 1) * 1000 + 500);
@@ -14126,16 +14163,27 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.deepEqual(requests, [
           root,
           child,
-          { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
+          terminal,
           ...Array.from({ length: attempts - 1 }, () => overloaded),
         ]);
         assert.equal(Option.isNone(yield* Fiber.join(stopping)), endsAfterDeadline);
         if (endsAfterDeadline) {
           assert.isEmpty(harness.terminalEvents());
           assert.isTrue(yield* harness.hasPendingBackgroundWork);
-          yield* TestClock.adjust("500 millis");
+          if (ending === "second Stop") {
+            const retry = yield* harness.runtime.interruptTurn(stopInput).pipe(Effect.forkScoped);
+            yield* TestClock.adjust("100 millis");
+            assert.deepEqual(requests.slice(-2), [child, terminal]);
+            assert.isEmpty(harness.terminalEvents());
+            assert.isTrue(yield* harness.hasPendingBackgroundWork);
+            yield* TestClock.adjust("400 millis");
+            yield* Fiber.join(retry);
+          } else {
+            yield* TestClock.adjust("500 millis");
+          }
         }
         yield* harness.awaitTerminal(1);
+        assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
       }).pipe(
         Effect.scoped,

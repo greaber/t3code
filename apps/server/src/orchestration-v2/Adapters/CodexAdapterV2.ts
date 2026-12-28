@@ -11443,12 +11443,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   );
               }
               const { turnInput, goalTurns } = yield* resolveGoalStopTarget(requestedInput);
-              const [activeTurnContexts, settledTurnContexts] =
+              const [activeTurnContexts, settledTurnContexts, deferredRoot] =
                 yield* turnTerminalizationPermit.withPermits(1)(
                   Effect.gen(function* () {
+                    // A second Stop still targets the children while their parent's terminal waits.
+                    const deferred = yield* Ref.get(deferredRootTerminals);
                     return [
                       Array.from((yield* Ref.get(activeTurns)).values()),
                       Array.from((yield* Ref.get(settledTurns)).values()),
+                      Array.from(deferred.values()).find(
+                        ({ context }) => context.providerTurnId === turnInput.providerTurnId,
+                      )?.context,
                     ] as const;
                   }),
                 );
@@ -11465,6 +11470,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 new Set([
                   ...(activeTurn === undefined ? [] : [activeTurn]),
                   ...(startingRetry === undefined ? [] : [startingRetry]),
+                  ...(deferredRoot === undefined ? [] : [deferredRoot]),
                   ...goalTurns,
                 ]),
               );
@@ -11494,10 +11500,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const interruptTargets: Array<{
                 readonly context: ActiveCodexTurnContext;
                 readonly completion: Deferred.Deferred<void, never>;
+                readonly joined: boolean;
               }> = [];
               const trackedInterruptNativeTurnIds = new Set<string>();
               const awaitingInterrupt = new Set<ActiveCodexTurnContext>();
-              let joinedPendingStop = false;
               // Untraced: runs once per lineage turn inside the interruptTurn span.
               const trackInterruptTarget = Effect.fnUntraced(function* (
                 context: ActiveCodexTurnContext,
@@ -11510,11 +11516,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     ? [fresh, new Map(current).set(context.nativeTurnId, fresh)]
                     : [pending, current];
                 });
-                joinedPendingStop ||= completion !== fresh;
                 yield* Ref.update(interruptingNativeTurns, (current) =>
                   new Set(current).add(context.nativeTurnId),
                 );
-                const target = { context, completion };
+                const target = { context, completion, joined: completion !== fresh };
                 interruptTargets.push(target);
                 trackedInterruptNativeTurnIds.add(context.nativeTurnId);
                 awaitingInterrupt.add(context);
@@ -11559,9 +11564,45 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 context,
                 completion,
               }: (typeof interruptTargets)[number]) {
+                if (context.turnRetryPending !== undefined) {
+                  yield* finalizeCodexTurn({
+                    context,
+                    nativeTurnId: context.nativeTurnId,
+                    status: "interrupted",
+                    completedAt: yield* DateTime.now,
+                  });
+                  return;
+                }
+                // Null start timestamps ACK queued turns; interruption must wait for turn/started.
+                if (context.nativeStartReady !== undefined) {
+                  const ready = yield* Deferred.await(context.nativeStartReady).pipe(
+                    Effect.timeoutOption("10 seconds"),
+                  );
+                  if (Option.isNone(ready)) {
+                    return yield* toProtocolError(
+                      "Codex did not start the queued turn within 10 seconds; Stop could not be delivered.",
+                    );
+                  }
+                }
                 yield* Effect.raceFirst(requestTurnInterrupt(context), Deferred.await(completion));
                 awaitingInterrupt.delete(context);
               });
+
+              // A child can reject Stop while its parent is retrying. Collect failures only
+              // after every request has finished, preserving the caller's deadline.
+              const interruptTrackedTurns = (targets: typeof interruptTargets) =>
+                Effect.validate(
+                  targets,
+                  (target) =>
+                    interruptTrackedTurn(target).pipe(
+                      Effect.tapError(() =>
+                        Effect.sync(() => {
+                          if (!target.joined) awaitingInterrupt.delete(target.context);
+                        }),
+                      ),
+                    ),
+                  { concurrency: "unbounded", discard: true },
+                ).pipe(Effect.mapError(([first]) => first));
 
               const finalizeRemainingInterruptLineage = Effect.gen(function* () {
                 while (true) {
@@ -11584,10 +11625,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     return;
                   }
                   if (newlyDiscovered.length > 0) {
-                    const completed = yield* Effect.forEach(newlyDiscovered, interruptTrackedTurn, {
-                      concurrency: "unbounded",
-                      discard: true,
-                    }).pipe(Effect.timeoutOption("10 seconds"));
+                    const completed = yield* interruptTrackedTurns(newlyDiscovered).pipe(
+                      Effect.timeoutOption("10 seconds"),
+                    );
                     if (Option.isNone(completed)) {
                       yield* Effect.logWarning(
                         "orchestration-v2.codex-remaining-lineage-interrupt-timeout",
@@ -11752,32 +11792,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unconfirmed = yield* Effect.gen(function* () {
                 // A busy parent can spend the entire Stop deadline retrying. Its children and
                 // terminals must receive their own requests without waiting behind it.
-                const interrupts = interruptTargets.map((target) =>
-                  Effect.gen(function* () {
-                    const { context } = target;
-                    if (context.turnRetryPending !== undefined) {
-                      yield* finalizeCodexTurn({
-                        context,
-                        nativeTurnId: context.nativeTurnId,
-                        status: "interrupted",
-                        completedAt: yield* DateTime.now,
-                      });
-                      return;
-                    }
-                    // Null start timestamps ACK queued turns; interruption must wait for turn/started.
-                    if (context.nativeStartReady !== undefined) {
-                      const ready = yield* Deferred.await(context.nativeStartReady).pipe(
-                        Effect.timeoutOption("10 seconds"),
-                      );
-                      if (Option.isNone(ready)) {
-                        return yield* toProtocolError(
-                          "Codex did not start the queued turn within 10 seconds; Stop could not be delivered.",
-                        );
-                      }
-                    }
-                    yield* interruptTrackedTurn(target);
-                  }),
-                );
                 const waitForCompletion = Effect.forEach(
                   interruptTargets,
                   (target) => Deferred.await(target.completion),
@@ -11785,9 +11799,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ).pipe(Effect.timeoutOption(CODEX_STOP_CONFIRM_TIMEOUT_MS));
                 const [completed] = yield* Effect.all(
                   [
-                    Effect.all(interrupts, { concurrency: "unbounded", discard: true }).pipe(
-                      Effect.andThen(waitForCompletion),
-                    ),
+                    interruptTrackedTurns(interruptTargets).pipe(Effect.andThen(waitForCompletion)),
                     terminateTrackedTerminals(interruptTargets),
                   ],
                   { concurrency: "unbounded" },
@@ -11815,7 +11827,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   );
                   // Neither a caller's deadline nor a failed retry of a pending Stop confirms
                   // that the turn ended.
-                  return Cause.hasInterruptsOnly(exit.cause) || joinedPendingStop
+                  return Cause.hasInterruptsOnly(exit.cause) ||
+                    interruptTargets.some((target) => target.joined)
                     ? Effect.flatMap(deferToUnconfirmedTurns, (deferred) =>
                         deferred ? Effect.void : abandon,
                       )
