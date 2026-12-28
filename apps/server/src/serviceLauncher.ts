@@ -339,6 +339,7 @@ async function serviceLogPath(
 
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
+const RETIRED_DATABASE = "retired";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
@@ -730,6 +731,7 @@ async function backupDatabaseOnce(
 // The original empty marker means a restore may be incomplete. A nonempty one
 // means another server took ownership and this snapshot must never go live.
 async function databaseRestoreState(backupDir: string) {
+  if (await pathExists(NodePath.join(backupDir, RETIRED_DATABASE))) return "superseded";
   try {
     const marker = await NodeFSP.stat(NodePath.join(backupDir, RESTORE_MARKER));
     return marker.size === 0 ? "pending" : "superseded";
@@ -744,8 +746,21 @@ async function markDatabaseRestore(
   state: "pending" | "superseded",
 ): Promise<void> {
   const current = await databaseRestoreState(backupDir);
-  if (current === "superseded" && state === "pending") {
-    throw new Error(`Refusing to restore a superseded database backup at ${backupDir}.`);
+  if (current === "superseded") {
+    if (state === "pending") {
+      throw new Error(`Refusing to restore a superseded database backup at ${backupDir}.`);
+    }
+    return;
+  }
+  if (current === undefined && state === "superseded") {
+    // The parent could not grow to hold a longer name. Retire the existing
+    // entry inside this backup without allocating a marker inode.
+    await NodeFSP.rename(
+      databaseBackupFile(backupDir, ""),
+      NodePath.join(backupDir, RETIRED_DATABASE),
+    );
+    await syncDirectory(backupDir);
+    return;
   }
   const marker = await NodeFSP.open(
     NodePath.join(backupDir, RESTORE_MARKER),
@@ -2079,17 +2094,39 @@ export class Launcher {
     // also be the only complete copy after an interrupted restore.
     const saved = `${backup}.superseded-${NodeCrypto.randomUUID()}`;
     try {
-      await markDatabaseRestore(backup, "superseded");
+      // A completed trial backup may have no marker. Moving the directory
+      // can still succeed when there are no inodes to create one.
       await NodeFSP.rename(backup, saved);
     } catch (error) {
       if (!isOutOfSpace(error)) throw error;
       // Even if this owner exits before the retry, its writes must survive.
+      try {
+        await markDatabaseRestore(backup, "superseded");
+      } catch (cause) {
+        if (!isOutOfSpace(cause)) throw cause;
+        this.#log(
+          `[service-launcher] Cannot mark ${backup} as superseded. Free space before stopping the launcher.\n`,
+        );
+      }
       this.#waitForDiskSpace("No room to set aside the superseded database backup.", () =>
         this.#yieldRollbackToOwner(backup),
       );
       return;
     }
     await syncDirectory(NodePath.dirname(saved));
+    // Reunite the preserved database with its WAL for manual recovery.
+    const retired = NodePath.join(saved, RETIRED_DATABASE);
+    const original = databaseBackupFile(saved, "");
+    if ((await pathExists(retired)) && !(await pathExists(original))) {
+      try {
+        await NodeFSP.rename(retired, original);
+        await syncDirectory(saved);
+      } catch (error) {
+        this.#log(
+          `[service-launcher] Check the preserved database filename in ${saved} before recovery: ${String(error)}\n`,
+        );
+      }
+    }
     this.#log(`[service-launcher] Preserved the superseded database backup at ${saved}.\n`);
     await this.#idleWhileStateDirOwned();
   }

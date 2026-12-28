@@ -2037,6 +2037,55 @@ process.send("ready");
     }),
   );
 
+  it.effect.each(["move", "quota"] as const)(
+    "sets aside an unmarked backup without a new inode on %s",
+    (result) =>
+      Effect.gen(function* () {
+        const { fs, path, root, dbPath, backup, backupRoot, start, pending } = yield* rollbackHome;
+        yield* fs.remove(path.join(root, "runtime", "versions", pending.update.targetVersion), {
+          recursive: true,
+        });
+        yield* fs.makeDirectory(backup, { recursive: true });
+        yield* fs.writeFileString(path.join(backup, "database"), "before trial");
+        using owner = new NodeSqlite.DatabaseSync(
+          path.join(root, "userdata", "server-owner.sqlite"),
+        );
+        owner.exec("BEGIN EXCLUSIVE");
+        yield* fs.writeFileString(dbPath, "written by new owner");
+        const open = NodeFSP.open;
+        const noInodes = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
+          if (file === path.join(backup, ".restore-pending")) {
+            throw Object.assign(new Error("no free inodes"), { code: "ENOSPC" });
+          }
+          return open(file, flags, mode);
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => noInodes.mockRestore()));
+        if (result === "quota") {
+          const move = vi
+            .spyOn(NodeFSP, "rename")
+            .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
+          yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
+        }
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { first } = yield* start;
+            assert.equal(yield* first, result === "quota" ? "waiting" : "idle");
+            owner.close();
+          }),
+        );
+        noInodes.mockRestore();
+        const { first } = yield* start;
+        assert.equal(yield* first, result === "quota" ? "idle" : "ready");
+        assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
+        const saved = yield* fs.readDirectory(backupRoot);
+        assert.equal(saved.length, 1);
+        assert.equal(
+          yield* fs.readFileString(path.join(backupRoot, saved[0]!, "database")),
+          "before trial",
+        );
+      }),
+  );
+
   it.effect.each(["retry", "restart"] as const)(
     "does not restore an interrupted rollback over a new owner's writes after %s",
     (action) =>
