@@ -3,12 +3,18 @@ import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { onlyProxyChanged, socketCommand, socketProxy } from "./sshConnect.ts";
+import {
+  onlyProxyChanged,
+  socketCommand,
+  socketFailureMessage,
+  socketProxy,
+} from "./sshConnect.ts";
 
 const helper = "/Applications/T3 Code (Beta).app/Contents/Resources/t3-ssh-connect";
 const direct = `hostname 192.0.2.1
 port 2222
 addressfamily any
+ipqos ef cs0
 controlmaster true
 connectionattempts 1
 tcpkeepalive yes
@@ -25,11 +31,20 @@ sendenv LC_*
 `;
 
 describe("SSH socket handoff", () => {
+  it("shows the network failure without obscuring unrelated SSH diagnostics", () => {
+    const timeout = "connect to host 192.0.2.1 port 22: Connection timed out";
+    const diagnostic = "mm_receive_fd: recvmsg: expected received 1 got 0";
+    assert.equal(socketFailureMessage(`${timeout}\n${diagnostic}\r\n`), timeout);
+    assert.equal(socketFailureMessage(diagnostic), diagnostic);
+    const refusal = "REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.";
+    assert.equal(socketFailureMessage(refusal), refusal);
+  });
+
   it("uses the effective address, port and address family", () => {
-    assert.equal(socketCommand(direct, helper), `"${helper}" 192.0.2.1 2222 any`);
+    assert.equal(socketCommand(direct, helper), `"${helper}" 192.0.2.1 2222 any ef`);
     assert.equal(
       socketCommand(direct.replace("192.0.2.1", "2001:db8::1").replace("any", "inet6"), helper),
-      `"${helper}" 2001:db8::1 2222 inet6`,
+      `"${helper}" 2001:db8::1 2222 inet6 ef`,
     );
   });
 
@@ -40,6 +55,7 @@ describe("SSH socket handoff", () => {
       "bindaddress 192.0.2.2",
       "bindinterface en0",
       "addressfamily unknown",
+      "ipqos cs4 cs1",
       "connectionattempts 2",
       "tcpkeepalive no",
       "checkhostip yes",
@@ -72,7 +88,7 @@ describe("SSH socket handoff", () => {
   });
 
   it("accepts only the two intended changes after the second configuration check", () => {
-    const command = `"${helper}" 192.0.2.1 2222 any`;
+    const command = `"${helper}" 192.0.2.1 2222 any ef`;
     const after =
       direct.replace("proxyusefdpass no", "proxyusefdpass yes") + `proxycommand ${command}\n`;
     assert.isTrue(onlyProxyChanged(direct, after, command));
@@ -105,13 +121,13 @@ describe("SSH socket handoff", () => {
         ];
         yield* fs.writeFileString(
           config,
-          "Host test-alias\n  HostName 127.0.0.1\n  Port 2222\n  CheckHostIP no\n",
+          "Host test-alias\n  HostName 127.0.0.1\n  Port 2222\n  CheckHostIP no\n  IPQoS none\n",
         );
         assert.deepEqual(yield* socketProxy("/usr/bin/ssh", args), [
           "-o",
           "ProxyUseFdpass=yes",
           "-o",
-          'ProxyCommand="/usr/bin/ssh" 127.0.0.1 2222 any',
+          'ProxyCommand="/usr/bin/ssh" 127.0.0.1 2222 any none',
         ]);
         yield* fs.writeFileString(config, `Match exec "touch ${marker}"\n  ProxyJump custom\n`);
         assert.isUndefined(yield* socketProxy("/usr/bin/ssh", args));

@@ -40,7 +40,7 @@ import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as SshAuth from "./auth.ts";
-import { socketProxy } from "./sshConnect.ts";
+import { socketFailureMessage, socketProxy } from "./sshConnect.ts";
 import {
   baseSshArgs,
   buildSshHostSpecEffect,
@@ -1891,7 +1891,7 @@ const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input
         exitCode,
         stderr,
         message: normalizeSshErrorMessage(
-          stderr,
+          proxy ? socketFailureMessage(stderr) : stderr,
           `${label} exited unexpectedly for ${input.target.alias} (exit ${exitCode}).`,
         ),
       });

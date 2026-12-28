@@ -6,6 +6,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { parseSshConfigOutput } from "./command.ts";
 
+// ssh adds descriptor-transfer diagnostics after the actual connection error.
+export function socketFailureMessage(stderr: string): string {
+  return stderr.match(/^(?:connect to host |Could not resolve hostname ).+$/mu)?.[0] ?? stderr;
+}
+
 // OpenSSH expands percent tokens and passes ProxyCommand to a shell. Only
 // interpolate plain arguments, including when the app is installed under a path with spaces.
 export function socketCommand(config: string, helper: string): string | undefined {
@@ -13,6 +18,7 @@ export function socketCommand(config: string, helper: string): string | undefine
   const host = values.get("hostname") ?? "";
   const port = values.get("port") ?? "";
   const family = values.get("addressfamily") ?? "";
+  const qos = values.get("ipqos")?.split(" ")[0] ?? "";
   const off = (key: string) => ["no", "false"].includes(values.get(key) ?? "");
   if (
     !/^\/[a-zA-Z0-9._+() /-]+$/u.test(helper) ||
@@ -20,6 +26,7 @@ export function socketCommand(config: string, helper: string): string | undefine
     !/^[1-9]\d{0,4}$/u.test(port) ||
     Number(port) > 65535 ||
     !["any", "inet", "inet6"].includes(family) ||
+    !["none", "cs0", "af21", "ef"].includes(qos) ||
     !["true", "yes"].includes(values.get("controlmaster") ?? "") ||
     values.get("connectionattempts") !== "1" ||
     values.get("tcpkeepalive") !== "yes" ||
@@ -37,7 +44,7 @@ export function socketCommand(config: string, helper: string): string | undefine
     /^sendenv (?:SHELL|S?H?E?L?L?[?*])/mu.test(config)
   )
     return undefined;
-  return `"${helper}" ${host} ${port} ${family}`;
+  return `"${helper}" ${host} ${port} ${family} ${qos}`;
 }
 
 export function onlyProxyChanged(before: string, after: string, command: string): boolean {
