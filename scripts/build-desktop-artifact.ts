@@ -997,6 +997,8 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/resources/browser-secret/**/*",
   "!apps/desktop/prod-resources/browser-secret",
   "!apps/desktop/prod-resources/browser-secret/**/*",
+  "!apps/desktop/resources/t3-ssh-connect",
+  "!apps/desktop/prod-resources/t3-ssh-connect",
   "!apps/desktop/prod-resources/apple-speech",
   "!apps/desktop/prod-resources/apple-speech/**/*",
   "!apps/desktop/prod-resources/windows-server",
@@ -2857,6 +2859,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
+      ...(platform === "win"
+        ? []
+        : [{ from: "apps/desktop/prod-resources/t3-ssh-connect", to: "t3-ssh-connect" }]),
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
@@ -3892,6 +3897,30 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     arch: options.arch,
     verbose: options.verbose,
   });
+  if (options.platform !== "win") {
+    const compiler = (yield* HostProcess.Environment).CC || "cc";
+    const archFlags =
+      options.platform === "mac"
+        ? (options.arch === "universal"
+            ? ["arm64", "x86_64"]
+            : [options.arch === "arm64" ? "arm64" : "x86_64"]
+          ).flatMap((arch) => ["-arch", arch])
+        : [];
+    yield* runCommand(
+      ChildProcess.make(compiler, [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        ...archFlags,
+        path.join(repoRoot, "native/ssh-connect/main.c"),
+        "-o",
+        path.join(stageResourcesDir, "t3-ssh-connect"),
+      ]),
+      { label: "build SSH connection helper", verbose: options.verbose },
+    );
+  }
   yield* stageAppleSpeech({
     repoRoot,
     stageResourcesDir,

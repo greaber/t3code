@@ -126,6 +126,9 @@ const layerDesktopSshEnvironment = Layer.unwrap(
         ),
       ),
       controlSocketDirectory: environment.path.join(environment.stateDir, "ssh-control"),
+      ...(environment.isPackaged && environment.platform !== "win32"
+        ? { socketHelper: environment.path.join(environment.resourcesPath, "t3-ssh-connect") }
+        : {}),
     });
   }),
 );
