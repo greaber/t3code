@@ -5,6 +5,7 @@ import { isLocalLoopbackHost, normalizeHostname } from "@t3tools/shared/hostClas
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -82,6 +83,15 @@ export class TailscaleCommandSpawnError extends Schema.TaggedError<TailscaleComm
     cause: Schema.Defect(),
   },
 ) {
+  get missingCli(): boolean {
+    // Node throws ENOTDIR, outside the spawner's error mapping, when PATH ends in a file.
+    const { cause } = this;
+    return (
+      (PlatformError.isPlatformError(cause) && cause.reason._tag === "NotFound") ||
+      (cause instanceof Error && "code" in cause && cause.code === "ENOTDIR")
+    );
+  }
+
   override get message(): string {
     return `Failed to spawn tailscale ${this.subcommand}.`;
   }

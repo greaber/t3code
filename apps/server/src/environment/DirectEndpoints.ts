@@ -236,7 +236,9 @@ export const make = Effect.gen(function* () {
       return (yield* checkTailscaleHttpsEndpoint({ baseUrl, environmentId })) ? baseUrl : null;
     }).pipe(
       // Without a CLI, a loopback-only host must still withdraw old LAN addresses.
-      Effect.catchTags({ TailscaleCommandSpawnError: () => Effect.succeed(null) }),
+      Effect.catchTags({
+        TailscaleCommandSpawnError: (error) => Effect.succeed(error.missingCli ? null : undefined),
+      }),
       Effect.orElseSucceed(() => undefined),
       Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
       Effect.map(Option.getOrUndefined),

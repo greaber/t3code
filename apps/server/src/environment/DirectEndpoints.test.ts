@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
@@ -538,30 +539,33 @@ describe("DirectEndpoints Tailscale Serve", () => {
   );
 
   effectIt.effect.each([
-    ["0.0.0.0", undefined],
-    // A loopback listener needs neither a LAN address nor a proxy when the CLI is absent.
-    [undefined, []],
-  ] as const)(
-    "reports only known addresses on %s without a CLI or interface list",
-    ([host, expected]) =>
-      Effect.gen(function* () {
-        const service = yield* DirectEndpoints.make.pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              layerServeConfig(host),
-              NodeFileSystem.layer,
-              Layer.succeed(
-                ChildProcessSpawner.ChildProcessSpawner,
-                ChildProcessSpawner.make(() => Effect.die("no process can start")),
+    ["0.0.0.0", "NotFound", undefined],
+    ["127.0.0.1", "NotFound", []],
+    ["127.0.0.1", "PermissionDenied", undefined],
+    ["127.0.0.1", "Busy", undefined],
+  ] as const)("reports only known addresses when spawning fails (%s)", ([host, tag, expected]) =>
+    Effect.gen(function* () {
+      const service = yield* DirectEndpoints.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerServeConfig(host),
+            NodeFileSystem.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.fail(
+                  PlatformError.systemError({ _tag: tag, module: "ChildProcess", method: "spawn" }),
+                ),
               ),
-              layerServeProbe(200),
             ),
+            layerServeProbe(200),
           ),
-          Effect.provideService(HostProcess.Platform, "linux"),
-        );
-        expect(yield* service.resolveAvailable()).toBeUndefined();
-        expect(yield* service.resolve()).toEqual(expected);
-      }),
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+      expect(yield* service.resolveAvailable()).toBeUndefined();
+      expect(yield* service.resolve()).toEqual(expected);
+    }),
   );
 
   effectIt.effect("keeps a bound LAN address when the Tailscale CLI stalls", () =>
