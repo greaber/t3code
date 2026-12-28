@@ -58,6 +58,7 @@ const TERMINATE_GRACE_MS = 5_000;
 // Keep SQLite startup and journaling from turning a full filesystem into a restart loop.
 const MIN_SERVICE_START_FREE_BYTES = 64 * 1024 ** 2;
 const DISK_SPACE_RETRY_MS = 30_000;
+const MAX_RESTORE_RETRY_MS = 5 * 60_000;
 // A CLI command that has the database open finishes within the busy timeout servers use.
 const DATABASE_LOCK_WAIT_MS = 5_000;
 // A replacement started by a handoff waits up to two minutes for the stopping launcher.
@@ -926,6 +927,11 @@ async function restoreDatabaseBackup(
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget, "trial");
   if (lock !== "busy") {
+    let copyingMain = false;
+    const copyMain = async () => {
+      copyingMain = true;
+      await copyDatabaseFile(mainBackup, mainTarget);
+    };
     const copyWal = async () => {
       if (!(await pathExists(walBackup))) return;
       await copyDatabaseFile(walBackup, `${mainTarget}-wal`);
@@ -943,7 +949,7 @@ async function restoreDatabaseBackup(
       if (lock === undefined) {
         // SQLite could not take a lock (not a database, a full disk), and nothing shows another
         // process: copy in place as before. The rename below needs room for a second copy.
-        await copyDatabaseFile(mainBackup, mainTarget);
+        await copyMain();
         await copyWal();
       } else {
         // The main file goes last: a copy that falls back to this process closes a descriptor
@@ -953,8 +959,16 @@ async function restoreDatabaseBackup(
         // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
         if (process.platform !== "darwin") await runCp(["/dev/null", mainTarget]);
         await copyWal();
-        await copyDatabaseFile(mainBackup, mainTarget);
+        await copyMain();
       }
+    } catch (error) {
+      // Either file can fit on its own and then starve the retry of space.
+      // Keep the marked backup and the target inode, including any hard links.
+      if (isOutOfSpace(error)) {
+        await removeSidecars().catch(() => undefined);
+        if (copyingMain) await NodeFSP.truncate(mainTarget, 0).catch(() => undefined);
+      }
+      throw error;
     } finally {
       lock?.();
     }
@@ -1492,7 +1506,11 @@ export class Launcher {
     return true;
   }
 
-  #waitForDiskSpace(reason: string, retry: () => Promise<void>): void {
+  #waitForDiskSpace(
+    reason: string,
+    retry: () => Promise<void>,
+    { retryMs = DISK_SPACE_RETRY_MS, requireStartupSpace = true } = {},
+  ): void {
     // A stop during the probe or the restore must not arm a retry that outlives it.
     if (this.#stopRequested) return;
     this.#clearTimer();
@@ -1502,13 +1520,14 @@ export class Launcher {
       () =>
         this.#enqueue(async () => {
           if (this.#timer !== timer || this.#child !== null || this.#stopping) return;
-          if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) return;
+          if (requireStartupSpace && (await this.#serviceStartDiskSpaceBlocker()) !== undefined)
+            return;
           if (this.#stopRequested) return;
           this.#clearTimer();
           await this.#claimServing();
           await retry();
         }),
-      DISK_SPACE_RETRY_MS,
+      retryMs,
     );
     this.#timer = timer;
   }
@@ -1517,6 +1536,16 @@ export class Launcher {
     const release = await acquireServiceSelectionLock(this.#statePath);
     try {
       const selected = await readServiceState(this.#statePath);
+      // A rollback can run out of space syncing the directory after the rename.
+      if (
+        this.#state.update?.status === "pending" &&
+        (next.update?.status === "rolled-back" || next.update?.status === "failed") &&
+        NodeUtil.isDeepStrictEqual(selected, next)
+      ) {
+        await syncDirectory(NodePath.dirname(this.#statePath));
+        this.#state = next;
+        return;
+      }
       // Local installs replace the selection and clear its update record. An old
       // launcher must not restore its own selection when asked to update again.
       if (
@@ -2070,6 +2099,7 @@ export class Launcher {
     status: "rolled-back" | "failed",
     reason: string,
     child?: ManagedChild,
+    retryMs = DISK_SPACE_RETRY_MS,
   ): Promise<void> {
     if (child !== undefined) {
       this.#child = null;
@@ -2079,30 +2109,56 @@ export class Launcher {
     await stagedRestorePath(pending)
       .then(removeStagedRestore)
       .catch(() => undefined);
-    const retry = () => this.#returnToPrevious(pending, status, reason);
     try {
       if (!(await this.#reserveRollback(pending))) {
         return this.#yieldRollbackToOwner(databaseBackupDir(this.#baseDir, pending.id));
       }
-      if (await this.#deferForDiskSpace(retry)) return;
+      if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+        return;
       await restoreDatabaseBackup(this.#baseDir, pending);
     } catch (error) {
       if (!isOutOfSpace(error)) throw error;
       this.#waitForDiskSpace(
         `No room to restore the database after a failed update: ${error instanceof Error ? error.message : String(error)}.`,
-        retry,
+        // A cross-volume copy may fill the disk even after the capacity probe passes.
+        () =>
+          this.#returnToPrevious(
+            pending,
+            status,
+            reason,
+            undefined,
+            Math.min(2 * retryMs, MAX_RESTORE_RETRY_MS),
+          ),
+        { retryMs },
       );
       return;
     }
-    const outcome = terminalUpdate({ pending, status, reason });
+    await this.#finishRollback(terminalUpdate({ pending, status, reason }));
+  }
+
+  async #finishRollback(
+    outcome: Exclude<ServiceUpdateRecord, PendingServiceUpdate>,
+  ): Promise<void> {
     const next: ServiceState = {
       ...this.#state,
-      activeVersion: pending.fromVersion,
+      activeVersion: outcome.fromVersion,
       update: outcome,
     };
-    await this.#selectState(next);
+    try {
+      await this.#selectState(next);
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      // Only the selection is outstanding. Removing the backup after that
+      // small write can itself free the space needed to start the server.
+      this.#waitForDiskSpace(
+        "No room to save the rollback result.",
+        () => this.#finishRollback(outcome),
+        { requireStartupSpace: false },
+      );
+      return;
+    }
     this.#releaseRollbackLock();
-    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    await discardDatabaseBackup(this.#baseDir, outcome.id).catch(() => undefined);
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
     } finally {
