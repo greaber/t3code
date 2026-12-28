@@ -976,9 +976,12 @@ async function restoreDatabaseBackup(
         await copyWal();
         await copyMain();
       }
+      // Flush last. Closing this descriptor can release SQLite's lock, and
+      // delayed allocation can still report a full disk at this point.
+      await syncFile(mainTarget);
     } catch (error) {
       // Either file can fit on its own and then starve the retry of space.
-      // Keep the marked backup and the target inode, including any hard links.
+      // Truncate only if the failed copy left its destination in place.
       if (isOutOfSpace(error)) {
         await removeSidecars().catch(() => undefined);
         if (copyingMain) await NodeFSP.truncate(mainTarget, 0).catch(() => undefined);
@@ -987,7 +990,6 @@ async function restoreDatabaseBackup(
     } finally {
       lock?.();
     }
-    await syncFile(mainTarget);
     for (const directory of directories) await syncDirectory(directory);
     return;
   }
@@ -2113,7 +2115,19 @@ export class Launcher {
       );
       return;
     }
-    await syncDirectory(NodePath.dirname(saved));
+    await this.#finishSettingAsideBackup(saved);
+  }
+
+  async #finishSettingAsideBackup(saved: string): Promise<void> {
+    try {
+      await syncDirectory(NodePath.dirname(saved));
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      this.#waitForDiskSpace("No room to sync the preserved backup directory.", () =>
+        this.#finishSettingAsideBackup(saved),
+      );
+      return;
+    }
     // Reunite the preserved database with its WAL for manual recovery.
     const retired = NodePath.join(saved, RETIRED_DATABASE);
     const original = databaseBackupFile(saved, "");
@@ -2146,11 +2160,17 @@ export class Launcher {
     await stagedRestorePath(pending)
       .then(removeStagedRestore)
       .catch(() => undefined);
+    // An interrupted copy can itself occupy the space needed for startup.
+    // The restore accounts for those bytes and #startChild still checks free space.
+    const interrupted = reason === "rollback-interrupted";
     try {
       if (!(await this.#reserveRollback(pending))) {
         return this.#yieldRollbackToOwner(databaseBackupDir(this.#baseDir, pending.id));
       }
-      if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+      if (
+        !interrupted &&
+        (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+      )
         return;
       await restoreDatabaseBackup(this.#baseDir, pending);
     } catch (error) {
@@ -2166,7 +2186,7 @@ export class Launcher {
             undefined,
             Math.min(2 * retryMs, MAX_RESTORE_RETRY_MS),
           ),
-        { retryMs },
+        { retryMs, requireStartupSpace: !interrupted },
       );
       return;
     }

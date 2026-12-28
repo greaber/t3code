@@ -2037,7 +2037,7 @@ process.send("ready");
     }),
   );
 
-  it.effect.each(["move", "quota"] as const)(
+  it.effect.each(["move", "quota", "directory sync"] as const)(
     "sets aside an unmarked backup without a new inode on %s",
     (result) =>
       Effect.gen(function* () {
@@ -2053,11 +2053,19 @@ process.send("ready");
         owner.exec("BEGIN EXCLUSIVE");
         yield* fs.writeFileString(dbPath, "written by new owner");
         const open = NodeFSP.open;
+        let failSync = result === "directory sync";
         const noInodes = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
           if (file === path.join(backup, ".restore-pending")) {
             throw Object.assign(new Error("no free inodes"), { code: "ENOSPC" });
           }
-          return open(file, flags, mode);
+          const handle = await open(file, flags, mode);
+          if (failSync && file === backupRoot) {
+            failSync = false;
+            vi.spyOn(handle, "sync").mockRejectedValueOnce(
+              Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }),
+            );
+          }
+          return handle;
         });
         yield* Effect.addFinalizer(() => Effect.sync(() => noInodes.mockRestore()));
         if (result === "quota") {
@@ -2068,9 +2076,13 @@ process.send("ready");
         }
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const { first } = yield* start;
-            assert.equal(yield* first, result === "quota" ? "waiting" : "idle");
+            const { first, resumed } = yield* start;
+            assert.equal(yield* first, result === "move" ? "idle" : "waiting");
             owner.close();
+            if (result === "directory sync") {
+              yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+              assert.equal(yield* resumed, "idle");
+            }
           }),
         );
         noInodes.mockRestore();
@@ -2171,6 +2183,58 @@ process.send("ready");
         assert.equal(state.update?.status, "failed");
         assert.equal(state.activeVersion, "1.0.0");
       }),
+  );
+
+  it.effect("reclaims an interrupted copy before requiring startup space", () =>
+    Effect.gen(function* () {
+      const { fs, root, dbPath, backup, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(dbPath, "partial database");
+      const stats = yield* Effect.promise(() => NodeFSP.statfs(root));
+      const probe = vi.spyOn(NodeFSP, "statfs").mockImplementation(async () => ({
+        ...stats,
+        bavail: NodeFS.existsSync(backup) ? 0 : 1024 ** 4,
+        bsize: 1,
+      }));
+      yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
+      const { first } = yield* start;
+      assert.equal(yield* first, "ready");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.isFalse(yield* fs.exists(backup));
+    }),
+  );
+
+  it.effect("reclaims both files when the main database flush exhausts the quota", () =>
+    Effect.gen(function* () {
+      const { fs, path, dbPath, backup, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(path.join(backup, "database-wal"), "saved writes");
+      const trial = new NodeSqlite.DatabaseSync(dbPath);
+      trial.exec("CREATE TABLE trial(n INTEGER)");
+      trial.close();
+      const open = NodeFSP.open;
+      let full = true;
+      const flush = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
+        const handle = await open(file, flags, mode);
+        if (full && file === dbPath && flags === "r+") {
+          vi.spyOn(handle, "sync").mockRejectedValueOnce(
+            Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }),
+          );
+        }
+        return handle;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => flush.mockRestore()));
+      const { first, resumed } = yield* start;
+      assert.equal(yield* first, "waiting");
+      assert.equal((yield* fs.stat(dbPath)).size, 0n);
+      assert.isFalse(yield* fs.exists(dbPath + "-wal"));
+      assert.equal(yield* fs.readFileString(path.join(backup, "database-wal")), "saved writes");
+      full = false;
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      assert.equal(yield* resumed, "ready");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.equal(yield* fs.readFileString(dbPath + "-wal"), "saved writes");
+    }),
   );
 
   it.effect("frees incomplete in-place copies while waiting for room to restore the WAL", () =>
