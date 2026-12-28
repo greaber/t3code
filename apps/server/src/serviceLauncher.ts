@@ -753,8 +753,7 @@ async function markDatabaseRestore(
     return;
   }
   if (current === undefined && state === "superseded") {
-    // The parent could not grow to hold a longer name. Retire the existing
-    // entry inside this backup without allocating a marker inode.
+    // Retire the existing entry without allocating a marker inode.
     await NodeFSP.rename(
       databaseBackupFile(backupDir, ""),
       NodePath.join(backupDir, RETIRED_DATABASE),
@@ -942,6 +941,7 @@ async function restoreDatabaseBackup(
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget, "trial");
   if (lock !== "busy") {
+    let main: NodeFSP.FileHandle | undefined;
     let copyingMain = false;
     const copyMain = async () => {
       copyingMain = true;
@@ -976,19 +976,25 @@ async function restoreDatabaseBackup(
         await copyWal();
         await copyMain();
       }
-      // Flush last. Closing this descriptor can release SQLite's lock, and
-      // delayed allocation can still report a full disk at this point.
-      await syncFile(mainTarget);
+      // Closing this descriptor drops SQLite's POSIX lock. Keep it through
+      // cleanup if delayed allocation reports a full disk at sync.
+      main = await NodeFSP.open(mainTarget, "r+");
+      await main.sync();
     } catch (error) {
       // Either file can fit on its own and then starve the retry of space.
       // Truncate only if the failed copy left its destination in place.
       if (isOutOfSpace(error)) {
         await removeSidecars().catch(() => undefined);
-        if (copyingMain) await NodeFSP.truncate(mainTarget, 0).catch(() => undefined);
+        if (main) await main.truncate(0).catch(() => undefined);
+        else if (copyingMain) await NodeFSP.truncate(mainTarget, 0).catch(() => undefined);
       }
       throw error;
     } finally {
-      lock?.();
+      try {
+        await main?.close();
+      } finally {
+        lock?.();
+      }
     }
     for (const directory of directories) await syncDirectory(directory);
     return;
@@ -2097,22 +2103,22 @@ export class Launcher {
     // also be the only complete copy after an interrupted restore.
     const saved = `${backup}.superseded-${NodeCrypto.randomUUID()}`;
     try {
-      // A completed trial backup may have no marker. Moving the directory
-      // can still succeed when there are no inodes to create one.
+      // A crash before the parent sync can undo the directory move.
+      await markDatabaseRestore(backup, "superseded");
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      // A rename can still succeed when the volume refuses a marker change.
+      this.#log(
+        `[service-launcher] Cannot mark ${backup} as superseded. Trying to move it aside.\n`,
+      );
+    }
+    try {
       await NodeFSP.rename(backup, saved);
     } catch (error) {
       if (!isOutOfSpace(error)) throw error;
-      // Even if this owner exits before the retry, its writes must survive.
-      try {
-        await markDatabaseRestore(backup, "superseded");
-      } catch (cause) {
-        if (!isOutOfSpace(cause)) throw cause;
-        this.#log(
-          `[service-launcher] Cannot mark ${backup} as superseded. Free space before stopping the launcher.\n`,
-        );
-      }
-      this.#waitForDiskSpace("No room to set aside the superseded database backup.", () =>
-        this.#yieldRollbackToOwner(backup),
+      this.#waitForDiskSpace(
+        "No room to set aside the superseded database backup. Free space before stopping the launcher.",
+        () => this.#yieldRollbackToOwner(backup),
       );
       return;
     }

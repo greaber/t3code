@@ -2037,7 +2037,7 @@ process.send("ready");
     }),
   );
 
-  it.effect.each(["move", "quota", "full volume", "directory sync"] as const)(
+  it.effect.each(["move", "quota", "full volume", "directory sync", "lost rename"] as const)(
     "sets aside an unmarked backup without a new inode on %s",
     (result) =>
       Effect.gen(function* () {
@@ -2053,7 +2053,7 @@ process.send("ready");
         owner.exec("BEGIN EXCLUSIVE");
         yield* fs.writeFileString(dbPath, "written by new owner");
         const open = NodeFSP.open;
-        let failSync = result === "directory sync";
+        let failSync = result === "directory sync" || result === "lost rename";
         const noInodes = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
           if (file === path.join(backup, ".restore-pending")) {
             throw Object.assign(new Error("no free inodes"), { code: "ENOSPC" });
@@ -2069,12 +2069,17 @@ process.send("ready");
         });
         yield* Effect.addFinalizer(() => Effect.sync(() => noInodes.mockRestore()));
         if (result === "quota" || result === "full volume") {
-          const move = vi
-            .spyOn(NodeFSP, "rename")
-            .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
-          if (result === "full volume") {
-            move.mockRejectedValueOnce(Object.assign(new Error("no space"), { code: "ENOSPC" }));
-          }
+          const rename = NodeFSP.rename;
+          let full = true;
+          const move = vi.spyOn(NodeFSP, "rename").mockImplementation(async (from, to) => {
+            if (full && from === backup) {
+              full = false;
+              throw Object.assign(new Error("quota exceeded"), { code: "EDQUOT" });
+            }
+            if (full && result === "full volume" && from === path.join(backup, "database"))
+              throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+            return rename(from, to);
+          });
           yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
         }
         yield* Effect.scoped(
@@ -2097,8 +2102,16 @@ process.send("ready");
           }),
         );
         noInodes.mockRestore();
+        if (result === "lost rename") {
+          // A reboot can undo the unsynced directory move.
+          const [moved] = yield* fs.readDirectory(backupRoot);
+          yield* fs.rename(path.join(backupRoot, moved!), backup);
+        }
         const { first } = yield* start;
-        assert.equal(yield* first, result === "quota" ? "idle" : "ready");
+        assert.equal(
+          yield* first,
+          result === "quota" || result === "lost rename" ? "idle" : "ready",
+        );
         assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
         const saved = yield* fs.readDirectory(backupRoot);
         assert.equal(saved.length, 1);
@@ -2225,9 +2238,15 @@ process.send("ready");
       trial.close();
       const open = NodeFSP.open;
       let full = true;
+      let cleanAtClose = false;
       const flush = vi.spyOn(NodeFSP, "open").mockImplementation(async (file, flags, mode) => {
         const handle = await open(file, flags, mode);
         if (full && file === dbPath && flags === "r+") {
+          const close = handle.close.bind(handle);
+          vi.spyOn(handle, "close").mockImplementation(async () => {
+            cleanAtClose = (await handle.stat()).size === 0 && !NodeFS.existsSync(dbPath + "-wal");
+            await close();
+          });
           vi.spyOn(handle, "sync").mockRejectedValueOnce(
             Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }),
           );
@@ -2237,6 +2256,7 @@ process.send("ready");
       yield* Effect.addFinalizer(() => Effect.sync(() => flush.mockRestore()));
       const { first, resumed } = yield* start;
       assert.equal(yield* first, "waiting");
+      assert.isTrue(cleanAtClose);
       assert.equal((yield* fs.stat(dbPath)).size, 0n);
       assert.isFalse(yield* fs.exists(dbPath + "-wal"));
       assert.equal(yield* fs.readFileString(path.join(backup, "database-wal")), "saved writes");

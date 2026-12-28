@@ -33,9 +33,11 @@ restarts never depend on npm cache eviction or a moving tag.
    If a restore runs out of space, the launcher keeps the rollback pending and retries in process.
    Hold the serving and server ownership locks through the wait so a reconnect cannot write to
    the database about to be replaced. If a different server already owns the home on recovery,
-   move the old snapshot aside for manual recovery. A full volume may block that move. Use an
-   existing backup entry to record that the snapshot is superseded before waiting, since there
-   may be no free inodes and the other server may be gone by the next launcher start.
+   mark the old snapshot as superseded before moving it aside for manual recovery. Use an
+   existing backup entry because there may be no free inodes. A crash before the parent
+   directory sync can undo the move, and the other server may be gone by the next start.
+   If the volume refuses the marker change, still try the move. Neither operation needs
+   the full startup margin.
    Exiting on a full disk could exhaust the service manager’s restart limit.
 
 ## Client acknowledgement
