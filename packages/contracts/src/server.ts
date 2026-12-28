@@ -718,6 +718,8 @@ export type ServerDirectEndpointKind = typeof ServerDirectEndpointKind.Type;
 export const ServerDirectEndpoint = Schema.Struct({
   kind: ServerDirectEndpointKind,
   httpBaseUrl: TrimmedNonEmptyString,
+  /** A bound address discovered without a conclusive check of the HTTPS proxy. */
+  serveUnknown: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ServerDirectEndpoint = typeof ServerDirectEndpoint.Type;
 

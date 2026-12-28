@@ -10,7 +10,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
-import type { ConnectionCatalogEntry } from "./catalog.ts";
+import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
@@ -247,6 +247,261 @@ describe("ConnectionDriver", () => {
           connection.prepared,
         );
         expect(attempted).toEqual(expected);
+      }),
+  );
+
+  it.effect(
+    "avoids a new login for a refused shared session but still tries an independent route",
+    () =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const independent = sshTarget("ssh:other");
+        const target = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
+        });
+        const attempted: Array<string> = [];
+        const connected = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [ssh, independent].map((target) => ({
+              target,
+              profile: Option.none(),
+            })),
+          },
+          () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+          (route) => {
+            attempted.push(route.target._tag);
+            if (route.target === target)
+              return Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  hop: "server",
+                  via: "ssh",
+                  detail: "Revoked.",
+                }),
+              );
+            expect(route.target).toBe(independent);
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+        ).pipe(Effect.scoped);
+        expect(attempted).toEqual(["BearerConnectionTarget", "SshConnectionTarget"]);
+        expect(connected.refusedRouteIds).toEqual([target.connectionId, ssh.connectionId]);
+      }),
+  );
+
+  it.effect.each([true, false])(
+    "keeps retrying an independent session after SSH refuses (SSH first: %s)",
+    (sshFirst) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const independent = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "other",
+        });
+        const [target, alternate] = sshFirst
+          ? ([ssh, independent] as const)
+          : ([independent, ssh] as const);
+        const retry = new ConnectionTransientError({ reason: "transport", detail: "Offline." });
+        const refused = new ConnectionBlockedError({
+          reason: "authentication",
+          via: "ssh",
+          hop: "server",
+          detail: "Revoked.",
+        });
+        const error = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [{ target: alternate, profile: Option.none() }],
+          },
+          () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+          (route) => Effect.fail(route.target === ssh ? refused : retry),
+        ).pipe(Effect.scoped, Effect.flip);
+        expect(error).toBe(retry);
+      }),
+  );
+
+  it.effect.each(["responsive", "saved"] as const)(
+    "tries a silent independent route after a socket failure and shared revocation (%s)",
+    (order) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const bearer = (connectionId: string) =>
+          new BearerConnectionTarget({
+            environmentId: ssh.environmentId,
+            label: ssh.label,
+            connectionId,
+          });
+        const target = bearer("learned:desk:https://desk.tail1234.ts.net@ssh:desk");
+        const other = bearer("independent");
+        const result = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [ssh, other].map((target) => ({ target, profile: Option.none() })),
+          },
+          (route) =>
+            Effect.succeed<ConnectionDriver.RouteCheck>(
+              route.target === other ? "silent" : "answered",
+            ),
+          (route) => {
+            if (route.target === target)
+              return Effect.fail(
+                new ConnectionTransientError({ reason: "transport", detail: "Offline." }),
+              );
+            if (route.target === ssh)
+              return Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  via: "ssh",
+                  hop: "server",
+                  detail: "Revoked.",
+                }),
+              );
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+          order,
+        ).pipe(Effect.scoped, Effect.result);
+        expect(result).toMatchObject({ _tag: "Success", success: { prepared: { target: other } } });
+      }),
+  );
+
+  it.effect("clears the direct refusal when SSH renews the expired session", () =>
+    Effect.gen(function* () {
+      const ssh = sshTarget("ssh:desk");
+      const target = new BearerConnectionTarget({
+        environmentId: ssh.environmentId,
+        label: ssh.label,
+        connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
+      });
+      const result = yield* ConnectionDriver.connectOverRoutes(
+        {
+          target,
+          profile: Option.none(),
+          enabled: true,
+          alternateRoutes: [{ target: ssh, profile: Option.none() }],
+        },
+        () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+        (route) =>
+          route.target === ssh
+            ? Effect.succeed({
+                prepared: { target: ssh } as PreparedConnection,
+                session: {} as RpcSession.RpcSession,
+              })
+            : Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  hop: "server",
+                  via: "direct",
+                  detail: "Expired.",
+                }),
+              ),
+      ).pipe(Effect.scoped);
+      expect(result.refusedRouteIds).toEqual([]);
+    }),
+  );
+
+  it.effect.each(["revoked", "cancelled"] as const)(
+    "stops retries when SSH authentication is %s after a direct socket failure",
+    (reason) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const target = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
+        });
+        const refused = new ConnectionBlockedError({
+          reason: "authentication",
+          ...(reason === "revoked" ? { hop: "server" as const } : {}),
+          detail: reason,
+        });
+        const error = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [{ target: ssh, profile: Option.none() }],
+          },
+          () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+          (route) =>
+            route.target === ssh
+              ? Effect.fail(refused)
+              : Effect.fail(
+                  new ConnectionTransientError({ reason: "transport", detail: "Socket closed." }),
+                ),
+        ).pipe(Effect.scoped, Effect.flip);
+        expect(error).toBe(refused);
+      }),
+  );
+
+  it.effect.each(["ready", "silent", "socket-failed"] as const)(
+    "tries a high-latency direct route before SSH when it is %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const target = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "direct",
+        });
+        const entry = {
+          target,
+          enabled: true,
+          profile: Option.some(
+            new BearerConnectionProfile({
+              environmentId: target.environmentId,
+              label: target.label,
+              connectionId: target.connectionId,
+              httpBaseUrl: "https://desk.tail1234.ts.net:8443/",
+              wsBaseUrl: "wss://desk.tail1234.ts.net:8443/",
+            }),
+          ),
+          alternateRoutes: [{ target: ssh, profile: Option.none() }],
+        };
+        const attempted: Array<string> = [];
+        const fiber = yield* ConnectionDriver.connectOverRoutes(
+          entry,
+          (route) =>
+            route.target === ssh
+              ? Effect.succeed<ConnectionDriver.RouteCheck>("unchecked")
+              : Effect.sleep("900 millis").pipe(
+                  Effect.as<ConnectionDriver.RouteCheck>(
+                    scenario === "silent" ? "silent" : "answered",
+                  ),
+                ),
+          (route) => {
+            attempted.push(route.target === ssh ? "ssh" : "direct");
+            if (route.target === target && scenario === "socket-failed") {
+              return Effect.fail(
+                new ConnectionTransientError({ reason: "transport", detail: "Socket closed." }),
+              );
+            }
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+        ).pipe(Effect.scoped, Effect.forkChild);
+        yield* TestClock.adjust("900 millis");
+        const exit = fiber.pollUnsafe();
+        expect(exit && Exit.isSuccess(exit)).toBe(true);
+        expect(attempted).toEqual(
+          scenario === "ready" ? ["direct"] : scenario === "silent" ? ["ssh"] : ["direct", "ssh"],
+        );
       }),
   );
 

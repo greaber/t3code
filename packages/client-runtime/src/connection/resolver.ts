@@ -180,6 +180,9 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
             wsBaseUrl: profile.wsBaseUrl,
             bearerToken: credential.token,
             connectionMethod: "direct",
+            ...(profile.learned && credentialConnectionId(target.connectionId).startsWith("ssh:")
+              ? { pairedOverSsh: true }
+              : {}),
           });
     return {
       ...authorized,

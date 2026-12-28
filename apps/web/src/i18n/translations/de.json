@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Vorzeitig beendet",
   "ba392a6319fd43e0": "{seconds} s",
   "1bb995dcec481554": "Genehmige dieses Gerät auf {host}. Dort wird der Code {verificationCode} angezeigt.",
+  "873564d982587ac9": "Die private Tailscale-Route ist nicht verfügbar.",
   "8696a33219944832": "Der Autorisierungsnachweis für die WebSocket-Verbindung konnte nicht erstellt werden.",
   "5678f133a8631f7d": "Deine Cloud-Anmeldung hat sich geändert. Melde dich erneut an, um die Umgebung zu autorisieren.",
   "d0973bed433a8585": "Warte, bis die Anmeldung bei T3 Connect geladen ist.",
@@ -524,6 +525,7 @@
   "8f891e9c552021b6": "Trace-ID",
   "bc24c300d53d61c5": "{host} hat auf keiner gespeicherten Route geantwortet.",
   "b0dd3cd876937ca8": "Verbindungsprofil {connectionId} ist nicht verfügbar.",
+  "caba182e32b17422": "Um wieder auf {host} zuzugreifen, wähle „Route hinzufügen“, dann „SSH“ und kopple den gespeicherten Host erneut.",
   "5ce46783e79ca9d1": "Zugangsdaten der Verbindung {connectionId} sind nicht verfügbar.",
   "b39d1428ec8b23f5": "Unter dieser Adresse läuft jetzt eine andere T3 Code-Installation ({actual}, nicht {expected}). Entferne diese Verbindung und füge sie erneut hinzu.",
   "ea0d3e4e51d5706f": "Die Zugangsdaten der Umgebung sind ungültig.",
@@ -7791,6 +7793,7 @@
   "5e11277c0af743da": "Füge hier eine vollständige Kopplungs-URL ein, um beide Felder automatisch auszufüllen.",
   "4573320c3e8ab4b7": "Dieser Rechner ist in deinem T3-Connect-Konto. Verwende ihn als Ausweichroute.",
   "7a790e431eace2aa": "T3 Connect hinzufügen",
+  "ecf6034d7dbbc739": "Erneut koppeln",
   "5cb52026e1ff75f1": "SSH-Host oder Alias",
   "41f365a84e96f8ec": "Hosts werden geladen…",
   "dc77ab3506d3cf5d": [

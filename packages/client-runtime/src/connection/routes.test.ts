@@ -4,11 +4,12 @@ import * as Option from "effect/Option";
 
 import {
   BearerConnectionProfile,
+  SshConnectionProfile,
   type ConnectionCatalogEntry,
   type ConnectionRoute,
 } from "./catalog.ts";
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
-import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
+import { BearerConnectionTarget, RelayConnectionTarget, SshConnectionTarget } from "./model.ts";
 import {
   connectionRouteId,
   connectionRouteKind,
@@ -154,6 +155,76 @@ describe("learned routes", () => {
   const ids = (routes: ReadonlyArray<ConnectionRoute> | null) =>
     routes?.map((route) => connectionRouteId(route.target)) ?? null;
   const profileOf = (route: ConnectionRoute) => Option.getOrThrow(route.profile);
+
+  it("learns only private HTTPS over SSH and keeps the original session on later snapshots", () => {
+    const identity = { environmentId: ENVIRONMENT_ID, label: "Desk", connectionId: "ssh:desk" };
+    const ssh = {
+      target: new SshConnectionTarget(identity),
+      profile: Option.some(
+        new SshConnectionProfile({
+          ...identity,
+          target: { alias: "desk", hostname: "desk", username: null, port: null },
+          remoteServerKind: "managed",
+        }),
+      ),
+    };
+    const entry = { ...ssh, enabled: true };
+    const address = "https://desk.tail1234.ts.net:8443";
+    const learn = (catalog: ConnectionCatalogEntry, activeRoute: ConnectionRoute) =>
+      mergeLearnedRoutes({
+        entry: catalog,
+        activeRoute,
+        reported: [
+          { httpBaseUrl: address + "/", kind: "tailnet" },
+          { httpBaseUrl: "http://100.64.1.1:3773/", kind: "tailnet" },
+          { httpBaseUrl: "http://desk.tail1234.ts.net/", kind: "tailnet" },
+          { httpBaseUrl: "https://outside.example.com/", kind: "tailnet" },
+          { httpBaseUrl: "https://other.tail1234.ts.net/", kind: "lan" },
+          { httpBaseUrl: "http://192.168.1.10:3773/", kind: "lan" },
+          { httpBaseUrl: "https://user@name.tail1234.ts.net/", kind: "tailnet" },
+        ],
+        allowInsecure: true,
+      });
+    const routes = learn(entry, ssh)!;
+    expect(ids(routes)).toEqual([`learned:${ENVIRONMENT_ID}:${address}@ssh:desk`, "ssh:desk"]);
+    const first = routes[0]!;
+    expect(profileOf(first)).toMatchObject({
+      learned: true,
+      network: "tailscale",
+      httpBaseUrl: address + "/",
+      wsBaseUrl: "wss://desk.tail1234.ts.net:8443/",
+    });
+    expect(credentialConnectionId(connectionRouteId(first.target))).toBe("ssh:desk");
+    const updated = entryWithRoutes(entry, routes);
+    expect(learn(updated, first)).toBeNull();
+    expect(usableRoutes(updated)).toEqual(routes);
+    expect(usableRoutes(entryWithRoutes(updated, [first]))).toEqual([]);
+    const unsafe = learned(connectionRouteId(first.target), "http://100.64.1.1/");
+    expect(usableRoutes(entryWithRoutes(entry, [unsafe, ssh]))).toEqual([ssh]);
+    const unrelated = learned(
+      "learned:env:http://192.168.1.10:3773@lan",
+      "http://192.168.1.10:3773/",
+    );
+    const mixed = entryWithRoutes(entry, [
+      unrelated,
+      direct("lan", "http://192.168.1.11:3773/"),
+      first,
+      ssh,
+    ]);
+    expect(learn(mixed, ssh)).toBeNull();
+    expect(pullRequestRoutingConnectionKey(updated)).toEqual(
+      pullRequestRoutingConnectionKey(entry),
+    );
+    expect(routesAfterRemoving(routes, "ssh:desk")).toEqual([]);
+    const sshFirst = entryWithRoutes(updated, [ssh, first]);
+    expect(learn(sshFirst, ssh)).toBeNull();
+    const bound = { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" };
+    const report = { entry: sshFirst, activeRoute: ssh, allowInsecure: true };
+    expect(
+      mergeLearnedRoutes({ ...report, reported: [{ ...bound, serveUnknown: true }] }),
+    ).toBeNull();
+    expect(mergeLearnedRoutes({ ...report, reported: [bound] })).toEqual([ssh]);
+  });
 
   it("learns a LAN address over T3 Connect, ahead of it, using the T3 Connect credential", () => {
     const routes = mergeLearnedRoutes({

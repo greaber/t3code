@@ -38,6 +38,7 @@ import * as ConnectionWakeups from "./wakeups.ts";
 import {
   connectionRouteId,
   connectionRouteKind,
+  credentialConnectionId,
   connectionRoutes,
   type ConnectionRouteKind,
   entryWithRoutes,
@@ -1184,7 +1185,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         known,
         active.lease.refusedRouteIds,
         (id) =>
-          id !== activeRouteId && routes.some((route) => connectionRouteId(route.target) === id),
+          credentialConnectionId(id) !== credentialConnectionId(activeRouteId) &&
+          routes.some((route) => connectionRouteId(route.target) === id),
       ),
     );
     const connectedAt = yield* Clock.currentTimeMillis;

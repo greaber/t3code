@@ -11,6 +11,7 @@ import type {
   ConnectionHop,
   SupervisorConnectionState,
 } from "./model.ts";
+import { resolveMarkedText } from "../errors/translatable.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -168,6 +169,8 @@ function steps(
   failure: ConnectionAttemptError | null,
   resolve: MFunctionType,
 ): string[] {
+  if (failure?.via === "ssh" && failure.reason === "authentication")
+    return [failure.i18nMessage ? resolveMarkedText(failure.i18nMessage, resolve) : failure.detail];
   const checkHost = resolve(
     msg("On {host}, check Settings > Sharing & access or run `t3 connect status`.", { host }),
   );
@@ -429,7 +432,11 @@ export function presentConnectionDiagnosis(
   );
   add(
     resolve(msg("Route", { $context: "diagnostics field label" })),
-    relayPath ? "T3 Connect" : resolve(msg("Direct", { $context: "connection route" })),
+    relayPath
+      ? "T3 Connect"
+      : failure?.via === "ssh"
+        ? "SSH"
+        : resolve(msg("Direct", { $context: "connection route" })),
   );
   add(resolve(msg("App version")), input.clientVersion);
   add(resolve(msg("Host version")), input.serverVersion);

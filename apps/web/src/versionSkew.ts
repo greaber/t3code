@@ -6,6 +6,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   publishedServerVersion,
+  sshSessionRoute,
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
@@ -105,11 +106,10 @@ export function resolveServerSelfUpdateCapability(
 }
 
 /** Whether this desktop app started the environment's server over SSH and can restart it. */
-export function isAppStartedSshServer(entry: Pick<EnvironmentPresentation["entry"], "profile">) {
-  const profile = Option.getOrNull(entry.profile);
-  return (
-    isElectron && profile?._tag === "SshConnectionProfile" && profile.remoteServerKind === "managed"
-  );
+export function isAppStartedSshServer(entry: EnvironmentPresentation["entry"]) {
+  const route = isElectron ? sshSessionRoute(entry) : undefined;
+  const profile = route && Option.getOrNull(route.profile);
+  return profile?._tag === "SshConnectionProfile" && profile.remoteServerKind === "managed";
 }
 
 /** The version a restart starts on a server this desktop app started over SSH, which reports no

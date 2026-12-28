@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -22,6 +23,7 @@ import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
   connectionRoutes,
+  credentialConnectionId,
   routeEntry,
   routeHttpBaseUrl,
   routeKeepsItsHost,
@@ -104,14 +106,27 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
 ) {
   const routes = usableRoutes(entry);
   const attemptScope = yield* Scope.Scope;
-  let transient: ConnectionAttemptError | undefined;
-  // Kept when `transient` is set aside below, so a relay refusal never ends retries.
-  let firstTransient: ConnectionAttemptError | undefined;
   let blocked: ConnectionAttemptError | undefined;
+  let sshAuthenticationFailure: ConnectionAttemptError | undefined;
+  const refusedSshSessions = new Map<string, ConnectionAttemptError>();
+  const retryable = new Map<string, ConnectionAttemptError>();
   let relayRefused: ConnectionAttemptError | undefined;
-  const refusedRouteIds: Array<string> = [];
+  const refusedIds = new Set<string>();
+  const connected = (connection: RouteConnection) => {
+    const active = credentialConnectionId(connectionRouteId(connection.prepared.target));
+    const refusedRouteIds = routes
+      .map(({ target }) => connectionRouteId(target))
+      .filter((id) => {
+        const credential = credentialConnectionId(id);
+        return credential !== active && (refusedIds.has(id) || refusedSshSessions.has(credential));
+      });
+    return { ...connection, refusedRouteIds };
+  };
   // Each route gets its own scope so a half-open session closes before the next try.
   const attempt = Effect.fnUntraced(function* (route: ConnectionRoute) {
+    const credential = credentialConnectionId(connectionRouteId(route.target));
+    const refused = refusedSshSessions.get(credential);
+    if (refused) return Result.fail(refused);
     const routeScope = yield* Scope.fork(attemptScope);
     const result = yield* connectRoute(route).pipe(
       Scope.provide(routeScope),
@@ -120,24 +135,34 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     );
     if (result._tag === "Failure") {
       if (result.failure._tag === "ConnectionTransientError") {
-        transient ??= result.failure;
-        firstTransient ??= result.failure;
+        if (!retryable.has(credential)) retryable.set(credential, result.failure);
       }
       // A T3 Connect refusal cannot explain why a direct route failed.
       else if (result.failure.hop === "relay" || result.failure.hop === "tunnel")
         relayRefused ??= result.failure;
       else blocked ??= result.failure;
-      if (isHostCredentialRefusal(result.failure))
-        refusedRouteIds.push(connectionRouteId(route.target));
+      // A broken direct socket must not cause another SSH password prompt
+      // after cancellation, or keep retrying a revoked session.
+      if (
+        result.failure.reason === "authentication" &&
+        (route.target._tag === "SshConnectionTarget" || result.failure.via === "ssh")
+      ) {
+        if (result.failure.via === "ssh") {
+          refusedSshSessions.set(credential, result.failure);
+          retryable.delete(credential);
+        } else sshAuthenticationFailure ??= result.failure;
+      }
+      if (isHostCredentialRefusal(result.failure)) refusedIds.add(connectionRouteId(route.target));
     }
     return result;
   });
   if (routes.length === 1) {
     const result = yield* attempt(routes[0]!);
     if (result._tag === "Failure") return yield* result.failure;
-    return { ...result.success, refusedRouteIds };
+    return connected(result.success);
   }
   const checks = yield* Effect.forEach(routes, (route) => Effect.forkChild(checkRoute(route)));
+  const sshIndex = routes.findIndex((route) => route.target._tag === "SshConnectionTarget");
   const headStart =
     routeOrder === "responsive"
       ? yield* Effect.forkChild(Effect.sleep(ROUTE_CHECK_HEAD_START_MS))
@@ -146,7 +171,10 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   const stillSilent: typeof silent = [];
   for (const [index, route] of routes.entries()) {
     const checked = Fiber.join(checks[index]!);
-    const check = yield* headStart === undefined
+    // A fresh HTTPS handshake can take several round trips. Give preferred
+    // HTTPS routes their bounded descriptor check before starting an SSH login.
+    const beforeSsh = index < sshIndex && routeHttpBaseUrl(route)?.startsWith("https:");
+    const check = yield* headStart === undefined || beforeSsh
       ? checked
       : Effect.raceFirst(checked, Fiber.join(headStart).pipe(Effect.as<RouteCheck>("silent")));
     if (check === "silent") {
@@ -154,7 +182,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       continue;
     }
     const result = yield* attempt(route);
-    if (result._tag === "Success") return { ...result.success, refusedRouteIds };
+    if (result._tag === "Success") return connected(result.success);
     // An incompatible server is the same server on every route.
     if (result.failure.reason === "unsupported") return yield* result.failure;
   }
@@ -172,21 +200,27 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       continue;
     }
     const result = yield* attempt(candidate.route);
-    if (result._tag === "Success") return { ...result.success, refusedRouteIds };
+    if (result._tag === "Success") return connected(result.success);
     if (result.failure.reason === "unsupported") return yield* result.failure;
   }
   stillSilent.sort((left, right) => left.index - right.index);
+  let transient = retryable.values().next().value;
   for (const { route } of stillSilent) {
     // A route still silent after its whole check can hold the attempt open far
     // longer than the check did. Once another route failed in a way that
     // retries, the retry reaches it sooner than waiting here would.
     if (transient !== undefined) break;
     const result = yield* attempt(route);
-    if (result._tag === "Success") return { ...result.success, refusedRouteIds };
+    if (result._tag === "Success") return connected(result.success);
     if (result.failure.reason === "unsupported") return yield* result.failure;
     // A route that never answered cannot explain why a host that answered refused.
-    if ((blocked ?? relayRefused) !== undefined) transient = undefined;
+    if ((blocked ?? relayRefused) === undefined) transient = retryable.values().next().value;
   }
+  // A cancelled login stops prompts. A revoked session stops only its own routes.
+  if (sshAuthenticationFailure) return yield* sshAuthenticationFailure;
+  const revoked = refusedSshSessions.values().next().value;
+  const firstTransient = retryable.values().next().value;
+  if (revoked) return yield* firstTransient ?? revoked;
   return yield* (
     transient ??
     blocked ??

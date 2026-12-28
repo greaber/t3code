@@ -1,5 +1,8 @@
 import { Atom, AsyncResult } from "effect/reactivity";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
+import { EnvironmentId } from "@t3tools/contracts";
+import { SshConnectionTarget, SshConnectionProfile } from "@t3tools/client-runtime/connection";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { useState } from "react";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -83,6 +86,45 @@ async function expectDefaultModeAfterReopen() {
 }
 
 describe("AddEnvironmentDialog", () => {
+  it("pairs the saved SSH target again with the original alias, user and port", async () => {
+    using _bridge = setup();
+    const env = { environmentId: EnvironmentId.make("desk"), label: "Desk" };
+    const identity = { ...env, connectionId: "ssh:desk" };
+    const target = { alias: "desk", hostname: "desk.internal", username: "dev", port: 22 };
+    const environment = {
+      ...env,
+      displayUrl: null,
+      relayManaged: false,
+      serverConfig: null,
+      refusedRouteIds: [],
+      connection: { phase: "available" as const, error: null, traceId: null },
+      entry: {
+        target: new SshConnectionTarget(identity),
+        profile: Option.some(new SshConnectionProfile({ ...identity, target })),
+        enabled: true,
+      },
+    };
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <AddEnvironmentDialog
+          open
+          routeTarget={environment}
+          error={null}
+          savedEnvironments={[environment]}
+          onOpenChange={() => {}}
+          onErrorChange={() => {}}
+        />
+      </AppAtomRegistryProvider>,
+    );
+    await userEvent.click(sshCard());
+    await userEvent.click(screen.getByRole("button", { name: "Pair again" }));
+    expect(mocks.connectSshEnvironment).toHaveBeenCalledExactlyOnceWith({
+      target,
+      label: "",
+      expectedEnvironmentId: env.environmentId,
+    });
+  });
+
   it("reopens on Remote link after adding an SSH environment", async () => {
     using _bridge = setup();
     await using _screen = await render(<Owner />);

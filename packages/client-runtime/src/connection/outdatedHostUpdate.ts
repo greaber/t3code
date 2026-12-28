@@ -37,6 +37,7 @@ import {
   hasRelayRoute,
   routeEntry,
   routeHttpBaseUrl,
+  sshSessionRoute,
   usableRoutes,
 } from "./routes.ts";
 
@@ -110,10 +111,7 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
     const capabilities = descriptor.capabilities;
     // A server this desktop app started over SSH updates by restarting it on the
     // app's version: stop it, then the next connect launches the new one.
-    if (
-      capabilities.serverSelfUpdate === undefined &&
-      entry.target._tag === "SshConnectionTarget"
-    ) {
+    if (capabilities.serverSelfUpdate === undefined && sshSessionRoute(entry) !== undefined) {
       yield* onStage("resuming");
       yield* registry.restartSshServer(environmentId).pipe(
         Effect.mapError(

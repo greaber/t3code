@@ -17,6 +17,7 @@ import {
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
+  sshSessionRefused,
   sshTargetKey,
   publishedServerVersion,
   Wakeups,
@@ -412,7 +413,11 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
         try: () => bridge.fetchSshSessionState(bootstrap.httpBaseUrl, bearerToken),
         catch: sshPreparationError,
       });
-      // Stored grants never widen; re-pair tokens missing newer standard scopes.
+      // Direct and SSH share the session. A fallback must not undo revocation.
+      if (!session.authenticated && !session.expired) {
+        return yield* sshSessionRefused(input.target.alias);
+      }
+      // Stored grants never widen; pair again for expired or older grants.
       const granted = session.permissions ?? session.scopes ?? [];
       if (
         session.authenticated &&

@@ -282,9 +282,7 @@ export function mergeLearnedRoutes(input: {
   const { entry } = input;
   const active = input.activeRoute.target;
   const saved = connectionRoutes(entry);
-  if (active._tag !== "RelayConnectionTarget" && active._tag !== "BearerConnectionTarget") {
-    return null;
-  }
+  if (active._tag === "PrimaryConnectionTarget") return null;
   const activeProfile = Option.getOrNull(input.activeRoute.profile);
   const authorization =
     active._tag === "RelayConnectionTarget" ||
@@ -293,9 +291,18 @@ export function mergeLearnedRoutes(input: {
       ? ("t3-connect" as const)
       : undefined;
   const sharedCredential =
-    authorization === undefined && active._tag === "BearerConnectionTarget"
+    authorization === undefined && active._tag !== "RelayConnectionTarget"
       ? credentialConnectionId(active.connectionId)
       : undefined;
+  const fromSsh = saved.some(
+    ({ target }) =>
+      target._tag === "SshConnectionTarget" && target.connectionId === sharedCredential,
+  );
+  if (
+    sharedCredential !== undefined &&
+    !saved.some((route) => connectionRouteId(route.target) === sharedCredential)
+  )
+    return null;
   const reported = new Map<string, URL>();
   const tailscaleOrigins = new Set<string>();
   for (const endpoint of input.reported) {
@@ -306,6 +313,7 @@ export function mergeLearnedRoutes(input: {
       continue;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) continue;
     if (url.protocol === "http:" && !input.allowInsecure) continue;
     // A loopback address names whichever device opens it, never the server.
     if (isLocalLoopbackHost(url.hostname)) continue;
@@ -319,6 +327,7 @@ export function mergeLearnedRoutes(input: {
       return url === null || isLearned(route) ? [] : [normalized(url)];
     }),
   );
+  const serveUnknown = input.reported.some((endpoint) => endpoint.serveUnknown);
   const kept = saved.flatMap((route): ReadonlyArray<ConnectionRoute> => {
     const url = routeHttpBaseUrl(route);
     if (!isLearned(route)) {
@@ -328,7 +337,14 @@ export function mergeLearnedRoutes(input: {
           : withNetwork(route, tailscaleOrigins.has(normalized(url))),
       ];
     }
-    if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
+    if (url === null || known.has(normalized(url))) return [];
+    if (!reported.has(normalized(url))) {
+      // A server can restart without a cached Serve check. A partial LAN report
+      // still updates bound addresses without dropping the saved HTTPS priority.
+      return serveUnknown && url.startsWith("https:") && connectionRouteKind(route) === "tailnet"
+        ? [route]
+        : [];
+    }
     if (sendsTokenInClear(saved, route, tailscaleOrigins.has(normalized(url)))) return [];
     known.add(normalized(url));
     return [withNetwork(route, tailscaleOrigins.has(normalized(url)))];
@@ -336,6 +352,9 @@ export function mergeLearnedRoutes(input: {
   let next: ReadonlyArray<ConnectionRoute> = kept;
   for (const url of reported.values()) {
     if (known.has(url.origin)) continue;
+    // Keep other sessions' routes when SSH is active, but never offer the
+    // SSH session to an ordinary LAN, public or unencrypted endpoint.
+    if (fromSsh && (!tailscaleOrigins.has(url.origin) || !isTailscaleHttps(url))) continue;
     if (
       url.protocol === "http:" &&
       sharedCredential !== undefined &&
@@ -380,6 +399,9 @@ export function mergeLearnedRoutes(input: {
   return signature(saved) === signature(next) ? null : next;
 }
 
+const isTailscaleHttps = (url: URL) =>
+  url.protocol === "https:" && url.hostname.endsWith(".ts.net");
+
 // A paired token goes to a plain HTTP address outside the tailnet only when
 // it was paired that way, so a token paired over HTTPS, loopback, or the
 // tailnet keeps to the transports it was issued for.
@@ -397,9 +419,8 @@ function tokenAllowsPlainHttp(
 }
 
 /**
- * Whether connecting over `route` would send a paired token over plain HTTP
- * that it wasn't paired over. Checked against the token the route borrows,
- * so a route learned before this rule existed is refused too.
+ * Validate saved routes against the session they borrow, too. In particular
+ * the WebSocket and HTTPS origins must match for SSH-paired sessions.
  */
 export function sendsTokenInClear(
   routes: ReadonlyArray<ConnectionRoute>,
@@ -410,13 +431,23 @@ export function sendsTokenInClear(
   if (profile?._tag !== "BearerConnectionProfile" || profile.authorization === "t3-connect") {
     return false;
   }
-  if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
-    return false;
-  }
   const credentialId = credentialConnectionId(connectionRouteId(route.target));
-  return (
-    credentialId !== connectionRouteId(route.target) && !tokenAllowsPlainHttp(routes, credentialId)
-  );
+  if (credentialId === connectionRouteId(route.target)) return false;
+  const owner = routes.find(({ target }) => connectionRouteId(target) === credentialId);
+  if (!owner) return true;
+  const tailnet = tailscale ?? profile.network === "tailscale";
+  if (owner.target._tag === "SshConnectionTarget") {
+    const url = Option.getOrNull(Option.liftThrowable(() => new URL(profile.httpBaseUrl))());
+    return (
+      !tailnet ||
+      !url ||
+      !isTailscaleHttps(url) ||
+      profile.httpBaseUrl !== url.origin + "/" ||
+      profile.wsBaseUrl !== `wss://${url.host}/`
+    );
+  }
+  if (tailnet || !profile.httpBaseUrl.startsWith("http:")) return false;
+  return !tokenAllowsPlainHttp(routes, credentialId);
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */
@@ -427,6 +458,7 @@ export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<Conne
 
 export interface ReportedEndpoint {
   readonly httpBaseUrl: string;
+  readonly serveUnknown?: boolean;
   readonly kind?: string;
 }
 
@@ -466,6 +498,14 @@ export function credentialConnectionId(connectionId: string): string {
   return connectionId.startsWith("learned:") && at !== -1
     ? connectionId.slice(at + 1)
     : connectionId;
+}
+
+/** Changing the transport does not change which SSH session owns a managed server. */
+export function sshSessionRoute(entry: ConnectionCatalogEntry) {
+  const credential = credentialConnectionId(connectionRouteId(entry.target));
+  return connectionRoutes(entry).find(
+    ({ target }) => target._tag === "SshConnectionTarget" && target.connectionId === credential,
+  );
 }
 
 export function isLearned(route: ConnectionRoute): boolean {

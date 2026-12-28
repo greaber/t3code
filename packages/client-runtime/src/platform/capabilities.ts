@@ -84,8 +84,8 @@ export class SshEnvironmentGateway extends Context.Service<
     /**
      * Starts or reuses the remote server for a saved connection. Returns
      * `bearerToken`, the token this client saved from an earlier pairing, while
-     * the host still accepts it with the standard scopes, and pairs again only
-     * when it does not, so a reconnect adds no session on the host.
+     * the host accepts it with the standard scopes. A rejected session needs
+     * explicit pairing, even when SSH is available as a fallback.
      */
     readonly prepare: (input: {
       readonly connectionId: string;

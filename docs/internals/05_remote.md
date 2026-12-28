@@ -16,8 +16,11 @@ execution model.
   to loopback when a shareable endpoint is unavailable (loopback names the client's own machine).
   Verify a direct or learned route answers as the expected environment before sending credentials,
   and never let a token paired over HTTPS downgrade to plain HTTP.
-- Pull request routing trust covers the saved route set: adding or changing a route revokes trust;
-  reordering does not.
+- Pull request routing trust covers explicitly saved routes. Adding or changing one revokes trust.
+  Reordering or learning another address for the same credential preserves it. A route learned over
+  SSH must use Tailscale HTTPS, including when further addresses arrive over the learned route.
+  The SSH profile still determines server ownership and routing consent. A rejected session needs
+  explicit pairing even when SSH can reach the server.
 
 ## Peer links
 

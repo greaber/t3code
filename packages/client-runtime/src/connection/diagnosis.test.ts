@@ -6,7 +6,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 
 import { presentConnectionDiagnosis } from "./diagnosis.ts";
-import { mapManagedRelayError, mapRemoteEnvironmentError } from "./errors.ts";
+import { mapManagedRelayError, mapRemoteEnvironmentError, sshSessionRefused } from "./errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   ConnectionBlockedError,
@@ -175,6 +175,12 @@ describe("presentConnectionDiagnosis", () => {
     const steps = diagnose(backoff(failure), "direct")?.steps.join(" ");
     expect(steps).not.toContain("Make sure T3 Code is running");
     expect(steps).toMatch(/pair|sign in/i);
+  });
+
+  it("identifies which session to pair again when SSH access was revoked", () => {
+    const diagnosis = diagnose(backoff(sshSessionRefused("Desk")), "direct");
+    expect(diagnosis?.facts).toContainEqual(["Route", "SSH"]);
+    expect(diagnosis?.steps.join(" ")).toContain("SSH");
   });
 
   it("does not report hops as working when the failure names none", () => {

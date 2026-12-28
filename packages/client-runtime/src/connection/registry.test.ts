@@ -2404,7 +2404,22 @@ describe("EnvironmentRegistry routes", () => {
     "adding a saved SSH host again replaces its route, whatever id it was saved under",
     () =>
       Effect.gen(function* () {
-        const harness = yield* makeHarness([SSH_CONNECTION], [SSH_PROFILE]);
+        const httpBaseUrl = "https://desk.tail1234.ts.net/";
+        const connectionId = `learned:${SSH_CONNECTION.environmentId}:https://desk.tail1234.ts.net@${SSH_CONNECTION.connectionId}`;
+        const identity = {
+          environmentId: SSH_CONNECTION.environmentId,
+          label: SSH_CONNECTION.label,
+          connectionId,
+        };
+        const learned = new BearerConnectionTarget(identity);
+        const profile = new BearerConnectionProfile({
+          ...identity,
+          httpBaseUrl,
+          wsBaseUrl: "wss://desk.tail1234.ts.net/",
+          learned: true,
+          network: "tailscale",
+        });
+        const harness = yield* makeHarness([learned, SSH_CONNECTION], [profile, SSH_PROFILE]);
         yield* Effect.gen(function* () {
           const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
           const again = new SshConnectionTarget({
@@ -2653,6 +2668,60 @@ describe("EnvironmentRegistry routes", () => {
           Effect.provideService(PullRequestRoutingPermissions, permissions),
           Effect.scoped,
         );
+      }),
+  );
+
+  it.effect(
+    "restores a direct route ahead of its SSH session without losing server management",
+    () =>
+      Effect.gen(function* () {
+        const httpBaseUrl = "https://desk.tail1234.ts.net:8443/";
+        const { environmentId, connectionId } = SSH_CONNECTION;
+        const harness = yield* makeHarness(
+          [SSH_CONNECTION],
+          [SSH_PROFILE],
+          [[connectionId, BEARER_CREDENTIAL]],
+          {
+            directEndpoints: [{ kind: "tailnet", httpBaseUrl }],
+          },
+        );
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter(
+              (entries) => entries.get(environmentId)?.target._tag === "BearerConnectionTarget",
+            ),
+            Stream.runHead,
+          );
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        const targets = yield* Ref.get(harness.storedTargets);
+        const credentials = yield* Ref.get(harness.storedCredentials);
+        expect(targets).toEqual([
+          expect.objectContaining({ _tag: "BearerConnectionTarget" }),
+          SSH_CONNECTION,
+        ]);
+        expect([...credentials]).toEqual([[connectionId, BEARER_CREDENTIAL]]);
+        const restored = yield* makeHarness(
+          targets,
+          [...(yield* Ref.get(harness.storedProfiles)).values()],
+          [...credentials],
+        );
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitConnectionState(
+            registry,
+            environmentId,
+            (state) => state.phase === "connected",
+          );
+          expect(yield* Ref.get(restored.connectedRoutes)).toEqual([
+            connectionRouteId(targets[0]!),
+          ]);
+          yield* saveSshServerKind(restored, "managed");
+          yield* registry.restartSshServer(environmentId);
+          expect(yield* Ref.get(restored.disconnectedSshTargets)).toEqual([SSH_TARGET]);
+        }).pipe(Effect.provide(restored.layer), Effect.scoped);
       }),
   );
 

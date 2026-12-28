@@ -8,10 +8,12 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -311,33 +313,40 @@ const TAILSCALE_STATUS_JSON = JSON.stringify({
   Self: { DNSName: "bb-1.tail1234.ts.net.", TailscaleIPs: ["100.64.1.2"] },
 });
 
-const layerTailscaleUp = Layer.succeed(
-  ChildProcessSpawner.ChildProcessSpawner,
-  ChildProcessSpawner.make((command) =>
-    Effect.succeed(
-      ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-        isRunning: Effect.succeed(false),
-        kill: () => Effect.void,
-        unref: Effect.succeed(Effect.void),
-        stdin: Sink.drain,
-        // The other command lists the interfaces, which don't matter here.
-        stdout: Stream.make(
-          new TextEncoder().encode(
-            command._tag === "StandardCommand" && command.args.includes("-e")
-              ? "{}"
-              : TAILSCALE_STATUS_JSON,
+const configuredServe = {
+  TCP: { 443: { HTTPS: true } },
+  Web: { "bb-1.tail1234.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:3773" } } } },
+};
+const layerTailscaleUp = (serveStatus = JSON.stringify(configuredServe)) =>
+  Layer.succeed(
+    ChildProcessSpawner.ChildProcessSpawner,
+    ChildProcessSpawner.make((command) =>
+      Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.drain,
+          // The other command lists the interfaces, which don't matter here.
+          stdout: Stream.make(
+            new TextEncoder().encode(
+              command._tag === "StandardCommand" && command.args.includes("-e")
+                ? "{}"
+                : command._tag === "StandardCommand" && command.args.includes("serve")
+                  ? serveStatus
+                  : TAILSCALE_STATUS_JSON,
+            ),
           ),
-        ),
-        stderr: Stream.empty,
-        all: Stream.empty,
-        getInputFd: () => Sink.drain,
-        getOutputFd: () => Stream.empty,
-      }),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        }),
+      ),
     ),
-  ),
-);
+  );
 
 const T3_DESCRIPTOR_BODY = JSON.stringify({
   environmentId: "serve-test",
@@ -353,20 +362,24 @@ const serveProbeResponse = (request: HttpClientRequest.HttpClientRequest, status
     new Response(status === 200 ? T3_DESCRIPTOR_BODY : null, { status }),
   );
 
-const layerServeProbe = (status: number) =>
+const layerServeProbe = (status: number | Deferred.Deferred<void>) =>
   Layer.succeed(
     HttpClient.HttpClient,
-    HttpClient.make((request) => Effect.succeed(serveProbeResponse(request, status))),
+    HttpClient.make((request) =>
+      typeof status === "number"
+        ? Effect.succeed(serveProbeResponse(request, status))
+        : Deferred.succeed(status, undefined).pipe(Effect.andThen(Effect.never)),
+    ),
   );
 
-const layerServeConfig = (host = "127.0.0.1") =>
+const layerServeConfig = (host = "127.0.0.1", tailscaleServeEnabled = true) =>
   Layer.effect(
     ServerConfig.ServerConfig,
     Effect.map(ServerConfig.ServerConfig, (config) => ({
       ...config,
       host,
       port: 3773,
-      tailscaleServeEnabled: true,
+      tailscaleServeEnabled,
       tailscaleServePort: 443,
     })),
   ).pipe(
@@ -380,14 +393,18 @@ const layerServeConfig = (host = "127.0.0.1") =>
     ),
   );
 
-const resolveWithServe = (probeStatus: number) =>
+const resolveWithServe = (
+  probeStatus: number | Deferred.Deferred<void>,
+  external?: string,
+  configured = external === undefined,
+) =>
   Effect.flatMap(DirectEndpoints.DirectEndpoints, (service) => service.resolve()).pipe(
     Effect.provide(
       DirectEndpoints.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
-            layerServeConfig(),
-            layerTailscaleUp,
+            layerServeConfig("127.0.0.1", configured),
+            layerTailscaleUp(external),
             layerServeProbe(probeStatus),
             NodeFileSystem.layer,
           ),
@@ -397,6 +414,64 @@ const resolveWithServe = (probeStatus: number) =>
   );
 
 describe("DirectEndpoints Tailscale Serve", () => {
+  effectIt.effect("discovers an existing private HTTPS mapping only for this server", () =>
+    Effect.gen(function* () {
+      const host = "bb-1.tail1234.ts.net:8443";
+      const serve = (
+        options: { port?: number; public?: boolean; https?: boolean; host?: string } = {},
+      ) =>
+        JSON.stringify({
+          TCP: { 8443: { HTTPS: options.https ?? true } },
+          Web: {
+            [options.host ?? host]: {
+              Handlers: { "/": { Proxy: `http://127.0.0.1:${options.port ?? 3773}` } },
+            },
+          },
+          ...(options.public ? { AllowFunnel: { [host]: true } } : {}),
+        });
+      expect(yield* resolveWithServe(200, serve())).toEqual([
+        { kind: "tailnet", httpBaseUrl: "https://bb-1.tail1234.ts.net:8443/" },
+      ]);
+      for (const status of [
+        serve({ port: 3123 }),
+        serve({ public: true }),
+        serve({ https: false }),
+        serve({ host: "other.tail1234.ts.net:8443" }),
+        "null",
+      ]) {
+        expect(yield* resolveWithServe(200, status)).toEqual([]);
+      }
+      expect(yield* resolveWithServe(200, "invalid")).toBeUndefined();
+      expect(yield* resolveWithServe(502, serve())).toBeUndefined();
+      expect(
+        yield* resolveWithServe(
+          200,
+          serve().replace("127.0.0.1", "localhost").replace("bb-1", "BB-1"),
+        ),
+      ).toHaveLength(1);
+      expect(yield* resolveWithServe(200, serve({ public: true }).replace("bb-1", "BB-1"))).toEqual(
+        [],
+      );
+      const shared = JSON.stringify({
+        ...configuredServe,
+        Web: {
+          "bb-1.tail1234.ts.net:443": {
+            Handlers: {
+              "/": { Proxy: "http://127.0.0.1:3773" },
+              "/api": { Proxy: "http://127.0.0.1:9000" },
+            },
+          },
+        },
+      });
+      const funnel = JSON.stringify({
+        ...configuredServe,
+        AllowFunnel: { "bb-1.tail1234.ts.net:443": true },
+      });
+      expect(yield* resolveWithServe(200, shared, true)).toEqual([]);
+      expect(yield* resolveWithServe(200, funnel, true)).toEqual([]);
+    }),
+  );
+
   effectIt.effect("lists the tailnet name once Serve answers for this server", () =>
     Effect.gen(function* () {
       expect(yield* resolveWithServe(200)).toEqual([
@@ -406,7 +481,7 @@ describe("DirectEndpoints Tailscale Serve", () => {
   );
 
   effectIt.effect(
-    "returns bound endpoints during validation and reuses only a completed Serve result",
+    "withholds partial routes during initial validation and reuses only a completed Serve result",
     () =>
       Effect.gen(function* () {
         const status = yield* Ref.make(200);
@@ -419,7 +494,9 @@ describe("DirectEndpoints Tailscale Serve", () => {
             Layer.mergeAll(
               layerServeConfig("192.168.1.10"),
               NodeFileSystem.layer,
-              layerTailscaleUp,
+              layerTailscaleUp(
+                JSON.stringify(configuredServe).replace("127.0.0.1", "192.168.1.10"),
+              ),
               Layer.succeed(
                 HttpClient.HttpClient,
                 HttpClient.make((request) =>
@@ -443,7 +520,7 @@ describe("DirectEndpoints Tailscale Serve", () => {
         const resolving = yield* Effect.forkScoped(service.resolve());
         yield* Deferred.await(probeStarted);
         const bound = { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" };
-        expect(yield* service.resolveAvailable()).toEqual([bound]);
+        expect(yield* service.resolveAvailable()).toBeUndefined();
         yield* Deferred.succeed(finishProbe, undefined);
         const validated = yield* Fiber.join(resolving);
         expect(validated).toEqual([
@@ -456,16 +533,17 @@ describe("DirectEndpoints Tailscale Serve", () => {
         yield* Deferred.await(revalidationStarted);
         expect(yield* service.resolveAvailable()).toEqual(validated);
         yield* Deferred.succeed(finishRevalidation, undefined);
-        expect(yield* Fiber.join(revalidating)).toEqual([bound]);
-        expect(yield* service.resolveAvailable()).toEqual([bound]);
+        expect(yield* Fiber.join(revalidating)).toEqual(validated);
+        expect(yield* service.resolveAvailable()).toEqual(validated);
       }),
   );
 
   effectIt.effect.each([
-    ["0.0.0.0", undefined],
-    // It needs no list to know that nobody else reaches it.
-    [undefined, []],
-  ] as const)("can't tell the addresses of a server on %s without a list", ([host, expected]) =>
+    ["0.0.0.0", "NotFound", undefined],
+    ["127.0.0.1", "NotFound", []],
+    ["127.0.0.1", "PermissionDenied", undefined],
+    ["127.0.0.1", "Busy", undefined],
+  ] as const)("reports only known addresses when spawning fails (%s)", ([host, tag, expected]) =>
     Effect.gen(function* () {
       const service = yield* DirectEndpoints.make.pipe(
         Effect.provide(
@@ -474,20 +552,65 @@ describe("DirectEndpoints Tailscale Serve", () => {
             NodeFileSystem.layer,
             Layer.succeed(
               ChildProcessSpawner.ChildProcessSpawner,
-              ChildProcessSpawner.make(() => Effect.die("no process can start")),
+              ChildProcessSpawner.make(() =>
+                Effect.fail(
+                  PlatformError.systemError({ _tag: tag, module: "ChildProcess", method: "spawn" }),
+                ),
+              ),
             ),
             layerServeProbe(200),
           ),
         ),
         Effect.provideService(HostProcess.Platform, "linux"),
       );
-      expect(yield* service.resolveAvailable()).toEqual(expected);
+      expect(yield* service.resolveAvailable()).toBeUndefined();
+      expect(yield* service.resolve()).toEqual(expected);
+    }),
+  );
+
+  effectIt.effect("keeps a bound LAN address when the Tailscale CLI stalls", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const service = yield* DirectEndpoints.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerServeConfig("192.168.1.10", false),
+            NodeFileSystem.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+              ),
+            ),
+            layerServeProbe(200),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
+      const resolving = yield* Effect.forkScoped(
+        service.resolve().pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+      );
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Fiber.join(resolving)).toEqual([
+        { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/", serveUnknown: true },
+      ]);
+    }),
+  );
+
+  effectIt.effect("does not withdraw a saved route when the HTTPS check stalls", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const resolving = yield* Effect.forkScoped(resolveWithServe(started));
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Fiber.join(resolving)).toBeUndefined();
     }),
   );
 
   effectIt.effect("leaves the tailnet name out when Serve is not forwarding", () =>
     Effect.gen(function* () {
-      expect(yield* resolveWithServe(502)).toEqual([]);
+      expect(yield* resolveWithServe(502)).toBeUndefined();
     }),
   );
 });

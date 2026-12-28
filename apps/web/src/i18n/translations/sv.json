@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Avslutad i förtid",
   "ba392a6319fd43e0": "{seconds} s",
   "1bb995dcec481554": "Godkänn den här enheten på {host}. Den visar koden {verificationCode}.",
+  "873564d982587ac9": "Den privata Tailscale-rutten är inte tillgänglig.",
   "8696a33219944832": "Kunde inte skapa auktoriseringsbeviset för websocket.",
   "5678f133a8631f7d": "Din molninloggning har ändrats. Logga in igen för att auktorisera miljön.",
   "d0973bed433a8585": "Väntar på att inloggningen till T3 Connect ska laddas.",
@@ -524,6 +525,7 @@
   "8f891e9c552021b6": "Spårnings-ID",
   "bc24c300d53d61c5": "{host} svarade inte på någon sparad rutt.",
   "b0dd3cd876937ca8": "Anslutningsprofilen {connectionId} är inte tillgänglig.",
+  "caba182e32b17422": "Välj Lägg till rutt och sedan SSH och parkoppla den sparade värden igen för att återställa åtkomsten till {host}.",
   "5ce46783e79ca9d1": "Autentiseringsuppgiften för anslutningen {connectionId} är inte tillgänglig.",
   "b39d1428ec8b23f5": "Den här adressen kör nu en annan T3 Code-installation ({actual}, inte {expected}). Ta bort anslutningen och lägg till den igen.",
   "ea0d3e4e51d5706f": "Miljöns autentiseringsuppgift är ogiltig.",
@@ -7798,6 +7800,7 @@
   "5e11277c0af743da": "Klistra in en fullständig parkopplings-URL här för att fylla i båda fälten automatiskt.",
   "4573320c3e8ab4b7": "Den här datorn finns på ditt T3 Connect-konto. Använd den som reservväg.",
   "7a790e431eace2aa": "Lägg till T3 Connect",
+  "ecf6034d7dbbc739": "Parkoppla igen",
   "5cb52026e1ff75f1": "SSH-värd eller alias",
   "41f365a84e96f8ec": "Läser in värdar…",
   "dc77ab3506d3cf5d": [

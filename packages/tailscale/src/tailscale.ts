@@ -5,6 +5,7 @@ import { isLocalLoopbackHost, normalizeHostname } from "@t3tools/shared/hostClas
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -82,6 +83,15 @@ export class TailscaleCommandSpawnError extends Schema.TaggedError<TailscaleComm
     cause: Schema.Defect(),
   },
 ) {
+  get missingCli(): boolean {
+    // Node throws ENOTDIR, outside the spawner's error mapping, when PATH ends in a file.
+    const { cause } = this;
+    return (
+      (PlatformError.isPlatformError(cause) && cause.reason._tag === "NotFound") ||
+      (cause instanceof Error && "code" in cause && cause.code === "ENOTDIR")
+    );
+  }
+
   override get message(): string {
     return `Failed to spawn tailscale ${this.subcommand}.`;
   }
@@ -537,7 +547,13 @@ export const disableTailscaleServeTcp = (servePort: number) =>
 
 const TailscaleServeConfigJson = Schema.Struct({
   TCP: Schema.optional(
-    Schema.Record(Schema.String, Schema.Struct({ TCPForward: Schema.optional(Schema.String) })),
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        TCPForward: Schema.optional(Schema.String),
+        HTTPS: Schema.optional(Schema.Boolean),
+      }),
+    ),
   ),
   Web: Schema.optional(
     Schema.Record(
@@ -551,6 +567,7 @@ const TailscaleServeConfigJson = Schema.Struct({
   ),
 });
 const TailscaleServeStatusJson = Schema.Struct({
+  AllowFunnel: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)),
   ...TailscaleServeConfigJson.fields,
   // A Tailscale Service's routes, and those of each `tailscale serve` still running in the foreground.
   Services: Schema.optional(Schema.Record(Schema.String, TailscaleServeConfigJson)),
@@ -672,6 +689,43 @@ export const parseTailscaleServeRoutesTo = (
   ];
 };
 
+/** Read an existing private root proxy, including one set up by `t3 pair --tailscale`. */
+export const readPrivateTailscaleServeUrl = Effect.fn("tailscale.readPrivateTailscaleServeUrl")(
+  function* (target: { readonly host: string; readonly port: number }, configuredPort?: number) {
+    const [{ magicDnsName, running }, raw] = yield* Effect.all(
+      [readTailscaleStatus, readTailscaleOutput("serve", ["serve", "status", "--json"])],
+      { concurrency: 2 },
+    );
+    if (magicDnsName === null || running === false) return undefined;
+    const status = decodeTailscaleServeStatusJson(raw);
+    if (Option.isNone(status)) return undefined;
+    if (status.value === null) return null;
+    const { TCP, Web, AllowFunnel } = status.value;
+    const publicHosts = new Set(
+      Object.entries(AllowFunnel ?? {})
+        .filter(([, allowed]) => allowed)
+        .map(([key]) => key.toLowerCase()),
+    );
+    for (const [key, site] of Object.entries(Web ?? {})) {
+      const port = key.slice(key.lastIndexOf(":") + 1);
+      const servePort = Number(port);
+      if (!TCP?.[port]?.HTTPS || !/^[1-9]\d{0,4}$/u.test(port) || servePort > 65535) continue;
+      if (configuredPort !== undefined && configuredPort !== servePort) continue;
+      const name = key.toLowerCase();
+      if (name !== `${magicDnsName.toLowerCase()}:${port}` || publicHosts.has(name)) continue;
+      // A subpath would let the descriptor and authenticated requests
+      // reach different upstreams on the same origin.
+      const handlers = site.Handlers;
+      if (!handlers || Object.keys(handlers).length !== 1) continue;
+      const proxy = handlers["/"]?.Proxy;
+      if (proxy && reachesTarget(expandProxy(proxy), target)) {
+        return buildTailscaleHttpsBaseUrl({ magicDnsName, servePort });
+      }
+    }
+    return null;
+  },
+);
+
 /** The Serve routes that forward to the server bound at `target` on this machine. */
 export const readTailscaleServeRoutesTo = (target: {
   readonly host: string;
@@ -759,23 +813,29 @@ export const readTailscaleServeRootHolder = Effect.fn("tailscale.readTailscaleSe
   },
 );
 
+// Discovery needs to distinguish an inconclusive request from another environment.
+export const checkTailscaleHttpsEndpoint = Effect.fn("tailscale.checkTailscaleHttpsEndpoint")(
+  function* (input: { readonly baseUrl: string; readonly environmentId: string }) {
+    const client = yield* HttpClient.HttpClient;
+    const url = new URL("/.well-known/t3/environment", input.baseUrl);
+    const response = yield* client
+      .execute(HttpClientRequest.get(url.toString()))
+      .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
+    const descriptor = yield* HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)(
+      response,
+    );
+    return descriptor.environmentId === input.environmentId;
+  },
+);
+
 export const probeTailscaleHttpsEndpoint = Effect.fn("tailscale.probeTailscaleHttpsEndpoint")(
-  function* (input: {
+  (input: {
     readonly baseUrl: string;
     readonly environmentId: string;
     readonly timeout?: Duration.Input;
-  }) {
-    const client = yield* HttpClient.HttpClient;
-    const descriptor = yield* Effect.gen(function* () {
-      const url = new URL("/.well-known/t3/environment", input.baseUrl);
-      const response = yield* client
-        .execute(HttpClientRequest.get(url.toString()))
-        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
-      // Another app or another T3 server can hold the Serve port; only our own descriptor counts.
-      return yield* HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)(response);
-    }).pipe(Effect.timeoutOption(input.timeout ?? TAILSCALE_PROBE_TIMEOUT));
-
-    return Option.isSome(descriptor) && descriptor.value.environmentId === input.environmentId;
-  },
-  Effect.orElseSucceed(() => false),
+  }) =>
+    checkTailscaleHttpsEndpoint(input).pipe(
+      Effect.timeout(input.timeout ?? TAILSCALE_PROBE_TIMEOUT),
+      Effect.orElseSucceed(() => false),
+    ),
 );

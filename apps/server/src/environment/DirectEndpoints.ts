@@ -1,9 +1,5 @@
 import type { ServerDirectEndpoint } from "@t3tools/contracts";
-import {
-  buildTailscaleHttpsBaseUrl,
-  probeTailscaleHttpsEndpoint,
-  readTailscaleStatus,
-} from "@t3tools/tailscale";
+import { checkTailscaleHttpsEndpoint, readPrivateTailscaleServeUrl } from "@t3tools/tailscale";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -32,7 +28,7 @@ import {
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
 
-// Stay below the config discovery timeout so slow Tailscale drops only the tailnet name.
+// Stay below the config discovery timeout.
 const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
 
 export class DirectEndpoints extends Context.Service<
@@ -183,8 +179,13 @@ export const make = Effect.gen(function* () {
     : Effect.succeed(false);
   yield* Effect.forkDetach(onCloudVm);
 
-  const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
-  const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
+  // An incomplete snapshot would remove previously learned routes and lose their saved order.
+  const servedEndpoint = yield* Ref.make<string | null | undefined>(undefined);
+  const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* (
+    finished = false,
+  ) {
+    const servedUrl = yield* Ref.get(servedEndpoint);
+    if (servedUrl === undefined && !finished) return;
     const listed = isLoopbackHost(config.host)
       ? Option.some({})
       : yield* readNetworkInterfaces.pipe(
@@ -208,35 +209,45 @@ export const make = Effect.gen(function* () {
         ...(isolatedBridges === undefined ? {} : { isolatedBridges }),
       }),
     ];
-    const servedUrl = yield* Ref.get(servedEndpoint);
-    if (Option.isSome(servedUrl)) endpoints.push({ kind: "tailnet", httpBaseUrl: servedUrl.value });
+    if (servedUrl === undefined) {
+      return endpoints.length === 0
+        ? undefined
+        : endpoints.map((endpoint) => ({ ...endpoint, serveUnknown: true as const }));
+    }
+    if (servedUrl) endpoints.push({ kind: "tailnet", httpBaseUrl: servedUrl });
     return endpoints;
   });
 
   const resolve = Effect.gen(function* () {
-    // Serve setup can fail without stopping startup; advertise only after it answers as this server.
-    if (config.tailscaleServeEnabled) {
-      const servedUrl = yield* readTailscaleStatus.pipe(
-        Effect.map((status) => status.magicDnsName),
-        Effect.flatMap((magicDnsName) => {
-          if (magicDnsName === null) return Effect.succeed(null);
-          const httpBaseUrl = buildTailscaleHttpsBaseUrl({
-            magicDnsName,
-            servePort: config.tailscaleServePort,
-          });
-          return probeTailscaleHttpsEndpoint({ baseUrl: httpBaseUrl, environmentId }).pipe(
-            Effect.map((reachable) => (reachable ? httpBaseUrl : null)),
-          );
-        }),
-        Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
-        Effect.map(Option.flatMap(Option.fromNullishOr)),
-        Effect.orElseSucceed(() => Option.none<string>()),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(HttpClient.HttpClient, httpClient),
+    // A private proxy can outlive the pairing command that set it up. Only
+    // advertise it after verifying that it still reaches this installation.
+    const servedUrl = yield* Effect.gen(function* () {
+      const baseUrl = yield* readPrivateTailscaleServeUrl(
+        {
+          host:
+            !config.host || isWildcardHost(config.host) || config.host === "localhost"
+              ? "127.0.0.1"
+              : config.host.replace(/^\[|\]$/gu, ""),
+          port: config.port,
+        },
+        config.tailscaleServeEnabled ? config.tailscaleServePort : undefined,
       );
-      yield* Ref.set(servedEndpoint, servedUrl);
-    }
-    return yield* resolveAvailable();
+      if (baseUrl === null || baseUrl === undefined) return baseUrl;
+      return (yield* checkTailscaleHttpsEndpoint({ baseUrl, environmentId })) ? baseUrl : null;
+    }).pipe(
+      // Without a CLI, a loopback-only host must still withdraw old LAN addresses.
+      Effect.catchTags({
+        TailscaleCommandSpawnError: (error) => Effect.succeed(error.missingCli ? null : undefined),
+      }),
+      Effect.orElseSucceed(() => undefined),
+      Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
+      Effect.map(Option.getOrUndefined),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    // Only a definitive withdrawal or a different environment replaces a known route.
+    if (servedUrl !== undefined) yield* Ref.set(servedEndpoint, servedUrl);
+    return yield* resolveAvailable(true);
   });
 
   return DirectEndpoints.of({

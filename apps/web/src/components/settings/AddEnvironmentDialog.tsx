@@ -10,6 +10,7 @@ import {
   type DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts";
 import {
+  connectionRoutes,
   RelayConnectionRegistration,
   RelayConnectionTarget,
 } from "@t3tools/client-runtime/connection";
@@ -111,17 +112,12 @@ export function AddEnvironmentDialog({
   const savedDesktopSshEnvironmentKeys = (() => {
     const keys = new Set<string>();
     for (const environment of savedEnvironments) {
-      const profile = environment.entry.profile;
-      if (
-        environment.entry.target._tag !== "SshConnectionTarget" ||
-        Option.isNone(profile) ||
-        profile.value._tag !== "SshConnectionProfile"
-      ) {
-        continue;
+      for (const route of connectionRoutes(environment.entry)) {
+        const profile = Option.getOrNull(route.profile);
+        if (profile?._tag !== "SshConnectionProfile") continue;
+        keys.add(profile.target.alias);
+        keys.add(formatDesktopSshTarget(profile.target));
       }
-      const target = profile.value.target;
-      keys.add(target.alias);
-      keys.add(formatDesktopSshTarget(target));
     }
     return keys;
   })();
@@ -530,6 +526,32 @@ export function AddEnvironmentDialog({
   );
   const renderSshFields = () => (
     <div className="space-y-4">
+      {routeTarget &&
+        connectionRoutes(routeTarget.entry).map((route) => {
+          const profile = Option.getOrNull(route.profile);
+          if (profile?._tag !== "SshConnectionProfile") return null;
+          const address = formatDesktopSshTarget(profile.target);
+          return (
+            <div
+              key={profile.connectionId}
+              className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2"
+            >
+              <span className="min-w-0 break-all text-sm">
+                {profile.target.alias === address
+                  ? address
+                  : `${profile.target.alias} · ${address}`}
+              </span>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={isAddingSavedBackend}
+                onClick={() => void connectSavedBackendSshTarget(profile.target)}
+              >
+                <T>Pair again</T>
+              </Button>
+            </div>
+          );
+        })}
       <div className="space-y-3">
         <div className="block">
           <label

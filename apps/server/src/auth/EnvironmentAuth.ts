@@ -432,6 +432,7 @@ export const ServerAuthCredentialError = Schema.Union([
 ]);
 export type ServerAuthCredentialError = typeof ServerAuthCredentialError.Type;
 export const isServerAuthCredentialError = Schema.is(ServerAuthCredentialError);
+const isSessionTokenExpired = Schema.is(SessionStore.SessionTokenExpiredError);
 export const serverAuthCredentialReason = (
   error: ServerAuthCredentialError,
 ): "missing_credential" | "invalid_credential" =>
@@ -956,10 +957,15 @@ export const make = Effect.gen(function* () {
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
           }) satisfies AuthSessionState,
       ),
-      Effect.catchIf(isServerAuthCredentialError, () =>
+      Effect.catchIf(isServerAuthCredentialError, (error) =>
         Effect.succeed({
           authenticated: false,
           auth: descriptor,
+          ...(error._tag === "ServerAuthInvalidCredentialError" &&
+          isSessionTokenExpired(error.cause) &&
+          resolveRequestCredential(request)?.source === "bearer"
+            ? { expired: true }
+            : {}),
         } satisfies AuthSessionState),
       ),
       Effect.withSpan("EnvironmentAuth.getSessionState"),

@@ -44,6 +44,12 @@ On web and desktop with 2+ connected machines, enable **Settings → Environment
 
 In the desktop app, open **Settings → Environments → Add environment → SSH** and enter a host or SSH alias (e.g. `user@example.com`). T3 Code downloads its runtime to `~/.t3/runtime` on the Linux or Apple Silicon macOS host, starts or reuses a server, and manages port forwarding automatically.
 
+When the server advertises a private Tailscale HTTPS address, the desktop app saves that route and tries it first on the next connection. If the address is unreachable, T3 Code connects over SSH. You can drag SSH above the direct route in **Settings → Environments** to prefer SSH.
+
+Keep the entire Tailscale HTTPS address and port dedicated to this T3 Code server. If you want to serve another app on the same host, use a separate port. A saved session trusts the whole HTTPS origin, including its paths.
+
+Both routes use the session created when you paired over SSH. Revoking it in **Settings → Sharing & access** signs the device out on both routes. To restore both, choose **Add route → SSH** and select **Pair again** beside the saved host. Older servers can also require this step when a session expires.
+
 - Provider CLIs must be on a non-interactive login shell's `PATH` (check with `ssh user@example.com 'sh -lc "command -v claude codex"'`).
 - **Server lifecycle**: A server T3 Code launched keeps running when you quit the app so agent work continues, and reconnecting picks it up again. After an app update it stays on its old version until you choose **Update** (which restarts it on the app's version and stops running agent turns). Removing the connection or switching the environment off stops a server T3 Code launched; a server that was already running is left alone.
 - **Slow networks and reconnects**: When a slow or lossy network stops answering while the SSH connection is still up, T3 Code opens a second connection alongside it, keeps whichever answers first, and closes the other (or replaces a clearly closed connection immediately, such as after sleep). After a drop, T3 Code retries immediately on timeout up to three times in a row, then waits at most 20 seconds between attempts; it stops retrying when the host needs you (unanswered password/security key prompt, refused key, or changed host key)—choose **Reconnect** once resolved.
