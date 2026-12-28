@@ -14198,7 +14198,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect.each(["accepted", "overloaded"] as const)(
+  it.effect.each(["accepted", "overloaded", "terminal also overloaded"] as const)(
     "interrupts descendants that start after the initial Stop snapshot (%s)",
     (outcome) =>
       Effect.gen(function* () {
@@ -14221,6 +14221,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
           ...interruptSubagentCommandTranscript.entries.slice(rootCompletionIndex, -1),
         ];
+        const terminalOverloaded = outcome === "terminal also overloaded";
+        const terminalStopped = yield* Deferred.make<void>();
+        const overloaded = { code: -32_001, message: "Server overloaded" };
+        if (terminalOverloaded) {
+          entries[rootCompletionIndex - 1] = {
+            type: "emit_inbound",
+            label: "terminal busy",
+            frame: { id: 6, error: overloaded },
+          };
+        }
         const params = {
           threadId: INTERRUPT_CHILD_NATIVE_THREAD,
           turnId: INTERRUPT_LATE_CHILD_NATIVE_TURN,
@@ -14237,18 +14247,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             {
               type: "emit_inbound",
               label: "response",
-              frame:
-                outcome === "accepted"
-                  ? { id, result: {} }
-                  : { id, error: { code: -32_001, message: "Server overloaded" } },
+              frame: outcome === "accepted" ? { id, result: {} } : { id, error: overloaded },
             },
           );
         }
-        if (outcome === "overloaded") {
+        const terminate = (id: number) => ({
+          type: "expect_outbound" as const,
+          label: "terminate child process",
+          frame: {
+            id,
+            method: "thread/backgroundTerminals/terminate",
+            params: { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
+          },
+        });
+        if (terminalOverloaded) {
+          entries.push(terminate(17), {
+            type: "emit_inbound",
+            label: "terminal still busy",
+            frame: { id: 17, error: overloaded },
+          });
+        }
+        if (outcome !== "accepted") {
           entries.push({
             type: "emit_inbound",
             label: "turn/completed/late-child",
-            afterMs: 6_000,
+            afterMs: terminalOverloaded ? 5_000 : 6_000,
             frame: {
               method: "turn/completed",
               params: {
@@ -14261,16 +14284,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           });
         }
+        if (terminalOverloaded) {
+          entries.push(terminate(18), {
+            type: "emit_inbound",
+            label: "terminal stopped",
+            frame: { id: 18, result: { terminated: true } },
+          });
+        }
         entries.push({ type: "runtime_exit", status: "success" });
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({ scenario: "codex-interrupt-late-subagent-turn", entries }),
           undefined,
           undefined,
           undefined,
-          (entry) =>
-            entry.label === "response"
-              ? Deferred.succeed(busy, undefined).pipe(Effect.asVoid)
-              : Effect.void,
+          (entry) => {
+            if (entry.label === "response")
+              return Deferred.succeed(busy, undefined).pipe(Effect.asVoid);
+            if (entry.label === "terminal stopped")
+              return Deferred.succeed(terminalStopped, undefined).pipe(Effect.asVoid);
+            return Effect.void;
+          },
         );
         const now = yield* DateTime.now;
 
@@ -14312,21 +14345,23 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_LATE_CHILD_NATIVE_TURN,
           ),
         );
-        if (outcome === "overloaded") {
+        if (outcome !== "accepted") {
           yield* Deferred.await(busy);
           yield* TestClock.adjust("10 seconds");
           const result = yield* Fiber.join(interruptFiber).pipe(Effect.result);
+          assert.isTrue(yield* harness.hasPendingBackgroundWork, "the late child is still working");
+          assert.isEmpty(harness.terminalEvents());
           assert.equal(
             result._tag === "Failure" ? result.failure._tag : "success",
             "ProviderAdapterInterruptTimeoutError",
           );
-          assert.isEmpty(harness.terminalEvents());
           yield* TestClock.adjust("5 seconds");
         } else {
           yield* Fiber.join(interruptFiber);
         }
 
         yield* harness.awaitTerminal(1);
+        if (terminalOverloaded) yield* Deferred.await(terminalStopped);
         const lateChildUpdates = harness.events.filter(
           (
             event,

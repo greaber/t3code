@@ -11699,12 +11699,26 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     ),
                 );
               });
+              // A child whose interrupt was never accepted may still be working after its parent
+              // ends. Keep it open like a root until Codex or Force stop ends the turn.
+              const unconfirmedTurns = Effect.gen(function* () {
+                const registered = yield* Ref.get(activeTurns);
+                return interruptTargets.filter(
+                  ({ context }) =>
+                    (lineageRoots.includes(context) || awaitingInterrupt.has(context)) &&
+                    registered.get(context.nativeTurnId) === context,
+                );
+              });
               const settleInterruptedLineage = Effect.gen(function* () {
                 yield* finalizeRemainingInterruptLineage;
 
                 const terminationResults = yield* terminateTrackedTerminals(interruptTargets);
                 const failedTermination = terminationResults.find((result) => !result.success);
                 if (failedTermination !== undefined && !failedTermination.success) {
+                  // A failed terminal request must not override a child timeout. Retry cleanup
+                  // when the pending turns end, before reporting any remaining failure.
+                  const pending = yield* unconfirmedTurns;
+                  if (pending.length > 0) return pending;
                   return yield* failedTermination.error;
                 }
                 yield* turnTerminalizationPermit.withPermits(1)(
@@ -11738,19 +11752,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }
                   }),
                 );
+                return yield* unconfirmedTurns;
               });
-              // A child whose interrupt was never accepted may still be working after its parent
-              // ends. Keep it open like a root until Codex or Force stop ends the turn.
-              const unconfirmedTurns = Effect.gen(function* () {
-                const registered = yield* Ref.get(activeTurns);
-                return interruptTargets.filter(
-                  ({ context }) =>
-                    (lineageRoots.includes(context) || awaitingInterrupt.has(context)) &&
-                    registered.get(context.nativeTurnId) === context,
-                );
-              });
-              const deferToUnconfirmedTurns = Effect.gen(function* () {
-                const pending = yield* unconfirmedTurns;
+              const deferToUnconfirmedTurns = Effect.fnUntraced(function* (
+                pending: typeof interruptTargets,
+              ) {
                 if (pending.length === 0) return false;
                 for (const { context } of pending) {
                   yield* Effect.logWarning("orchestration-v2.codex-interrupt-timeout", {
@@ -11771,8 +11777,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         discard: true,
                       },
                     );
-                    yield* settleInterruptedLineage;
-                    remaining = yield* unconfirmedTurns;
+                    remaining = yield* settleInterruptedLineage;
                   }
                 }).pipe(
                   Effect.catchCause((cause) =>
@@ -11789,6 +11794,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return true;
               });
 
+              const deferIfPending = Effect.flatMap(unconfirmedTurns, deferToUnconfirmedTurns);
               const unconfirmed = yield* Effect.gen(function* () {
                 // A busy parent can spend the entire Stop deadline retrying. Its children and
                 // terminals must receive their own requests without waiting behind it.
@@ -11804,9 +11810,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ],
                   { concurrency: "unbounded" },
                 );
-                if (Option.isNone(completed) && (yield* deferToUnconfirmedTurns)) return true;
-                yield* settleInterruptedLineage;
-                return yield* deferToUnconfirmedTurns;
+                if (Option.isNone(completed) && (yield* deferIfPending)) return true;
+                return yield* deferToUnconfirmedTurns(yield* settleInterruptedLineage);
               }).pipe(
                 Effect.onExit((exit) => {
                   if (Exit.isSuccess(exit)) return exit.value ? Effect.void : cleanupInterruptState;
@@ -11829,7 +11834,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   // that the turn ended.
                   return Cause.hasInterruptsOnly(exit.cause) ||
                     interruptTargets.some((target) => target.joined)
-                    ? Effect.flatMap(deferToUnconfirmedTurns, (deferred) =>
+                    ? Effect.flatMap(deferIfPending, (deferred) =>
                         deferred ? Effect.void : abandon,
                       )
                     : abandon;
