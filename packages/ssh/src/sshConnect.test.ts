@@ -101,6 +101,35 @@ describe("SSH socket handoff", () => {
   });
 
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "keeps ordinary SSH when the user's shell selects an included host policy",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const config = directory + "/config";
+        yield* fs.makeDirectory(directory + "/bin");
+        yield* fs.writeFileString(directory + "/bin/bash.conf", "StrictHostKeyChecking yes\n");
+        yield* fs.writeFileString(
+          config,
+          `Include "${directory}\${SHELL}.conf"\nHost test-alias\n  HostName 127.0.0.1\n  CheckHostIP no\n  IPQoS none\n`,
+        );
+        const args = ["-F", config, "-o", "ControlMaster=yes", "-n", "-N", "--", "test-alias"];
+        assert.isUndefined(yield* socketProxy("/usr/bin/ssh", args, { SHELL: "/bin/bash" }));
+        const marker = directory + "/ran";
+        yield* fs.writeFileString(
+          directory + "/bin/bash.conf",
+          `Match exec "touch ${marker}"\n  ProxyJump custom\n`,
+        );
+        assert.isUndefined(yield* socketProxy("/usr/bin/ssh", args, { SHELL: "/bin/bash" }));
+        assert.isFalse(yield* fs.exists(marker));
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin" }),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "checks real OpenSSH config without running Match exec or connecting to a host",
     () =>
       Effect.gen(function* () {
@@ -123,14 +152,18 @@ describe("SSH socket handoff", () => {
           config,
           "Host test-alias\n  HostName 127.0.0.1\n  Port 2222\n  CheckHostIP no\n  IPQoS none\n",
         );
-        assert.deepEqual(yield* socketProxy("/usr/bin/ssh", args), [
-          "-o",
-          "ProxyUseFdpass=yes",
-          "-o",
-          'ProxyCommand="/usr/bin/ssh" 127.0.0.1 2222 any none',
-        ]);
+        assert.deepEqual(yield* socketProxy("/usr/bin/ssh", args, {}), {
+          env: { SHELL: "/bin/sh" },
+          args: [
+            "-o",
+            "ProxyUseFdpass=yes",
+            "-o",
+            'ProxyCommand="/usr/bin/ssh" 127.0.0.1 2222 any none',
+            ...args,
+          ],
+        });
         yield* fs.writeFileString(config, `Match exec "touch ${marker}"\n  ProxyJump custom\n`);
-        assert.isUndefined(yield* socketProxy("/usr/bin/ssh", args));
+        assert.isUndefined(yield* socketProxy("/usr/bin/ssh", args, {}));
         assert.isFalse(yield* fs.exists(marker));
       }).pipe(
         Effect.scoped,

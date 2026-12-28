@@ -1822,9 +1822,11 @@ const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input
     hostSpec,
     ...(input.remoteCommand ? [input.remoteCommand] : []),
   ];
-  const proxy = input.socketHelper ? yield* socketProxy(input.socketHelper, baseArgs) : undefined;
+  const proxy = input.socketHelper
+    ? yield* socketProxy(input.socketHelper, baseArgs, childEnvironment)
+    : undefined;
   const sshCommand = proxy ? "/usr/bin/ssh" : yield* resolveSshCommand;
-  const args = proxy ? [...proxy, ...baseArgs] : baseArgs;
+  const args = proxy?.args ?? baseArgs;
   const command = [sshCommand, ...args];
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const logFields = { ...sshTargetLogFields(input.target), command, ...input.logFields };
@@ -1832,7 +1834,7 @@ const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input
   const child = yield* spawner
     .spawn(
       ChildProcess.make(sshCommand, args, {
-        env: proxy ? { ...childEnvironment, SHELL: "/bin/sh" } : childEnvironment,
+        env: proxy?.env ?? childEnvironment,
         extendEnv: true,
         stdin: input.remoteCommand ? "pipe" : { stream: Stream.empty, endOnDone: true },
       }),

@@ -61,42 +61,61 @@ export function onlyProxyChanged(before: string, after: string, command: string)
   );
 }
 
+const guardShell = "/dev/null/t3-ssh-probe";
+
 const configuration = Effect.fn("ssh/connect.configuration")(function* (
   args: ReadonlyArray<string>,
-  shell: string,
+  env: NodeJS.ProcessEnv,
+  guard = false,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const child = yield* spawner.spawn(
-    ChildProcess.make("/usr/bin/ssh", ["-G", ...args], {
-      env: { SHELL: shell },
+    ChildProcess.make("/usr/bin/ssh", ["-G", ...(guard ? ["-vvv"] : []), ...args], {
+      env,
       extendEnv: true,
       stdin: "ignore",
-      stderr: "ignore",
     }),
   );
-  const [config, code] = yield* Effect.all(
-    [child.stdout.pipe(Stream.decodeText(), Stream.mkString), child.exitCode],
+  const [config, diagnostics, code] = yield* Effect.all(
+    [
+      child.stdout.pipe(Stream.decodeText(), Stream.mkString),
+      child.stderr.pipe(Stream.decodeText(), Stream.mkString),
+      child.exitCode,
+    ],
     { concurrency: "unbounded" },
   );
-  return code === 0 ? config : "";
+  // An Include selected by SHELL could hide a Match exec from the guard.
+  if (
+    code !== 0 ||
+    (guard && (diagnostics.includes(guardShell) || diagnostics.includes("${SHELL}")))
+  )
+    return "";
+  return config;
 }, Effect.scoped);
 
-// Match rules can depend on the exact command and user. Inspect the final
-// master invocation, not the initial alias lookup. Disable Match exec in
-// both probes, just as syq does, and decline if the options differ.
 export const socketProxy = Effect.fn("ssh/connect.socketProxy")(
-  function* (helper: string, args: ReadonlyArray<string>) {
+  function* (helper: string, args: ReadonlyArray<string>, childEnv: NodeJS.ProcessEnv) {
     const env = yield* HostProcess.Environment;
     if (env.LD_PRELOAD || env.DYLD_INSERT_LIBRARIES) return undefined;
     const [ssh] = yield* resolveCommandPaths("ssh", { until: () => true });
     if (ssh !== "/usr/bin/ssh" || !(yield* resolveCommandPath(helper))) return undefined;
 
-    const before = yield* configuration(args, "/dev/null");
-    const command = socketCommand(before, helper);
+    // First reject Match exec without running its commands. Only the two
+    // real launch environments below can establish equivalent SSH settings.
+    const guard = yield* configuration(args, { ...childEnv, SHELL: guardShell }, true);
+    const command = socketCommand(guard, helper);
     if (!command) return undefined;
-    const proxy = ["-o", "ProxyUseFdpass=yes", "-o", `ProxyCommand=${command}`];
-    const after = yield* configuration([...proxy, ...args], "/dev/null/none");
-    return onlyProxyChanged(before, after, command) ? proxy : undefined;
+    const proxy = {
+      args: ["-o", "ProxyUseFdpass=yes", "-o", `ProxyCommand=${command}`, ...args],
+      env: { ...childEnv, SHELL: "/bin/sh" },
+    };
+    const [before, after] = yield* Effect.all(
+      [configuration(args, childEnv), configuration(proxy.args, proxy.env)],
+      { concurrency: "unbounded" },
+    );
+    return socketCommand(before, helper) === command && onlyProxyChanged(before, after, command)
+      ? proxy
+      : undefined;
   },
   Effect.timeout("500 millis"),
   Effect.orElseSucceed(() => undefined),
