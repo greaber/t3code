@@ -10,6 +10,7 @@ import {
   type OrchestrationV2ThreadHandoff,
   type Project,
   type ProjectId,
+  repositoryGroupingKeyOf,
   type RuntimeMode,
   type ThreadHandoffOption,
   type ThreadHandoffProjectChoice,
@@ -237,7 +238,7 @@ const make = Effect.gen(function* () {
       projectSelectionRequired: true,
       reason:
         matches.length === 0
-          ? `No project there has this repository (${identity.canonicalKey}). Add it there first.`
+          ? `No project there has this repository (${repositoryGroupingKeyOf(identity)}). Add it there first.`
           : `Several projects there have this repository; pick one: ${matches.map((p) => p.title).join(", ")}.`,
       ...(matches.length > 1 ? { projectChoices: matches } : {}),
     } as const;

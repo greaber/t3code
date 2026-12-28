@@ -664,6 +664,31 @@ it.live("picks the active clone of the fork over its upstream and an archived cl
   ).pipe(Effect.provide(layerTestHost)),
 );
 
+it.live("a missing handoff destination names the fork to clone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      yield* git(laptopRepo, [
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/company/handoff-app.git",
+      ]);
+      yield* git(boxRepo, ["remote", "set-url", "origin", "https://github.com/acme/unrelated.git"]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+
+      expect(yield* a.handoff.options(threadId)).toMatchObject([
+        { projectId: null, reason: expect.stringContaining("github.com/acme/handoff-app") },
+      ]);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
 it.live("a move offers every checkout there that has the thread's repository", () =>
   Effect.scoped(
     Effect.gen(function* () {

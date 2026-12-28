@@ -773,7 +773,10 @@ async function restoreTarget(path: string): Promise<string> {
 // that is open but has not read yet does not count: under exclusive locking mode, which keeps
 // the lock with no gap, it waits on its busy timeout and continues on the restored file.
 // "busy": another process keeps the database open. undefined: SQLite cannot lock it at all.
-async function lockDatabase(dbPath: string): Promise<(() => void) | "busy" | undefined> {
+async function lockDatabase(
+  dbPath: string,
+  role: "trial" | "staged",
+): Promise<(() => void) | "busy" | undefined> {
   if (!(await pathExists(dbPath))) return undefined;
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
@@ -792,7 +795,9 @@ async function lockDatabase(dbPath: string): Promise<(() => void) | "busy" | und
       db.close();
     } catch (error) {
       db?.close();
-      if (isOutOfSpace(error)) throw error;
+      // Leaving WAL mode checkpoints the failed trial's writes. If that fills
+      // the disk, discard them below. Only the staged copy has to survive.
+      if (role === "staged" && isOutOfSpace(error)) throw error;
       // SQLITE_BUSY and SQLITE_LOCKED; node:sqlite reports extended codes whose low byte is the primary code.
       const code = (error as { readonly errcode?: unknown }).errcode;
       if (typeof code !== "number" || ((code & 0xff) !== 5 && (code & 0xff) !== 6))
@@ -847,8 +852,7 @@ function isOutOfSpace(error: unknown): boolean {
   );
 }
 
-// Each retry would otherwise fill the disk before failing. Allocated sizes are a lower bound, so
-// this does not refuse a copy that fits on a filesystem that compresses.
+// Avoid repeatedly filling a volume with a copy that cannot fit.
 async function assertRoomToRestore(
   mainBackup: string,
   mainTarget: string,
@@ -860,7 +864,12 @@ async function assertRoomToRestore(
   const needed = files.reduce((total, file) => total + allocatedBytes(file), 0) - reclaimed;
   // An unavailable capacity probe must not prevent a restore. The copy can still report ENOSPC.
   const free = await readFreeBytes(directory).catch(() => Number.POSITIVE_INFINITY);
-  if (free >= needed || (await canClone(mainBackup, directory).catch(() => true))) return;
+  if (free >= needed) return;
+  // A database symlink can point to a different filesystem with better
+  // compression. Only the copy itself can tell whether it fits there.
+  const target = await NodeFSP.stat(directory).catch(() => undefined);
+  if (files.some((file) => file.dev !== target?.dev)) return;
+  if (await canClone(mainBackup, directory).catch(() => true)) return;
   throw Object.assign(new Error(`${needed} bytes needed, ${free} bytes available`), {
     code: "ENOSPC",
   });
@@ -899,7 +908,7 @@ async function restoreDatabaseBackup(
 
   // Windows file locks are mandatory, and this lock is untested there: copy in place as before.
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
-  const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget);
+  const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget, "trial");
   if (lock !== "busy") {
     const copyWal = async () => {
       if (!(await pathExists(walBackup))) return;
@@ -916,7 +925,7 @@ async function restoreDatabaseBackup(
         replaced === undefined ? 0 : allocatedBytes(replaced),
       );
       if (lock === undefined) {
-        // SQLite could not take a lock (e.g. not a database), and nothing shows another
+        // SQLite could not take a lock (not a database, a full disk), and nothing shows another
         // process: copy in place as before. The rename below needs room for a second copy.
         await copyDatabaseFile(mainBackup, mainTarget);
         await copyWal();
@@ -954,7 +963,7 @@ async function restoreDatabaseBackup(
     await syncFile(staged);
     // The lock follows the file through the rename: a process that opens the restored database
     // waits until the leftovers below are gone, so the cleanup cannot remove a WAL it started.
-    const unlockStaged = await lockDatabase(staged);
+    const unlockStaged = await lockDatabase(staged, "staged");
     if (typeof unlockStaged !== "function") throw new Error(`Could not lock ${staged}.`);
     try {
       // Rename into the symlink target; renaming over the link would replace it. The trial's

@@ -1929,57 +1929,143 @@ if (context.update?.status === "pending") {
     }),
   );
 
-  it.effect("does not restore an interrupted rollback over a new owner's writes", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-rollback-owner-" });
-      const statePath = path.join(root, "runtime", "service-state.json");
-      const dbPath = path.join(root, "userdata", "statev2.sqlite");
-      const backupRoot = path.join(root, "runtime", "db-backup");
-      const backup = path.join(backupRoot, "update-1");
+  const rollbackHome = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-rollback-" });
+    const statePath = path.join(root, "runtime", "service-state.json");
+    const dbPath = path.join(root, "userdata", "statev2.sqlite");
+    yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+    const pending = {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: "1.0.0",
+      update: {
+        id: "update-1",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath,
+        status: "pending",
+      },
+    } as const;
+    yield* Effect.promise(() => writeServiceState(statePath, pending));
+    for (const version of ["1.0.0", "1.1.0"]) {
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(root, "runtime", "versions", version),
+        `
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") process.exit(1);
+process.on("message", () => {});
+process.send("ready");
+`,
+      );
+    }
+    const waiting = Promise.withResolvers<"waiting">();
+    const ready = Promise.withResolvers<"ready">();
+    const idle = Promise.withResolvers<"idle">();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    spawnHook.current = (child) =>
+      child.on("message", (message) => {
+        if (message === "ready") ready.resolve("ready");
+      });
+    const log = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      if (String(chunk).includes("Waiting for free space")) waiting.resolve("waiting");
+      if (String(chunk).includes("owns this T3 home")) idle.resolve("idle");
+      return true;
+    });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        log.mockRestore();
+        spawnHook.current = undefined;
+        vi.useRealTimers();
+      }),
+    );
+    const start = Effect.gen(function* () {
+      const launcher = new Launcher(root, pending);
+      const running = launcher.run();
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+      return {
+        first: Effect.promise(() =>
+          Promise.race([ready.promise, waiting.promise, idle.promise, running]),
+        ),
+        resumed: Effect.promise(() => Promise.race([ready.promise, idle.promise, running])),
+      };
+    });
+    const backupRoot = path.join(root, "runtime", "db-backup");
+    const backup = path.join(backupRoot, pending.update.id);
+    const interruptRestore = Effect.gen(function* () {
       yield* fs.makeDirectory(backup, { recursive: true });
       yield* fs.writeFileString(path.join(backup, "database"), "before trial");
       yield* fs.writeFileString(path.join(backup, ".restore-pending"), "");
-      yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+    });
+    return {
+      fs,
+      path,
+      root,
+      statePath,
+      dbPath,
+      pending,
+      start,
+      backupRoot,
+      backup,
+      interruptRestore,
+    };
+  });
+
+  it.effect("discards the failed trial's WAL when checkpointing it would fill the disk", () =>
+    Effect.gen(function* () {
+      const { fs, dbPath, start, interruptRestore } = yield* rollbackHome;
+      yield* interruptRestore;
+      yield* fs.writeFileString(dbPath, "trial");
+      yield* fs.writeFileString(dbPath + "-wal", "discarded writes");
+      const prepare = NodeSqlite.DatabaseSync.prototype.prepare;
+      const checkpoint = vi
+        .spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")
+        .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
+          if (sql === "PRAGMA journal_mode = DELETE") {
+            throw Object.assign(new Error("database or disk is full"), { errcode: 13 });
+          }
+          return prepare.call(this, sql);
+        });
+      yield* Effect.addFinalizer(() => Effect.sync(() => checkpoint.mockRestore()));
+      const { first } = yield* start;
+      assert.equal(yield* first, "ready");
+      expect(checkpoint).toHaveBeenCalledWith("PRAGMA journal_mode = DELETE");
+      assert.equal(yield* fs.readFileString(dbPath), "before trial");
+      assert.isFalse(yield* fs.exists(`${dbPath}-wal`));
+    }),
+  );
+
+  it.effect("does not restore an interrupted rollback over a new owner's writes", () =>
+    Effect.gen(function* () {
+      const {
+        fs,
+        path,
+        root,
+        dbPath,
+        statePath,
+        pending,
+        backup,
+        backupRoot,
+        start,
+        interruptRestore,
+      } = yield* rollbackHome;
+      yield* interruptRestore;
       using owner = new NodeSqlite.DatabaseSync(path.join(root, "userdata", "server-owner.sqlite"));
       owner.exec("BEGIN EXCLUSIVE");
       yield* fs.writeFileString(dbPath, "written by new owner");
-      const pending = {
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: "1.0.0",
-        update: {
-          id: "update-1",
-          fromVersion: "1.0.0",
-          targetVersion: "1.1.0",
-          dbPath,
-          status: "pending",
-        },
-      } as const;
-      yield* Effect.promise(() => writeServiceState(statePath, pending));
       // The new owner exits before there is room even to move the backup aside.
-      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
       const move = vi
         .spyOn(NodeFSP, "rename")
         .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
       yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
-      const waiting = Promise.withResolvers<void>();
-      const idle = Promise.withResolvers<void>();
-      const log = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-        if (String(chunk).includes("Waiting for free space")) waiting.resolve();
-        if (String(chunk).includes("owns this T3 home")) idle.resolve();
-        return true;
-      });
-      yield* Effect.addFinalizer(() => Effect.sync(() => log.mockRestore()));
-      const launcher = new Launcher(root, pending);
-      const running = launcher.run();
-      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
-      yield* Effect.promise(() => Promise.race([waiting.promise, running]));
+      const { first, resumed } = yield* start;
+      assert.equal(yield* first, "waiting");
       assert.isTrue(yield* fs.exists(backup));
       owner.close();
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
-      yield* Effect.promise(() => Promise.race([idle.promise, running]));
+      assert.equal(yield* resumed, "idle");
       assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
       assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
       assert.isFalse(yield* fs.exists(backup));
@@ -1994,12 +2080,7 @@ if (context.update?.status === "pending") {
 
   it.effect("waits for space when a rollback cannot copy the database backup back", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-restore-full-" });
-      const statePath = path.join(root, "runtime", "service-state.json");
-      const dbPath = path.join(root, "userdata", "statev2.sqlite");
-      yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+      const { fs, path, root, dbPath, statePath, pending, start } = yield* rollbackHome;
       // An open connection makes the restore copy into a second file.
       const bystander = new NodeSqlite.DatabaseSync(dbPath);
       yield* Effect.addFinalizer(() => Effect.sync(() => bystander.close()));
@@ -2026,67 +2107,8 @@ if (context.update?.status === "pending") {
       });
       yield* Effect.addFinalizer(() => Effect.sync(() => copy.mockRestore()));
 
-      for (const version of ["1.0.0", "1.1.0"]) {
-        yield* writeFakeRuntime(
-          fs,
-          path,
-          path.join(root, "runtime", "versions", version),
-          `
-const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
-if (context.update?.status === "pending") process.exit(1);
-process.on("message", () => {});
-process.send("ready");
-`,
-        );
-      }
-      const pending = {
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: "1.0.0",
-        update: {
-          id: "update-1",
-          fromVersion: "1.0.0",
-          targetVersion: "1.1.0",
-          dbPath,
-          status: "pending",
-        },
-      } as const;
-      yield* Effect.promise(() => writeServiceState(statePath, pending));
-      const waiting = Promise.withResolvers<"waiting">();
-      const ready = Promise.withResolvers<"ready">();
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-          spawnHook.current = (child) =>
-            child.on("message", (message) => {
-              if (message === "ready") ready.resolve("ready");
-            });
-          return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-            if (String(chunk).includes("Waiting for free space")) waiting.resolve("waiting");
-            return true;
-          });
-        }),
-        (log) =>
-          Effect.sync(() => {
-            log.mockRestore();
-            spawnHook.current = undefined;
-            vi.useRealTimers();
-          }),
-      );
-      const launcher = new Launcher(root, pending, {
-        backupSpaceProbe: { canClone: async () => false },
-      });
-      const ended = launcher.run().then(
-        () => "launcher ended",
-        (error: unknown) => `launcher ended: ${String(error)}`,
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(async () => {
-          await launcher.stop("SIGTERM");
-          await ended;
-        }),
-      );
-
-      assert.equal(yield* Effect.promise(() => Promise.race([waiting.promise, ended])), "waiting");
+      const { first, resumed } = yield* start;
+      assert.equal(yield* first, "waiting");
       assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
       // Both SSH and an independently started server must leave the trial database alone.
       assert.isTrue(yield* Effect.promise(() => serviceLauncherIsServing(root)));
@@ -2095,7 +2117,7 @@ process.send("ready");
       const probe = vi.spyOn(NodeFSP, "statfs").mockRejectedValue(new Error("statfs unavailable"));
       yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
-      assert.equal(yield* Effect.promise(() => Promise.race([ready.promise, ended])), "ready");
+      assert.equal(yield* resumed, "ready");
       // The fake runtime does not take the lock, so it must be free after rollback.
       assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
       const state = yield* Effect.promise(() => readServiceState(statePath));
