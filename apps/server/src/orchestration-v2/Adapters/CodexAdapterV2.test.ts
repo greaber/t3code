@@ -14198,7 +14198,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect.each(["accepted", "overloaded", "terminal also overloaded"] as const)(
+  const lateStopOutcomes = [
+    "accepted",
+    "overloaded",
+    "terminal also overloaded",
+    "parent and late child rejected",
+    "parent rejected and late child overloaded",
+  ] as const;
+  it.effect.each(lateStopOutcomes)(
     "interrupts descendants that start after the initial Stop snapshot (%s)",
     (outcome) =>
       Effect.gen(function* () {
@@ -14221,6 +14228,23 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
           ...interruptSubagentCommandTranscript.entries.slice(rootCompletionIndex, -1),
         ];
+        const parentRejected =
+          outcome === "parent and late child rejected" ||
+          outcome === "parent rejected and late child overloaded";
+        const childRejected = outcome === "parent and late child rejected";
+        const rejected = { code: -32_600, message: "no active turn to interrupt" };
+        if (parentRejected) {
+          const lateStart = entries[rootCompletionIndex]!;
+          entries.splice(rootCompletionIndex);
+          const rootReply = entries.findIndex(
+            (entry) => entry.type === "emit_inbound" && entry.label === "turn/interrupt/root",
+          );
+          entries.splice(rootReply, 1, lateStart, {
+            type: "emit_inbound",
+            label: "root rejected",
+            frame: { id: 4, error: rejected },
+          });
+        }
         const terminalOverloaded = outcome === "terminal also overloaded";
         const terminalStopped = yield* Deferred.make<void>();
         const overloaded = { code: -32_001, message: "Server overloaded" };
@@ -14235,7 +14259,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           threadId: INTERRUPT_CHILD_NATIVE_THREAD,
           turnId: INTERRUPT_LATE_CHILD_NATIVE_TURN,
         };
-        const attempts = outcome === "accepted" ? 1 : 10;
+        const attempts = outcome === "accepted" || childRejected ? 1 : 10;
         for (let i = 0; i < attempts; i++) {
           const id = 7 + i;
           entries.push(
@@ -14247,7 +14271,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             {
               type: "emit_inbound",
               label: "response",
-              frame: outcome === "accepted" ? { id, result: {} } : { id, error: overloaded },
+              frame:
+                outcome === "accepted"
+                  ? { id, result: {} }
+                  : { id, error: childRejected ? rejected : overloaded },
             },
           );
         }
@@ -14267,7 +14294,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             frame: { id: 17, error: overloaded },
           });
         }
-        if (outcome !== "accepted") {
+        if (outcome !== "accepted" && !childRejected) {
           entries.push({
             type: "emit_inbound",
             label: "turn/completed/late-child",
@@ -14345,7 +14372,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_LATE_CHILD_NATIVE_TURN,
           ),
         );
-        if (outcome !== "accepted") {
+        if (childRejected) {
+          const result = yield* Fiber.join(interruptFiber).pipe(Effect.result);
+          assert.equal(
+            result._tag === "Failure" ? result.failure._tag : "success",
+            "ProviderAdapterInterruptError",
+          );
+          assert.isFalse(
+            yield* harness.hasPendingBackgroundWork,
+            "rejected requests should finish cleanup",
+          );
+        } else if (outcome !== "accepted") {
           yield* Deferred.await(busy);
           yield* TestClock.adjust("10 seconds");
           const result = yield* Fiber.join(interruptFiber).pipe(Effect.result);

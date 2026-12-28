@@ -11605,6 +11605,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ).pipe(Effect.mapError(([first]) => first));
 
               const finalizeRemainingInterruptLineage = Effect.gen(function* () {
+                let failure: Effect.Error<ReturnType<typeof interruptTrackedTurns>> | undefined;
                 while (true) {
                   const newlyDiscovered: typeof interruptTargets = [];
                   const activeLineage = yield* turnTerminalizationPermit.withPermits(1)(
@@ -11621,14 +11622,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       return lineage;
                     }),
                   );
-                  if (activeLineage.length === 0) {
-                    return;
-                  }
+                  if (activeLineage.length === 0) return failure;
                   if (newlyDiscovered.length > 0) {
                     const completed = yield* interruptTrackedTurns(newlyDiscovered).pipe(
                       Effect.timeoutOption("10 seconds"),
+                      Effect.result,
                     );
-                    if (Option.isNone(completed)) {
+                    // A permanent rejection still needs the cleanup below, even when a
+                    // previous request failed or the session already reached its deadline.
+                    if (completed._tag === "Failure") {
+                      failure ??= completed.failure;
+                    } else if (Option.isNone(completed.success)) {
                       yield* Effect.logWarning(
                         "orchestration-v2.codex-remaining-lineage-interrupt-timeout",
                         {
@@ -11710,16 +11714,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 );
               });
               const settleInterruptedLineage = Effect.gen(function* () {
-                yield* finalizeRemainingInterruptLineage;
-
+                const interruptFailure = yield* finalizeRemainingInterruptLineage;
                 const terminationResults = yield* terminateTrackedTerminals(interruptTargets);
-                const failedTermination = terminationResults.find((result) => !result.success);
-                if (failedTermination !== undefined && !failedTermination.success) {
-                  // A failed terminal request must not override a child timeout. Retry cleanup
-                  // when the pending turns end, before reporting any remaining failure.
+                const failure =
+                  interruptFailure ?? terminationResults.find((result) => !result.success)?.error;
+                if (failure !== undefined) {
+                  // A failed request must not override a child timeout. Retry cleanup when
+                  // the pending turns end, before reporting any remaining failure.
                   const pending = yield* unconfirmedTurns;
                   if (pending.length > 0) return pending;
-                  return yield* failedTermination.error;
+                  return yield* failure;
                 }
                 yield* turnTerminalizationPermit.withPermits(1)(
                   Effect.gen(function* () {
@@ -11754,10 +11758,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 );
                 return yield* unconfirmedTurns;
               });
-              const deferToUnconfirmedTurns = Effect.fnUntraced(function* (
+              const finishInBackground = Effect.fnUntraced(function* (
                 pending: typeof interruptTargets,
               ) {
-                if (pending.length === 0) return false;
                 for (const { context } of pending) {
                   yield* Effect.logWarning("orchestration-v2.codex-interrupt-timeout", {
                     providerSessionId: input.providerSessionId,
@@ -11768,7 +11771,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }
                 yield* Effect.gen(function* () {
                   let remaining = pending;
-                  while (remaining.length > 0) {
+                  do {
                     yield* Effect.forEach(
                       remaining,
                       (target) => Deferred.await(target.completion),
@@ -11778,7 +11781,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       },
                     );
                     remaining = yield* settleInterruptedLineage;
-                  }
+                  } while (remaining.length > 0);
                 }).pipe(
                   Effect.catchCause((cause) =>
                     Cause.hasInterruptsOnly(cause)
@@ -11791,10 +11794,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   Effect.ensuring(cleanupInterruptState),
                   Effect.forkIn(scope),
                 );
-                return true;
               });
 
-              const deferIfPending = Effect.flatMap(unconfirmedTurns, deferToUnconfirmedTurns);
               const unconfirmed = yield* Effect.gen(function* () {
                 // A busy parent can spend the entire Stop deadline retrying. Its children and
                 // terminals must receive their own requests without waiting behind it.
@@ -11805,42 +11806,42 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ).pipe(Effect.timeoutOption(CODEX_STOP_CONFIRM_TIMEOUT_MS));
                 const [completed] = yield* Effect.all(
                   [
-                    interruptTrackedTurns(interruptTargets).pipe(Effect.andThen(waitForCompletion)),
+                    interruptTrackedTurns(interruptTargets).pipe(
+                      Effect.andThen(waitForCompletion),
+                      Effect.result,
+                    ),
                     terminateTrackedTerminals(interruptTargets),
                   ],
                   { concurrency: "unbounded" },
                 );
-                if (Option.isNone(completed) && (yield* deferIfPending)) return true;
-                return yield* deferToUnconfirmedTurns(yield* settleInterruptedLineage);
+                const failed = completed._tag === "Failure";
+                // A failed retry of a pending Stop cannot confirm that its turn ended.
+                if (
+                  failed
+                    ? interruptTargets.some((target) => target.joined)
+                    : Option.isNone(completed.success)
+                ) {
+                  const pending = yield* unconfirmedTurns;
+                  if (pending.length > 0) return pending;
+                }
+                const pending = yield* settleInterruptedLineage;
+                if (pending.length === 0 && failed) return yield* completed.failure;
+                return pending;
               }).pipe(
                 Effect.onExit((exit) => {
-                  if (Exit.isSuccess(exit)) return exit.value ? Effect.void : cleanupInterruptState;
-                  // A failed request follows the existing error path, which closes unfinished
-                  // items. Only a deadline (or a second Stop) can leave a turn waiting below.
-                  const abandon = Effect.sync(() => awaitingInterrupt.clear()).pipe(
-                    Effect.andThen(finalizeRemainingInterruptLineage),
-                    Effect.catch((cause) =>
-                      Effect.logWarning(
-                        "orchestration-v2.codex-remaining-lineage-interrupt-failed",
-                        {
-                          providerSessionId: input.providerSessionId,
-                          cause,
-                        },
-                      ),
-                    ),
-                    Effect.ensuring(cleanupInterruptState),
-                  );
-                  // Neither a caller's deadline nor a failed retry of a pending Stop confirms
-                  // that the turn ended.
-                  return Cause.hasInterruptsOnly(exit.cause) ||
-                    interruptTargets.some((target) => target.joined)
-                    ? Effect.flatMap(deferIfPending, (deferred) =>
-                        deferred ? Effect.void : abandon,
-                      )
-                    : abandon;
+                  // The session deadline can interrupt any phase, including discovery of
+                  // children. Finish that same cleanup in the session scope.
+                  if (Exit.isFailure(exit)) {
+                    return Cause.hasInterruptsOnly(exit.cause)
+                      ? Effect.flatMap(unconfirmedTurns, finishInBackground)
+                      : cleanupInterruptState;
+                  }
+                  return exit.value.length === 0
+                    ? cleanupInterruptState
+                    : finishInBackground(exit.value);
                 }),
               );
-              if (unconfirmed) {
+              if (unconfirmed.length > 0) {
                 return yield* new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
                   driver: CODEX_PROVIDER,
                   providerThreadId: turnInput.providerThread.id,
