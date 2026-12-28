@@ -412,12 +412,22 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
         try: () => bridge.fetchSshSessionState(bootstrap.httpBaseUrl, bearerToken),
         catch: sshPreparationError,
       });
-      // Stored grants never widen; re-pair tokens missing newer standard scopes.
+      // Direct and SSH share the session. A fallback must not undo revocation.
+      if (!session.authenticated) {
+        return yield* new ConnectionBlockedError({
+          reason: "authentication",
+          hop: "server",
+          detail: m(
+            msg(
+              "This device's sign-in to {host} expired or was revoked. Pair it again with a new pairing link from {host}.",
+              { host: descriptor.label },
+            ),
+          ),
+        });
+      }
+      // Stored grants never widen; re-pair authenticated tokens missing newer standard scopes.
       const granted = session.permissions ?? session.scopes ?? [];
-      if (
-        session.authenticated &&
-        AuthStandardClientScopes.every((scope) => granted.includes(scope))
-      ) {
+      if (AuthStandardClientScopes.every((scope) => granted.includes(scope))) {
         return { bootstrap, bearerToken, descriptor };
       }
     }

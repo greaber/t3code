@@ -672,6 +672,40 @@ export const parseTailscaleServeRoutesTo = (
   ];
 };
 
+const decodePrivateServe = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      TCP: Schema.Record(Schema.String, Schema.Struct({ HTTPS: Schema.optional(Schema.Boolean) })),
+      Web: TailscaleServeConfigJson.fields.Web,
+      AllowFunnel: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)),
+    }),
+  ),
+);
+
+/** Read an existing private root proxy, including one set up by `t3 pair --tailscale`. */
+export const readPrivateTailscaleServePort = Effect.fn("tailscale.readPrivateTailscaleServePort")(
+  function* (magicDnsName: string, localPort: number) {
+    const status = decodePrivateServe(
+      yield* readTailscaleOutput("serve", ["serve", "status", "--json"]),
+    );
+    if (Option.isNone(status)) return null;
+    const { TCP, Web, AllowFunnel } = status.value;
+    for (const [port, config] of Object.entries(TCP)) {
+      if (!config.HTTPS || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) continue;
+      const key = `${magicDnsName}:${port}`;
+      if (AllowFunnel?.[key]) continue;
+      const proxy = Web?.[key]?.Handlers?.["/"]?.Proxy;
+      if (
+        proxy !== undefined &&
+        expandProxy(proxy).replace(/\/$/u, "") === `http://127.0.0.1:${localPort}`
+      ) {
+        return Number(port);
+      }
+    }
+    return null;
+  },
+);
+
 /** The Serve routes that forward to the server bound at `target` on this machine. */
 export const readTailscaleServeRoutesTo = (target: {
   readonly host: string;

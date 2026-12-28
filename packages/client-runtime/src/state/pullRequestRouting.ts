@@ -24,6 +24,7 @@ import {
   pullRequestRoutingConnectionKey,
 } from "../connection/pullRequestRoutingPermissions.ts";
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import { connectionRoutes, routeEntry } from "../connection/routes.ts";
 import * as ConnectionProfileStore from "../connection/profileStore.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
@@ -181,15 +182,18 @@ const routingAllowed = Effect.fn("PullRequestRouting.allowed")(function* (
     : source !== "off" && target !== "off";
   if (!allowed) return false;
   for (const entry of [origin, destination]) {
-    if (entry.target._tag !== "SshConnectionTarget") continue;
-    const profiles = yield* Effect.serviceOption(ConnectionProfileStore.ConnectionProfileStore);
-    if (Option.isNone(profiles)) return false;
-    const profile = yield* profiles.value
-      .get(entry.target.connectionId)
-      .pipe(Effect.orElseSucceed(() => Option.none()));
-    const key = pullRequestRoutingConnectionKey(entry);
-    if (key === null || key !== pullRequestRoutingConnectionKey({ ...entry, profile }))
-      return false;
+    for (const route of connectionRoutes(entry)) {
+      if (route.target._tag !== "SshConnectionTarget") continue;
+      const profiles = yield* Effect.serviceOption(ConnectionProfileStore.ConnectionProfileStore);
+      if (Option.isNone(profiles)) return false;
+      const profile = yield* profiles.value
+        .get(route.target.connectionId)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      const saved = routeEntry(entry, route);
+      const key = pullRequestRoutingConnectionKey(saved);
+      if (key === null || key !== pullRequestRoutingConnectionKey({ ...saved, profile }))
+        return false;
+    }
   }
   return true;
 });

@@ -351,21 +351,21 @@ describe("desktop SSH pairing", () => {
     }),
   );
 
-  it.effect("pairs again when the host no longer accepts the saved token", () =>
+  it.effect("does not undo revocation by pairing again during SSH fallback", () =>
     Effect.gen(function* () {
       const calls: string[] = [];
 
-      const prepared = yield* prepareDesktopSshEnvironment(
+      const error = yield* prepareDesktopSshEnvironment(
         makeBridge(calls, { savedTokenRejected: true }),
         {
           target: TARGET,
           expectedEnvironmentId: EnvironmentId.make("environment-ssh"),
           bearerToken: "saved-token",
         },
-      );
+      ).pipe(Effect.flip);
 
-      expect(prepared.bearerToken).toBe("bearer-token");
-      expect(calls).toEqual(["ensure", "descriptor", "session", "ensure", "descriptor", "token"]);
+      expect(error).toMatchObject({ reason: "authentication", hop: "server" });
+      expect(calls).toEqual(["ensure", "descriptor", "session"]);
     }),
   );
 

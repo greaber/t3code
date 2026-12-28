@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
 import * as ConnectionResolver from "./resolver.ts";
+import { mergeLearnedRoutes, routeEntry } from "./routes.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import {
@@ -218,6 +219,48 @@ describe("ConnectionResolver", () => {
           capabilities: { repositoryIdentity: true },
         },
       });
+    }),
+  );
+
+  it.effect("uses one saved session directly and over SSH without another pairing", () =>
+    Effect.gen(function* () {
+      const identity = { environmentId: ENVIRONMENT_ID, label: "SSH", connectionId: "ssh:desk" };
+      const entry = catalogEntry(
+        new SshConnectionTarget(identity),
+        Option.some(new SshConnectionProfile({ ...identity, target: SSH_TARGET })),
+      );
+      const httpBaseUrl = "https://desk.tail1234.ts.net:8443/";
+      const routes = mergeLearnedRoutes({
+        entry,
+        activeRoute: entry,
+        reported: [{ kind: "tailnet", httpBaseUrl }],
+        allowInsecure: false,
+      })!;
+      const calls: Array<string | undefined> = [];
+      const layer = yield* makeDependencies({
+        credentials: [[identity.connectionId, new BearerConnectionCredential({ token: "saved" })]],
+        prepareSsh: (input) =>
+          Effect.sync(() => {
+            calls.push(input.bearerToken);
+            return {
+              bootstrap: {
+                target: input.target,
+                httpBaseUrl: "http://127.0.0.1:4010",
+                wsBaseUrl: "ws://127.0.0.1:4010",
+                pairingToken: null,
+              },
+              bearerToken: "saved",
+            };
+          }),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(layer));
+      const direct = yield* broker.prepare(routeEntry(entry, routes[0]!));
+      expect(direct.httpBaseUrl).toBe(httpBaseUrl);
+      expect(direct.httpAuthorization).toMatchObject({ token: "saved" });
+      expect(calls).toEqual([]);
+      const backup = yield* broker.prepare(routeEntry(entry, routes[1]!));
+      expect(backup.httpAuthorization).toEqual(direct.httpAuthorization);
+      expect(calls).toEqual(["saved"]);
     }),
   );
 

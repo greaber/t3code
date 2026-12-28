@@ -55,6 +55,7 @@ import {
   hasSavedBearerRoute,
   mergeLearnedRoutes,
   routesAfterRemoving,
+  sshSessionRoute,
   targetWithLabel,
   upsertRoute,
   type ReportedEndpoint,
@@ -422,10 +423,10 @@ export const make = Effect.gen(function* () {
       ),
   );
 
-  const savedSshProfile = (entry: ConnectionCatalogEntry) =>
-    entry.target._tag !== "SshConnectionTarget"
+  const savedSshProfile = (route: ConnectionRoute | undefined) =>
+    route === undefined
       ? Effect.succeed(null)
-      : profiles.get(entry.target.connectionId).pipe(
+      : profiles.get(connectionRouteId(route.target)).pipe(
           Effect.map((saved) => {
             const profile = Option.getOrNull(saved);
             return profile !== null && isSshConnectionProfile(profile) ? profile : null;
@@ -443,17 +444,24 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const entry = (yield* SubscriptionRef.get(entries)).get(environmentId);
         if (entry === undefined) return;
-        const current = Option.getOrNull(entry.profile);
-        const saved = yield* savedSshProfile(entry);
+        const sshRoute = sshSessionRoute(entry);
+        if (sshRoute === undefined) return;
+        const current = Option.getOrNull(sshRoute.profile);
+        const saved = yield* savedSshProfile(sshRoute);
         if (
           saved === null ||
-          current === null ||
-          !isSshConnectionProfile(current) ||
+          current?._tag !== "SshConnectionProfile" ||
           saved.remoteServerKind === current.remoteServerKind
-        ) {
+        )
           return;
-        }
-        const next: ConnectionCatalogEntry = { ...entry, profile: Option.some(saved) };
+        const next = entryWithRoutes(
+          entry,
+          connectionRoutes(entry).map((route) =>
+            connectionRouteId(route.target) === current.connectionId
+              ? { ...route, profile: Option.some(saved) }
+              : route,
+          ),
+        );
         const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
         if (lease !== undefined) {
           yield* SubscriptionRef.update(serviceScopes, (scopes) =>
@@ -1187,7 +1195,7 @@ export const make = Effect.gen(function* () {
     yield* withLeaseLock(
       environmentId,
       Effect.gen(function* () {
-        const profile = yield* savedSshProfile(yield* getEntry(environmentId));
+        const profile = yield* savedSshProfile(sshSessionRoute(yield* getEntry(environmentId)));
         if (profile?.remoteServerKind !== "managed") {
           return yield* new ConnectionBlockedError({
             reason: "unsupported",

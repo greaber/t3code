@@ -138,6 +138,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     return { ...result.success, refusedRouteIds };
   }
   const checks = yield* Effect.forEach(routes, (route) => Effect.forkChild(checkRoute(route)));
+  const sshIndex = routes.findIndex((route) => route.target._tag === "SshConnectionTarget");
   const headStart =
     routeOrder === "responsive"
       ? yield* Effect.forkChild(Effect.sleep(ROUTE_CHECK_HEAD_START_MS))
@@ -146,7 +147,10 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   const stillSilent: typeof silent = [];
   for (const [index, route] of routes.entries()) {
     const checked = Fiber.join(checks[index]!);
-    const check = yield* headStart === undefined
+    // A fresh HTTPS handshake can take several round trips. Give preferred
+    // HTTPS routes their bounded descriptor check before starting an SSH login.
+    const beforeSsh = index < sshIndex && routeHttpBaseUrl(route)?.startsWith("https:");
+    const check = yield* headStart === undefined || beforeSsh
       ? checked
       : Effect.raceFirst(checked, Fiber.join(headStart).pipe(Effect.as<RouteCheck>("silent")));
     if (check === "silent") {

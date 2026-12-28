@@ -2,6 +2,7 @@ import type { ServerDirectEndpoint } from "@t3tools/contracts";
 import {
   buildTailscaleHttpsBaseUrl,
   probeTailscaleHttpsEndpoint,
+  readPrivateTailscaleServePort,
   readTailscaleStatus,
 } from "@t3tools/tailscale";
 import * as Context from "effect/Context";
@@ -214,28 +215,25 @@ export const make = Effect.gen(function* () {
   });
 
   const resolve = Effect.gen(function* () {
-    // Serve setup can fail without stopping startup; advertise only after it answers as this server.
-    if (config.tailscaleServeEnabled) {
-      const servedUrl = yield* readTailscaleStatus.pipe(
-        Effect.map((status) => status.magicDnsName),
-        Effect.flatMap((magicDnsName) => {
-          if (magicDnsName === null) return Effect.succeed(null);
-          const httpBaseUrl = buildTailscaleHttpsBaseUrl({
-            magicDnsName,
-            servePort: config.tailscaleServePort,
-          });
-          return probeTailscaleHttpsEndpoint({ baseUrl: httpBaseUrl, environmentId }).pipe(
-            Effect.map((reachable) => (reachable ? httpBaseUrl : null)),
-          );
-        }),
-        Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
-        Effect.map(Option.flatMap(Option.fromNullishOr)),
-        Effect.orElseSucceed(() => Option.none<string>()),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(HttpClient.HttpClient, httpClient),
-      );
-      yield* Ref.set(servedEndpoint, servedUrl);
-    }
+    // A private proxy can outlive the pairing command that set it up. Only
+    // advertise it after verifying that it still reaches this installation.
+    const servedUrl = yield* Effect.gen(function* () {
+      const { magicDnsName } = yield* readTailscaleStatus;
+      if (magicDnsName === null) return null;
+      const servePort = config.tailscaleServeEnabled
+        ? config.tailscaleServePort
+        : yield* readPrivateTailscaleServePort(magicDnsName, config.port);
+      if (servePort === null) return null;
+      const baseUrl = buildTailscaleHttpsBaseUrl({ magicDnsName, servePort });
+      return (yield* probeTailscaleHttpsEndpoint({ baseUrl, environmentId })) ? baseUrl : null;
+    }).pipe(
+      Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
+      Effect.map(Option.flatMap(Option.fromNullishOr)),
+      Effect.orElseSucceed(() => Option.none<string>()),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    yield* Ref.set(servedEndpoint, servedUrl);
     return yield* resolveAvailable();
   });
 
