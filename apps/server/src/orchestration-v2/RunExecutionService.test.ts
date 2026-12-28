@@ -3895,58 +3895,128 @@ it.effect("does not interrupt a provider when ingestion fails before the root tu
   }),
 );
 
-it.effect("interrupts a provider turn that starts after Stop settled its attempt", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const key = "turn-after-stop";
-    const ids = backgroundScenarioIds(key);
-    const stopped = yield* Ref.make(false);
-    const accepted = yield* Deferred.make<void>();
-    const interrupted = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2InterruptInput>();
-    yield* captureRootRunTermination({
-      key,
-      initialProviderTurnId: null,
-      shouldFinalizeRun: () => Ref.get(stopped).pipe(Effect.map((value) => !value)),
-      shouldStartProviderTurn: () => Ref.get(stopped).pipe(Effect.map((value) => !value)),
-      // Stop commits while the provider accepts the prompt.
-      startTurn: () =>
-        Ref.set(stopped, true).pipe(Effect.andThen(Deferred.succeed(accepted, undefined))),
-      events: () =>
-        Stream.unwrap(
-          Deferred.await(accepted).pipe(
-            Effect.as(
-              Stream.make({
-                type: "provider_turn.updated" as const,
-                driver,
-                providerTurn: {
-                  id: ids.rootProviderTurnId,
-                  providerThreadId: ids.providerThreadId,
-                  nodeId: ids.rootNodeId,
-                  runAttemptId: ids.attemptId,
-                  nativeTurnRef: null,
-                  ordinal: 1,
-                  status: "running" as const,
-                  startedAt: now,
-                  completedAt: null,
-                },
-              }).pipe(
-                Stream.concat(
-                  Stream.fromEffect(
-                    Deferred.await(interrupted).pipe(
-                      Effect.as(rootTerminalEvent(ids, "interrupted")),
+it.effect.each([
+  "clean",
+  "read failed",
+  "interrupt refused",
+  "ended after refusal",
+  "storage unavailable",
+  "pending Stop read unavailable",
+] as const)(
+  "interrupts a provider turn that starts after Stop settled its attempt (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const key = "turn-after-stop";
+      const ids = backgroundScenarioIds(key);
+      const stopped = yield* Ref.make(false);
+      const accepted = yield* Deferred.make<void>();
+      const finished = yield* Deferred.make<void>();
+      let call: ProviderAdapter.ProviderAdapterV2InterruptInput | undefined;
+      let reads = 0;
+      let attempts = 0;
+      const stored: ProviderTurnId[] = [];
+      yield* captureRootRunTermination({
+        key,
+        initialProviderTurnId: null,
+        shouldFinalizeRun: () => Ref.get(stopped).pipe(Effect.map((value) => !value)),
+        shouldStartProviderTurn: () =>
+          Effect.gen(function* () {
+            if (!(yield* Ref.get(stopped))) return true;
+            reads += 1;
+            if (scenario === "storage unavailable" || (scenario === "read failed" && reads === 1)) {
+              return yield* new ProjectionStore.ProjectionStoreReadError({
+                threadId: ids.threadId,
+                cause: "database unavailable",
+              });
+            }
+            return scenario === "pending Stop read unavailable";
+          }),
+        hasUnpairedRunInterruptRequest: () =>
+          scenario === "pending Stop read unavailable"
+            ? Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({
+                  threadId: ids.threadId,
+                  cause: "pending Stop unavailable",
+                }),
+              )
+            : Effect.succeed(false),
+        ingestNormalized: ({ event }) =>
+          Effect.sync(() => {
+            if (event.type === "provider_turn.updated") stored.push(event.providerTurn.id);
+            return [];
+          }),
+        // Stop commits while the provider accepts the prompt.
+        startTurn: () =>
+          Ref.set(stopped, true).pipe(Effect.andThen(Deferred.succeed(accepted, undefined))),
+        events: () =>
+          Stream.unwrap(
+            Deferred.await(accepted).pipe(
+              Effect.as(
+                Stream.make({
+                  type: "provider_turn.updated" as const,
+                  driver,
+                  providerTurn: {
+                    id: ids.rootProviderTurnId,
+                    providerThreadId: ids.providerThreadId,
+                    nodeId: ids.rootNodeId,
+                    runAttemptId: ids.attemptId,
+                    nativeTurnRef: null,
+                    ordinal: 1,
+                    status: "running" as const,
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                }).pipe(
+                  Stream.concat(
+                    Stream.fromEffect(
+                      Deferred.await(finished).pipe(
+                        Effect.as(rootTerminalEvent(ids, "interrupted")),
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
-      interruptTurn: (input) => Deferred.succeed(interrupted, input).pipe(Effect.asVoid),
-    });
-    const call = yield* Deferred.await(interrupted);
-    assert.equal(call.providerTurnId, ids.rootProviderTurnId);
-    assert.equal(call.providerThread.id, ids.providerThreadId);
-  }),
+        interruptTurn: (input) =>
+          Effect.gen(function* () {
+            attempts += 1;
+            assert.include(stored, ids.rootProviderTurnId);
+            call = input;
+            if (scenario === "ended after refusal") yield* Deferred.succeed(finished, undefined);
+            if (
+              (scenario === "interrupt refused" || scenario === "ended after refusal") &&
+              attempts === 1
+            ) {
+              return yield* new ProviderAdapter.ProviderAdapterInterruptError({
+                driver,
+                providerThreadId: input.providerThread.id,
+                providerTurnId: input.providerTurnId,
+                cause: "provider busy",
+              });
+            }
+            yield* Deferred.succeed(finished, undefined);
+          }),
+        afterStart: () =>
+          TestClock.adjust("15 seconds").pipe(
+            Effect.andThen(Deferred.succeed(finished, undefined)),
+            Effect.asVoid,
+          ),
+      });
+      assert.equal(
+        reads,
+        scenario === "storage unavailable" ? 3 : scenario === "read failed" ? 2 : 1,
+      );
+      assert.equal(attempts, scenario === "interrupt refused" ? 2 : 1);
+      assert.isDefined(call);
+      assert.equal(
+        call.requestRuntimeRestart === true,
+        scenario === "storage unavailable" || scenario === "pending Stop read unavailable",
+      );
+      assert.equal(call.providerTurnId, ids.rootProviderTurnId);
+      assert.equal(call.providerThread.id, ids.providerThreadId);
+    }),
 );
 
 // The server browser keeps an agent's tab focused for exactly this span.
@@ -4157,7 +4227,7 @@ function captureRootRunTermination(input: {
   readonly key: string;
   readonly shouldFinalizeRun: () => Effect.Effect<boolean, ProjectionStore.ProjectionStoreV2Error>;
   readonly rejectTerminalWrite?: boolean;
-  readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
+  readonly hasUnpairedRunInterruptRequest?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["hasUnpairedRunInterruptRequest"];
   readonly hasWorkspaceMoved?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
   readonly loadDroppedInlineHandoffs?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["loadDroppedInlineHandoffs"];

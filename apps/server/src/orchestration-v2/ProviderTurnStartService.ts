@@ -527,7 +527,7 @@ export const layer: Layer.Layer<
                 signal: "interrupt-result",
               }),
             )
-            .pipe(Effect.catchCause(() => Effect.succeed(false))),
+            .pipe(Effect.retry({ times: 2 })),
         hasWorkspaceMoved: () =>
           projectionStore.getRuntimeRecoveryProjection(input.threadId).pipe(
             Effect.map((current) => current.thread.worktreePath !== input.worktreePath),

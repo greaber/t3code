@@ -440,7 +440,10 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
 ] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
 
 export interface ProjectionRecordFilter {
-  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
+  /** "active" resolves against the same snapshot as the provider records. */
+  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId> | "active";
+  /** Only provider threads visible to this thread with pending background tasks. */
+  readonly providerThreadsWithPendingBackgroundTasksOnly?: true;
   readonly providerTurnIds?: ReadonlyArray<ProviderTurnId>;
   readonly providerTurnAttemptIds?: ReadonlyArray<RunAttemptId>;
   readonly attemptIds?: ReadonlyArray<RunAttemptId>;
@@ -2561,6 +2564,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND todo_run.status IN ('queued','preparing','starting','running','waiting')
       ))`;
 
+    const providerThreadHasPendingBackgroundTasks = sql`CASE WHEN json_valid(payload_json)
+      THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+      ELSE 0 END`;
+
     // Start from the few owned provider threads; a thread can have a large settled node history.
     const nodesOwningProviderThreads = (threadId: ThreadId) => sql`
       SELECT owner.node_id
@@ -4372,8 +4379,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 FROM latest_owner AS owner
               `;
 
+        const thread = yield* decodeThreadPayload(threadRow.payload_json);
+        const providerThreadIds =
+          filter?.providerThreadIds === "active"
+            ? thread.activeProviderThreadId === null
+              ? []
+              : [thread.activeProviderThreadId]
+            : filter?.providerThreadIds;
         const [
-          thread,
           runRows,
           attemptRows,
           nodeRows,
@@ -4389,7 +4402,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           contextHandoffRows,
           contextTransferRows,
         ] = yield* Effect.all([
-          decodeThreadPayload(threadRow.payload_json),
           (fields !== undefined && !fields.includes("runs")) ||
           (window === undefined &&
             (matchesNothing(filter?.runIds) ||
@@ -4677,10 +4689,65 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC
           `,
           (fields !== undefined && !fields.includes("providerThreads")) ||
-          (window === undefined && matchesNothing(filter?.providerThreadIds))
+          (window === undefined && matchesNothing(providerThreadIds))
             ? Effect.succeed([])
             : window === undefined
-              ? sql<PayloadRow>`
+              ? filter?.providerThreadsWithPendingBackgroundTasksOnly === true
+                ? // Matches migration 98's partial index on direct rows while preserving
+                  // owner-node and subagent-linked provider threads. CROSS JOIN forces
+                  // rowid lookups instead of letting SQLite scan the outer table.
+                  sql<PayloadRow>`
+            SELECT pt.payload_json
+            FROM (
+              SELECT rowid FROM orchestration_v2_projection_provider_threads
+                INDEXED BY orchestration_v2_projection_provider_threads_pending_tasks_idx
+              WHERE thread_id = ${threadId}
+                AND ${providerThreadHasPendingBackgroundTasks}
+              UNION
+              SELECT rowid FROM orchestration_v2_projection_provider_threads
+                INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+              WHERE owner_node_id IN (${nodesOwningProviderThreads(threadId)})
+                AND ${providerThreadHasPendingBackgroundTasks}
+              UNION
+              SELECT rowid FROM orchestration_v2_projection_provider_threads
+              WHERE provider_thread_id IN (
+                SELECT provider_thread_id
+                FROM orchestration_v2_projection_subagents
+                WHERE ${
+                  filter.omitSettledSubagentRecords === true
+                    ? sql`rowid IN (${unsettledSubagentRowids(threadId)})`
+                    : sql`thread_id = ${threadId}`
+                }
+                  AND provider_thread_id IS NOT NULL
+              )
+                AND ${providerThreadHasPendingBackgroundTasks}
+              ${
+                filter.omitSettledSubagentRecords === true
+                  ? sql`UNION
+              SELECT rowid FROM orchestration_v2_projection_provider_threads AS shared
+                INDEXED BY orchestration_v2_projection_provider_threads_session_idx
+              WHERE provider_session_id IN (
+                  SELECT provider_session_id
+                  FROM orchestration_v2_projection_provider_session_bindings
+                  WHERE thread_id = ${threadId}
+                )
+                AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_subagents AS owner
+                  WHERE owner.provider_thread_id = shared.provider_thread_id
+                    AND owner.thread_id = ${threadId}
+                )
+                AND CASE WHEN json_valid(shared.payload_json)
+                  THEN json_array_length(shared.payload_json, '$.pendingBackgroundTasks') > 0
+                  ELSE 0 END`
+                  : sql``
+              }
+            ) AS matched
+            CROSS JOIN orchestration_v2_projection_provider_threads AS pt
+              ON pt.rowid = matched.rowid
+            ${providerThreadIds === undefined ? sql`` : sql`WHERE pt.provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(providerThreadIds)}))`}
+            ORDER BY COALESCE(pt.first_run_ordinal, 0), pt.provider_thread_id ASC
+          `
+                : sql<PayloadRow>`
             SELECT payload_json
             FROM orchestration_v2_projection_provider_threads
             WHERE ${
@@ -4727,7 +4794,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                    AND provider_thread_id IS NOT NULL
                ))`
             }
-              ${filter?.providerThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerThreadIds)}))`}
+              ${providerThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(providerThreadIds)}))`}
             ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC
           `
               : sql<PayloadRow>`
@@ -7141,7 +7208,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const records = yield* getThreadRecords(
               threadId,
               ["messages", "subagents", "providerThreads"],
-              { messageRoles: ["user"], delegatedTaskMessagesOnly: true },
+              {
+                messageRoles: ["user"],
+                delegatedTaskMessagesOnly: true,
+                omitSettledSubagents: true,
+              },
             );
             // Spells migration 84's order and predicate so the window walks that index.
             const windowRows = yield* sql<PayloadRow & { readonly completed_at: string | null }>`

@@ -186,7 +186,7 @@ const seedParentWithTerminalTask = (input: {
   readonly parentRunStatus?: "running" | "completed" | "rolled_back";
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
-    readonly deliveryState: "delivered" | "claimed";
+    readonly deliveryState: "pending" | "delivered" | "claimed";
   }>;
   readonly now: DateTime.Utc;
 }) =>
@@ -2396,6 +2396,97 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         assert.deepEqual(yield* finish(second), [second.childThreadId]);
         assert.deepEqual(yield* roster, []);
       }),
+    );
+
+    it.effect.each(["acknowledge", "dispose"] as const)(
+      "releases the next result after a failed steer when the parent uses %s",
+      (resolution) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make(`thread:failed-steer-${resolution}`);
+          const runId = RunId.make(`run:${threadId}`);
+          const taskId = NodeId.make(`first:${threadId}`);
+          const sibling = NodeId.make(`second:${threadId}`);
+          const rootNodeId = NodeId.make(`root:${threadId}`);
+          yield* seedParentWithTerminalTask({
+            threadId,
+            runId,
+            taskId,
+            rootNodeId,
+            projectId: ProjectId.make(`project:${threadId}`),
+            completionWake: "always",
+            deliveryState: "claimed",
+            deliveryTaskIds: [taskId],
+            siblingTasks: [{ id: sibling, deliveryState: "pending" }],
+            now,
+          });
+          // The steer wrote the message into the running parent's turn but never got an acceptance.
+          const delivery = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!
+            .delegatedCompletion!.delivery!;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`steer:${threadId}`),
+                type: "message.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: delivery.messageId,
+                  threadId,
+                  runId,
+                  nodeId: rootNodeId,
+                  role: "user",
+                  text: "First result",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId: runId,
+                    generation: delivery.generation,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            commandId: CommandId.make(`resolve:${threadId}`),
+            parentThreadId: threadId,
+            taskId,
+            ...(resolution === "acknowledge"
+              ? {
+                  type: "delegated_task.completion-delivery.acknowledge" as const,
+                  observedByRunId: runId,
+                }
+              : { type: "delegated_task.completion-delivery.dispose" as const }),
+          });
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            after.subagents.find((row) => row.id === taskId)?.completionDelivery?.state,
+            resolution === "acknowledge" ? "acknowledged" : "disposed",
+          );
+          const next = after.runs[0]!.delegatedCompletion!.delivery;
+          assert.deepEqual(next?.taskIds, [sibling]);
+          assert.equal(next?.generation, 2);
+          const wake = yield* requests.take;
+          assert.equal(wake.delegatedCompletion?.messageId, next?.messageId);
+          yield* orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.acknowledge",
+            commandId: CommandId.make(`read-sibling:${threadId}`),
+            parentThreadId: threadId,
+            taskId: sibling,
+            observedByRunId: runId,
+          });
+          const completed = yield* orchestrator.getThreadProjection(threadId);
+          assert.isNull(completed.runs[0]?.delegatedCompletion?.delivery);
+        }),
     );
 
     it.effect("a late unobserved read wakes a pending result without restarting", () =>

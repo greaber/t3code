@@ -13686,8 +13686,8 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.live.each(["refused", "stopped"] as const)(
-    "marks a prompt steer with the flavor's _meta and resends it plain unless stopped (%s)",
+  it.live.each(["refused", "stopped", "finished during lookup"] as const)(
+    "resends a refused prompt steer plain unless stopped and declines an unsent steer (%s)",
     (outcome) =>
       Effect.gen(function* () {
         const instanceId = ProviderInstanceId.make("acp-test-steer-prompt-meta");
@@ -13698,6 +13698,8 @@ describe("AcpAdapterV2", () => {
         const firstGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
         const steerSent = yield* Deferred.make<void>();
         const refuseSteer = yield* Deferred.make<void>();
+        const checking = yield* Deferred.make<void>();
+        const resumeCheck = yield* Deferred.make<void>();
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -13706,6 +13708,17 @@ describe("AcpAdapterV2", () => {
             capabilities: AcpProviderCapabilitiesV2,
             steersWithPrompt: () => true,
             steerPromptMeta: { agent: { steer: true } },
+            watchPromptOutcome: () =>
+              Effect.gen(function* () {
+                if (
+                  outcome === "finished during lookup" &&
+                  (yield* Deferred.isDone(firstStarted))
+                ) {
+                  yield* Deferred.succeed(checking, undefined);
+                  yield* Deferred.await(resumeCheck);
+                }
+                return () => Effect.undefined;
+              }),
             makeRuntime: makeMockRuntime({
               childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
               mockAgentPath: yield* bundledMockAgentPath,
@@ -13781,19 +13794,34 @@ describe("AcpAdapterV2", () => {
           driver: ACP_TEST_DRIVER,
           nativeTurnId: acpScopedNativeId(instanceId, `${sessionId}:turn:1`),
         });
-        yield* runtime.steerTurn({
-          threadId,
-          runId: RunId.make(`run:${threadId}:1`),
-          providerThread,
-          providerTurnId,
-          message: {
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("steer-meta-1"),
-            text: "Also say PINEAPPLE",
-            attachments: [],
-          },
-        });
+        const steer = (text: string) =>
+          runtime.steerTurn({
+            threadId,
+            runId: RunId.make(`run:${threadId}:1`),
+            providerThread,
+            providerTurnId,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(text),
+              text,
+              attachments: [],
+            },
+          });
+        if (outcome === "finished during lookup") {
+          const pending = yield* steer("Queued").pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(checking);
+          yield* Deferred.succeed(firstGate, { stopReason: "end_turn" });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* Deferred.succeed(resumeCheck, undefined);
+          assert.equal((yield* Fiber.join(pending))._tag, "ProviderAdapterSteerDeclinedError");
+          assert.lengthOf(sent, 1);
+          return;
+        }
+        yield* steer("Also say PINEAPPLE");
         yield* Deferred.await(steerSent);
         const stop =
           outcome === "stopped"
@@ -13823,6 +13851,8 @@ describe("AcpAdapterV2", () => {
             ...(outcome === "stopped" ? [] : [["Also say PINEAPPLE", undefined]]),
           ],
         );
+        const late = yield* steer("Too late").pipe(Effect.flip);
+        assert.equal(late._tag, "ProviderAdapterSteerDeclinedError");
       }).pipe(Effect.provide(layerTest)),
   );
 
@@ -14035,6 +14065,11 @@ describe("AcpAdapterV2", () => {
         });
         yield* Deferred.await(turn2.started);
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
+
+        // A message aimed at the previous turn must not enter this one.
+        const late = yield* steer(1, "Late message", "Note C").pipe(Effect.flip);
+        assert.equal(late._tag, "ProviderAdapterSteerDeclinedError");
+        assert.equal(steeredTexts.at(-1), "After Note B");
 
         // A queued steer whose turn settles before injection must not mark Note C delivered.
         const droppedSteerSent = yield* Deferred.make<void>();
