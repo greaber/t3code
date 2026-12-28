@@ -1519,14 +1519,15 @@ export class Launcher {
   async #deferForDiskSpace(retry: () => Promise<void>): Promise<boolean> {
     const reason = await this.#serviceStartDiskSpaceBlocker();
     if (reason === undefined) return false;
-    this.#waitForDiskSpace(reason, retry);
+    this.#waitForDiskSpace(reason, retry, { requireStartupSpace: true });
     return true;
   }
 
   #waitForDiskSpace(
     reason: string,
     retry: () => Promise<void>,
-    { retryMs = DISK_SPACE_RETRY_MS, requireStartupSpace = true } = {},
+    // Saving rollback metadata can succeed long before there is room to start a server.
+    { retryMs = DISK_SPACE_RETRY_MS, requireStartupSpace = false } = {},
   ): void {
     // A stop during the probe or the restore must not arm a retry that outlives it.
     if (this.#stopRequested) return;
@@ -2207,10 +2208,8 @@ export class Launcher {
       if (!isOutOfSpace(error)) throw error;
       // Only the selection is outstanding. Removing the backup after that
       // small write can itself free the space needed to start the server.
-      this.#waitForDiskSpace(
-        "No room to save the rollback result.",
-        () => this.#finishRollback(outcome),
-        { requireStartupSpace: false },
+      this.#waitForDiskSpace("No room to save the rollback result.", () =>
+        this.#finishRollback(outcome),
       );
       return;
     }

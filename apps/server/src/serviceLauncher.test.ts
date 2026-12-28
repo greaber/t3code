@@ -2037,7 +2037,7 @@ process.send("ready");
     }),
   );
 
-  it.effect.each(["move", "quota", "directory sync"] as const)(
+  it.effect.each(["move", "quota", "full volume", "directory sync"] as const)(
     "sets aside an unmarked backup without a new inode on %s",
     (result) =>
       Effect.gen(function* () {
@@ -2068,10 +2068,13 @@ process.send("ready");
           return handle;
         });
         yield* Effect.addFinalizer(() => Effect.sync(() => noInodes.mockRestore()));
-        if (result === "quota") {
+        if (result === "quota" || result === "full volume") {
           const move = vi
             .spyOn(NodeFSP, "rename")
             .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
+          if (result === "full volume") {
+            move.mockRejectedValueOnce(Object.assign(new Error("no space"), { code: "ENOSPC" }));
+          }
           yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
         }
         yield* Effect.scoped(
@@ -2079,7 +2082,15 @@ process.send("ready");
             const { first, resumed } = yield* start;
             assert.equal(yield* first, result === "move" ? "idle" : "waiting");
             owner.close();
-            if (result === "directory sync") {
+            if (result === "full volume" || result === "directory sync") {
+              // Enough to finish the rename or sync, still too little to start the server.
+              const stats = yield* Effect.promise(() => NodeFSP.statfs(root));
+              const space = vi.spyOn(NodeFSP, "statfs").mockImplementation(async () => ({
+                ...stats,
+                bavail: 1,
+                bsize: 1024 ** 2,
+              }));
+              yield* Effect.addFinalizer(() => Effect.sync(() => space.mockRestore()));
               yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
               assert.equal(yield* resumed, "idle");
             }
