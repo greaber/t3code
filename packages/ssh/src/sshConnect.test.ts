@@ -52,6 +52,7 @@ describe("SSH socket handoff", () => {
     for (const option of [
       "proxyjump login",
       "proxycommand proxy %h %p",
+      "knownhostscommand /usr/local/bin/lookup-host %H",
       "bindaddress 192.0.2.2",
       "bindinterface en0",
       "addressfamily unknown",
@@ -162,6 +163,11 @@ describe("SSH socket handoff", () => {
             ...args,
           ],
         });
+        assert.isUndefined(
+          yield* socketProxy("/usr/bin/ssh", ["-o", "KnownHostsCommand=/usr/bin/true", ...args], {
+            SHELL: "/bin/bash",
+          }),
+        );
         yield* fs.writeFileString(config, `Match exec "touch ${marker}"\n  ProxyJump custom\n`);
         assert.isUndefined(yield* socketProxy("/usr/bin/ssh", args, {}));
         assert.isFalse(yield* fs.exists(marker));

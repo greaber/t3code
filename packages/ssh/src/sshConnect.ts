@@ -31,6 +31,8 @@ export function socketCommand(config: string, helper: string): string | undefine
     values.get("connectionattempts") !== "1" ||
     values.get("tcpkeepalive") !== "yes" ||
     ["proxycommand", "proxyjump", "bindaddress", "bindinterface"].some((key) => values.has(key)) ||
+    // This command inherits SHELL at login, even if its text is identical in ssh -G.
+    values.has("knownhostscommand") ||
     !off("canonicalizehostname") ||
     !off("checkhostip") ||
     !off("nohostauthenticationforlocalhost") ||
