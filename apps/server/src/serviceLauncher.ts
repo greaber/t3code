@@ -726,24 +726,40 @@ async function backupDatabaseOnce(
   }
 }
 
-const restoreMarkerPath = (baseDir: string, updateId: string) =>
-  NodePath.join(databaseBackupDir(baseDir, updateId), RESTORE_MARKER);
-
-const databaseRestorePending = (baseDir: string, pending: PendingServiceUpdate) =>
-  pathExists(restoreMarkerPath(baseDir, pending.id));
-
-// Mark before live writes so recovery cannot boot a partial restore.
-async function markDatabaseRestorePending(backupDir: string): Promise<void> {
-  const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
-  if (!(await pathExists(markerPath))) {
-    const handle = await NodeFSP.open(markerPath, "wx", 0o600);
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await syncDirectory(backupDir);
+// The original empty marker means a restore may be incomplete. A nonempty one
+// means another server took ownership and this snapshot must never go live.
+async function databaseRestoreState(backupDir: string) {
+  try {
+    const marker = await NodeFSP.stat(NodePath.join(backupDir, RESTORE_MARKER));
+    return marker.size === 0 ? "pending" : "superseded";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
+}
+
+async function markDatabaseRestore(
+  backupDir: string,
+  state: "pending" | "superseded",
+): Promise<void> {
+  const current = await databaseRestoreState(backupDir);
+  if (current === "superseded" && state === "pending") {
+    throw new Error(`Refusing to restore a superseded database backup at ${backupDir}.`);
+  }
+  const marker = await NodeFSP.open(
+    NodePath.join(backupDir, RESTORE_MARKER),
+    current === undefined ? "wx" : "r+",
+    0o600,
+  );
+  try {
+    // On a full volume a sparse extension can still change the existing
+    // marker without allocating another inode or writing a data block.
+    if (state === "superseded") await marker.truncate(1);
+    await marker.sync();
+  } finally {
+    await marker.close();
+  }
+  await syncDirectory(backupDir);
 }
 
 // Resolve symlink targets even if a crashed cp -c left the final target missing.
@@ -886,7 +902,7 @@ async function restoreDatabaseBackup(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (!(await pathExists(backupDir))) return;
 
-  await markDatabaseRestorePending(backupDir);
+  await markDatabaseRestore(backupDir, "pending");
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
   const mainBackup = databaseBackupFile(backupDir, "");
@@ -1560,7 +1576,10 @@ export class Launcher {
       }
       return;
     }
-    if (await databaseRestorePending(this.#baseDir, update)) {
+    const backup = databaseBackupDir(this.#baseDir, update.id);
+    const restore = await databaseRestoreState(backup);
+    if (restore === "superseded") return this.#yieldRollbackToOwner(backup);
+    if (restore === "pending") {
       await this.#returnToPrevious(update, "failed", "rollback-interrupted");
       return;
     }
@@ -2031,6 +2050,7 @@ export class Launcher {
     // also be the only complete copy after an interrupted restore.
     const saved = `${backup}.superseded-${NodeCrypto.randomUUID()}`;
     try {
+      await markDatabaseRestore(backup, "superseded");
       await NodeFSP.rename(backup, saved);
     } catch (error) {
       if (!isOutOfSpace(error)) throw error;

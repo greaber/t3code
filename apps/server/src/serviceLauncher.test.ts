@@ -1961,27 +1961,27 @@ process.send("ready");
 `,
       );
     }
-    const waiting = Promise.withResolvers<"waiting">();
-    const ready = Promise.withResolvers<"ready">();
-    const idle = Promise.withResolvers<"idle">();
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    spawnHook.current = (child) =>
-      child.on("message", (message) => {
-        if (message === "ready") ready.resolve("ready");
-      });
-    const log = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-      if (String(chunk).includes("Waiting for free space")) waiting.resolve("waiting");
-      if (String(chunk).includes("owns this T3 home")) idle.resolve("idle");
-      return true;
-    });
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        log.mockRestore();
-        spawnHook.current = undefined;
-        vi.useRealTimers();
-      }),
-    );
     const start = Effect.gen(function* () {
+      const waiting = Promise.withResolvers<"waiting">();
+      const ready = Promise.withResolvers<"ready">();
+      const idle = Promise.withResolvers<"idle">();
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      spawnHook.current = (child) =>
+        child.on("message", (message) => {
+          if (message === "ready") ready.resolve("ready");
+        });
+      const log = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        if (String(chunk).includes("Waiting for free space")) waiting.resolve("waiting");
+        if (String(chunk).includes("owns this T3 home")) idle.resolve("idle");
+        return true;
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          log.mockRestore();
+          spawnHook.current = undefined;
+          vi.useRealTimers();
+        }),
+      );
       const launcher = new Launcher(root, pending);
       const running = launcher.run();
       yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
@@ -2037,45 +2037,58 @@ process.send("ready");
     }),
   );
 
-  it.effect("does not restore an interrupted rollback over a new owner's writes", () =>
-    Effect.gen(function* () {
-      const {
-        fs,
-        path,
-        root,
-        dbPath,
-        statePath,
-        pending,
-        backup,
-        backupRoot,
-        start,
-        interruptRestore,
-      } = yield* rollbackHome;
-      yield* interruptRestore;
-      using owner = new NodeSqlite.DatabaseSync(path.join(root, "userdata", "server-owner.sqlite"));
-      owner.exec("BEGIN EXCLUSIVE");
-      yield* fs.writeFileString(dbPath, "written by new owner");
-      // The new owner exits before there is room even to move the backup aside.
-      const move = vi
-        .spyOn(NodeFSP, "rename")
-        .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
-      yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
-      const { first, resumed } = yield* start;
-      assert.equal(yield* first, "waiting");
-      assert.isTrue(yield* fs.exists(backup));
-      owner.close();
-      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
-      assert.equal(yield* resumed, "idle");
-      assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
-      assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
-      assert.isFalse(yield* fs.exists(backup));
-      const saved = yield* fs.readDirectory(backupRoot);
-      assert.equal(saved.length, 1);
-      assert.equal(
-        yield* fs.readFileString(path.join(backupRoot, saved[0]!, "database")),
-        "before trial",
-      );
-    }),
+  it.effect.each(["retry", "restart"] as const)(
+    "does not restore an interrupted rollback over a new owner's writes after %s",
+    (action) =>
+      Effect.gen(function* () {
+        const {
+          fs,
+          path,
+          root,
+          dbPath,
+          statePath,
+          pending,
+          backup,
+          backupRoot,
+          start,
+          interruptRestore,
+        } = yield* rollbackHome;
+        yield* interruptRestore;
+        using owner = new NodeSqlite.DatabaseSync(
+          path.join(root, "userdata", "server-owner.sqlite"),
+        );
+        owner.exec("BEGIN EXCLUSIVE");
+        yield* fs.writeFileString(dbPath, "written by new owner");
+        // The new owner exits before there is room even to move the backup aside.
+        const move = vi
+          .spyOn(NodeFSP, "rename")
+          .mockRejectedValueOnce(Object.assign(new Error("quota exceeded"), { code: "EDQUOT" }));
+        yield* Effect.addFinalizer(() => Effect.sync(() => move.mockRestore()));
+        const attempt = Effect.gen(function* () {
+          const { first, resumed } = yield* start;
+          assert.equal(yield* first, "waiting");
+          assert.isTrue(yield* fs.exists(backup));
+          owner.close();
+          if (action === "retry") {
+            yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+            assert.equal(yield* resumed, "idle");
+          }
+        });
+        yield* Effect.scoped(attempt);
+        if (action === "restart") {
+          const { first } = yield* start;
+          assert.equal(yield* first, "idle");
+        }
+        assert.equal(yield* fs.readFileString(dbPath), "written by new owner");
+        assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+        assert.isFalse(yield* fs.exists(backup));
+        const saved = yield* fs.readDirectory(backupRoot);
+        assert.equal(saved.length, 1);
+        assert.equal(
+          yield* fs.readFileString(path.join(backupRoot, saved[0]!, "database")),
+          "before trial",
+        );
+      }),
   );
 
   it.effect("waits for space when a rollback cannot copy the database backup back", () =>
