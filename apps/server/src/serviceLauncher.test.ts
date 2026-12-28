@@ -1929,6 +1929,119 @@ if (context.update?.status === "pending") {
     }),
   );
 
+  it.effect("waits for space when a rollback cannot copy the database backup back", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-restore-full-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const dbPath = path.join(root, "userdata", "statev2.sqlite");
+      yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+      // An open connection makes the restore copy into a second file.
+      const bystander = new NodeSqlite.DatabaseSync(dbPath);
+      yield* Effect.addFinalizer(() => Effect.sync(() => bystander.close()));
+      bystander.exec("PRAGMA journal_mode = WAL; CREATE TABLE events (payload TEXT)");
+      bystander.exec("INSERT INTO events VALUES ('before trial')");
+
+      // Refuse cp for that file, so the launcher copies through node:fs, where the disk is full.
+      const bin = path.join(root, "bin");
+      yield* fs.makeDirectory(bin, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(bin, "cp"),
+        '#!/bin/sh\ncase "$*" in *.restore-*) exit 1 ;; esac\nexec /bin/cp "$@"\n',
+      );
+      yield* fs.chmod(path.join(bin, "cp"), 0o755);
+      vi.stubEnv("PATH", `${bin}:${(yield* HostProcess.Environment).PATH ?? ""}`);
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      let full = true;
+      const copyFile = NodeFSP.copyFile;
+      const copy = vi.spyOn(NodeFSP, "copyFile").mockImplementation(async (from, to, mode) => {
+        if (full && String(to).includes(".restore-")) {
+          throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        }
+        return copyFile(from, to, mode);
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => copy.mockRestore()));
+
+      for (const version of ["1.0.0", "1.1.0"]) {
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", version),
+          `
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") process.exit(1);
+process.on("message", () => {});
+process.send("ready");
+`,
+        );
+      }
+      const pending = {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath,
+          status: "pending",
+        },
+      } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, pending));
+      const waiting = Promise.withResolvers<"waiting">();
+      const ready = Promise.withResolvers<"ready">();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+          spawnHook.current = (child) =>
+            child.on("message", (message) => {
+              if (message === "ready") ready.resolve("ready");
+            });
+          return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes("Waiting for free space")) waiting.resolve("waiting");
+            return true;
+          });
+        }),
+        (log) =>
+          Effect.sync(() => {
+            log.mockRestore();
+            spawnHook.current = undefined;
+            vi.useRealTimers();
+          }),
+      );
+      const launcher = new Launcher(root, pending, {
+        backupSpaceProbe: { canClone: async () => false },
+      });
+      const ended = launcher.run().then(
+        () => "launcher ended",
+        (error: unknown) => `launcher ended: ${String(error)}`,
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await launcher.stop("SIGTERM");
+          await ended;
+        }),
+      );
+
+      assert.equal(yield* Effect.promise(() => Promise.race([waiting.promise, ended])), "waiting");
+      assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+      full = false;
+      const probe = vi.spyOn(NodeFSP, "statfs").mockRejectedValue(new Error("statfs unavailable"));
+      yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      assert.equal(yield* Effect.promise(() => Promise.race([ready.promise, ended])), "ready");
+      const state = yield* Effect.promise(() => readServiceState(statePath));
+      assert.equal(state.activeVersion, "1.0.0");
+      assert.equal(state.update?.status, "rolled-back");
+      const restored = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        assert.equal(restored.prepare("SELECT payload FROM events").get()?.payload, "before trial");
+      } finally {
+        restored.close();
+      }
+    }),
+  );
+
   const requestRejectedUpdate = (backupSpaceProbe: Partial<BackupSpaceProbe>) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

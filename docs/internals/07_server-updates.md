@@ -30,6 +30,8 @@ restarts never depend on npm cache eviction or a moving tag.
    snapshot before booting the old version. A CLI process may still hold the trial database.
    If SQLite reports it busy, fold the saved WAL into a separate file and rename it into place
    under lock so the old connection cannot checkpoint stale pages into the restored database.
+   If a restore runs out of space, the launcher keeps the rollback pending and retries in process.
+   Exiting could exhaust the service manager’s restart limit and leave the server down after space returns.
 
 ## Client acknowledgement
 

@@ -256,6 +256,157 @@ it.effect("recovers an idle shared session through a readable binding after a de
   }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
+it.effect.each([
+  ["cut off", '{"id":"item'],
+  ["blank", ""],
+] as const)(
+  "startup recovers the other threads when a running subagent's item JSON is %s",
+  ([, damagedJson]) =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const damaged = yield* createThread("a-damaged-item");
+      const readable = yield* createThread("b-readable");
+      const settledRunId = yield* createRun(damaged, "completed");
+      yield* createRun(readable, "running");
+      const subagentId = NodeId.make(`node:${damaged}:subagent`);
+      const subagent = {
+        threadId: damaged,
+        runId: settledRunId,
+        origin: "app_owned",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        prompt: "audit src",
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      } as const;
+      yield* projections.apply({
+        id: EventId.make(`event:${damaged}:subagent`),
+        type: "subagent.updated",
+        threadId: damaged,
+        occurredAt: now,
+        payload: {
+          ...subagent,
+          id: subagentId,
+          parentNodeId: NodeId.make(`node:${damaged}:root`),
+          createdBy: "agent",
+          nativeTaskRef: null,
+          title: null,
+          model: null,
+        },
+      });
+      const itemId = TurnItemId.make(`item:${damaged}:subagent`);
+      yield* projections.apply({
+        id: EventId.make(`event:${damaged}:subagent-item`),
+        type: "turn-item.updated",
+        threadId: damaged,
+        occurredAt: now,
+        payload: {
+          ...subagent,
+          id: itemId,
+          nodeId: subagentId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "subagent",
+          title: "audit",
+          subagentId,
+        },
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = ${damagedJson}
+        WHERE turn_item_id = ${itemId}
+      `;
+
+      const summary = yield* recovery.reconcile("startup");
+
+      assert.equal(summary.terminalizedRuns, 1);
+      assert.equal((yield* projections.getThreadProjection(readable)).runs[0]?.status, "cancelled");
+    }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect("clears a sparse provider roster only if the stored row has not changed", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = yield* createThread("guard");
+    const id = ProviderThreadId.make("guard-source");
+    const event = {
+      id: EventId.make("source"),
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        driver,
+        providerInstanceId,
+        providerSessionId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: null,
+        lastRunOrdinal: null,
+        handoffIds: [],
+        forkedFrom: null,
+        pendingBackgroundTasks: [{ taskId: "work", kind: "background_task" }],
+        createdAt: now,
+        updatedAt: now,
+      },
+    } as const;
+    yield* store.apply(event);
+    const {
+      providerThreads: [expected],
+    } = yield* store.getThreadRecords(threadId, ["providerThreads"]);
+    assert.isDefined(expected);
+    const clearTasks = sink.writeIfProviderThreadUnchanged({
+      expected,
+      events: [
+        {
+          ...event,
+          id: EventId.make("cleared"),
+          payload: { ...expected, pendingBackgroundTasks: [] },
+        },
+      ],
+    });
+    const readPayload = sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_provider_threads
+      WHERE provider_thread_id = ${id}
+    `.pipe(Effect.map((rows) => rows[0]!.payload_json));
+    const original = yield* readPayload;
+    assert.doesNotHaveAnyKeys(JSON.parse(original), ["contextUsage", "nativeMetadata", "goal"]);
+    assert.isNull(expected.nativeMetadata);
+    for (const field of [
+      "$.future",
+      "$.nativeMetadata.title",
+      "$.pendingBackgroundTasks[0].kind",
+    ]) {
+      yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json =
+        json_set(${original}, ${field}, 'new') WHERE provider_thread_id = ${id}`;
+      const changed = yield* readPayload;
+      assert.notEqual(changed, original, field);
+      assert.isFalse((yield* clearTasks).committed, field);
+      assert.equal(yield* readPayload, changed);
+    }
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json =
+      ${original} WHERE provider_thread_id = ${id}`;
+    assert.isTrue((yield* clearTasks).committed);
+    assert.deepEqual(JSON.parse(yield* readPayload).pendingBackgroundTasks, []);
+  }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
 it.effect("startup keeps other usage limits when one limited thread cannot be decoded", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
