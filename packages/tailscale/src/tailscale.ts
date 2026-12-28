@@ -686,9 +686,10 @@ export const readPrivateTailscaleServeUrl = Effect.fn("tailscale.readPrivateTail
       [readTailscaleStatus, readTailscaleOutput("serve", ["serve", "status", "--json"])],
       { concurrency: 2 },
     );
-    if (magicDnsName === null || running === false) return null;
+    if (magicDnsName === null || running === false) return undefined;
     const status = decodeTailscaleServeStatusJson(raw);
-    if (Option.isNone(status) || status.value === null) return null;
+    if (Option.isNone(status)) return undefined;
+    if (status.value === null) return null;
     const { TCP, Web, AllowFunnel } = status.value;
     const publicHosts = new Set(
       Object.entries(AllowFunnel ?? {})
@@ -802,23 +803,29 @@ export const readTailscaleServeRootHolder = Effect.fn("tailscale.readTailscaleSe
   },
 );
 
+// Discovery needs to distinguish an inconclusive request from another environment.
+export const checkTailscaleHttpsEndpoint = Effect.fn("tailscale.checkTailscaleHttpsEndpoint")(
+  function* (input: { readonly baseUrl: string; readonly environmentId: string }) {
+    const client = yield* HttpClient.HttpClient;
+    const url = new URL("/.well-known/t3/environment", input.baseUrl);
+    const response = yield* client
+      .execute(HttpClientRequest.get(url.toString()))
+      .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
+    const descriptor = yield* HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)(
+      response,
+    );
+    return descriptor.environmentId === input.environmentId;
+  },
+);
+
 export const probeTailscaleHttpsEndpoint = Effect.fn("tailscale.probeTailscaleHttpsEndpoint")(
-  function* (input: {
+  (input: {
     readonly baseUrl: string;
     readonly environmentId: string;
     readonly timeout?: Duration.Input;
-  }) {
-    const client = yield* HttpClient.HttpClient;
-    const descriptor = yield* Effect.gen(function* () {
-      const url = new URL("/.well-known/t3/environment", input.baseUrl);
-      const response = yield* client
-        .execute(HttpClientRequest.get(url.toString()))
-        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
-      // Another app or another T3 server can hold the Serve port; only our own descriptor counts.
-      return yield* HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)(response);
-    }).pipe(Effect.timeoutOption(input.timeout ?? TAILSCALE_PROBE_TIMEOUT));
-
-    return Option.isSome(descriptor) && descriptor.value.environmentId === input.environmentId;
-  },
-  Effect.orElseSucceed(() => false),
+  }) =>
+    checkTailscaleHttpsEndpoint(input).pipe(
+      Effect.timeout(input.timeout ?? TAILSCALE_PROBE_TIMEOUT),
+      Effect.orElseSucceed(() => false),
+    ),
 );

@@ -294,6 +294,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         yield* TestClock.adjust("31 days");
         const state = (token: string) => serverAuth.getSessionState(makeBearerRequest(token));
         expect(yield* state(ordinary.token)).toMatchObject({ authenticated: false, expired: true });
+        const withCookie = makeBearerRequest(revoked.token);
+        const mixed = yield* serverAuth.getSessionState({
+          ...withCookie,
+          cookies: { [sessions.cookieName]: ordinary.token },
+        });
+        expect(mixed).not.toHaveProperty("expired");
         for (const token of [revoked.token, "unknown"]) {
           const rejected = yield* state(token);
           expect(rejected.authenticated).toBe(false);

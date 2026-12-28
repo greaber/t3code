@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Terminó antes de tiempo",
   "ba392a6319fd43e0": "{seconds} s",
   "1bb995dcec481554": "Aprueba este dispositivo en {host}. Muestra el código {verificationCode}.",
+  "873564d982587ac9": "La ruta privada de Tailscale no está disponible.",
   "8696a33219944832": "No se pudo crear la prueba de autorización del websocket.",
   "5678f133a8631f7d": "Tu inicio de sesión en la nube cambió. Vuelve a iniciar sesión para autorizar el entorno.",
   "d0973bed433a8585": "Esperando a que cargue el inicio de sesión de T3 Connect.",

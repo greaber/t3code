@@ -313,12 +313,39 @@ const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBear
 });
 
 describe("RemoteEnvironmentAuthorization", () => {
+  it.effect("falls back before sending an SSH session through a former private proxy", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: DESCRIPTOR,
+        responses: [websocketTicket("unexpected")],
+      });
+      const result = yield* Effect.gen(function* () {
+        const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+        return yield* remote
+          .authorizeBearer({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            httpBaseUrl: ENDPOINT.httpBaseUrl,
+            wsBaseUrl: ENDPOINT.wsBaseUrl,
+            bearerToken: "saved",
+            connectionMethod: "direct",
+            pairedOverSsh: true,
+          })
+          .pipe(Effect.result);
+      }).pipe(Effect.provide(harness.layer));
+      expect(harness.fetch.calls).toHaveLength(1);
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "endpoint-unavailable" },
+      });
+    }),
+  );
+
   it.effect.each([true, false])(
     "distinguishes a refused SSH session from natural expiry (expired: %s)",
     (expired) =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({
-          descriptor: DESCRIPTOR,
+          descriptor: { ...DESCRIPTOR, viaTailscaleServe: true },
           responses: [
             authInvalid(),
             Response.json({

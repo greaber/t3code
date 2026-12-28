@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Ended early",
   "ba392a6319fd43e0": "{seconds}s",
   "1bb995dcec481554": "Approve this device on {host}. It shows code {verificationCode}.",
+  "873564d982587ac9": "The private Tailscale route is unavailable.",
   "8696a33219944832": "Could not create the websocket authorization proof.",
   "5678f133a8631f7d": "Your cloud sign-in changed. Sign in again to authorize the environment.",
   "d0973bed433a8585": "Waiting for the T3 Connect sign-in to load.",

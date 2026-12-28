@@ -12,6 +12,7 @@ import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -360,10 +361,14 @@ const serveProbeResponse = (request: HttpClientRequest.HttpClientRequest, status
     new Response(status === 200 ? T3_DESCRIPTOR_BODY : null, { status }),
   );
 
-const layerServeProbe = (status: number) =>
+const layerServeProbe = (status: number | Deferred.Deferred<void>) =>
   Layer.succeed(
     HttpClient.HttpClient,
-    HttpClient.make((request) => Effect.succeed(serveProbeResponse(request, status))),
+    HttpClient.make((request) =>
+      typeof status === "number"
+        ? Effect.succeed(serveProbeResponse(request, status))
+        : Deferred.succeed(status, undefined).pipe(Effect.andThen(Effect.never)),
+    ),
   );
 
 const layerServeConfig = (host = "127.0.0.1", tailscaleServeEnabled = true) =>
@@ -388,7 +393,7 @@ const layerServeConfig = (host = "127.0.0.1", tailscaleServeEnabled = true) =>
   );
 
 const resolveWithServe = (
-  probeStatus: number,
+  probeStatus: number | Deferred.Deferred<void>,
   external?: string,
   configured = external === undefined,
 ) =>
@@ -432,11 +437,11 @@ describe("DirectEndpoints Tailscale Serve", () => {
         serve({ https: false }),
         serve({ host: "other.tail1234.ts.net:8443" }),
         "null",
-        "invalid",
       ]) {
         expect(yield* resolveWithServe(200, status)).toEqual([]);
       }
-      expect(yield* resolveWithServe(502, serve())).toEqual([]);
+      expect(yield* resolveWithServe(200, "invalid")).toBeUndefined();
+      expect(yield* resolveWithServe(502, serve())).toBeUndefined();
       expect(
         yield* resolveWithServe(
           200,
@@ -527,8 +532,8 @@ describe("DirectEndpoints Tailscale Serve", () => {
         yield* Deferred.await(revalidationStarted);
         expect(yield* service.resolveAvailable()).toEqual(validated);
         yield* Deferred.succeed(finishRevalidation, undefined);
-        expect(yield* Fiber.join(revalidating)).toEqual([bound]);
-        expect(yield* service.resolveAvailable()).toEqual([bound]);
+        expect(yield* Fiber.join(revalidating)).toEqual(validated);
+        expect(yield* service.resolveAvailable()).toEqual(validated);
       }),
   );
 
@@ -553,12 +558,53 @@ describe("DirectEndpoints Tailscale Serve", () => {
         Effect.provideService(HostProcess.Platform, "linux"),
       );
       expect(yield* service.resolveAvailable()).toEqual(expected);
+      expect(yield* service.resolve()).toEqual(expected);
+    }),
+  );
+
+  effectIt.effect("keeps a bound LAN address when the Tailscale CLI stalls", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const service = yield* DirectEndpoints.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerServeConfig("192.168.1.10", false),
+            NodeFileSystem.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+              ),
+            ),
+            layerServeProbe(200),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
+      const resolving = yield* Effect.forkScoped(
+        service.resolve().pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+      );
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Fiber.join(resolving)).toEqual([
+        { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/", serveUnknown: true },
+      ]);
+    }),
+  );
+
+  effectIt.effect("does not withdraw a saved route when the HTTPS check stalls", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const resolving = yield* Effect.forkScoped(resolveWithServe(started));
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Fiber.join(resolving)).toBeUndefined();
     }),
   );
 
   effectIt.effect("leaves the tailnet name out when Serve is not forwarding", () =>
     Effect.gen(function* () {
-      expect(yield* resolveWithServe(502)).toEqual([]);
+      expect(yield* resolveWithServe(502)).toBeUndefined();
     }),
   );
 });

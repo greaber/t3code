@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Terminée prématurément",
   "ba392a6319fd43e0": "{seconds} s",
   "1bb995dcec481554": "Approuvez cet appareil sur {host}. Il affiche le code {verificationCode}.",
+  "873564d982587ac9": "La route privée Tailscale est indisponible.",
   "8696a33219944832": "Impossible de créer la preuve d’autorisation WebSocket.",
   "5678f133a8631f7d": "Votre connexion cloud a changé. Reconnectez-vous pour autoriser l’environnement.",
   "d0973bed433a8585": "En attente du chargement de la connexion T3 Connect.",

@@ -963,7 +963,7 @@ export const make = Effect.gen(function* () {
           auth: descriptor,
           ...(error._tag === "ServerAuthInvalidCredentialError" &&
           isSessionTokenExpired(error.cause) &&
-          parseBearerToken(request) !== null
+          resolveRequestCredential(request)?.source === "bearer"
             ? { expired: true }
             : {}),
         } satisfies AuthSessionState),

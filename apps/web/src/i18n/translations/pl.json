@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Zakończono wcześniej",
   "ba392a6319fd43e0": "{seconds}s",
   "1bb995dcec481554": "Zatwierdź to urządzenie na {host}. Wyświetla kod {verificationCode}.",
+  "873564d982587ac9": "Prywatna trasa Tailscale jest niedostępna.",
   "8696a33219944832": "Nie udało się utworzyć dowodu autoryzacji websocket.",
   "5678f133a8631f7d": "Twoje logowanie do chmury się zmieniło. Zaloguj się ponownie, aby autoryzować środowisko.",
   "d0973bed433a8585": "Oczekiwanie na załadowanie logowania T3 Connect.",

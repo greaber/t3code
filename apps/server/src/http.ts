@@ -4,6 +4,7 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
+import { isSharedAddressSpaceHost, isTailnetHost } from "@t3tools/shared/hostClassification";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import {
   injectMcpAppCookieBootstrap,
@@ -392,6 +393,18 @@ const authenticateRawRouteWithScope =
     }
   });
 
+// Serve rewrites these headers, including for tagged devices without a user login.
+// A saved MagicDNS address may now be served publicly through Funnel.
+export function viaTailscaleServe(headers: Readonly<Record<string, string | undefined>>) {
+  const source = headers["x-forwarded-for"];
+  return (
+    headers["tailscale-funnel-request"] === undefined &&
+    headers["x-forwarded-proto"] === "https" &&
+    source !== undefined &&
+    (isSharedAddressSpaceHost(source) || (source.includes(":") && isTailnetHost(source)))
+  );
+}
+
 export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "metadata",
@@ -401,7 +414,11 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        return viaTailscaleServe(request.headers)
+          ? { ...descriptor, viaTailscaleServe: true as const }
+          : descriptor;
       }, traceRelayRequest),
     );
   }),

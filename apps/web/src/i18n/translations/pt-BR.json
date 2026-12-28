@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Encerrada antes do fim",
   "ba392a6319fd43e0": "{seconds}s",
   "1bb995dcec481554": "Aprove este dispositivo em {host}. Ele mostra o código {verificationCode}.",
+  "873564d982587ac9": "A rota privada do Tailscale está indisponível.",
   "8696a33219944832": "Não foi possível criar a prova de autorização do websocket.",
   "5678f133a8631f7d": "Seu login na nuvem mudou. Entre novamente para autorizar o ambiente.",
   "d0973bed433a8585": "Aguardando o login do T3 Connect carregar.",

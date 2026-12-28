@@ -274,6 +274,12 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       input.verifiedDescriptor?.environmentId === input.expectedEnvironmentId
         ? input.verifiedDescriptor
         : yield* verifyDirectEndpoint(input);
+    if (input.pairedOverSsh && !descriptor.viaTailscaleServe) {
+      return yield* new ConnectionTransientError({
+        reason: "endpoint-unavailable",
+        ...translatableDetail(msg("The private Tailscale route is unavailable.")),
+      });
+    }
     const socket =
       options.directWebSocketHeaders === true
         ? yield* resolveDirectBearerWebSocketConnection({

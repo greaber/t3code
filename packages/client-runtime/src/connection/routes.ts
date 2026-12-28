@@ -327,6 +327,7 @@ export function mergeLearnedRoutes(input: {
       return url === null || isLearned(route) ? [] : [normalized(url)];
     }),
   );
+  const serveUnknown = input.reported.some((endpoint) => endpoint.serveUnknown);
   const kept = saved.flatMap((route): ReadonlyArray<ConnectionRoute> => {
     const url = routeHttpBaseUrl(route);
     if (!isLearned(route)) {
@@ -336,7 +337,14 @@ export function mergeLearnedRoutes(input: {
           : withNetwork(route, tailscaleOrigins.has(normalized(url))),
       ];
     }
-    if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
+    if (url === null || known.has(normalized(url))) return [];
+    if (!reported.has(normalized(url))) {
+      // A server can restart without a cached Serve check. A partial LAN report
+      // still updates bound addresses without dropping the saved HTTPS priority.
+      return serveUnknown && url.startsWith("https:") && connectionRouteKind(route) === "tailnet"
+        ? [route]
+        : [];
+    }
     if (sendsTokenInClear(saved, route, tailscaleOrigins.has(normalized(url)))) return [];
     known.add(normalized(url));
     return [withNetwork(route, tailscaleOrigins.has(normalized(url)))];
@@ -450,6 +458,7 @@ export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<Conne
 
 export interface ReportedEndpoint {
   readonly httpBaseUrl: string;
+  readonly serveUnknown?: boolean;
   readonly kind?: string;
 }
 

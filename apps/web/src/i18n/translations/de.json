@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Vorzeitig beendet",
   "ba392a6319fd43e0": "{seconds} s",
   "1bb995dcec481554": "Genehmige dieses Gerät auf {host}. Dort wird der Code {verificationCode} angezeigt.",
+  "873564d982587ac9": "Die private Tailscale-Route ist nicht verfügbar.",
   "8696a33219944832": "Der Autorisierungsnachweis für die WebSocket-Verbindung konnte nicht erstellt werden.",
   "5678f133a8631f7d": "Deine Cloud-Anmeldung hat sich geändert. Melde dich erneut an, um die Umgebung zu autorisieren.",
   "d0973bed433a8585": "Warte, bis die Anmeldung bei T3 Connect geladen ist.",

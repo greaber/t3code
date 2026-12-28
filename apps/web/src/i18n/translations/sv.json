@@ -450,6 +450,7 @@
   "26b2b9727fe11289": "Avslutad i förtid",
   "ba392a6319fd43e0": "{seconds} s",
   "1bb995dcec481554": "Godkänn den här enheten på {host}. Den visar koden {verificationCode}.",
+  "873564d982587ac9": "Den privata Tailscale-rutten är inte tillgänglig.",
   "8696a33219944832": "Kunde inte skapa auktoriseringsbeviset för websocket.",
   "5678f133a8631f7d": "Din molninloggning har ändrats. Logga in igen för att auktorisera miljön.",
   "d0973bed433a8585": "Väntar på att inloggningen till T3 Connect ska laddas.",

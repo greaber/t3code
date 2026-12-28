@@ -37,6 +37,21 @@ import * as ServerConfig from "./config.ts";
 import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 
+it("distinguishes a private Serve request from Funnel on the same origin", () => {
+  const headers = { "x-forwarded-proto": "https", "x-forwarded-for": "100.101.2.3" };
+  expect(ServerHttp.viaTailscaleServe(headers)).toBe(true);
+  expect(ServerHttp.viaTailscaleServe({ ...headers, "x-forwarded-for": "fd7a:115c:a1e0::3" })).toBe(
+    true,
+  );
+  expect(ServerHttp.viaTailscaleServe({ ...headers, "tailscale-funnel-request": "?1" })).toBe(
+    false,
+  );
+  expect(ServerHttp.viaTailscaleServe({ ...headers, "x-forwarded-for": "203.0.113.1" })).toBe(
+    false,
+  );
+  expect(ServerHttp.viaTailscaleServe({})).toBe(false);
+});
+
 describe("MCP app asset responses", () => {
   it.effect(
     "transforms existing snapshots only with explicit render intent and fresh metadata",

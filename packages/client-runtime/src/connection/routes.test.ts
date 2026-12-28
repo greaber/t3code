@@ -216,7 +216,14 @@ describe("learned routes", () => {
       pullRequestRoutingConnectionKey(entry),
     );
     expect(routesAfterRemoving(routes, "ssh:desk")).toEqual([]);
-    expect(learn(entryWithRoutes(updated, [ssh, first]), ssh)).toBeNull();
+    const sshFirst = entryWithRoutes(updated, [ssh, first]);
+    expect(learn(sshFirst, ssh)).toBeNull();
+    const bound = { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" };
+    const report = { entry: sshFirst, activeRoute: ssh, allowInsecure: true };
+    expect(
+      mergeLearnedRoutes({ ...report, reported: [{ ...bound, serveUnknown: true }] }),
+    ).toBeNull();
+    expect(mergeLearnedRoutes({ ...report, reported: [bound] })).toEqual([ssh]);
   });
 
   it("learns a LAN address over T3 Connect, ahead of it, using the T3 Connect credential", () => {

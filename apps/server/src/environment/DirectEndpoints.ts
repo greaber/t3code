@@ -1,5 +1,5 @@
 import type { ServerDirectEndpoint } from "@t3tools/contracts";
-import { probeTailscaleHttpsEndpoint, readPrivateTailscaleServeUrl } from "@t3tools/tailscale";
+import { checkTailscaleHttpsEndpoint, readPrivateTailscaleServeUrl } from "@t3tools/tailscale";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -181,9 +181,11 @@ export const make = Effect.gen(function* () {
 
   // An incomplete snapshot would remove previously learned routes and lose their saved order.
   const servedEndpoint = yield* Ref.make<string | null | undefined>(undefined);
-  const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
+  const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* (
+    finished = false,
+  ) {
     const servedUrl = yield* Ref.get(servedEndpoint);
-    if (servedUrl === undefined) return;
+    if (servedUrl === undefined && !finished) return;
     const listed = isLoopbackHost(config.host)
       ? Option.some({})
       : yield* readNetworkInterfaces.pipe(
@@ -207,7 +209,12 @@ export const make = Effect.gen(function* () {
         ...(isolatedBridges === undefined ? {} : { isolatedBridges }),
       }),
     ];
-    if (servedUrl !== null) endpoints.push({ kind: "tailnet", httpBaseUrl: servedUrl });
+    if (servedUrl === undefined) {
+      return endpoints.length === 0
+        ? undefined
+        : endpoints.map((endpoint) => ({ ...endpoint, serveUnknown: true as const }));
+    }
+    if (servedUrl) endpoints.push({ kind: "tailnet", httpBaseUrl: servedUrl });
     return endpoints;
   });
 
@@ -225,17 +232,18 @@ export const make = Effect.gen(function* () {
         },
         config.tailscaleServeEnabled ? config.tailscaleServePort : undefined,
       );
-      if (baseUrl === null) return null;
-      return (yield* probeTailscaleHttpsEndpoint({ baseUrl, environmentId })) ? baseUrl : null;
+      if (baseUrl === null || baseUrl === undefined) return baseUrl;
+      return (yield* checkTailscaleHttpsEndpoint({ baseUrl, environmentId })) ? baseUrl : null;
     }).pipe(
-      Effect.orElseSucceed(() => null),
+      Effect.orElseSucceed(() => undefined),
       Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
       Effect.map(Option.getOrUndefined),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
-    yield* Ref.set(servedEndpoint, servedUrl);
-    return yield* resolveAvailable();
+    // Only a definitive withdrawal or a different environment replaces a known route.
+    if (servedUrl !== undefined) yield* Ref.set(servedEndpoint, servedUrl);
+    return yield* resolveAvailable(true);
   });
 
   return DirectEndpoints.of({

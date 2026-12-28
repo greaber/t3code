@@ -262,7 +262,7 @@ describe("ConnectionDriver", () => {
           connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
         });
         const attempted: Array<string> = [];
-        yield* ConnectionDriver.connectOverRoutes(
+        const connected = yield* ConnectionDriver.connectOverRoutes(
           {
             target,
             profile: Option.none(),
@@ -292,7 +292,77 @@ describe("ConnectionDriver", () => {
           },
         ).pipe(Effect.scoped);
         expect(attempted).toEqual(["BearerConnectionTarget", "SshConnectionTarget"]);
+        expect(connected.refusedRouteIds).toEqual([target.connectionId, ssh.connectionId]);
       }),
+  );
+
+  it.effect.each([true, false])(
+    "keeps retrying an independent session after SSH refuses (SSH first: %s)",
+    (sshFirst) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const independent = new BearerConnectionTarget({
+          environmentId: ssh.environmentId,
+          label: ssh.label,
+          connectionId: "other",
+        });
+        const [target, alternate] = sshFirst
+          ? ([ssh, independent] as const)
+          : ([independent, ssh] as const);
+        const retry = new ConnectionTransientError({ reason: "transport", detail: "Offline." });
+        const refused = new ConnectionBlockedError({
+          reason: "authentication",
+          via: "ssh",
+          hop: "server",
+          detail: "Revoked.",
+        });
+        const error = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [{ target: alternate, profile: Option.none() }],
+          },
+          () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+          (route) => Effect.fail(route.target === ssh ? refused : retry),
+        ).pipe(Effect.scoped, Effect.flip);
+        expect(error).toBe(retry);
+      }),
+  );
+
+  it.effect("clears the direct refusal when SSH renews the expired session", () =>
+    Effect.gen(function* () {
+      const ssh = sshTarget("ssh:desk");
+      const target = new BearerConnectionTarget({
+        environmentId: ssh.environmentId,
+        label: ssh.label,
+        connectionId: "learned:desk:https://desk.tail1234.ts.net@ssh:desk",
+      });
+      const result = yield* ConnectionDriver.connectOverRoutes(
+        {
+          target,
+          profile: Option.none(),
+          enabled: true,
+          alternateRoutes: [{ target: ssh, profile: Option.none() }],
+        },
+        () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+        (route) =>
+          route.target === ssh
+            ? Effect.succeed({
+                prepared: { target: ssh } as PreparedConnection,
+                session: {} as RpcSession.RpcSession,
+              })
+            : Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  hop: "server",
+                  via: "direct",
+                  detail: "Expired.",
+                }),
+              ),
+      ).pipe(Effect.scoped);
+      expect(result.refusedRouteIds).toEqual([]);
+    }),
   );
 
   it.effect.each(["revoked", "cancelled"] as const)(
