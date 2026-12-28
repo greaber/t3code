@@ -58,7 +58,7 @@ export interface RunSshCommandOptions extends SshConnectionOptions {
   readonly keepErrorOutputTail?: boolean;
 }
 
-function parseSshConfigOutput(stdout: string): Map<string, string> {
+export function parseSshConfigOutput(stdout: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const line of stdout.split(/\r?\n/u)) {
     const trimmed = line.trim();

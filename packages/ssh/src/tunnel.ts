@@ -40,6 +40,7 @@ import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as SshAuth from "./auth.ts";
+import { socketFailureMessage, socketProxy } from "./sshConnect.ts";
 import {
   baseSshArgs,
   buildSshHostSpecEffect,
@@ -154,6 +155,7 @@ export interface SshEnvironmentManagerOptions {
    * one connection. Without it, every command opens its own connection.
    */
   readonly controlSocketDirectory?: string;
+  readonly socketHelper?: string;
   // Identifies this install to the remote across edits of a connection; null when unknown.
   readonly resolveLauncherId?: Effect.Effect<string | null>;
 }
@@ -1781,6 +1783,7 @@ interface SshControlMaster extends WatchedSshProcess {
 // Runs a long-lived ssh (a tunnel or a control master) in `scope`, draining its stderr.
 const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input: {
   readonly role: "tunnel" | "controlMaster";
+  readonly socketHelper?: string | undefined;
   readonly target: DesktopSshEnvironmentTarget;
   readonly authOptions: SshAuth.SshAuthOptions;
   readonly args: ReadonlyArray<string>;
@@ -1813,13 +1816,17 @@ const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input
         }),
     ),
   );
-  const args = [
+  const baseArgs = [
     ...input.args,
     "--",
     hostSpec,
     ...(input.remoteCommand ? [input.remoteCommand] : []),
   ];
-  const sshCommand = yield* resolveSshCommand;
+  const proxy = input.socketHelper
+    ? yield* socketProxy(input.socketHelper, baseArgs, childEnvironment)
+    : undefined;
+  const sshCommand = proxy ? "/usr/bin/ssh" : yield* resolveSshCommand;
+  const args = proxy?.args ?? baseArgs;
   const command = [sshCommand, ...args];
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const logFields = { ...sshTargetLogFields(input.target), command, ...input.logFields };
@@ -1827,7 +1834,7 @@ const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input
   const child = yield* spawner
     .spawn(
       ChildProcess.make(sshCommand, args, {
-        env: childEnvironment,
+        env: proxy?.env ?? childEnvironment,
         extendEnv: true,
         stdin: input.remoteCommand ? "pipe" : { stream: Stream.empty, endOnDone: true },
       }),
@@ -1886,7 +1893,7 @@ const spawnWatchedSsh = Effect.fn("ssh/tunnel.spawnWatchedSsh")(function* (input
         exitCode,
         stderr,
         message: normalizeSshErrorMessage(
-          stderr,
+          proxy ? socketFailureMessage(stderr) : stderr,
           `${label} exited unexpectedly for ${input.target.alias} (exit ${exitCode}).`,
         ),
       });
@@ -1933,6 +1940,7 @@ const waitForControlSocket = Effect.fn("ssh/tunnel.waitForControlSocket")(functi
 // One authenticated connection per tunnel entry: the launch, the forward, and
 // later commands run over it, which saves a handshake each on slow links.
 const startControlMaster = Effect.fn("ssh/tunnel.startControlMaster")(function* (input: {
+  readonly socketHelper: string | undefined;
   readonly target: DesktopSshEnvironmentTarget;
   readonly controlPath: string;
   readonly authOptions: SshAuth.SshAuthOptions;
@@ -1945,6 +1953,7 @@ const startControlMaster = Effect.fn("ssh/tunnel.startControlMaster")(function* 
   const fs = yield* FileSystem.FileSystem;
   const master = yield* spawnWatchedSsh({
     role: "controlMaster",
+    socketHelper: input.socketHelper,
     target: input.target,
     authOptions: input.authOptions,
     scope: input.scope,
@@ -2471,6 +2480,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
               target: input.resolvedTarget,
               operation: (authOptions) =>
                 startControlMaster({
+                  socketHelper: options.socketHelper,
                   target: input.resolvedTarget,
                   controlPath,
                   authOptions,
