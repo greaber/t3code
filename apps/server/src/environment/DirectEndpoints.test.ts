@@ -539,27 +539,29 @@ describe("DirectEndpoints Tailscale Serve", () => {
 
   effectIt.effect.each([
     ["0.0.0.0", undefined],
-    // A loopback listener may have an existing Tailscale proxy.
-    [undefined, undefined],
-  ] as const)("can't tell the addresses of a server on %s without a list", ([host, expected]) =>
-    Effect.gen(function* () {
-      const service = yield* DirectEndpoints.make.pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            layerServeConfig(host),
-            NodeFileSystem.layer,
-            Layer.succeed(
-              ChildProcessSpawner.ChildProcessSpawner,
-              ChildProcessSpawner.make(() => Effect.die("no process can start")),
+    // A loopback listener needs neither a LAN address nor a proxy when the CLI is absent.
+    [undefined, []],
+  ] as const)(
+    "reports only known addresses on %s without a CLI or interface list",
+    ([host, expected]) =>
+      Effect.gen(function* () {
+        const service = yield* DirectEndpoints.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerServeConfig(host),
+              NodeFileSystem.layer,
+              Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() => Effect.die("no process can start")),
+              ),
+              layerServeProbe(200),
             ),
-            layerServeProbe(200),
           ),
-        ),
-        Effect.provideService(HostProcess.Platform, "linux"),
-      );
-      expect(yield* service.resolveAvailable()).toEqual(expected);
-      expect(yield* service.resolve()).toEqual(expected);
-    }),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        expect(yield* service.resolveAvailable()).toBeUndefined();
+        expect(yield* service.resolve()).toEqual(expected);
+      }),
   );
 
   effectIt.effect("keeps a bound LAN address when the Tailscale CLI stalls", () =>

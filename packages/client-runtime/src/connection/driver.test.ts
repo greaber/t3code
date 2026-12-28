@@ -330,6 +330,55 @@ describe("ConnectionDriver", () => {
       }),
   );
 
+  it.effect.each(["responsive", "saved"] as const)(
+    "tries a silent independent route after a socket failure and shared revocation (%s)",
+    (order) =>
+      Effect.gen(function* () {
+        const ssh = sshTarget("ssh:desk");
+        const bearer = (connectionId: string) =>
+          new BearerConnectionTarget({
+            environmentId: ssh.environmentId,
+            label: ssh.label,
+            connectionId,
+          });
+        const target = bearer("learned:desk:https://desk.tail1234.ts.net@ssh:desk");
+        const other = bearer("independent");
+        const result = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target,
+            profile: Option.none(),
+            enabled: true,
+            alternateRoutes: [ssh, other].map((target) => ({ target, profile: Option.none() })),
+          },
+          (route) =>
+            Effect.succeed<ConnectionDriver.RouteCheck>(
+              route.target === other ? "silent" : "answered",
+            ),
+          (route) => {
+            if (route.target === target)
+              return Effect.fail(
+                new ConnectionTransientError({ reason: "transport", detail: "Offline." }),
+              );
+            if (route.target === ssh)
+              return Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  via: "ssh",
+                  hop: "server",
+                  detail: "Revoked.",
+                }),
+              );
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+          order,
+        ).pipe(Effect.scoped, Effect.result);
+        expect(result).toMatchObject({ _tag: "Success", success: { prepared: { target: other } } });
+      }),
+  );
+
   it.effect("clears the direct refusal when SSH renews the expired session", () =>
     Effect.gen(function* () {
       const ssh = sshTarget("ssh:desk");
