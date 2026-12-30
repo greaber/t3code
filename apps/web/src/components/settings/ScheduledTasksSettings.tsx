@@ -1739,6 +1739,16 @@ function ScheduledTaskEditorForm({
       );
       return;
     }
+    const wantsGate = draft.scheduleMode !== "webhook" && draft.gateCommand.trim().length > 0;
+    if (wantsGate && !offersGates) {
+      reportFailure(
+        gt("Pre-check is not available here"),
+        gt(
+          "This environment runs an older T3 Code. Update it to use a shell pre-check, or clear the pre-check command.",
+        ),
+      );
+      return;
+    }
     const sendGate = offersGates && gateDraftChanged(draft);
     const parsedGate = sendGate ? parseGateDraft(draft, m) : { gate: null };
     if ("error" in parsedGate) {

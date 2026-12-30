@@ -190,10 +190,11 @@ export function gateDraftChanged(
   if (draft.scheduleMode === "webhook") {
     return draft.savedGateCommand.trim().length > 0;
   }
-  return (
-    draft.gateCommand.trim() !== draft.savedGateCommand.trim() ||
-    draft.gateTimeoutSeconds.trim() !== draft.savedGateTimeoutSeconds.trim()
-  );
+  const currentCommand = draft.gateCommand.trim();
+  const savedCommand = draft.savedGateCommand.trim();
+  if (currentCommand !== savedCommand) return true;
+  if (currentCommand === "") return false;
+  return draft.gateTimeoutSeconds.trim() !== draft.savedGateTimeoutSeconds.trim();
 }
 
 const GATE_OUTCOME_LABELS: Record<ScheduledTaskGateOutcome, string> = {

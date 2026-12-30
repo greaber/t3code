@@ -3735,6 +3735,8 @@
   "d6ff9c3accc17c2e": "Ajoutez un nom, un prompt, un projet, un modèle, une planification valide et un chemin de checkout si nécessaire.",
   "46ea6572900b7903": "Projet indisponible",
   "6e4e06011b106d5e": "Choisissez un projet dans cet environnement.",
+  "cebcdd28f24ac98f": "La pré-vérification n’est pas disponible ici",
+  "3e68ca5011c11d85": "Cet environnement exécute une version antérieure de T3 Code. Mettez-le à jour pour utiliser une pré-vérification shell ou effacez la commande.",
   "497473e91ef63733": "Pré-vérification invalide",
   "20d0b802ceee8301": "Saisissez une commande de pré-vérification shell valide et un délai entre {min} et {max} secondes.",
   "6e84e13468a04640": "Impossible d’enregistrer la tâche",

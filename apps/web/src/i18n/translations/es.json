@@ -10261,6 +10261,8 @@
   "e450f26e1af0a074": "Este entorno ejecuta una versión antigua de T3 Code. Actualízalo para programar una tarea única o elige otra programación.",
   "71d8554090924454": "Se requiere la ruta del checkout",
   "a34b72de0ff1cbd0": "Introduce la ruta del checkout donde ejecutar.",
+  "cebcdd28f24ac98f": "La comprobación previa no está disponible aquí",
+  "3e68ca5011c11d85": "Este entorno ejecuta una versión anterior de T3 Code. Actualízalo para usar una comprobación previa de shell o borra el comando.",
   "99a8c45121157edd": "No se pudo guardar la tarea programada",
   "1b30548ce8e56b75": "Editar tarea",
   "40c503999bce960e": "Nueva tarea",

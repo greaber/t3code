@@ -3742,6 +3742,8 @@
   "d6ff9c3accc17c2e": "Dodaj nazwę, prompt, projekt, model, prawidłowy harmonogram i w razie potrzeby ścieżkę checkoutu.",
   "46ea6572900b7903": "Projekt niedostępny",
   "6e4e06011b106d5e": "Wybierz projekt w tym środowisku.",
+  "cebcdd28f24ac98f": "Sprawdzenie wstępne nie jest tu dostępne",
+  "3e68ca5011c11d85": "To środowisko działa na starszej wersji T3 Code. Zaktualizuj je, aby użyć sprawdzenia wstępnego powłoki, lub wyczyść polecenie.",
   "497473e91ef63733": "Nieprawidłowe sprawdzenie wstępne",
   "20d0b802ceee8301": "Podaj prawidłowe polecenie sprawdzenia wstępnego powłoki i limit czasu od {min} do {max} sekund.",
   "6e84e13468a04640": "Nie udało się zapisać zadania",

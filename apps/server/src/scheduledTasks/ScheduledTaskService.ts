@@ -1518,40 +1518,93 @@ export const layer = Layer.effect(
           `.pipe(Effect.asVoid, Effect.ignore);
           yield* notifyChanged;
 
-          // Re-read after the gate: deleting, replacing, or pausing the task during a long pre-check must stop dispatch.
-          const latestSnapshot = yield* findSnapshot(task.id);
-          if (
-            latestSnapshot === null ||
-            latestSnapshot.task.createdAt !== active.createdAt ||
-            latestSnapshot.task.lastRunStatus !== "running" ||
-            latestSnapshot.task.lastRunAt !== startedAtIso
-          ) {
+          // Re-read transactionally after the gate: deleting, replacing, pausing, or changing
+          // destination/trigger/gate during a long pre-check must stop dispatch without clobbering next_run_at.
+          const postGateOrigin = yield* readWebhookOrigin;
+          const postGateDecision = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const rows = yield* getRows(task.id);
+                const row = rows[0];
+                if (row === undefined) {
+                  return { _tag: "superseded" as const, task: active, written: false };
+                }
+                const current = withPolicy(yield* decodeRow(row, postGateOrigin));
+                if (
+                  current.createdAt !== active.createdAt ||
+                  current.lastRunStatus !== "running" ||
+                  current.lastRunAt !== startedAtIso
+                ) {
+                  return { _tag: "superseded" as const, task: current, written: false };
+                }
+                const abortReason =
+                  trigger === "scheduled" && !current.enabled
+                    ? "Task was paused while pre-check ran."
+                    : current.schedule.type === "webhook" ||
+                        current.projectId !== active.projectId ||
+                        current.threadId !== active.threadId ||
+                        current.threadMode !== active.threadMode ||
+                        !Equal.equals(current.workspaceStrategy, active.workspaceStrategy) ||
+                        current.gate?.command !== activeGate.command
+                      ? "Task configuration changed while pre-check ran."
+                      : null;
+                if (abortReason !== null) {
+                  const completedAt = yield* localNow;
+                  const nextRunAtIso = nextRunAt(
+                    current,
+                    current.schedule.type === "once" ? startedAt : completedAt,
+                  );
+                  const written = yield* markCompleted({
+                    id: task.id,
+                    completedAtIso: iso(completedAt),
+                    nextRunAtIso,
+                    status: "failed",
+                    error: abortReason,
+                    startedAtIso,
+                    pendingOutcome: null,
+                  });
+                  return {
+                    _tag: "aborted" as const,
+                    written,
+                    task: written
+                      ? {
+                          ...current,
+                          updatedAt: iso(completedAt),
+                          nextRunAt: nextRunAtIso,
+                          lastRunAt: startedAtIso,
+                          lastRunStatus: "failed" as const,
+                          lastRunError: abortReason,
+                          runCount: current.runCount + 1,
+                        }
+                      : current,
+                  };
+                }
+                return {
+                  _tag: "dispatch" as const,
+                  snapshot: { task: current, modelJson: row.model_selection_json },
+                };
+              }),
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                isScheduledTaskError(cause)
+                  ? cause
+                  : taskError("Could not reconcile schedule task after pre-check.", {
+                      taskId: task.id,
+                      cause,
+                    }),
+              ),
+            );
+          if (postGateDecision._tag !== "dispatch") {
+            if (postGateDecision.written) yield* notifyChanged;
             return {
-              task: latestSnapshot?.task ?? active,
+              task: postGateDecision.task,
               threadId: null,
               dispatchFailed: false,
             };
           }
-          if (trigger === "scheduled" && !latestSnapshot.task.enabled) {
-            const completedAt = yield* localNow;
-            const written = yield* markCompleted({
-              id: task.id,
-              completedAtIso: iso(completedAt),
-              nextRunAtIso: null,
-              status: "failed",
-              error: "Task was paused while pre-check ran.",
-              startedAtIso,
-              pendingOutcome: null,
-            });
-            if (written) yield* notifyChanged;
-            return {
-              task: (yield* findTask(task.id)) ?? latestSnapshot.task,
-              threadId: null,
-              dispatchFailed: false,
-            };
-          }
-          dispatchSnapshot = latestSnapshot;
-          dispatchTask = latestSnapshot.task;
+          dispatchSnapshot = postGateDecision.snapshot;
+          dispatchTask = postGateDecision.snapshot.task;
           threadMode = scheduledTaskThreadMode(dispatchTask);
           prompt = formatGatedPrompt(dispatchTask.prompt, activeGate, gateResult);
         }

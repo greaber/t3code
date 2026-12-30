@@ -3735,6 +3735,8 @@
   "d6ff9c3accc17c2e": "Añade un nombre, un prompt, un proyecto, un modelo, una programación válida y la ruta del checkout si hace falta.",
   "46ea6572900b7903": "Proyecto no disponible",
   "6e4e06011b106d5e": "Elige un proyecto de este entorno.",
+  "cebcdd28f24ac98f": "La comprobación previa no está disponible aquí",
+  "3e68ca5011c11d85": "Este entorno ejecuta una versión anterior de T3 Code. Actualízalo para usar una comprobación previa de shell o borra el comando.",
   "497473e91ef63733": "Comprobación previa no válida",
   "20d0b802ceee8301": "Introduce un comando de comprobación previa de shell válido y un tiempo límite de {min} a {max} segundos.",
   "6e84e13468a04640": "No se pudo guardar la tarea",

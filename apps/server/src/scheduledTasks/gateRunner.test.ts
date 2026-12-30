@@ -68,7 +68,7 @@ it.live("runs a passing shell pre-check, sets task env vars, and strips internal
           task: sampleTask,
           gate: {
             command:
-              'printf "ok task=%s project=%s root=%s launcher=%s gitdir=%s\\n" "$T3CODE_SCHEDULED_TASK_ID" "$T3CODE_PROJECT_ID" "$T3CODE_PROJECT_ROOT" "${T3_SERVICE_LAUNCHER_CONTEXT:-unset}" "${GIT_DIR:-unset}"',
+              'printf "ok task=%s project=%s root=%s launcher=%s gitdir=%s token=%s vite=%s\\n" "$T3CODE_SCHEDULED_TASK_ID" "$T3CODE_PROJECT_ID" "$T3CODE_PROJECT_ROOT" "${T3_SERVICE_LAUNCHER_CONTEXT:-unset}" "${GIT_DIR:-unset}" "${T3CODE_OTLP_HEADERS:-unset}" "${VITE_DEV_TOKEN:-unset}"',
           },
         }),
       ),
@@ -78,6 +78,8 @@ it.live("runs a passing shell pre-check, sets task env vars, and strips internal
             ...process.env,
             T3_SERVICE_LAUNCHER_CONTEXT: "secret-launcher",
             GIT_DIR: "/wrong/git",
+            T3CODE_OTLP_HEADERS: "Authorization=Bearer secret",
+            VITE_DEV_TOKEN: "vite-secret",
           },
         }),
       ),
@@ -89,6 +91,8 @@ it.live("runs a passing shell pre-check, sets task env vars, and strips internal
     expect(result.stdout).toContain(`root=${dir}`);
     expect(result.stdout).toContain("launcher=unset");
     expect(result.stdout).toContain("gitdir=unset");
+    expect(result.stdout).toContain("token=unset");
+    expect(result.stdout).toContain("vite=unset");
     expect(result.stdoutTruncated).toBe(false);
     expect(result.summary).toContain("ok task=");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -167,11 +171,36 @@ it.live("kills timed-out commands and reports timed_out with partial output", ()
 );
 
 it.live(
-  "returns an error instead of falling back to project root when a bound or configured worktree is missing",
+  "preserves exit 0 when a shell finishes near the timeout and a background helper holds stdout open",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped();
+      const result = yield* GateRunner.ScheduledTaskGateRunner.pipe(
+        Effect.flatMap((runner) =>
+          runner.run({
+            task: sampleTask,
+            gate: {
+              command: '(sleep 0.7; echo "green"; (sleep 2) & exit 0)',
+              timeoutSeconds: 1,
+            },
+          }),
+        ),
+        Effect.provide(makeLayer(dir)),
+      );
+      expect(result.outcome).toBe("passed");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("green");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "returns an error instead of falling back to project root when a bound thread or worktree is missing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const otherDir = yield* fs.makeTempDirectoryScoped();
 
       const missingBound = yield* GateRunner.ScheduledTaskGateRunner.pipe(
         Effect.flatMap((runner) =>
@@ -184,6 +213,35 @@ it.live(
       );
       expect(missingBound.outcome).toBe("error");
       expect(missingBound.errorMessage).toContain("bound thread worktree");
+
+      const missingThreadShell = yield* GateRunner.ScheduledTaskGateRunner.pipe(
+        Effect.flatMap((runner) =>
+          runner.run({
+            task: { ...sampleTask, threadId: ThreadId.make("thread:missing") },
+            gate: { command: "echo should-not-run" },
+          }),
+        ),
+        Effect.provide(makeLayer(dir)),
+      );
+      expect(missingThreadShell.outcome).toBe("error");
+      expect(missingThreadShell.errorMessage).toContain("bound thread");
+
+      // Bound thread on project root uses projectRoot and does not fall through to stale existing_worktree.
+      const boundOnRoot = yield* GateRunner.ScheduledTaskGateRunner.pipe(
+        Effect.flatMap((runner) =>
+          runner.run({
+            task: {
+              ...sampleTask,
+              threadId: ThreadId.make("thread:root-bound"),
+              workspaceStrategy: { type: "existing_worktree", worktreePath: otherDir },
+            },
+            gate: { command: "pwd" },
+          }),
+        ),
+        Effect.provide(makeLayer(dir, { threadWorktreePath: null })),
+      );
+      expect(boundOnRoot.outcome).toBe("passed");
+      expect(boundOnRoot.stdout.trim()).toBe(dir);
 
       const missingStrategy = yield* GateRunner.ScheduledTaskGateRunner.pipe(
         Effect.flatMap((runner) =>
@@ -239,6 +297,9 @@ it("appends neutralized diagnostics after the prompt and stays within PROVIDER_S
     summary: "Exit 1",
   });
   expect(atLimit.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+  expect(atLimit).toContain("[Scheduled task pre-check failed (exit code 1, 500ms)]");
+  expect(atLimit).toContain("Output: (omitted due to prompt length limit)");
+  expect(atLimit).not.toContain("Output: (empty)");
 
   const nearLimit = "P".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 500);
   const trimmed = GateRunner.formatGatedPrompt(nearLimit, gate, {

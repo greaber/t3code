@@ -10263,6 +10263,8 @@
   "e450f26e1af0a074": "Este ambiente roda uma versão antiga do T3 Code. Atualize-o para agendar uma tarefa única ou escolha outro agendamento.",
   "71d8554090924454": "O caminho do checkout é obrigatório",
   "a34b72de0ff1cbd0": "Informe o caminho do checkout em que executar.",
+  "cebcdd28f24ac98f": "A pré-verificação não está disponível aqui",
+  "3e68ca5011c11d85": "Este ambiente executa uma versão mais antiga do T3 Code. Atualize-o para usar uma pré-verificação de shell ou limpe o comando.",
   "99a8c45121157edd": "Não foi possível salvar a tarefa agendada",
   "1b30548ce8e56b75": "Editar tarefa",
   "40c503999bce960e": "Nova tarefa",

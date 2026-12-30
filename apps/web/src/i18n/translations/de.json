@@ -10265,6 +10265,8 @@
   "e450f26e1af0a074": "Diese Umgebung verwendet eine ältere Version von T3 Code. Aktualisiere sie, um eine einmalige Aufgabe zu planen, oder wähle einen anderen Zeitplan.",
   "71d8554090924454": "Checkout-Pfad ist erforderlich",
   "a34b72de0ff1cbd0": "Gib den Pfad des Checkouts ein, in dem die Aufgabe laufen soll.",
+  "cebcdd28f24ac98f": "Vorprüfung ist hier nicht verfügbar",
+  "3e68ca5011c11d85": "Diese Umgebung nutzt eine ältere Version von T3 Code. Aktualisiere sie für eine Shell-Vorprüfung oder leere den Vorprüfungsbefehl.",
   "99a8c45121157edd": "Geplante Aufgabe konnte nicht gespeichert werden",
   "1b30548ce8e56b75": "Aufgabe bearbeiten",
   "40c503999bce960e": "Neue Aufgabe",

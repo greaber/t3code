@@ -693,6 +693,8 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
                         prompt: current.draft.prompt,
                         schedule: current.draft.schedule,
                         enabled: current.draft.enabled,
+                        gateCommand: current.draft.gateCommand,
+                        gateTimeoutSeconds: current.draft.gateTimeoutSeconds,
                       },
                     },
               );
@@ -885,6 +887,16 @@ function TaskForm({
     }
     if (!projects.some((project) => project.id === draft.projectId)) {
       Dialog.alert(gt("Project unavailable"), gt("Choose a project in this environment."));
+      return;
+    }
+    const wantsGate = draft.schedule.mode !== "webhook" && draft.gateCommand.trim().length > 0;
+    if (wantsGate && !offersGates) {
+      Dialog.alert(
+        gt("Pre-check is not available here"),
+        gt(
+          "This environment runs an older T3 Code. Update it to use a shell pre-check, or clear the pre-check command.",
+        ),
+      );
       return;
     }
     const sendGate = offersGates && gateDraftChanged(draft);

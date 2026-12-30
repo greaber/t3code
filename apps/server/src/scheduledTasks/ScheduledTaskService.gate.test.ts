@@ -293,6 +293,8 @@ it.effect(
       const releaseGate = yield* Deferred.make<GateRunner.GateRunResult>();
       const pauseStarted = yield* Deferred.make<void>();
       const releasePauseGate = yield* Deferred.make<GateRunner.GateRunResult>();
+      const switchStarted = yield* Deferred.make<void>();
+      const releaseSwitchGate = yield* Deferred.make<GateRunner.GateRunResult>();
       const trackedDone = yield* Queue.unbounded<void>();
       let tick: Effect.Effect<void> = Effect.void;
 
@@ -302,9 +304,13 @@ it.effect(
             ? Deferred.succeed(gateStarted, undefined).pipe(
                 Effect.andThen(Deferred.await(releaseGate)),
               )
-            : Deferred.succeed(pauseStarted, undefined).pipe(
-                Effect.andThen(Deferred.await(releasePauseGate)),
-              ),
+            : gate.command === "pause-me.sh"
+              ? Deferred.succeed(pauseStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releasePauseGate)),
+                )
+              : Deferred.succeed(switchStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseSwitchGate)),
+                ),
         launched,
         trackedDone,
         onScheduledTick: (effect) => {
@@ -336,6 +342,7 @@ it.effect(
           summary: "Exit 1: boom",
         });
         const manualResult = yield* Fiber.join(manualFiber);
+        yield* Queue.take(trackedDone);
         expect(manualResult.threadId).toBeNull();
         expect(yield* Ref.get(launched)).toEqual([]);
 
@@ -362,6 +369,47 @@ it.effect(
           summary: "Exit 1: boom",
         });
         yield* Queue.take(trackedDone);
+        const pausedAfter = (yield* service.list()).tasks.find((t) => t.id === toPause.task.id)!;
+        expect(pausedAfter.lastRunStatus).toBe("failed");
+        expect(pausedAfter.lastRunError).toContain("paused");
+        expect(yield* Ref.get(launched)).toEqual([]);
+
+        // Switching to a webhook or another project mid-gate aborts dispatch without clobbering state.
+        const toSwitch = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseInput,
+            title: "Switched mid-gate",
+            gate: { command: "switch-me.sh" },
+          }),
+        );
+        yield* TestClock.adjust("60 seconds");
+        yield* tick;
+        yield* Deferred.await(switchStarted);
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseInput,
+            id: toSwitch.task.id,
+            title: "Switched to webhook",
+            prompt: "Handle {{body.id}}",
+            schedule: { type: "webhook" },
+            gate: null,
+          }),
+        );
+        yield* Deferred.succeed(releaseSwitchGate, {
+          outcome: "failed",
+          exitCode: 1,
+          durationMs: 20,
+          stdout: "boom",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          errorMessage: null,
+          summary: "Exit 1: boom",
+        });
+        yield* Queue.take(trackedDone);
+        const switchedAfter = (yield* service.list()).tasks.find((t) => t.id === toSwitch.task.id)!;
+        expect(switchedAfter.lastRunStatus).toBe("failed");
+        expect(switchedAfter.lastRunError).toContain("configuration changed");
         expect(yield* Ref.get(launched)).toEqual([]);
       }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

@@ -3740,6 +3740,8 @@
   "d6ff9c3accc17c2e": "Füge einen Namen, einen Prompt, ein Projekt, ein Modell, einen gültigen Zeitplan und bei Bedarf einen Checkout-Pfad hinzu.",
   "46ea6572900b7903": "Projekt nicht verfügbar",
   "6e4e06011b106d5e": "Wähle ein Projekt in dieser Umgebung.",
+  "cebcdd28f24ac98f": "Vorprüfung ist hier nicht verfügbar",
+  "3e68ca5011c11d85": "Diese Umgebung nutzt eine ältere Version von T3 Code. Aktualisiere sie für eine Shell-Vorprüfung oder leere den Vorprüfungsbefehl.",
   "497473e91ef63733": "Ungültige Vorprüfung",
   "20d0b802ceee8301": "Gib einen gültigen Shell-Vorprüfungsbefehl und ein Timeout zwischen {min} und {max} Sekunden ein.",
   "6e84e13468a04640": "Aufgabe konnte nicht gespeichert werden",

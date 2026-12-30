@@ -3742,6 +3742,8 @@
   "d6ff9c3accc17c2e": "Add a name, prompt, project, model, valid schedule, and checkout path if needed.",
   "46ea6572900b7903": "Project unavailable",
   "6e4e06011b106d5e": "Choose a project in this environment.",
+  "cebcdd28f24ac98f": "Pre-check is not available here",
+  "3e68ca5011c11d85": "This environment runs an older T3 Code. Update it to use a shell pre-check, or clear the pre-check command.",
   "497473e91ef63733": "Invalid pre-check",
   "20d0b802ceee8301": "Enter a valid shell pre-check command and a timeout from {min} to {max} seconds.",
   "6e84e13468a04640": "Could not save task",

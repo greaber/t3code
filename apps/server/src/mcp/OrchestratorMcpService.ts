@@ -2745,6 +2745,13 @@ const make = Effect.gen(function* () {
       };
       // A replayed key rewrites the task it created, which its user may since have raised or
       // rebound: that is an edit of the task as it now stands.
+      let replayedExpected:
+        | {
+            readonly modelSelection: typeof modelSelection;
+            readonly runtimeMode: typeof runtimeMode;
+            readonly hasGate: boolean;
+          }
+        | undefined;
       if (commandId !== undefined) {
         const replayedId = ScheduledTaskService.scheduledTaskIdForCommand(commandId);
         const { tasks } = yield* scheduledTasks
@@ -2757,6 +2764,11 @@ const make = Effect.gen(function* () {
         const replayed = tasks.find((candidate) => candidate.id === replayedId);
         if (replayed !== undefined) {
           yield* requireScheduledTaskWithinLimits(replayed, limits);
+          replayedExpected = {
+            modelSelection: replayed.modelSelection,
+            runtimeMode: replayed.runtimeMode,
+            hasGate: replayed.gate !== undefined,
+          };
           // A retry can arrive after the first run bound its thread. Acknowledge the
           // original selection without editing that thread or undoing intervening edits.
           if (input.target !== undefined) {
@@ -2777,6 +2789,7 @@ const make = Effect.gen(function* () {
       const { task } = yield* scheduledTasks
         .upsert(upsertInput, {
           requireUnbound: input.target !== undefined && upsertInput.threadMode !== "new_thread",
+          ...(replayedExpected === undefined ? {} : { expected: replayedExpected }),
         })
         .pipe(
           Effect.mapError((error) =>

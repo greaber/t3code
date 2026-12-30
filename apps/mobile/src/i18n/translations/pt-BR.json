@@ -3735,6 +3735,8 @@
   "d6ff9c3accc17c2e": "Adicione um nome, um prompt, um projeto, um modelo, um agendamento válido e o caminho do checkout, se necessário.",
   "46ea6572900b7903": "Projeto indisponível",
   "6e4e06011b106d5e": "Escolha um projeto neste ambiente.",
+  "cebcdd28f24ac98f": "A pré-verificação não está disponível aqui",
+  "3e68ca5011c11d85": "Este ambiente executa uma versão mais antiga do T3 Code. Atualize-o para usar uma pré-verificação de shell ou limpe o comando.",
   "497473e91ef63733": "Pré-verificação inválida",
   "20d0b802ceee8301": "Informe um comando de pré-verificação de shell válido e um tempo limite de {min} a {max} segundos.",
   "6e84e13468a04640": "Não foi possível salvar a tarefa",

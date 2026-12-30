@@ -3741,6 +3741,8 @@
   "d6ff9c3accc17c2e": "Lägg till ett namn, en prompt, ett projekt, en modell, ett giltigt schema och vid behov en sökväg till utcheckningen.",
   "46ea6572900b7903": "Projektet är inte tillgängligt",
   "6e4e06011b106d5e": "Välj ett projekt i den här miljön.",
+  "cebcdd28f24ac98f": "Förkontroll är inte tillgänglig här",
+  "3e68ca5011c11d85": "Den här miljön kör en äldre version av T3 Code. Uppdatera den för att använda skalförkontroll, eller rensa kommandot.",
   "497473e91ef63733": "Ogiltig förkontroll",
   "20d0b802ceee8301": "Ange ett giltigt kommando för skalförkontroll och en tidsgräns från {min} till {max} sekunder.",
   "6e84e13468a04640": "Kunde inte spara uppgiften",
