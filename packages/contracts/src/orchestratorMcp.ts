@@ -22,6 +22,11 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  ScheduledTaskGate,
+  ScheduledTaskLastGateCheck,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
@@ -72,6 +77,26 @@ const OrchestratorMcpSchedule = Schema.Union([
 ]).annotate({
   description:
     "Trigger: {type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, {type:'once',runAt}, or {type:'webhook'}.",
+});
+
+// Allow empty `command` so strict JSON Schema clients can clear a gate on update without `null`.
+const OrchestratorMcpGateInputObject = Schema.Struct({
+  command: Schema.String.check(Schema.isMaxLength(MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS)),
+  timeoutSeconds: Schema.optional(
+    Schema.Int.check(
+      Schema.isBetween({
+        minimum: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+        maximum: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+      }),
+    ),
+  ),
+});
+
+const OrchestratorMcpGate = Schema.Union([
+  OrchestratorMcpGateInputObject,
+  Schema.fromJsonString(OrchestratorMcpGateInputObject),
+]).annotate({
+  description: "Pre-check {command,timeoutSeconds?}. Exit 0 skips turn. Empty command clears.",
 });
 
 const OrchestratorMcpTargetOptionsFromRecord = Schema.Record(
@@ -847,6 +872,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   projectId: OrchestratorMcpProjectTarget,
   prompt: OrchestratorMcpPrompt,
   schedule: OrchestratorMcpSchedule,
+  gate: Schema.optional(Schema.NullOr(OrchestratorMcpGate)),
   title: Schema.optional(OrchestratorMcpTitle),
   enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
   bindToCurrentThread: Schema.optional(
@@ -884,8 +910,11 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   boundThreadId: Schema.NullOr(ThreadId),
   freshSession: Schema.Boolean,
   schedule: ScheduledTaskSchedule,
+  gate: Schema.optional(ScheduledTaskGate),
   nextRunAt: Schema.NullOr(IsoDateTime),
+  lastRunAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   lastRunStatus: ScheduledTaskRunStatus,
+  lastGateCheck: Schema.optional(ScheduledTaskLastGateCheck),
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
       "Webhook bearer URL, returned only on task creation to callers allowed to run it. Lists and updates omit it; the user can copy it from Settings. Creation may omit it without T3 Connect remote access or run permission.",
@@ -925,6 +954,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
   schedule: Schema.optional(OrchestratorMcpSchedule),
+  gate: Schema.optional(Schema.NullOr(OrchestratorMcpGate)),
   enabled: Schema.optional(Schema.Boolean),
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),

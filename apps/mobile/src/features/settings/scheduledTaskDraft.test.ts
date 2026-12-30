@@ -12,6 +12,9 @@ import {
   changeDraftProject,
   createDraft,
   editDraft,
+  gateDraftChanged,
+  hasScheduledTaskDraftChanges,
+  parseScheduledTaskGateDraft,
   scheduledTaskDefaultModel,
   DEFAULT_SCHEDULE,
   scheduleDraftForTask,
@@ -267,5 +270,31 @@ describe("scheduled task worktree base", () => {
       workspace: "existing_worktree",
       checkoutPath: "",
     });
+  });
+
+  it("round-trips shell pre-check gates and tracks draft changes", () => {
+    const initial = editDraft({
+      ...rootTask,
+      gate: { command: "check.sh", timeoutSeconds: 45 },
+    });
+    expect(initial.gateCommand).toBe("check.sh");
+    expect(initial.gateTimeoutSeconds).toBe("45");
+    expect(gateDraftChanged(initial)).toBe(false);
+    const renamed = { ...initial, title: "Renamed" };
+    expect(gateDraftChanged(renamed)).toBe(false);
+    expect(gateDraftChanged({ ...initial, gateCommand: "check-2.sh" })).toBe(true);
+    expect(gateDraftChanged({ ...initial, gateTimeoutSeconds: "60" })).toBe(true);
+    expect(parseScheduledTaskGateDraft(initial)).toEqual({
+      command: "check.sh",
+      timeoutSeconds: 45,
+    });
+    expect(hasScheduledTaskDraftChanges(initial, { ...initial, gateCommand: "check-2.sh" })).toBe(
+      true,
+    );
+    expect(parseScheduledTaskGateDraft({ ...initial, gateTimeoutSeconds: "" })).toEqual({
+      command: "check.sh",
+    });
+    expect(parseScheduledTaskGateDraft({ ...initial, gateCommand: " " })).toBeNull();
+    expect(parseScheduledTaskGateDraft({ ...initial, gateTimeoutSeconds: "301" })).toBeUndefined();
   });
 });

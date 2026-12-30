@@ -137,6 +137,9 @@ export class PeerLinks extends Context.Service<
     readonly whenReachable: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<PeerLink, PeerLinkError>;
+    readonly whenNodeOnline: (
+      nodeId: string,
+    ) => Effect.Effect<{ readonly label: string }, PeerLinkError>;
     /** Records the outcome of a call, so listing shows whether the peer answered last time. */
     readonly recordOutcome: (
       environmentId: EnvironmentId,
@@ -917,6 +920,37 @@ const make = Effect.gen(function* () {
       return resolved.link;
     },
   );
+  const commandNode = Effect.fn("PeerLinks.commandNode")(function* (nodeId: string) {
+    const origin = ClusterPeerLinks.resolveClusterHubUrl();
+    const nodes =
+      origin === null ? [] : yield* ClusterPeerLinks.listClusterNodes(httpClient, origin);
+    const node = nodes.find((row) => row.node_id === nodeId);
+    if (!node) {
+      return yield* new PeerLinkError({
+        reason: "unknown_link",
+        message: "This node is no longer in the T3 Link catalog.",
+      });
+    }
+    if (!ClusterPeerLinks.hasRecentHeartbeat(node, DateTime.toEpochMillis(yield* DateTime.now))) {
+      return yield* new PeerLinkError({ reason: "unreachable", message: "The node is asleep." });
+    }
+    if (!node.exec_enabled) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: "This node is online but does not advertise command access.",
+      });
+    }
+    return { label: node.label };
+  });
+  const whenNodeOnline = Effect.fn("PeerLinks.whenNodeOnline")(
+    function* (nodeId: string) {
+      // Short maintenance wakes can end before an installer has time to act.
+      yield* commandNode(nodeId);
+      yield* Effect.sleep("1 minute");
+      return yield* commandNode(nodeId);
+    },
+    Effect.retry({ schedule: reconnectSchedule, while: (error) => error.reason === "unreachable" }),
+  );
   const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (environmentId, expiresAt) =>
     sql`
       UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
@@ -934,6 +968,7 @@ const make = Effect.gen(function* () {
     unlink,
     resolve,
     whenReachable,
+    whenNodeOnline,
     recordOutcome,
     recordExpiry,
   });

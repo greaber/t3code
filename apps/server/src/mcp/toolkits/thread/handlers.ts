@@ -140,6 +140,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             }),
         lastRunStatus: task.lastRunStatus,
         lastRunError: task.lastRunError,
+        ...(task.lastGateCheck == null ? {} : { lastGateCheck: task.lastGateCheck }),
         runCount: task.runCount,
         nextRunAt: task.nextRunAt,
       };

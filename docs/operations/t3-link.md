@@ -94,6 +94,16 @@ cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs \
      ```
    - Point Electron desktop & CLI at `http://127.0.0.1:4480` (default node `hetz`, or `/nodes/<id>` for any spoke; `macbook` short-circuits `/nodes/macbook/*` directly to `127.0.0.1:3773`).
 
+   A desktop with Local environment turned off can still accept commands through its independent
+   T3 Link agent. For an install from a T3 thread, use `t3_node_exec` with the machine's node ID or
+   environment ID. If the hub refuses a command because the node is asleep, the caller's server
+   saves a wake notice. It checks for recent heartbeats and command access a minute apart to
+   filter out brief wakes. A timeout on a known node can trigger a notice while its last heartbeat
+   still looks fresh. Other lost results require evidence of a disconnect. Verify what ran before
+   retrying. The notice never queues a command.
+   Shell invocations of `t3-link exec` have no calling thread to notify. Calls to hosted sessions
+   wait for the remote T3 server to answer. Both kinds of notice survive a caller restart.
+
 4. **Verify & remote-exec by capability:**
 
    ```bash

@@ -19,6 +19,9 @@ import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope"
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   changeDraftProject,
+  gateDraftChanged,
+  isLastRunGateSkipped,
+  parseGateDraft,
   scheduledTaskDefaultModel,
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
@@ -501,4 +504,70 @@ it("shows schedule times in the Time format setting", () => {
     }).format(runAt);
     expect(scheduleLabel(once, hour12 ? "12-hour" : "24-hour")).toBe(`Once, ${dateTime}`);
   }
+});
+
+describe("scheduled task shell pre-check gate draft", () => {
+  it("round-trips gate command and timeout, ignores gates for webhooks, and rejects out-of-range timeouts", () => {
+    const draft = taskToDraft({
+      ...legacyTask,
+      gate: { command: "check.sh --fast", timeoutSeconds: 45 },
+    });
+    expect(draft.gateCommand).toBe("check.sh --fast");
+    expect(draft.gateTimeoutSeconds).toBe("45");
+    expect(gateDraftChanged(draft)).toBe(false);
+    const renamed = { ...draft, title: "Renamed" };
+    expect(gateDraftChanged(renamed)).toBe(false);
+    expect(gateDraftChanged({ ...draft, gateCommand: "check.sh --slow" })).toBe(true);
+    expect(gateDraftChanged({ ...draft, gateTimeoutSeconds: "60" })).toBe(true);
+    expect(parseGateDraft(draft)).toEqual({
+      gate: { command: "check.sh --fast", timeoutSeconds: 45 },
+    });
+    expect(parseGateDraft({ ...draft, gateTimeoutSeconds: "" })).toEqual({
+      gate: { command: "check.sh --fast" },
+    });
+    expect(parseGateDraft({ ...draft, gateCommand: "   " })).toEqual({ gate: null });
+    expect(parseGateDraft({ ...draft, scheduleMode: "webhook" })).toEqual({ gate: null });
+    for (const badTimeout of ["0", "301", "1.5", "abc"]) {
+      expect("error" in parseGateDraft({ ...draft, gateTimeoutSeconds: badTimeout })).toBe(true);
+    }
+  });
+
+  it("detects when the latest run was skipped by a passing gate", () => {
+    expect(
+      isLastRunGateSkipped({
+        lastRunAt: "2026-12-30T06:00:00.000Z",
+        lastGateCheck: {
+          checkedAt: "2026-12-30T06:00:00.000Z",
+          outcome: "passed",
+          exitCode: 0,
+          durationMs: 120,
+          summary: null,
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isLastRunGateSkipped({
+        lastRunAt: "2026-12-30T07:00:00.000Z",
+        lastGateCheck: {
+          checkedAt: "2026-12-30T06:00:00.000Z",
+          outcome: "passed",
+          exitCode: 0,
+          durationMs: 120,
+          summary: null,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isLastRunGateSkipped({
+        lastRunAt: "2026-12-30T06:00:00.000Z",
+        lastGateCheck: {
+          checkedAt: "2026-12-30T06:00:00.000Z",
+          outcome: "failed",
+          exitCode: 1,
+          durationMs: 120,
+          summary: "Exit 1",
+        },
+      }),
+    ).toBe(false);
+  });
 });

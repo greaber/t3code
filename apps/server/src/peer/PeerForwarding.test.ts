@@ -14,7 +14,8 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
+import { HttpRouter, HttpServerResponse } from "effect/http";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -24,6 +25,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
 
@@ -240,7 +242,11 @@ const boxProjects = (seen: Ref.Ref<Seen>) =>
  * OAuth. `linkSession` is filled in once A links, so B's fixture thread reads
  * as one that link started.
  */
-const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
+const serveBox = (
+  seen: Ref.Ref<Seen>,
+  linkSession: Ref.Ref<string>,
+  routes: Layer.Layer<never, never, HttpRouter.HttpRouter> = Layer.empty,
+) =>
   servePeer(
     box,
     Layer.mergeAll(
@@ -285,6 +291,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       ),
       Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
     ),
+    routes,
   );
 
 const mcpClient = McpSchema.McpServerClient.of({
@@ -341,8 +348,13 @@ const makeLaptop = (reconnect?: Schedule.Schedule<unknown>) =>
       Layer.provide(NodeCrypto.layer),
       Layer.provideMerge(
         Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: (threadId) =>
-            Effect.succeed(
+          getThreadRecords: (threadId) =>
+            Effect.succeed({
+              thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
+            } as never),
+          getThreadShell: (threadId) => {
+            if (threadId === boxThread) return Effect.succeed(null);
+            return Effect.succeed(
               threadId === ThreadId.make("thread:laptop-from-desk")
                 ? {
                     ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
@@ -355,7 +367,8 @@ const makeLaptop = (reconnect?: Schedule.Schedule<unknown>) =>
                       ? { runtimeMode: "full-access", interactionMode: "plan" }
                       : { runtimeMode: "full-access" },
                   ),
-            ),
+            );
+          },
           getProjectThreadRecords: ({ threadId }) =>
             Effect.succeed({
               thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
@@ -427,7 +440,13 @@ const makeLaptop = (reconnect?: Schedule.Schedule<unknown>) =>
         }),
         Effect.provideService(McpSchema.McpServerClient, mcpClient),
       );
-    return { links: Context.get(linking, PeerLinks.PeerLinks), call, callAsClient, dispatched };
+    return {
+      links: Context.get(linking, PeerLinks.PeerLinks),
+      sql: Context.get(linking, SqlClient.SqlClient),
+      call,
+      callAsClient,
+      dispatched,
+    };
   });
 
 const failureOf = (result: McpSchema.CallToolResult) => {
@@ -787,6 +806,58 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
         expect(failureOf(relayed), name).toMatchObject({ code: "capability_denied" });
       }
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("finding a thread on another host leaves no wait for a client-only machine", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const seen = yield* Ref.make<Seen>(nothingSeen);
+      const linkSession = yield* Ref.make("");
+      const mac = EnvironmentId.make("environment-mac");
+      const probed = yield* Ref.make(false);
+      const routes = Layer.merge(
+        HttpRouter.add(
+          "GET",
+          "/_cluster/nodes",
+          Effect.succeed(
+            HttpServerResponse.jsonUnsafe({
+              nodes: [
+                {
+                  node_id: "mac",
+                  label: "Mac",
+                  environment_id: mac,
+                  status: "online",
+                  exec_enabled: true,
+                  last_seen_unix_ms: 1,
+                },
+              ],
+            }),
+          ),
+        ),
+        HttpRouter.add(
+          "GET",
+          "/nodes/mac/.well-known/t3/environment",
+          Ref.set(probed, true).pipe(Effect.as(HttpServerResponse.empty({ status: 502 }))),
+        ),
+      );
+      const b = yield* serveBox(seen, linkSession, routes);
+      const a = yield* makeLaptop();
+      yield* linkTo(a.links, b, "auto");
+      yield* Ref.set(linkSession, (yield* b.linkedSessions)[0]!.sessionId);
+      vi.stubEnv("T3CODE_CLUSTER_HUB_URL", b.url);
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const read = yield* a.call("thread:laptop-full", "t3_thread_read", { threadId: boxThread });
+      expect(read.isError).toBe(false);
+      expect(yield* Ref.get(probed)).toBe(true);
+      expect(yield* a.sql`SELECT target FROM peer_reconnect_waits`).toEqual([]);
+      const explicit = yield* a.call("thread:laptop-full", "t3_thread_read", {
+        threadId: boxThread,
+        environmentId: mac,
+      });
+      expect(failureOf(explicit)).toMatchObject({ code: "environment_unreachable" });
+      expect(yield* a.sql`SELECT target FROM peer_reconnect_waits`).toEqual([{ target: mac }]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

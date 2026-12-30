@@ -86,7 +86,11 @@ import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
 } from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { ENVIRONMENT_LINKS_GUIDANCE } from "../../apps/server/src/peer/PeerForwarding.ts";
+import {
+  ENVIRONMENT_LINKS_GUIDANCE,
+  waitingForEnvironment,
+  waitingForNode,
+} from "../../apps/server/src/peer/PeerForwarding.ts";
 import { transportFailure } from "../../apps/server/src/peer/PeerMcpClient.ts";
 import { proxyConfig } from "../shared/proxy.ts";
 import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts";
@@ -2240,8 +2244,12 @@ const pushed = (sample: Sample, branch: string) => {
 /** PeerMcpClient's own failures, so a linked-environment case tests the checkout's wording. */
 const peerFailure = (kind: string) => {
   switch (kind) {
+    case "nodeAsleep":
+      return waitingForNode("laptop", true);
     case "unreachable":
-      return transportFailure.unreachable("Hetzner VPS did not answer at https://vps.example.");
+      return waitingForEnvironment(
+        transportFailure.unreachable("Hetzner VPS did not answer at https://vps.example."),
+      );
     case "sessionNotStarted":
       return transportFailure.sessionNotStarted;
     case "replyLost":
