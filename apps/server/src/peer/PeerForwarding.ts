@@ -126,7 +126,7 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
 });
 
 export const ENVIRONMENT_LINKS_GUIDANCE =
-  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For commands on T3 Link use t3_node_exec, even when asleep. A client-only node may be absent here. Use its node ID. For hosted sessions, call t3_environment_link with the environmentId if expired, or a hint from the user's words if missing from links.";
+  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. Compare machine load with t3_environment_read. For desktop installs over T3 Link use t3_node_exec even when asleep. A client-only node may be absent here. Use its node ID. For hosted sessions, call t3_environment_link with the environmentId if expired, or a hint from the user's words if missing from links.";
 
 export const waitingForNode = (nodeId: string, refused: boolean) =>
   new OrchestratorMcpFailure({

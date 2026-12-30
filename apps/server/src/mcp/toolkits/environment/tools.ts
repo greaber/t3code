@@ -187,7 +187,7 @@ const NodeExecTool = Tool.make("t3_node_exec", {
   ...shared,
   dependencies: [...shared.dependencies, PeerForwarding.PeerForwarding],
   description:
-    "Run on a T3 Link node by ID, environmentId or tag (tag:gpu). Needs full-access/default, T3CODE_CLUSTER_HUB_URL and target exec_enabled. A hub sleep refusal registers a wake notice. No automatic replay.",
+    "Run on a T3 Link node by ID, environmentId or tag (tag:gpu). Needs full-access/default, T3CODE_CLUSTER_HUB_URL and target exec_enabled. The hub sends a wake notice for sleeping nodes. No replay.",
   parameters: Schema.Struct({
     target: TrimmedNonEmptyString,
     command: Schema.NonEmptyArray(Schema.String),
