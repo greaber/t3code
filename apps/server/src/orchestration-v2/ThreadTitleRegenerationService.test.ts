@@ -682,6 +682,7 @@ describe("ThreadTitleRegenerationService", () => {
         const started = yield* Deferred.make<void>();
         const transcript = "Fix search freezing on long addresses";
         const busy = yield* Deferred.make<void>();
+        const titleStarted = yield* Deferred.make<void>();
         const transcribe = vi
           .fn<SpeechService.SpeechService["Service"]["transcribe"]>((pcm) =>
             SpeechService.decodeSpeechPcm(pcm)[0] === 0
@@ -698,9 +699,13 @@ describe("ThreadTitleRegenerationService", () => {
         const harness = makeHarness({
           transcribe: (...args) => Effect.suspend(() => transcribe(...args)),
           generateTitle: () =>
-            Effect.fail(
-              new TextGenerationError({ operation: "generateThreadTitle", detail: "Timed out" }),
-            ),
+            Effect.gen(function* () {
+              yield* Deferred.succeed(titleStarted, undefined);
+              return yield* new TextGenerationError({
+                operation: "generateThreadTitle",
+                detail: "Timed out",
+              });
+            }),
         });
         yield* Effect.gen(function* () {
           const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
@@ -732,7 +737,10 @@ describe("ThreadTitleRegenerationService", () => {
           yield* TestClock.adjust("1 second");
           assert.equal(transcribe.mock.calls.length, 2);
           yield* Deferred.await(started);
-          yield* TestClock.adjust("1 minute");
+          yield* TestClock.adjust("44 seconds");
+          // The interrupted WAV closes on the real filesystem before the first title attempt.
+          yield* Deferred.await(titleStarted);
+          yield* TestClock.adjust("6 seconds");
           assert.equal(transcribe.mock.calls.length, 3);
           assert.equal(harness.generateThreadTitle.mock.calls.length, 3);
           yield* Fiber.join(fiber);
