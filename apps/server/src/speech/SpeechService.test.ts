@@ -714,8 +714,8 @@ it.effect("releases a failed stream start without waiting for its socket scope t
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
-it.effect.each(["stream", "batch"] as const)(
-  "gives %s dictation priority over background transcription",
+it.effect.each(["stream", "batch", "download"] as const)(
+  "gives %s requests priority over competing background transcriptions",
   (kind) =>
     Effect.gen(function* () {
       const speech = yield* SpeechService.SpeechService;
@@ -725,20 +725,29 @@ it.effect.each(["stream", "batch"] as const)(
         return new Promise(() => {});
       });
       const options = DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS;
-      const background = yield* speech
-        .transcribe(pcm(), options, "background")
-        .pipe(Effect.result, Effect.forkChild);
+      const title = speech.transcribe(pcm(), options, "background");
+      const background = yield* Effect.gen(function* () {
+        const first = yield* Effect.result(title);
+        // A second title can already be runnable when the first releases the slot.
+        const second = yield* Effect.result(title);
+        return [first, second];
+      }).pipe(Effect.forkChild);
       yield* Effect.promise(() => started.promise);
       expect(download).not.toHaveBeenCalled();
       const competing = yield* speech.transcribe(pcm(), options, "background").pipe(Effect.flip);
       expect(competing._tag).toBe("SpeechBusyError");
-      const text =
-        kind === "stream"
-          ? yield* (yield* speech.startStream(options)).finish
-          : yield* speech.transcribe(pcm(), options);
-      expect(text).toBe("hello");
-      const interrupted = yield* Fiber.join(background);
-      expect(Result.isFailure(interrupted) && interrupted.failure._tag).toBe("SpeechBusyError");
+      if (kind === "download") {
+        expect((yield* speech.downloadModel("fallback-model")).cancelled).toBe(false);
+      } else {
+        const text =
+          kind === "stream"
+            ? yield* (yield* speech.startStream(options)).finish
+            : yield* speech.transcribe(pcm(), options);
+        expect(text).toBe("hello");
+      }
+      for (const result of yield* Fiber.join(background)) {
+        expect(Result.isFailure(result) && result.failure._tag).toBe("SpeechBusyError");
+      }
       expect(native.dispose).toHaveBeenCalledOnce();
     }).pipe(Effect.scoped, Effect.provide(layer)),
 );

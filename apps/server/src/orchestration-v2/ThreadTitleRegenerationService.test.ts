@@ -569,7 +569,8 @@ describe("ThreadTitleRegenerationService", () => {
     Effect.gen(function* () {
       const transcript = "Fix search freezing on long addresses";
       const harness = makeHarness({
-        transcribe: (pcm) => {
+        transcribe: (pcm, _options, priority) => {
+          assert.equal(priority, "background");
           assert.deepEqual([...SpeechService.decodeSpeechPcm(pcm)], [-0.5, 0, 1]);
           return Effect.succeed(transcript);
         },
@@ -735,10 +736,9 @@ describe("ThreadTitleRegenerationService", () => {
           );
           yield* Deferred.await(busy);
           yield* TestClock.adjust("1 second");
-          assert.equal(transcribe.mock.calls.length, 2);
           yield* Deferred.await(started);
+          assert.equal(transcribe.mock.calls.length, 3);
           yield* TestClock.adjust("44 seconds");
-          // The interrupted WAV closes on the real filesystem before the first title attempt.
           yield* Deferred.await(titleStarted);
           yield* TestClock.adjust("6 seconds");
           assert.equal(transcribe.mock.calls.length, 3);

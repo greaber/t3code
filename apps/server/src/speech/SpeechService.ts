@@ -208,6 +208,7 @@ const make = Effect.gen(function* () {
   // One native request at a time; the slot is a promise so unload waits for it.
   let activeOperation: Promise<unknown> | undefined;
   let preempt: Deferred.Deferred<never, SpeechBusyError> | undefined;
+  let foregroundWaiters = 0;
   const operationBusy = () => Boolean(activeOperation || downloading);
   let closing = false;
   // @effect-diagnostics-next-line abortControllerInEffect:off - Cached native workers must also stop on service shutdown.
@@ -306,10 +307,29 @@ const make = Effect.gen(function* () {
     yield* Effect.logWarning("Silero unavailable; using raw audio with bounded ASR processing.");
   });
 
+  // Keep the slot free for the caller while the interrupted job releases its native worker.
+  const preemptBackground = Effect.suspend(() => {
+    const released = activeOperation;
+    const interrupt = preempt;
+    if (!interrupt || !released) return Effect.void;
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        foregroundWaiters++;
+        Deferred.doneUnsafe(
+          interrupt,
+          Effect.fail(new SpeechBusyError({ operation: "transcription" })),
+        );
+      }),
+      () => Effect.promise(() => released),
+      () => Effect.sync(() => foregroundWaiters--),
+    );
+  });
+
   // Publish the reservation before forking: a cached transfer can finish before forkIn returns.
-  const downloadFiber = Effect.fn("SpeechService.downloadFiber")(function* (modelId: string) {
-    const definition = getSpeechModel(modelId);
-    if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+  const downloadFiber = Effect.fn("SpeechService.downloadFiber")(function* (
+    definition: SpeechModel,
+  ) {
+    const modelId = definition.id;
     if (closing || activeOperation || (downloading && downloading.modelId !== modelId))
       return yield* new SpeechBusyError({ operation: "model download" });
     if (downloading) return yield* Deferred.await(downloading.fiber);
@@ -347,7 +367,10 @@ const make = Effect.gen(function* () {
   }, Effect.uninterruptible);
 
   const download = Effect.fn("SpeechService.download")(function* (modelId: string) {
-    const exit = yield* Fiber.await(yield* downloadFiber(modelId));
+    const definition = getSpeechModel(modelId);
+    if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+    yield* preemptBackground;
+    const exit = yield* Fiber.await(yield* downloadFiber(definition));
     if (Exit.isSuccess(exit)) return exit.value;
     return yield* Cause.hasInterruptsOnly(exit.cause)
       ? new SpeechDownloadCancelledError({ modelId })
@@ -412,14 +435,6 @@ const make = Effect.gen(function* () {
   const attempt = <A>(operation: string, run: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({ try: run, catch: (cause) => speechError(operation, cause) });
 
-  // Foreground dictation can interrupt a title, then claim the slot after native cleanup.
-  const preemptBackground = Effect.suspend(() => {
-    const released = activeOperation;
-    if (!preempt || !released) return Effect.void;
-    Deferred.doneUnsafe(preempt, Effect.fail(new SpeechBusyError({ operation: "transcription" })));
-    return Effect.promise(() => released);
-  });
-
   // The busy slot is released by a finalizer, so interrupting the fiber frees it at
   // once instead of waiting for native work that may never settle.
   const exclusive = <A, E, R>(
@@ -430,7 +445,8 @@ const make = Effect.gen(function* () {
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         if (priority === "foreground") yield* restore(preemptBackground);
-        if (closing || operationBusy()) return yield* new SpeechBusyError({ operation });
+        if (closing || operationBusy() || (priority === "background" && foregroundWaiters > 0))
+          return yield* new SpeechBusyError({ operation });
         const gate = Promise.withResolvers<void>();
         activeOperation = gate.promise;
         preempt =

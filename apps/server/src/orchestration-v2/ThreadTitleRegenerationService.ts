@@ -100,25 +100,29 @@ const make = Effect.gen(function* () {
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
   const speech = yield* SpeechService.SpeechService;
 
+  const readRecording = Effect.fnUntraced(function* (path: string) {
+    const file = yield* fileSystem.open(path);
+    const size = Number((yield* file.stat).size);
+    // Recorder WAVs use two bytes per sample, the speech service uses four.
+    if (
+      size <= SPEECH_WAV_HEADER_BYTES ||
+      size > SPEECH_WAV_HEADER_BYTES + SpeechService.MAX_SPEECH_BYTES / 2
+    )
+      return;
+    const bytes = new Uint8Array(size);
+    for (let offset = 0; offset < size;) {
+      const read = yield* file.read(bytes.subarray(offset));
+      if (read === 0) return;
+      offset += read;
+    }
+    return decodeSpeechWav(bytes);
+  }, Effect.scoped);
+
   const transcribe = Effect.fn("ThreadTitleRegenerationService.transcribe")(
     function* (attachment: ChatAttachment, speechCustomWords: SpeechCustomWords) {
       const path = resolveAttachmentPath({ attachmentsDir, attachment });
       if (path === null) return "";
-      const file = yield* fileSystem.open(path);
-      const size = Number((yield* file.stat).size);
-      // Recorder WAVs use two bytes per sample, the speech service uses four.
-      if (
-        size <= SPEECH_WAV_HEADER_BYTES ||
-        size > SPEECH_WAV_HEADER_BYTES + SpeechService.MAX_SPEECH_BYTES / 2
-      )
-        return "";
-      const bytes = new Uint8Array(size);
-      for (let offset = 0; offset < size;) {
-        const read = yield* file.read(bytes.subarray(offset));
-        if (read === 0) return "";
-        offset += read;
-      }
-      const samples = decodeSpeechWav(bytes);
+      const samples = yield* readRecording(path);
       if (!samples) return "";
       return (yield* speech
         .transcribe(
@@ -136,7 +140,6 @@ const make = Effect.gen(function* () {
           }),
         )).trim();
     },
-    Effect.scoped,
     Effect.orElseSucceed(() => ""),
   );
 
