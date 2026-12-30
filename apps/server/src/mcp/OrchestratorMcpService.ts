@@ -317,8 +317,11 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     boundThreadId: task.threadId,
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     schedule: task.schedule,
+    ...(task.gate == null ? {} : { gate: task.gate }),
     nextRunAt: task.nextRunAt,
+    lastRunAt: task.lastRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.lastGateCheck == null ? {} : { lastGateCheck: task.lastGateCheck }),
     ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
       ? {}
       : { webhookUrl: task.webhook.url }),
@@ -2521,6 +2524,10 @@ const make = Effect.gen(function* () {
   const scheduledTaskRunModes = Effect.fn("OrchestratorMcpService.scheduledTaskRunModes")(
     function* (task: ScheduledTask) {
       const modes = [{ runtimeMode: task.runtimeMode, interactionMode: task.interactionMode }];
+      // A shell gate runs unattended host commands regardless of interactionMode, requiring full-access and default mode.
+      if (task.gate != null) {
+        modes.push({ runtimeMode: "full-access", interactionMode: "default" });
+      }
       if (task.threadId === null) return modes;
       const bound = yield* threadManagement
         .getThreadShell(task.threadId)
@@ -2664,6 +2671,23 @@ const make = Effect.gen(function* () {
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
+      const trimmedGateCommand = input.gate?.command.trim();
+      if (input.gate != null && trimmedGateCommand === "") {
+        return yield* failure("invalid_request", "A new task's gate command cannot be empty.");
+      }
+      const normalizedGate =
+        input.gate == null || trimmedGateCommand === undefined
+          ? undefined
+          : {
+              command: trimmedGateCommand,
+              ...(input.gate.timeoutSeconds === undefined
+                ? {}
+                : { timeoutSeconds: input.gate.timeoutSeconds }),
+            };
+      if (normalizedGate !== undefined) {
+        yield* resolveRuntimeMode(limits.runtimeMode, "full-access");
+        yield* resolveInteractionMode(limits.interactionMode, "default");
+      }
       const bindToCurrentThread =
         input.bindToCurrentThread ??
         (parent !== undefined && parent.thread.projectId === projectId);
@@ -2703,6 +2727,7 @@ const make = Effect.gen(function* () {
         prompt: input.prompt,
         enabled: input.enabled ?? true,
         schedule: input.schedule,
+        ...(normalizedGate === undefined ? {} : { gate: normalizedGate }),
         projectId,
         threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
         threadMode: input.freshSession
@@ -2720,6 +2745,7 @@ const make = Effect.gen(function* () {
       };
       // A replayed key rewrites the task it created, which its user may since have raised or
       // rebound: that is an edit of the task as it now stands.
+      let replayed: ScheduledTask | undefined;
       if (commandId !== undefined) {
         const replayedId = ScheduledTaskService.scheduledTaskIdForCommand(commandId);
         const { tasks } = yield* scheduledTasks
@@ -2729,7 +2755,7 @@ const make = Effect.gen(function* () {
               failure("orchestration_error", `Could not load scheduled task: ${error.message}`),
             ),
           );
-        const replayed = tasks.find((candidate) => candidate.id === replayedId);
+        replayed = tasks.find((candidate) => candidate.id === replayedId);
         if (replayed !== undefined) {
           yield* requireScheduledTaskWithinLimits(replayed, limits);
           // A retry can arrive after the first run bound its thread. Acknowledge the
@@ -2752,6 +2778,7 @@ const make = Effect.gen(function* () {
       const { task } = yield* scheduledTasks
         .upsert(upsertInput, {
           requireUnbound: input.target !== undefined && upsertInput.threadMode !== "new_thread",
+          ...(replayed === undefined ? {} : { expected: replayed }),
         })
         .pipe(
           Effect.mapError((error) =>
@@ -2787,6 +2814,21 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        const normalizedGate =
+          input.gate === undefined
+            ? undefined
+            : input.gate === null || input.gate.command.trim() === ""
+              ? null
+              : {
+                  command: input.gate.command.trim(),
+                  ...(input.gate.timeoutSeconds === undefined
+                    ? {}
+                    : { timeoutSeconds: input.gate.timeoutSeconds }),
+                };
+        if (normalizedGate != null) {
+          yield* resolveRuntimeMode(limits.runtimeMode, "full-access");
+          yield* resolveInteractionMode(limits.interactionMode, "default");
+        }
         if (
           input.bindToCurrentThread === true &&
           (parent === undefined || parent.thread.projectId !== existing.projectId)
@@ -2828,6 +2870,7 @@ const make = Effect.gen(function* () {
           prompt: input.prompt ?? existing.prompt,
           enabled: input.enabled ?? existing.enabled,
           schedule: input.schedule ?? existing.schedule,
+          ...(normalizedGate === undefined ? {} : { gate: normalizedGate }),
           projectId: existing.projectId,
           threadId,
           threadMode:

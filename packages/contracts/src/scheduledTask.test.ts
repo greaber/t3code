@@ -2,7 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
 import {
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MIN_SCHEDULED_TASK_INTERVAL_MS,
+  ScheduledTaskGate,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
@@ -86,5 +89,33 @@ describe("webhook filters", () => {
     expect(accepts([{ path: "body.label.name", op: "in", value: ["needs review"] }])).toBe(true);
     expect(accepts([{ path: "body.action", op: "equals" }])).toBe(false);
     expect(accepts([{ path: "body.action", op: "matches", value: "^opened$" }])).toBe(false);
+  });
+});
+
+describe("ScheduledTaskGate", () => {
+  const decodeGate = Schema.decodeUnknownSync(ScheduledTaskGate);
+
+  it("accepts non-empty commands and bounded integer timeouts", () => {
+    expect(decodeGate({ command: "  ./check.sh  " })).toEqual({ command: "./check.sh" });
+    expect(
+      decodeGate({
+        command: "check.sh",
+        timeoutSeconds: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+      }),
+    ).toEqual({ command: "check.sh", timeoutSeconds: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS });
+    expect(
+      decodeGate({
+        command: "check.sh",
+        timeoutSeconds: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+      }),
+    ).toEqual({ command: "check.sh", timeoutSeconds: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS });
+    for (const invalid of [
+      { command: "   " },
+      { command: "ok", timeoutSeconds: 0 },
+      { command: "ok", timeoutSeconds: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS + 1 },
+      { command: "ok", timeoutSeconds: 1.5 },
+    ]) {
+      expect(() => decodeGate(invalid)).toThrow();
+    }
   });
 });

@@ -23,6 +23,37 @@ const TimeOfDay = TrimmedNonEmptyString.check(
 ).annotate({ description: "Local time as HH:MM, such as 09:30." });
 
 export const MIN_SCHEDULED_TASK_INTERVAL_MS = 60_000;
+export const DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS = 60;
+export const MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS = 1;
+export const MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS = 300;
+export const MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS = 16_000;
+
+export const ScheduledTaskGate = Schema.Struct({
+  command: TrimmedNonEmptyString.check(Schema.isMaxLength(MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS)),
+  timeoutSeconds: Schema.optional(
+    Schema.Int.check(
+      Schema.isBetween({
+        minimum: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+        maximum: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+      }),
+    ).annotate({
+      description: "Default 60, max 300.",
+    }),
+  ),
+});
+export type ScheduledTaskGate = typeof ScheduledTaskGate.Type;
+
+export const ScheduledTaskGateOutcome = Schema.Literals(["passed", "failed", "timed_out", "error"]);
+export type ScheduledTaskGateOutcome = typeof ScheduledTaskGateOutcome.Type;
+
+export const ScheduledTaskLastGateCheck = Schema.Struct({
+  checkedAt: IsoDateTime,
+  outcome: ScheduledTaskGateOutcome,
+  exitCode: Schema.NullOr(Schema.Int),
+  durationMs: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  summary: Schema.NullOr(Schema.String),
+});
+export type ScheduledTaskLastGateCheck = typeof ScheduledTaskLastGateCheck.Type;
 
 const ScheduledTaskIntervalMs = Schema.Int.check(Schema.isGreaterThan(0));
 
@@ -267,6 +298,8 @@ export const ScheduledTask = Schema.Struct({
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  gate: Schema.optional(Schema.NullOr(ScheduledTaskGate)),
+  lastGateCheck: Schema.optional(Schema.NullOr(ScheduledTaskLastGateCheck)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
   blockedByPolicy: Schema.optionalKey(Schema.String),
@@ -294,6 +327,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   prompt: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
   schedule: ScheduledTaskUpsertSchedule,
+  /** Omitted: keep the stored gate. Null: clear it. */
+  gate: Schema.optional(Schema.NullOr(ScheduledTaskGate)),
   projectId: ProjectId,
   /** Omitted or null: keep the stored thread, which a first run may have bound since the form opened. */
   threadId: Schema.optional(Schema.NullOr(ThreadId)),
