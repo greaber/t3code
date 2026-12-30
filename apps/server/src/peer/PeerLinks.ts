@@ -920,28 +920,34 @@ const make = Effect.gen(function* () {
       return resolved.link;
     },
   );
+  const commandNode = Effect.fn("PeerLinks.commandNode")(function* (nodeId: string) {
+    const origin = ClusterPeerLinks.resolveClusterHubUrl();
+    const nodes =
+      origin === null ? [] : yield* ClusterPeerLinks.listClusterNodes(httpClient, origin);
+    const node = nodes.find((row) => row.node_id === nodeId);
+    if (!node) {
+      return yield* new PeerLinkError({
+        reason: "unknown_link",
+        message: "This node is no longer in the T3 Link catalog.",
+      });
+    }
+    if (!ClusterPeerLinks.hasRecentHeartbeat(node, DateTime.toEpochMillis(yield* DateTime.now))) {
+      return yield* new PeerLinkError({ reason: "unreachable", message: "The node is asleep." });
+    }
+    if (!node.exec_enabled) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: "This node is online but does not advertise command access.",
+      });
+    }
+    return { label: node.label };
+  });
   const whenNodeOnline = Effect.fn("PeerLinks.whenNodeOnline")(
     function* (nodeId: string) {
-      const origin = ClusterPeerLinks.resolveClusterHubUrl();
-      const nodes =
-        origin === null ? [] : yield* ClusterPeerLinks.listClusterNodes(httpClient, origin);
-      const node = nodes.find((row) => row.node_id === nodeId);
-      if (!node) {
-        return yield* new PeerLinkError({
-          reason: "unknown_link",
-          message: "This node is no longer in the T3 Link catalog.",
-        });
-      }
-      if (node.status !== "online") {
-        return yield* new PeerLinkError({ reason: "unreachable", message: "The node is asleep." });
-      }
-      if (!node.exec_enabled) {
-        return yield* new PeerLinkError({
-          reason: "incompatible",
-          message: "This node is online but does not advertise command access.",
-        });
-      }
-      return { label: node.label };
+      // Short maintenance wakes can end before an installer has time to act.
+      yield* commandNode(nodeId);
+      yield* Effect.sleep("1 minute");
+      return yield* commandNode(nodeId);
     },
     Effect.retry({ schedule: reconnectSchedule, while: (error) => error.reason === "unreachable" }),
   );

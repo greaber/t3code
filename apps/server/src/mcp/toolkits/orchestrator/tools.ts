@@ -339,7 +339,7 @@ const ThreadHandoffTool = Tool.make("t3_thread_handoff", {
 
 const EnvironmentLinksTool = Tool.make("t3_environment_links", {
   description:
-    "List linked machines. For shell work or desktop installs use t3_node_exec with target=environmentId even if asleep. For hosted sessions pass environmentId (delegate_task takes target.environmentId). Renew expired links with t3_environment_link. On environment_unreachable, end your turn and wait for a notice.",
+    "List linked machines. For shell work or desktop installs on T3 Link use t3_node_exec with node ID or environmentId, even if asleep. For hosted sessions pass environmentId (delegate_task takes target.environmentId). Renew expired links with t3_environment_link. On environment_unreachable, end your turn and wait for a notice.",
   success: OrchestratorMcpEnvironmentLinksResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",

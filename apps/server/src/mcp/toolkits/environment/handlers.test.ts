@@ -182,13 +182,23 @@ it.effect("after restart, a command wakes on the link alone and a session still 
     let hosted = false;
     let acknowledge = false;
     let refusal = "Lost response";
+    let status = 503;
+    let lastSeen = 0;
     let commands = 0;
     vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
     vi.stubGlobal("fetch", async (input: string | URL | Request) => {
       const path = new URL(input instanceof Request ? input.url : input).pathname;
       if (path === "/_cluster/exec") {
         commands++;
-        return new Response(refusal, { status: 503 });
+        if (status === 200)
+          return Response.json({
+            node_id: "mac",
+            exit_code: 0,
+            timed_out: false,
+            stdout: "",
+            stderr: "",
+          });
+        return new Response(refusal, { status });
       }
       if (path === "/_cluster/nodes") {
         return Response.json({
@@ -199,7 +209,7 @@ it.effect("after restart, a command wakes on the link alone and a session still 
               label: remote.label,
               status: online ? "online" : "asleep",
               exec_enabled: true,
-              last_seen_unix_ms: 1,
+              last_seen_unix_ms: lastSeen,
             },
           ],
         });
@@ -248,6 +258,21 @@ it.effect("after restart, a command wakes on the link alone and a session still 
         expect(failed.at(-1)?.result).toMatchObject({ code: "orchestration_error" });
       }
       expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
+      const run = () =>
+        toolkit
+          .handle("t3_node_exec", { target: "mac", command: ["true"] })
+          .pipe(Stream.unwrap, Stream.runCollect);
+      status = 502;
+      refusal = "Lost connection";
+      const ambiguous = yield* run();
+      expect(ambiguous.at(-1)?.result).toMatchObject({
+        message: expect.stringContaining("may have run"),
+      });
+      expect(yield* sql`SELECT target FROM peer_reconnect_waits`).toEqual([{ target: "mac" }]);
+      status = 200;
+      expect((yield* run()).at(-1)?.result).toMatchObject({ nodeId: "mac" });
+      expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
+      status = 503;
       refusal = "node 'mac' is currently asleep";
       for (const target of [remote.environmentId, "mac"]) {
         const reply = yield* toolkit
@@ -267,7 +292,16 @@ it.effect("after restart, a command wakes on the link alone and a session still 
     expect(yield* Queue.size(messages)).toBe(0);
     online = true;
     // Stop after dispatch but before its acknowledgement. The retry must use the same receipt.
-    const sent = yield* Queue.take(messages).pipe(Effect.provide(server), Effect.scoped);
+    const sent = yield* Effect.gen(function* () {
+      // A brief wake leaves the hub's online bit set with no further heartbeats.
+      yield* TestClock.adjust("61 seconds");
+      expect(yield* Queue.size(messages)).toBe(0);
+      for (let n = 1; n <= 6; n++) {
+        yield* TestClock.adjust("20 seconds");
+        lastSeen = 61_000 + n * 20_000;
+      }
+      return yield* Queue.take(messages);
+    }).pipe(Effect.provide(server), Effect.scoped);
     expect(sent).toMatchObject({ threadId, text: expect.stringContaining("t3_node_exec") });
     acknowledge = true;
     online = false;
@@ -281,12 +315,12 @@ it.effect("after restart, a command wakes on the link alone and a session still 
       yield* TestClock.adjust("2 minutes");
       expect(yield* Queue.take(messages)).toMatchObject({
         threadId,
-        text: expect.stringContaining("answers again"),
+        text: expect.stringContaining("answered again"),
       });
       yield* TestClock.adjust("2 minutes");
       expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
       expect(yield* Queue.size(messages)).toBe(0);
-      expect(commands).toBe(4);
+      expect(commands).toBe(6);
     }).pipe(Effect.provide(server), Effect.scoped);
   }).pipe(Effect.scoped),
 );

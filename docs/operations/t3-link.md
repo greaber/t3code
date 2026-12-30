@@ -96,8 +96,10 @@ cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs \
 
    A desktop with Local environment turned off can still accept commands through its independent
    T3 Link agent. For an install from a T3 thread, use `t3_node_exec` with the machine's node ID or
-   environment ID. If the hub refuses the command because the node is asleep, the caller's server
-   saves a wake notice and checks the catalog for command access. It never queues the command.
+   environment ID. If the hub refuses a command because the node is asleep, the caller's server
+   saves a wake notice. It checks for recent heartbeats and command access a minute apart to
+   filter out brief wakes. A lost result can also trigger a notice when the catalog confirms
+   the target disconnected. Verify what ran before retrying. The notice never queues a command.
    Shell invocations of `t3-link exec` have no calling thread to notify. Calls to hosted sessions
    wait for the remote T3 server to answer. Both kinds of notice survive a caller restart.
 

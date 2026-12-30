@@ -11,6 +11,7 @@ import {
   type PeerLinkError,
   RuntimeMode,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -125,7 +126,13 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
 });
 
 export const ENVIRONMENT_LINKS_GUIDANCE =
-  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links. For shell work on a T3 Link node, use t3_node_exec even when asleep. It waits for command access independently of the remote T3 server.";
+  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For commands on T3 Link use t3_node_exec, even when asleep. A client-only node may be absent here. Use its node ID. For hosted sessions, call t3_environment_link with the environmentId if expired, or a hint from the user's words if missing from links.";
+
+export const waitingForNode = (nodeId: string, refused: boolean) =>
+  new OrchestratorMcpFailure({
+    code: "environment_unreachable",
+    message: `T3 Link node ${nodeId} is unreachable. ${refused ? "The hub refused this command before dispatch." : "The command may have run. Verify its outcome before doing anything else there."} This thread gets a message when command access returns. End your turn without retrying or polling.`,
+  });
 
 export const waitingForEnvironment = (error: OrchestratorMcpFailure) =>
   new OrchestratorMcpFailure({
@@ -138,7 +145,7 @@ const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const watch = yield* PeerReconnect.make;
+  const { watch, pendingCommands, commandAnswered } = yield* PeerReconnect.make;
   const maybeHttpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
   const execNode: PeerForwarding["Service"]["execNode"] = Effect.fn("PeerForwarding.execNode")(
     function* (scope, input) {
@@ -149,37 +156,62 @@ const make = Effect.gen(function* () {
           message: "t3-link cluster hub is not configured (set T3CODE_CLUSTER_HUB_URL).",
         });
       }
+      const pending = scope.thread ? yield* pendingCommands(scope.thread.threadId) : [];
       const result = yield* Effect.result(
         ClusterPeerLinks.runClusterNodeExec(maybeHttpClient.value, origin, input),
       );
-      if (result._tag === "Success") return result.success;
+      if (result._tag === "Success") {
+        if (pending.length) yield* commandAnswered(result.success.nodeId, pending);
+        return result.success;
+      }
       const error = result.failure;
       // Only the hub's pre-dispatch refusal proves that no command reached the node.
-      const nodeId =
+      const refusedNode =
         isNodeExecError(error) && error.status === 503
           ? /^node '([^']+)' is currently asleep$/u.exec(error.detail)?.[1]
           : undefined;
-      if (nodeId && scope.thread) {
+      const lostReply =
+        (isNodeExecError(error) && error.status === 502) || Cause.isTimeoutError(error);
+      if (scope.thread && (refusedNode || lostReply)) {
         // The hub uses the same refusal for an unmatched selector. A catalog outage can recover.
         const catalog = yield* ClusterPeerLinks.listClusterNodes(
           maybeHttpClient.value,
           origin,
         ).pipe(Effect.option);
-        if (Option.isSome(catalog) && !catalog.value.some((node) => node.node_id === nodeId)) {
+        const nodes = Option.getOrElse(catalog, () => []);
+        if (
+          refusedNode &&
+          Option.isSome(catalog) &&
+          !nodes.some((node) => node.node_id === refusedNode)
+        ) {
           return yield* new OrchestratorMcpFailure({
             code: "orchestration_error",
             message: "No T3 Link node matched that target. The command was not sent.",
           });
         }
-        yield* watch("node", nodeId, scope.thread.threadId).pipe(Effect.mapError(unavailable));
-        return yield* new OrchestratorMcpFailure({
-          code: "environment_unreachable",
-          message: `T3 Link node ${nodeId} is asleep. The command was not sent or queued. This thread gets a message when the node is online for commands. End your turn without polling.`,
-        });
+        // A 502 can also mean the command failed on a live machine. Only wait for an
+        // independently confirmed disconnect, and never guess which node a tag chose.
+        const target = nodes.find(
+          (row) => row.node_id === input.target || row.environment_id === input.target,
+        );
+        const nodeId =
+          refusedNode ??
+          (target &&
+          !ClusterPeerLinks.hasRecentHeartbeat(target, DateTime.toEpochMillis(yield* DateTime.now))
+            ? target.node_id
+            : undefined);
+        if (nodeId) {
+          yield* watch("node", nodeId, scope.thread.threadId).pipe(Effect.mapError(unavailable));
+          return yield* waitingForNode(nodeId, refusedNode !== undefined);
+        }
       }
       return yield* new OrchestratorMcpFailure({
         code: "orchestration_error",
-        message: error instanceof Error ? error.message : String(error),
+        message: lostReply
+          ? `T3 Link lost the command result. Verify what ran before retrying. ${error.message}`
+          : error instanceof Error
+            ? error.message
+            : String(error),
       });
     },
   );

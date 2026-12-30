@@ -24,7 +24,7 @@ const CLUSTER_LINK_TTL_YEARS = 100;
 const ClusterNodeRow = Schema.Struct({
   node_id: Schema.String,
   label: Schema.String,
-  environment_id: Schema.NullOr(Schema.String),
+  environment_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
   status: Schema.Literals(["online", "asleep"]),
   exec_enabled: Schema.optionalKey(Schema.Boolean),
   last_seen_unix_ms: Schema.Number,
@@ -33,6 +33,10 @@ const ClusterNodeRow = Schema.Struct({
 const ClusterNodesResponse = Schema.Struct({
   nodes: Schema.Array(ClusterNodeRow),
 });
+
+// Spokes refresh their descriptor every 20s. A dead QUIC session can still show online for 90s.
+export const hasRecentHeartbeat = (node: typeof ClusterNodeRow.Type, now: number) =>
+  node.status === "online" && Math.abs(now - node.last_seen_unix_ms) <= 30_000;
 
 const decodeClusterNodes = Schema.decodeUnknownEffect(Schema.fromJsonString(ClusterNodesResponse));
 const decodeDescriptor = Schema.decodeUnknownEffect(
@@ -184,7 +188,7 @@ export const listClusterPeers = Effect.fn("ClusterPeerLinks.listClusterPeers")(f
   const expiresAt = DateTime.add(now, { years: CLUSTER_LINK_TTL_YEARS });
   const results: Array<DiscoveredClusterPeer> = [];
   for (const node of nodes) {
-    if (node.environment_id === null || node.environment_id === selfEnvironmentId) continue;
+    if (node.environment_id == null || node.environment_id === selfEnvironmentId) continue;
     const decodedEnvId = decodeEnvironmentId(node.environment_id);
     if (decodedEnvId._tag === "None") continue;
     const url = `${hubOrigin}/nodes/${encodeURIComponent(node.node_id)}`;

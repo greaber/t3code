@@ -1,6 +1,7 @@
 import { CommandId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -27,12 +28,14 @@ export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const scope = yield* Scope.Scope;
   const retry = yield* PeerLinks.ReconnectSchedule;
-  const active = new Set<string>();
+  const active = new Map<string, Fiber.Fiber<void, unknown>>();
   const lock = yield* Semaphore.make(1);
 
   const deliver = Effect.fn("PeerReconnect.deliver")(function* (wait: Wait) {
     const threadId = ThreadId.make(wait.thread_id);
     const shell = yield* threads.getThreadShell(threadId);
+    if (shell?.handoff?.state === "departing")
+      return yield* Effect.fail({ _tag: "ThreadDeparting" } as const);
     if (
       shell &&
       shell.archivedAt === null &&
@@ -50,12 +53,16 @@ export const make = Effect.gen(function* () {
           text: !ready
             ? `Stopped waiting for ${wait.kind} ${wait.target}. ${wait.detail}`
             : node
-              ? `T3 Link node ${wait.target} is online for t3_node_exec. Your command was never sent. Check whether the work is still needed before continuing.`
-              : `${wait.detail} (environmentId ${wait.target}) answers again. Carry on with what you were doing there; retry a call that failed with the same clientRequestId.`,
+              ? `T3 Link observed command access on ${wait.target}. Check current availability with a read-only t3_node_exec and verify what already ran before continuing. This notice did not replay any command.`
+              : `${wait.detail} (environmentId ${wait.target}) answered again. Check whether the work is still needed. If retrying a failed call, reuse its clientRequestId.`,
           notification: {
             source: { kind: "background_task" },
             outcome: ready ? "completed" : "failed",
-            summary: ready ? `${wait.detail} is back` : `Stopped waiting for a linked ${wait.kind}`,
+            summary: !ready
+              ? `Stopped waiting for a linked ${wait.kind}`
+              : node
+                ? `${wait.detail} reconnected`
+                : `${wait.detail} is back`,
           },
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
@@ -63,11 +70,18 @@ export const make = Effect.gen(function* () {
           creationSource: "server",
         })
         .pipe(
-          // A persisted rejection is final for this command ID. Transport and restart errors can retry.
-          Effect.catchTags({
-            OrchestratorCommandPreviouslyRejectedError: () =>
-              Effect.logWarning("Reconnect notification was rejected", { id: wait.id }),
-          }),
+          Effect.catchIf(
+            (error) =>
+              error._tag === "OrchestratorCommandPreviouslyRejectedError" ||
+              error._tag === "ThreadManagementProviderInstanceDisabledError" ||
+              error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+              error._tag === "OrchestratorThreadAboveModeLimitError",
+            (error) =>
+              Effect.logWarning("Reconnect notification was rejected", {
+                id: wait.id,
+                reason: error._tag,
+              }),
+          ),
         );
     }
     // A restart after dispatch reuses the same command receipt.
@@ -76,7 +90,9 @@ export const make = Effect.gen(function* () {
 
   const send = (wait: Wait) =>
     deliver(wait).pipe(
-      Effect.tapError(() => Effect.logWarning("Retrying reconnect notification", { id: wait.id })),
+      Effect.tapError((error) =>
+        Effect.logWarning("Retrying reconnect notification", { id: wait.id, reason: error._tag }),
+      ),
       Effect.retry(retry),
       Effect.forkIn(scope),
       Effect.asVoid,
@@ -85,12 +101,11 @@ export const make = Effect.gen(function* () {
   const follow = Effect.fn("PeerReconnect.follow")(function* (kind: Kind, target: string) {
     const key = `${kind}:${target}`;
     if (active.has(key)) return;
-    active.add(key);
     const check =
       kind === "node"
         ? links.whenNodeOnline(target)
         : links.whenReachable(EnvironmentId.make(target));
-    yield* Effect.gen(function* () {
+    const worker = yield* Effect.gen(function* () {
       const result = yield* Effect.result(check);
       const outcome = Result.isSuccess(result) ? "ready" : "failed";
       const detail = Result.isSuccess(result) ? result.success.label : result.failure.message;
@@ -106,6 +121,10 @@ export const make = Effect.gen(function* () {
       );
       yield* Effect.forEach(finished, send, { discard: true });
     }).pipe(withoutParentSpan, Effect.interruptible, Effect.forkIn(scope));
+    active.set(key, worker);
+    worker.addObserver(() => {
+      if (active.get(key) === worker) active.delete(key);
+    });
   });
 
   yield* forkParked(
@@ -118,7 +137,7 @@ export const make = Effect.gen(function* () {
     }).pipe(lock.withPermits(1), Effect.retry(retry)),
   );
 
-  return Effect.fn("PeerReconnect.watch")(
+  const watch = Effect.fn("PeerReconnect.watch")(
     function* (kind: Kind, target: string, threadId: ThreadId) {
       const id = yield* random.uuidV4();
       yield* sql`
@@ -130,4 +149,26 @@ export const make = Effect.gen(function* () {
     Effect.uninterruptible,
     lock.withPermits(1),
   );
+  // Only a wait predating this command can be satisfied by its reply.
+  const pendingCommands = (threadId: ThreadId) =>
+    active.size === 0
+      ? Effect.succeed([])
+      : sql<Pick<Wait, "id" | "target">>`SELECT id, target FROM peer_reconnect_waits
+      WHERE thread_id = ${threadId} AND kind = 'node' AND outcome IS NULL`.pipe(
+          Effect.orElseSucceed(() => []),
+        );
+  const commandAnswered = Effect.fn("PeerReconnect.commandAnswered")(
+    function* (nodeId: string, pending: ReadonlyArray<Pick<Wait, "id" | "target">>) {
+      const wait = pending.find((row) => row.target === nodeId);
+      if (!wait) return;
+      yield* sql`DELETE FROM peer_reconnect_waits WHERE id = ${wait.id} AND outcome IS NULL`;
+      const other =
+        yield* sql`SELECT 1 FROM peer_reconnect_waits WHERE kind = 'node' AND target = ${nodeId} AND outcome IS NULL LIMIT 1`;
+      const worker = active.get(`node:${nodeId}`);
+      if (!other.length && worker) yield* Fiber.interrupt(worker);
+    },
+    lock.withPermits(1),
+    Effect.ignore({ log: true }),
+  );
+  return { watch, pendingCommands, commandAnswered };
 });
