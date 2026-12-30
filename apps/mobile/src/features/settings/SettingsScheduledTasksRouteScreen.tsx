@@ -84,6 +84,7 @@ import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-en
 import {
   changeDraftProject,
   editDraft,
+  gateDraftChanged,
   parseIntervalMinutes,
   parseScheduledTaskGateDraft,
   scheduledTaskDefaultModel,
@@ -886,8 +887,9 @@ function TaskForm({
       Dialog.alert(gt("Project unavailable"), gt("Choose a project in this environment."));
       return;
     }
-    const parsedGate = offersGates ? parseScheduledTaskGateDraft(draft) : null;
-    if (offersGates && parsedGate === undefined) {
+    const sendGate = offersGates && gateDraftChanged(draft);
+    const parsedGate = sendGate ? parseScheduledTaskGateDraft(draft) : null;
+    if (sendGate && parsedGate === undefined) {
       Dialog.alert(
         gt("Invalid pre-check"),
         gt("Enter a valid shell pre-check command and a timeout from {min} to {max} seconds.", {
@@ -904,7 +906,7 @@ function TaskForm({
       projectId: draft.projectId,
       modelSelection: withImplicitFastModeSelection(draft.modelSelection, config?.providers ?? []),
       schedule,
-      ...(offersGates ? { gate: parsedGate } : {}),
+      ...(sendGate ? { gate: parsedGate } : {}),
       enabled: draft.enabled,
       threadId: draft.threadId,
       ...(draft.threadId === null && draft.task?.threadId != null ? { unbindThread: true } : {}),
@@ -1772,11 +1774,17 @@ function EnvironmentTasks({
                     Last run failed: <Var>{task.lastRunError}</Var>
                   </T>
                 </Text>
-              ) : task.lastGateCheck?.outcome === "passed" &&
+              ) : task.lastGateCheck != null &&
                 task.lastRunAt !== null &&
                 task.lastGateCheck.checkedAt === task.lastRunAt ? (
                 <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-                  <T>Last pre-check passed (agent skipped)</T>
+                  {task.lastGateCheck.outcome === "passed"
+                    ? task.lastGateCheck.summary
+                      ? gt("Gate passed: {summary}", { summary: task.lastGateCheck.summary })
+                      : gt("Last pre-check passed (agent skipped)")
+                    : task.lastGateCheck.summary
+                      ? gt("Gate woke agent: {summary}", { summary: task.lastGateCheck.summary })
+                      : gt("Last pre-check woke agent")}
                 </Text>
               ) : null}
             </Pressable>

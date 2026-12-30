@@ -100,6 +100,7 @@ import { settingsScopeEnvironmentLabel, settingsScopeEnvironmentLabels } from ".
 import {
   WEBHOOK_SIGNATURE_DEFAULTS,
   changeDraftProject,
+  gateDraftChanged,
   gateOutcomeLabel,
   isLastRunGateSkipped,
   moveDraftToThread,
@@ -223,6 +224,8 @@ const EMPTY_DRAFT: DraftState = {
   savedFilters: [],
   gateCommand: "",
   gateTimeoutSeconds: "",
+  savedGateCommand: "",
+  savedGateTimeoutSeconds: "",
 };
 
 function WebhookFiltersField({
@@ -927,7 +930,9 @@ function ScheduledTaskRow({
           ) : null}
           {task.lastRunError ? (
             <span className="text-destructive">{task.lastRunError}</span>
-          ) : task.lastGateCheck?.summary ? (
+          ) : task.lastGateCheck != null &&
+            task.lastGateCheck.checkedAt === task.lastRunAt &&
+            task.lastGateCheck.summary ? (
             <span className="max-w-xs truncate text-muted-foreground">
               {task.lastGateCheck.summary}
             </span>
@@ -1734,7 +1739,8 @@ function ScheduledTaskEditorForm({
       );
       return;
     }
-    const parsedGate = offersGates ? parseGateDraft(draft, m) : { gate: null };
+    const sendGate = offersGates && gateDraftChanged(draft);
+    const parsedGate = sendGate ? parseGateDraft(draft, m) : { gate: null };
     if ("error" in parsedGate) {
       reportFailure(parsedGate.error.title, parsedGate.error.description);
       return;
@@ -1755,7 +1761,7 @@ function ScheduledTaskEditorForm({
       prompt: draft.prompt.trim(),
       enabled: draft.enabled,
       schedule,
-      ...(offersGates ? { gate: parsedGate.gate } : {}),
+      ...(sendGate ? { gate: parsedGate.gate } : {}),
       projectId: selectedProjectId as ProjectId,
       threadId: draft.threadId ? (draft.threadId as ThreadId) : null,
       ...(draft.threadId === "" && draft.savedThreadId !== "" ? { unbindThread: true } : {}),

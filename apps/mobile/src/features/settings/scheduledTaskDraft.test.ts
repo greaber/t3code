@@ -12,6 +12,7 @@ import {
   changeDraftProject,
   createDraft,
   editDraft,
+  gateDraftChanged,
   hasScheduledTaskDraftChanges,
   parseScheduledTaskGateDraft,
   scheduledTaskDefaultModel,
@@ -278,6 +279,11 @@ describe("scheduled task worktree base", () => {
     });
     expect(initial.gateCommand).toBe("check.sh");
     expect(initial.gateTimeoutSeconds).toBe("45");
+    expect(gateDraftChanged(initial)).toBe(false);
+    const renamed = { ...initial, title: "Renamed" };
+    expect(gateDraftChanged(renamed)).toBe(false);
+    expect(gateDraftChanged({ ...initial, gateCommand: "check-2.sh" })).toBe(true);
+    expect(gateDraftChanged({ ...initial, gateTimeoutSeconds: "60" })).toBe(true);
     expect(parseScheduledTaskGateDraft(initial)).toEqual({
       command: "check.sh",
       timeoutSeconds: 45,

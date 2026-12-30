@@ -289,7 +289,7 @@ interface WebhookDeliveryRow {
 
 interface SaveConditions {
   readonly requireUnbound: boolean;
-  readonly expected?: Pick<ScheduledTask, "modelSelection" | "runtimeMode">;
+  readonly expected?: Pick<ScheduledTask, "modelSelection" | "runtimeMode" | "gate">;
 }
 
 // Compare against the bytes we read. Decoding can normalize options and reorder keys.
@@ -592,10 +592,15 @@ export const layer = Layer.effect(
       webhookPolicyOrganization === undefined
         ? undefined
         : managedPolicyDeniedMessage(webhookPolicyOrganization, "webhook tasks");
+    const gatePolicyBlock = managedRuntimeModeDenial(managedPolicy.summary, "full-access");
     const withPolicy = (task: ScheduledTask): ScheduledTask =>
       webhookPolicyBlock !== undefined && task.schedule.type === "webhook"
         ? { ...task, blockedByPolicy: webhookPolicyBlock }
-        : task;
+        : gatePolicyBlock !== undefined && task.gate != null
+          ? { ...task, blockedByPolicy: gatePolicyBlock }
+          : task;
+    const gateConcurrency = yield* Semaphore.make(4);
+    const gatedDispatched = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const webhookPermits = yield* Ref.make<ReadonlyMap<ScheduledTaskId, Semaphore.Semaphore>>(
       new Map(),
     );
@@ -883,6 +888,9 @@ export const layer = Layer.effect(
           AND (${expected === null ? 1 : 0} = 1 OR (
             scheduled_tasks.model_selection_json = ${expected?.modelJson ?? null}
             AND scheduled_tasks.runtime_mode = ${expected?.task.runtimeMode ?? null}
+            AND EXISTS (
+              SELECT 1 FROM scheduled_task_gates WHERE task_id = scheduled_tasks.task_id
+            ) = ${expected?.task.gate != null ? 1 : 0}
           ))
         RETURNING task_id
       `;
@@ -1363,10 +1371,58 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
+        let dispatchSnapshot = snapshot;
+        let dispatchTask = active;
         let prompt = webhook?.prompt ?? active.prompt;
-        const threadMode = scheduledTaskThreadMode(active);
+        let threadMode = scheduledTaskThreadMode(active);
 
         if (webhook === undefined && active.gate != null) {
+          if (gatePolicyBlock !== undefined) {
+            const completedAt = yield* localNow;
+            const origin = yield* readWebhookOrigin;
+            const recordBlocked = Effect.gen(function* () {
+              const [row] = yield* getRows(task.id);
+              const current = row === undefined ? null : yield* decodeRow(row, origin);
+              const scheduleSource = current ?? task;
+              const next = nextRunAt(
+                scheduleSource,
+                scheduleSource.schedule.type === "once"
+                  ? startedAt
+                  : trigger === "scheduled" && scheduleSource.schedule.type === "fixed_time"
+                    ? DateTime.max(completedAt, DateTime.add(startedAt, { hours: 1 }))
+                    : completedAt,
+              );
+              if (current === null) return { recorded: scheduleSource, written: false };
+              const written = yield* markCompleted({
+                id: task.id,
+                completedAtIso: iso(completedAt),
+                nextRunAtIso: next,
+                status: "failed",
+                error: gatePolicyBlock,
+                startedAtIso,
+                pendingOutcome: null,
+              });
+              const [updatedRow] = yield* getRows(task.id);
+              return {
+                recorded:
+                  updatedRow === undefined
+                    ? current
+                    : withPolicy(yield* decodeRow(updatedRow, origin)),
+                written,
+              };
+            });
+            const { recorded, written } = yield* sql
+              .withTransaction(recordBlocked)
+              .pipe(
+                Effect.mapError((cause) =>
+                  isScheduledTaskError(cause)
+                    ? cause
+                    : taskError("Could not record schedule task run.", { taskId: task.id, cause }),
+                ),
+              );
+            if (written) yield* notifyChanged;
+            return { task: recorded, threadId: null, dispatchFailed: true };
+          }
           const activeGate = active.gate;
           const gateResult: GateRunResult = yield* gateRunner.run({
             task: active,
@@ -1461,7 +1517,43 @@ export const layer = Layer.effect(
               )
           `.pipe(Effect.asVoid, Effect.ignore);
           yield* notifyChanged;
-          prompt = formatGatedPrompt(active.prompt, activeGate, gateResult);
+
+          // Re-read after the gate: deleting, replacing, or pausing the task during a long pre-check must stop dispatch.
+          const latestSnapshot = yield* findSnapshot(task.id);
+          if (
+            latestSnapshot === null ||
+            latestSnapshot.task.createdAt !== active.createdAt ||
+            latestSnapshot.task.lastRunStatus !== "running" ||
+            latestSnapshot.task.lastRunAt !== startedAtIso
+          ) {
+            return {
+              task: latestSnapshot?.task ?? active,
+              threadId: null,
+              dispatchFailed: false,
+            };
+          }
+          if (trigger === "scheduled" && !latestSnapshot.task.enabled) {
+            const completedAt = yield* localNow;
+            const written = yield* markCompleted({
+              id: task.id,
+              completedAtIso: iso(completedAt),
+              nextRunAtIso: null,
+              status: "failed",
+              error: "Task was paused while pre-check ran.",
+              startedAtIso,
+              pendingOutcome: null,
+            });
+            if (written) yield* notifyChanged;
+            return {
+              task: (yield* findTask(task.id)) ?? latestSnapshot.task,
+              threadId: null,
+              dispatchFailed: false,
+            };
+          }
+          dispatchSnapshot = latestSnapshot;
+          dispatchTask = latestSnapshot.task;
+          threadMode = scheduledTaskThreadMode(dispatchTask);
+          prompt = formatGatedPrompt(dispatchTask.prompt, activeGate, gateResult);
         }
 
         // A bound thread can move to another project (No project to a project) while
@@ -1477,13 +1569,13 @@ export const layer = Layer.effect(
               commandId,
               threadId,
               messageId,
-              scheduledTaskId: active.id,
+              scheduledTaskId: dispatchTask.id,
               text: prompt,
               attachments: [],
               mode: "queue",
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
-              createdBy: active.createdBy,
-              creationSource: active.creationSource,
+              createdBy: dispatchTask.createdBy,
+              creationSource: dispatchTask.creationSource,
             })
             .pipe(
               Effect.catchTags({
@@ -1503,40 +1595,45 @@ export const layer = Layer.effect(
 
         // Dispatch failures are recorded below. An interrupted timer needs receipt recovery.
         const dispatch =
-          active.threadId === null
+          dispatchTask.threadId === null
             ? yield* Effect.exit(
-                resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy).pipe(
+                resolveWorkspaceStrategy(
+                  dispatchTask.projectId,
+                  dispatchTask.workspaceStrategy,
+                ).pipe(
                   Effect.flatMap((workspaceStrategy) =>
                     threadLaunch.launch({
                       commandId,
-                      projectId: active.projectId,
-                      title: active.title,
+                      projectId: dispatchTask.projectId,
+                      title: dispatchTask.title,
                       titleRenamed: true,
-                      modelSelection: active.modelSelection,
-                      runtimeMode: active.runtimeMode,
-                      interactionMode: active.interactionMode,
+                      modelSelection: dispatchTask.modelSelection,
+                      runtimeMode: dispatchTask.runtimeMode,
+                      interactionMode: dispatchTask.interactionMode,
                       workspaceStrategy,
                       initialMessage: {
                         messageId,
-                        scheduledTaskId: active.id,
+                        scheduledTaskId: dispatchTask.id,
                         text: prompt,
                         attachments: [],
                       },
-                      createdBy: active.createdBy,
-                      creationSource: active.creationSource,
+                      createdBy: dispatchTask.createdBy,
+                      creationSource: dispatchTask.creationSource,
                     }),
                   ),
                   Effect.map((launched) => launched.threadId),
                   Effect.tap((threadId) =>
-                    threadMode === "new_thread" ? Effect.void : bindThread(snapshot, threadId),
+                    threadMode === "new_thread"
+                      ? Effect.void
+                      : bindThread(dispatchSnapshot, threadId),
                   ),
                 ),
               )
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
-                  Effect.as(ThreadId.make(active.threadId)),
+                sendBound(ThreadId.make(dispatchTask.threadId), dispatchTask.projectId, 2).pipe(
+                  Effect.as(ThreadId.make(dispatchTask.threadId)),
                 ),
               );
 
@@ -1706,9 +1803,58 @@ export const layer = Layer.effect(
         const tasks = yield* listDueTasks(now).pipe(
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
+        const gatedTaskIds =
+          tasks.length === 0
+            ? new Set<string>()
+            : yield* sql<{ task_id: string }>`
+                SELECT task_id FROM scheduled_task_gates
+                WHERE task_id IN ${sql.in(tasks.map((task) => task.id))}
+              `.pipe(
+                NodeSqliteClient.readOnly,
+                Effect.map((rows) => new Set(rows.map((row) => row.task_id))),
+                Effect.orElseSucceed(() => new Set<string>()),
+              );
+        // Fork gated due tasks behind a bounded semaphore so a slow pre-check never blocks other schedules.
+        const [gatedTasks, directTasks] = tasks.reduce<readonly [ScheduledTask[], ScheduledTask[]]>(
+          ([gated, direct], task) => {
+            if (gatedTaskIds.has(task.id)) gated.push(task);
+            else direct.push(task);
+            return [gated, direct];
+          },
+          [[], []],
+        );
+        yield* Effect.forEach(
+          gatedTasks,
+          (task) =>
+            Effect.gen(function* () {
+              const claimed = yield* Ref.modify(gatedDispatched, (current) =>
+                current.has(task.id)
+                  ? ([false, current] as const)
+                  : ([true, new Set(current).add(task.id)] as const),
+              );
+              if (!claimed) return;
+              const work = runTask(task, "scheduled").pipe(
+                Effect.asVoid,
+                gateConcurrency.withPermits(1),
+                (effect) => admission?.track(effect, Effect.void) ?? effect,
+                Effect.catch((cause) =>
+                  Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
+                ),
+                Effect.ensuring(
+                  Ref.update(gatedDispatched, (current) => {
+                    const next = new Set(current);
+                    next.delete(task.id);
+                    return next;
+                  }),
+                ),
+              );
+              yield* Effect.forkIn(work, serviceScope);
+            }),
+          { discard: true },
+        );
         // A run missed while the server was down runs once; completion schedules the next future one.
         yield* Effect.forEach(
-          tasks,
+          directTasks,
           (task) =>
             runTask(task, "scheduled").pipe(
               Effect.asVoid,
@@ -1944,7 +2090,8 @@ export const layer = Layer.effect(
       if (
         expected !== undefined &&
         (expected.runtimeMode !== existingTask?.runtimeMode ||
-          !Equal.equals(expected.modelSelection, existingTask.modelSelection))
+          !Equal.equals(expected.modelSelection, existingTask.modelSelection) ||
+          (expected.gate != null) !== (existingTask?.gate != null))
       ) {
         return yield* taskError("Scheduled task target changed. Reload it before editing.", {
           taskId: id,
@@ -2261,6 +2408,9 @@ export const layer = Layer.effect(
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
           taskId: input.id,
         });
+      }
+      if (task.gate != null && gatePolicyBlock !== undefined) {
+        return yield* taskError(gatePolicyBlock, { taskId: input.id });
       }
       const dispatch = runTask(task, "manual").pipe(
         Effect.mapError((cause) =>

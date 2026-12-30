@@ -2524,9 +2524,9 @@ const make = Effect.gen(function* () {
   const scheduledTaskRunModes = Effect.fn("OrchestratorMcpService.scheduledTaskRunModes")(
     function* (task: ScheduledTask) {
       const modes = [{ runtimeMode: task.runtimeMode, interactionMode: task.interactionMode }];
-      // A shell gate runs unattended commands on the host, so changing or deleting a gated task requires full-access.
+      // A shell gate runs unattended host commands regardless of interactionMode, requiring full-access and default mode.
       if (task.gate != null) {
-        modes.push({ runtimeMode: "full-access", interactionMode: task.interactionMode });
+        modes.push({ runtimeMode: "full-access", interactionMode: "default" });
       }
       if (task.threadId === null) return modes;
       const bound = yield* threadManagement
@@ -2671,8 +2671,22 @@ const make = Effect.gen(function* () {
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
-      if (input.gate != null) {
+      const trimmedGateCommand = input.gate?.command.trim();
+      if (input.gate != null && trimmedGateCommand === "") {
+        return yield* failure("invalid_request", "A new task's gate command cannot be empty.");
+      }
+      const normalizedGate =
+        input.gate == null || trimmedGateCommand === undefined
+          ? undefined
+          : {
+              command: trimmedGateCommand,
+              ...(input.gate.timeoutSeconds === undefined
+                ? {}
+                : { timeoutSeconds: input.gate.timeoutSeconds }),
+            };
+      if (normalizedGate !== undefined) {
         yield* resolveRuntimeMode(limits.runtimeMode, "full-access");
+        yield* resolveInteractionMode(limits.interactionMode, "default");
       }
       const bindToCurrentThread =
         input.bindToCurrentThread ??
@@ -2713,7 +2727,7 @@ const make = Effect.gen(function* () {
         prompt: input.prompt,
         enabled: input.enabled ?? true,
         schedule: input.schedule,
-        ...(input.gate === undefined ? {} : { gate: input.gate }),
+        ...(normalizedGate === undefined ? {} : { gate: normalizedGate }),
         projectId,
         threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
         threadMode: input.freshSession
@@ -2798,8 +2812,20 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
-        if (input.gate != null) {
+        const normalizedGate =
+          input.gate === undefined
+            ? undefined
+            : input.gate === null || input.gate.command.trim() === ""
+              ? null
+              : {
+                  command: input.gate.command.trim(),
+                  ...(input.gate.timeoutSeconds === undefined
+                    ? {}
+                    : { timeoutSeconds: input.gate.timeoutSeconds }),
+                };
+        if (normalizedGate != null) {
           yield* resolveRuntimeMode(limits.runtimeMode, "full-access");
+          yield* resolveInteractionMode(limits.interactionMode, "default");
         }
         if (
           input.bindToCurrentThread === true &&
@@ -2842,7 +2868,7 @@ const make = Effect.gen(function* () {
           prompt: input.prompt ?? existing.prompt,
           enabled: input.enabled ?? existing.enabled,
           schedule: input.schedule ?? existing.schedule,
-          ...(input.gate === undefined ? {} : { gate: input.gate }),
+          ...(normalizedGate === undefined ? {} : { gate: normalizedGate }),
           projectId: existing.projectId,
           threadId,
           threadMode:

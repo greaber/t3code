@@ -22,6 +22,9 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   ScheduledTaskGate,
   ScheduledTaskLastGateCheck,
   ScheduledTaskRunStatus,
@@ -76,12 +79,24 @@ const OrchestratorMcpSchedule = Schema.Union([
     "Trigger: {type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, {type:'once',runAt}, or {type:'webhook'}.",
 });
 
+// Allow empty `command` so strict JSON Schema clients can clear a gate on update without `null`.
+const OrchestratorMcpGateInputObject = Schema.Struct({
+  command: Schema.String.check(Schema.isMaxLength(MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS)),
+  timeoutSeconds: Schema.optional(
+    Schema.Int.check(
+      Schema.isBetween({
+        minimum: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+        maximum: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+      }),
+    ),
+  ),
+});
+
 const OrchestratorMcpGate = Schema.Union([
-  ScheduledTaskGate,
-  Schema.fromJsonString(ScheduledTaskGate),
+  OrchestratorMcpGateInputObject,
+  Schema.fromJsonString(OrchestratorMcpGateInputObject),
 ]).annotate({
-  description:
-    "Shell pre-check {command, timeoutSeconds?}. Exit 0 skips the turn; non-zero/timeout/error wakes with output. Null clears. Needs full-access.",
+  description: "Pre-check {command,timeoutSeconds?}. Exit 0 skips turn. Empty command clears.",
 });
 
 const OrchestratorMcpTargetOptionsFromRecord = Schema.Record(

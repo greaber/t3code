@@ -222,7 +222,32 @@ export type ScheduledTaskDraft = {
   readonly runtimeMode: RuntimeMode;
   readonly gateCommand: string;
   readonly gateTimeoutSeconds: string;
+  readonly savedGateCommand: string;
+  readonly savedGateTimeoutSeconds: string;
 };
+
+export function gateDraftChanged(
+  draft: Pick<
+    ScheduledTaskDraft,
+    | "task"
+    | "schedule"
+    | "gateCommand"
+    | "gateTimeoutSeconds"
+    | "savedGateCommand"
+    | "savedGateTimeoutSeconds"
+  >,
+): boolean {
+  if (draft.task === null) {
+    return draft.schedule.mode !== "webhook" && draft.gateCommand.trim().length > 0;
+  }
+  if (draft.schedule.mode === "webhook") {
+    return draft.savedGateCommand.trim().length > 0;
+  }
+  return (
+    draft.gateCommand.trim() !== draft.savedGateCommand.trim() ||
+    draft.gateTimeoutSeconds.trim() !== draft.savedGateTimeoutSeconds.trim()
+  );
+}
 
 export function parseScheduledTaskGateDraft(
   draft: Pick<ScheduledTaskDraft, "schedule" | "gateCommand" | "gateTimeoutSeconds">,
@@ -338,6 +363,8 @@ export function createDraft(
     runtimeMode: "full-access",
     gateCommand: "",
     gateTimeoutSeconds: "",
+    savedGateCommand: "",
+    savedGateTimeoutSeconds: "",
   };
 }
 
@@ -366,5 +393,8 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
     runtimeMode: task.runtimeMode,
     gateCommand: task.gate?.command ?? "",
     gateTimeoutSeconds: task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
+    savedGateCommand: task.gate?.command ?? "",
+    savedGateTimeoutSeconds:
+      task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
   };
 }

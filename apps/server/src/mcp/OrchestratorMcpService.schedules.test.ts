@@ -106,11 +106,24 @@ it.effect("an MCP edit cannot recreate a concurrently deleted schedule", () =>
 );
 
 it.effect(
-  "schedule_task and list_scheduled_tasks round-trip and clear a gate, requiring full-access",
+  "schedule_task and list_scheduled_tasks round-trip and clear a gate, requiring full-access default mode",
   () =>
     Effect.gen(function* () {
       const mcp = yield* Mcp.OrchestratorMcpService;
+      const schedules = yield* Schedules.ScheduledTaskService;
       const projectId = ProjectId.make("project");
+
+      const emptyCreate = yield* mcp
+        .scheduleTask(client, {
+          projectId,
+          prompt: "Check.",
+          schedule: { type: "fixed_time", timeOfDay: "07:00" },
+          gate: { command: "   " },
+          bindToCurrentThread: false,
+        })
+        .pipe(Effect.flip);
+      expect(emptyCreate.code).toBe("invalid_request");
+
       const created = yield* mcp.scheduleTask(client, {
         projectId,
         title: "Gated check",
@@ -128,7 +141,21 @@ it.effect(
       expect(listed.tasks).toHaveLength(1);
       expect(listed.tasks[0]!.gate).toEqual({ command: "check.sh", timeoutSeconds: 45 });
 
-      // Non-full-access callers cannot create a gated task or edit an existing gated task.
+      // Non-full-access callers cannot create a gated task or edit an existing gated task,
+      // even when the task's own agent runtimeMode is auto-accept-edits.
+      const { task: autoAcceptGated } = yield* schedules.upsert({
+        title: "Auto-accept gated",
+        prompt: "Fix it.",
+        projectId,
+        schedule: { type: "fixed_time", timeOfDay: "07:00" },
+        enabled: true,
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "default",
+        gate: { command: "check.sh" },
+      });
+
       const narrowClient: McpInvocationScope = {
         ...client,
         client: { sessionId: "narrow", label: "Narrow", access: "auto-accept-edits" },
@@ -146,23 +173,64 @@ it.effect(
 
       const editDenied = yield* mcp
         .updateScheduledTask(narrowClient, {
-          scheduledTaskId: created.scheduledTaskId,
+          scheduledTaskId: autoAcceptGated.id,
           prompt: "Tampered",
         })
         .pipe(Effect.flip);
       expect(editDenied.code).toBe("runtime_mode_escalation_denied");
 
-      // Full-access caller can update and clear the gate.
+      // Plan-mode callers cannot create or edit gated tasks even at full-access runtimeMode.
+      const planClient: McpInvocationScope = {
+        ...client,
+        client: {
+          sessionId: "plan",
+          label: "Plan",
+          access: "full-access",
+          narrowedTo: { runtimeMode: "full-access", interactionMode: "plan" },
+        },
+      };
+      const planCreateDenied = yield* mcp
+        .scheduleTask(planClient, {
+          projectId,
+          prompt: "Check.",
+          schedule: { type: "fixed_time", timeOfDay: "07:00" },
+          gate: { command: "echo hi" },
+          bindToCurrentThread: false,
+        })
+        .pipe(Effect.flip);
+      expect(planCreateDenied.code).toBe("interaction_mode_escalation_denied");
+
+      const planEditDenied = yield* mcp
+        .updateScheduledTask(planClient, {
+          scheduledTaskId: autoAcceptGated.id,
+          prompt: "Tampered",
+        })
+        .pipe(Effect.flip);
+      expect(planEditDenied.code).toBe("interaction_mode_escalation_denied");
+
+      // Full-access caller can update and clear the gate via empty command or null.
       const updated = yield* mcp.updateScheduledTask(client, {
         scheduledTaskId: created.scheduledTaskId,
         gate: { command: "check-v2.sh", timeoutSeconds: 90 },
       });
       expect(updated.gate).toEqual({ command: "check-v2.sh", timeoutSeconds: 90 });
 
-      const cleared = yield* mcp.updateScheduledTask(client, {
+      const clearedByEmpty = yield* mcp.updateScheduledTask(client, {
+        scheduledTaskId: created.scheduledTaskId,
+        gate: { command: "" },
+      });
+      expect(clearedByEmpty.gate).toBeUndefined();
+
+      const restored = yield* mcp.updateScheduledTask(client, {
+        scheduledTaskId: created.scheduledTaskId,
+        gate: { command: "check-v3.sh" },
+      });
+      expect(restored.gate).toEqual({ command: "check-v3.sh" });
+
+      const clearedByNull = yield* mcp.updateScheduledTask(client, {
         scheduledTaskId: created.scheduledTaskId,
         gate: null,
       });
-      expect(cleared.gate).toBeUndefined();
-    }).pipe(Effect.provide(Mcp.layer.pipe(Layer.provide(layer)))),
+      expect(clearedByNull.gate).toBeUndefined();
+    }).pipe(Effect.provide(Mcp.layer.pipe(Layer.provideMerge(layer)))),
 );

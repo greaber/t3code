@@ -19,6 +19,7 @@ import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope"
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   changeDraftProject,
+  gateDraftChanged,
   isLastRunGateSkipped,
   parseGateDraft,
   scheduledTaskDefaultModel,
@@ -513,6 +514,11 @@ describe("scheduled task shell pre-check gate draft", () => {
     });
     expect(draft.gateCommand).toBe("check.sh --fast");
     expect(draft.gateTimeoutSeconds).toBe("45");
+    expect(gateDraftChanged(draft)).toBe(false);
+    const renamed = { ...draft, title: "Renamed" };
+    expect(gateDraftChanged(renamed)).toBe(false);
+    expect(gateDraftChanged({ ...draft, gateCommand: "check.sh --slow" })).toBe(true);
+    expect(gateDraftChanged({ ...draft, gateTimeoutSeconds: "60" })).toBe(true);
     expect(parseGateDraft(draft)).toEqual({
       gate: { command: "check.sh --fast", timeoutSeconds: 45 },
     });

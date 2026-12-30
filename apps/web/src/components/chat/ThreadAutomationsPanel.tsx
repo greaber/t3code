@@ -212,7 +212,8 @@ export function ThreadAutomationsPanel(props: {
                     <p className="text-muted-foreground">
                       <T>Last pre-check passed (agent skipped)</T>
                     </p>
-                  ) : task.lastGateCheck != null ? (
+                  ) : task.lastGateCheck != null &&
+                    task.lastGateCheck.checkedAt === task.lastRunAt ? (
                     <p className="text-muted-foreground">
                       {gateOutcomeLabel(task.lastGateCheck.outcome, m)}
                     </p>

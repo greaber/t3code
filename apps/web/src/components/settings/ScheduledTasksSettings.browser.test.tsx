@@ -64,6 +64,7 @@ const threadFamilyRead = {
 const state = vi.hoisted(() => ({
   connected: true,
   tasksLoaded: true,
+  scheduledTaskGates: false,
   remove: vi.fn(),
   tasks: [] as ScheduledTask[],
   secondary: false,
@@ -89,6 +90,7 @@ function setup() {
   initializeI18n(() => {});
   state.connected = true;
   state.tasksLoaded = true;
+  state.scheduledTaskGates = false;
   state.remove.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
   state.tasks = [task];
   state.secondary = false;
@@ -121,7 +123,10 @@ function environment() {
       ? {
           environment: {
             platform: "linux",
-            capabilities: { oneTimeSchedules: true, scheduledTaskGates: true },
+            capabilities: {
+              oneTimeSchedules: true,
+              ...(state.scheduledTaskGates ? { scheduledTaskGates: true } : {}),
+            },
           },
         }
       : null,
@@ -519,6 +524,7 @@ describe("ScheduledTasksSettings", () => {
 
   it("shows gate status on gated tasks and submits edited shell pre-check fields", async () => {
     setupEffortTask();
+    state.scheduledTaskGates = true;
     state.tasks = [
       {
         ...task,

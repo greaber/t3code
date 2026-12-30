@@ -3809,6 +3809,10 @@
   "8c42d7dc363a0a69": "Edit {title}",
   "fb5c68c6583d0fb0": "{schedule} · Paused",
   "89ad3085151e0607": "{schedule} · {nextRun}",
+  "c3d700410d500a48": "Gate passed: {summary}",
+  "838c36773e1aa5bf": "Last pre-check passed (agent skipped)",
+  "feff0d29a4a55917": "Gate woke agent: {summary}",
+  "fbe9a8dc085550a6": "Last pre-check woke agent",
   "4cbc7c43dd33c363": "Resume",
   "48d011999584fbec": "Run now",
   "e91fdc3e9fcb94a0": "Delete task?",
@@ -3842,7 +3846,6 @@
       "v": "v"
     }
   ],
-  "091757ad053b0e96": "Last pre-check passed (agent skipped)",
   "d89557569020d809": "Threads",
   "325cd53e2033dde3": "Inherit",
   "d6971efcd9f0d45d": "Use the repository's t3.json, or initialize recursively.",

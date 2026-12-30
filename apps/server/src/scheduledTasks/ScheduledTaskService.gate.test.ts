@@ -7,13 +7,17 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import { RestartAdmission, makeRestartAdmission } from "../orchestration-v2/RestartAdmission.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -41,15 +45,27 @@ const baseInput = {
 };
 
 const makeDeps = (options: {
-  readonly gateResult: GateRunner.GateRunResult;
+  readonly runGate: (input: GateRunner.GateRunInput) => Effect.Effect<GateRunner.GateRunResult>;
   readonly sent?: Ref.Ref<ReadonlyArray<{ readonly threadId: ThreadId; readonly text: string }>>;
-  readonly launched?: Ref.Ref<ReadonlyArray<{ readonly text: string }>>;
+  readonly launched?: Ref.Ref<ReadonlyArray<{ readonly title: string; readonly text: string }>>;
   readonly onScheduledTick?: (tick: Effect.Effect<void, never, never>) => void;
   readonly managedPolicy?: ReturnType<typeof ManagedPolicy.layerTest>;
-}) =>
-  Layer.mergeAll(
+  readonly trackedDone?: Queue.Queue<void>;
+}) => {
+  const baseAdmission = makeRestartAdmission();
+  return Layer.mergeAll(
     NodeCrypto.layer,
     options.managedPolicy ?? ManagedPolicy.layerTest(),
+    options.trackedDone === undefined
+      ? Layer.empty
+      : Layer.succeed(RestartAdmission, {
+          ...baseAdmission,
+          track: (work, refused) =>
+            baseAdmission.track(
+              work.pipe(Effect.ensuring(Queue.offer(options.trackedDone!, undefined))),
+              refused,
+            ),
+        }),
     Layer.mock(Scheduler.Scheduler)({
       register: <E, R>(name: string, effect: Effect.Effect<void, E, R>) =>
         Effect.gen(function* () {
@@ -71,7 +87,7 @@ const makeDeps = (options: {
           if (options.launched !== undefined && input.initialMessage !== undefined) {
             yield* Ref.update(options.launched, (items) => [
               ...items,
-              { text: input.initialMessage!.text },
+              { title: input.title, text: input.initialMessage!.text },
             ]);
           }
           return { threadId: ThreadId.make("thread:launched-1") } as never;
@@ -100,9 +116,10 @@ const makeDeps = (options: {
         }),
     }),
     Layer.succeed(GateRunner.ScheduledTaskGateRunner, {
-      run: () => Effect.succeed(options.gateResult),
+      run: options.runGate,
     }),
   );
+};
 
 it.effect(
   "skips the agent turn on exit 0 while recording lastGateCheck and advancing nextRunAt",
@@ -113,23 +130,28 @@ it.effect(
       const sent = yield* Ref.make<
         ReadonlyArray<{ readonly threadId: ThreadId; readonly text: string }>
       >([]);
-      const launched = yield* Ref.make<ReadonlyArray<{ readonly text: string }>>([]);
+      const launched = yield* Ref.make<
+        ReadonlyArray<{ readonly title: string; readonly text: string }>
+      >([]);
+      const trackedDone = yield* Queue.unbounded<void>();
       let tick: Effect.Effect<void> = Effect.void;
 
       const deps = makeDeps({
-        gateResult: {
-          outcome: "passed",
-          exitCode: 0,
-          durationMs: 142,
-          stdout: "All 3 workflows passed.\n",
-          stderr: "",
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          errorMessage: null,
-          summary: "All 3 workflows passed.",
-        },
+        runGate: () =>
+          Effect.succeed({
+            outcome: "passed",
+            exitCode: 0,
+            durationMs: 142,
+            stdout: "All 3 workflows passed.\n",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            errorMessage: null,
+            summary: "All 3 workflows passed.",
+          }),
         sent,
         launched,
+        trackedDone,
         onScheduledTick: (effect) => {
           tick = effect;
         },
@@ -149,6 +171,7 @@ it.effect(
 
         yield* TestClock.adjust("60 seconds");
         yield* tick;
+        yield* Queue.take(trackedDone);
 
         const listed = (yield* service.list()).tasks[0]!;
         expect(yield* Ref.get(sent)).toEqual([]);
@@ -175,66 +198,173 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("wakes the agent turn with injected gate output when the gate fails or times out", () =>
-  Effect.gen(function* () {
-    const start = DateTime.makeUnsafe("2026-12-30T06:00:00.000Z");
-    yield* TestClock.setTime(DateTime.toEpochMillis(start));
-    const sent = yield* Ref.make<
-      ReadonlyArray<{ readonly threadId: ThreadId; readonly text: string }>
-    >([]);
-    let tick: Effect.Effect<void> = Effect.void;
+it.effect(
+  "wakes the agent turn with injected gate output when the gate fails and does not stall sibling tasks",
+  () =>
+    Effect.gen(function* () {
+      const start = DateTime.makeUnsafe("2026-12-30T06:00:00.000Z");
+      yield* TestClock.setTime(DateTime.toEpochMillis(start));
+      const sent = yield* Ref.make<
+        ReadonlyArray<{ readonly threadId: ThreadId; readonly text: string }>
+      >([]);
+      const launched = yield* Ref.make<
+        ReadonlyArray<{ readonly title: string; readonly text: string }>
+      >([]);
+      const gateStarted = yield* Deferred.make<void>();
+      const releaseGate = yield* Deferred.make<GateRunner.GateRunResult>();
+      const trackedDone = yield* Queue.unbounded<void>();
+      let tick: Effect.Effect<void> = Effect.void;
 
-    const deps = makeDeps({
-      gateResult: {
-        outcome: "failed",
-        exitCode: 1,
-        durationMs: 850,
-        stdout:
-          "macos.yml: conclusion=failure url=https://github.com/greaber/syq/actions/runs/99\n",
-        stderr: "1 workflow failed\n",
-        stdoutTruncated: false,
-        stderrTruncated: false,
-        errorMessage: null,
-        summary: "Exit 1: 1 workflow failed",
-      },
-      sent,
-      onScheduledTick: (effect) => {
-        tick = effect;
-      },
-    });
-
-    yield* Effect.gen(function* () {
-      const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const input = yield* decodeUpsertInput({
-        ...baseInput,
-        threadId: ThreadId.make("thread:bound-ci"),
-        threadMode: "fresh_session",
-        gate: { command: "check-ci.sh" },
+      const deps = makeDeps({
+        runGate: () =>
+          Deferred.succeed(gateStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseGate)),
+          ),
+        sent,
+        launched,
+        trackedDone,
+        onScheduledTick: (effect) => {
+          tick = effect;
+        },
       });
-      yield* service.upsert(input);
 
-      yield* TestClock.adjust("60 seconds");
-      yield* tick;
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseInput,
+            title: "Slow gated task",
+            threadId: ThreadId.make("thread:bound-ci"),
+            threadMode: "fresh_session",
+            gate: { command: "check-ci.sh" },
+          }),
+        );
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseInput,
+            title: "Ungated sibling",
+          }),
+        );
 
-      const messages = yield* Ref.get(sent);
-      expect(messages).toHaveLength(1);
-      expect(messages[0]!.threadId).toBe("thread:bound-ci");
-      expect(messages[0]!.text).toContain("[Scheduled task pre-check failed (exit code 1, 850ms)]");
-      expect(messages[0]!.text).toContain("macos.yml: conclusion=failure");
-      expect(messages[0]!.text).toContain("1 workflow failed");
-      expect(messages[0]!.text).toContain(baseInput.prompt);
+        yield* TestClock.adjust("60 seconds");
+        yield* tick;
+        yield* Queue.take(trackedDone);
+        yield* Deferred.await(gateStarted);
 
-      const listed = (yield* service.list()).tasks[0]!;
-      expect(listed.lastRunStatus).toBe("succeeded");
-      expect(listed.lastGateCheck).toEqual({
-        checkedAt: "2026-12-30T06:01:00.000Z",
-        outcome: "failed",
-        exitCode: 1,
-        durationMs: 850,
-        summary: "Exit 1: 1 workflow failed",
+        // The ungated sibling already ran while the slow gate is still in flight.
+        expect((yield* Ref.get(launched)).map((item) => item.title)).toEqual(["Ungated sibling"]);
+
+        yield* Deferred.succeed(releaseGate, {
+          outcome: "failed",
+          exitCode: 1,
+          durationMs: 850,
+          stdout:
+            "macos.yml: conclusion=failure url=https://github.com/greaber/syq/actions/runs/99\n",
+          stderr: "1 workflow failed\n",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          errorMessage: null,
+          summary: "Exit 1: 1 workflow failed",
+        });
+        yield* Queue.take(trackedDone);
+
+        const messages = yield* Ref.get(sent);
+        expect(messages[0]!.threadId).toBe("thread:bound-ci");
+        expect(messages[0]!.text).toContain(baseInput.prompt);
+        expect(messages[0]!.text).toContain(
+          "[Scheduled task pre-check failed (exit code 1, 850ms)]",
+        );
+        expect(messages[0]!.text).toContain("macos.yml: conclusion=failure");
+        expect(messages[0]!.text).toContain("1 workflow failed");
+      }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "does not dispatch an agent turn if the task is deleted or paused while its gate runs",
+  () =>
+    Effect.gen(function* () {
+      const start = DateTime.makeUnsafe("2026-12-30T06:00:00.000Z");
+      yield* TestClock.setTime(DateTime.toEpochMillis(start));
+      const launched = yield* Ref.make<
+        ReadonlyArray<{ readonly title: string; readonly text: string }>
+      >([]);
+      const gateStarted = yield* Deferred.make<void>();
+      const releaseGate = yield* Deferred.make<GateRunner.GateRunResult>();
+      const pauseStarted = yield* Deferred.make<void>();
+      const releasePauseGate = yield* Deferred.make<GateRunner.GateRunResult>();
+      const trackedDone = yield* Queue.unbounded<void>();
+      let tick: Effect.Effect<void> = Effect.void;
+
+      const deps = makeDeps({
+        runGate: ({ gate }) =>
+          gate.command === "delete-me.sh"
+            ? Deferred.succeed(gateStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseGate)),
+              )
+            : Deferred.succeed(pauseStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releasePauseGate)),
+              ),
+        launched,
+        trackedDone,
+        onScheduledTick: (effect) => {
+          tick = effect;
+        },
       });
-    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
-  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const toDelete = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseInput,
+            title: "Deleted mid-gate",
+            gate: { command: "delete-me.sh" },
+          }),
+        );
+        const manualFiber = yield* Effect.forkChild(service.runNow({ id: toDelete.task.id }));
+        yield* Deferred.await(gateStarted);
+        yield* service.delete({ id: toDelete.task.id });
+        yield* Deferred.succeed(releaseGate, {
+          outcome: "failed",
+          exitCode: 1,
+          durationMs: 20,
+          stdout: "boom",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          errorMessage: null,
+          summary: "Exit 1: boom",
+        });
+        const manualResult = yield* Fiber.join(manualFiber);
+        expect(manualResult.threadId).toBeNull();
+        expect(yield* Ref.get(launched)).toEqual([]);
+
+        const toPause = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseInput,
+            title: "Paused mid-gate",
+            gate: { command: "pause-me.sh" },
+          }),
+        );
+        yield* TestClock.adjust("60 seconds");
+        yield* tick;
+        yield* Deferred.await(pauseStarted);
+        yield* service.setEnabled({ id: toPause.task.id, enabled: false });
+        yield* Deferred.succeed(releasePauseGate, {
+          outcome: "failed",
+          exitCode: 1,
+          durationMs: 20,
+          stdout: "boom",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          errorMessage: null,
+          summary: "Exit 1: boom",
+        });
+        yield* Queue.take(trackedDone);
+        expect(yield* Ref.get(launched)).toEqual([]);
+      }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect(
@@ -242,17 +372,18 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const deps = makeDeps({
-        gateResult: {
-          outcome: "passed",
-          exitCode: 0,
-          durationMs: 10,
-          stdout: "ok",
-          stderr: "",
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          errorMessage: null,
-          summary: "ok",
-        },
+        runGate: () =>
+          Effect.succeed({
+            outcome: "passed",
+            exitCode: 0,
+            durationMs: 10,
+            stdout: "ok",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            errorMessage: null,
+            summary: "ok",
+          }),
       });
       const sql = yield* SqlClient.SqlClient;
 
@@ -326,54 +457,84 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "refuses enabling a gated task when managed policy caps runtime mode below full-access",
-  () =>
-    Effect.gen(function* () {
-      const deps = makeDeps({
-        gateResult: {
-          outcome: "passed",
-          exitCode: 0,
-          durationMs: 10,
-          stdout: "",
-          stderr: "",
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          errorMessage: null,
-          summary: null,
-        },
-        managedPolicy: ManagedPolicy.layerTest({
-          schemaVersion: 1,
-          organization: "Acme",
-          limits: { maxRuntimeMode: "auto-accept-edits" },
-        }),
-      });
+it.effect("enforces managed policy ceiling on save, enable, runNow, and scheduled execution", () =>
+  Effect.gen(function* () {
+    const start = DateTime.makeUnsafe("2026-12-30T06:00:00.000Z");
+    yield* TestClock.setTime(DateTime.toEpochMillis(start));
+    const gateCalls = yield* Ref.make(0);
+    const trackedDone = yield* Queue.unbounded<void>();
+    let tick: Effect.Effect<void> = Effect.void;
+    const sql = yield* SqlClient.SqlClient;
 
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const enabledErr = yield* service
-          .upsert(
-            yield* decodeUpsertInput({
-              ...baseInput,
-              runtimeMode: "auto-accept-edits",
-              gate: { command: "echo hi" },
-            }),
-          )
-          .pipe(Effect.flip);
-        expect(enabledErr.message).toContain("Auto-accept edits");
+    const deps = makeDeps({
+      runGate: () =>
+        Ref.update(gateCalls, (n) => n + 1).pipe(
+          Effect.as({
+            outcome: "passed" as const,
+            exitCode: 0,
+            durationMs: 10,
+            stdout: "",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            errorMessage: null,
+            summary: null,
+          }),
+        ),
+      trackedDone,
+      onScheduledTick: (effect) => {
+        tick = effect;
+      },
+      managedPolicy: ManagedPolicy.layerTest({
+        schemaVersion: 1,
+        organization: "Acme",
+        limits: { maxRuntimeMode: "auto-accept-edits" },
+      }),
+    });
 
-        const disabled = yield* service.upsert(
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const enabledErr = yield* service
+        .upsert(
           yield* decodeUpsertInput({
             ...baseInput,
-            enabled: false,
             runtimeMode: "auto-accept-edits",
             gate: { command: "echo hi" },
           }),
-        );
-        const enableErr = yield* service
-          .setEnabled({ id: disabled.task.id, enabled: true })
-          .pipe(Effect.flip);
-        expect(enableErr.message).toContain("Auto-accept edits");
-      }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+        )
+        .pipe(Effect.flip);
+      expect(enabledErr.message).toContain("Auto-accept edits");
+
+      const disabled = yield* service.upsert(
+        yield* decodeUpsertInput({
+          ...baseInput,
+          enabled: false,
+          runtimeMode: "auto-accept-edits",
+          gate: { command: "echo hi" },
+        }),
+      );
+      expect(disabled.task.blockedByPolicy).toContain("Auto-accept edits");
+
+      const enableErr = yield* service
+        .setEnabled({ id: disabled.task.id, enabled: true })
+        .pipe(Effect.flip);
+      expect(enableErr.message).toContain("Auto-accept edits");
+
+      // runNow on a paused gated task is also denied without running the shell command.
+      const runNowErr = yield* service.runNow({ id: disabled.task.id }).pipe(Effect.flip);
+      expect(runNowErr.message).toContain("Auto-accept edits");
+
+      // Simulate a task enabled before the policy was installed: scheduled tick refuses to execute the gate.
+      yield* sql`
+        UPDATE scheduled_tasks
+        SET enabled = 1, next_run_at = '2026-12-30T06:00:00.000Z'
+        WHERE task_id = ${disabled.task.id}
+      `;
+      yield* tick;
+      yield* Queue.take(trackedDone);
+      const afterTick = (yield* service.list()).tasks.find((t) => t.id === disabled.task.id)!;
+      expect(afterTick.lastRunError).toContain("Auto-accept edits");
+      expect(yield* Ref.get(gateCalls)).toBe(0);
+    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

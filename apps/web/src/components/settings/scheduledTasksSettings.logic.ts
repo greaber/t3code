@@ -169,6 +169,31 @@ export interface DraftState {
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
   readonly gateCommand: string;
   readonly gateTimeoutSeconds: string;
+  readonly savedGateCommand: string;
+  readonly savedGateTimeoutSeconds: string;
+}
+
+export function gateDraftChanged(
+  draft: Pick<
+    DraftState,
+    | "editingId"
+    | "scheduleMode"
+    | "gateCommand"
+    | "gateTimeoutSeconds"
+    | "savedGateCommand"
+    | "savedGateTimeoutSeconds"
+  >,
+): boolean {
+  if (draft.editingId === null) {
+    return draft.scheduleMode !== "webhook" && draft.gateCommand.trim().length > 0;
+  }
+  if (draft.scheduleMode === "webhook") {
+    return draft.savedGateCommand.trim().length > 0;
+  }
+  return (
+    draft.gateCommand.trim() !== draft.savedGateCommand.trim() ||
+    draft.gateTimeoutSeconds.trim() !== draft.savedGateTimeoutSeconds.trim()
+  );
 }
 
 const GATE_OUTCOME_LABELS: Record<ScheduledTaskGateOutcome, string> = {
@@ -456,6 +481,9 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     savedFilters: filters,
     gateCommand: task.gate?.command ?? "",
     gateTimeoutSeconds: task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
+    savedGateCommand: task.gate?.command ?? "",
+    savedGateTimeoutSeconds:
+      task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
   };
 }
 
