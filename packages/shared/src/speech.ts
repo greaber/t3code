@@ -224,14 +224,15 @@ export function decodeSpeechPcmRequest(body: Uint8Array) {
   return { pcm: body.subarray(4 + length), options };
 }
 
-/** Encodes the recorder’s 16 kHz mono samples as PCM16 WAV. */
-export function encodeSpeechWav(samples: Float32Array) {
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
+export const SPEECH_WAV_HEADER_BYTES = 44;
+
+function speechWavHeader(dataBytes: number) {
+  const buffer = new ArrayBuffer(SPEECH_WAV_HEADER_BYTES);
   const view = new DataView(buffer);
   const tag = (at: number, value: string) =>
     new Uint8Array(buffer, at, 4).set(new TextEncoder().encode(value));
   tag(0, "RIFF");
-  view.setUint32(4, buffer.byteLength - 8, true);
+  view.setUint32(4, buffer.byteLength + dataBytes - 8, true);
   tag(8, "WAVE");
   tag(12, "fmt ");
   view.setUint32(16, 16, true);
@@ -242,10 +243,34 @@ export function encodeSpeechWav(samples: Float32Array) {
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   tag(36, "data");
-  view.setUint32(40, buffer.byteLength - 44, true);
+  view.setUint32(40, dataBytes, true);
+  return new Uint8Array(buffer);
+}
+
+/** Encodes the recorder’s 16 kHz mono samples as PCM16 WAV. */
+export function encodeSpeechWav(samples: Float32Array) {
+  const header = speechWavHeader(samples.length * 2);
+  const buffer = new ArrayBuffer(header.length + samples.length * 2);
+  new Uint8Array(buffer).set(header);
+  const view = new DataView(buffer, header.length);
   for (let index = 0; index < samples.length; index++) {
     const sample = samples[index]!;
-    view.setInt16(44 + index * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+    view.setInt16(index * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
   }
   return buffer;
+}
+
+/** Accept only the fixed PCM format written by the T3 recorders. */
+export function decodeSpeechWav(bytes: Uint8Array) {
+  const length = bytes.length - SPEECH_WAV_HEADER_BYTES;
+  if (length <= 0 || length % 2 !== 0) return undefined;
+  const header = speechWavHeader(length);
+  if (!header.every((byte, index) => byte === bytes[index])) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + header.length, length);
+  const samples = new Float32Array(length / 2);
+  for (let index = 0; index < samples.length; index++) {
+    const sample = view.getInt16(index * 2, true);
+    samples[index] = sample / (sample < 0 ? 32768 : 32767);
+  }
+  return samples;
 }

@@ -151,6 +151,7 @@ export class SpeechService extends Context.Service<
     readonly transcribe: (
       pcmBytes: Uint8Array,
       options: SpeechTranscriptionOptions,
+      priority?: "foreground" | "background",
     ) => Effect.Effect<string, SpeechError>;
     readonly startStream: (
       options: SpeechTranscriptionOptions,
@@ -206,6 +207,8 @@ const make = Effect.gen(function* () {
   let activeTranscriptions = 0;
   // One native request at a time; the slot is a promise so unload waits for it.
   let activeOperation: Promise<unknown> | undefined;
+  let preempt: Deferred.Deferred<never, SpeechBusyError> | undefined;
+  let foregroundWaiters = 0;
   const operationBusy = () => Boolean(activeOperation || downloading);
   let closing = false;
   // @effect-diagnostics-next-line abortControllerInEffect:off - Cached native workers must also stop on service shutdown.
@@ -304,10 +307,29 @@ const make = Effect.gen(function* () {
     yield* Effect.logWarning("Silero unavailable; using raw audio with bounded ASR processing.");
   });
 
+  // Keep the slot free for the caller while the interrupted job releases its native worker.
+  const preemptBackground = Effect.suspend(() => {
+    const released = activeOperation;
+    const interrupt = preempt;
+    if (!interrupt || !released) return Effect.void;
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        foregroundWaiters++;
+        Deferred.doneUnsafe(
+          interrupt,
+          Effect.fail(new SpeechBusyError({ operation: "transcription" })),
+        );
+      }),
+      () => Effect.promise(() => released),
+      () => Effect.sync(() => foregroundWaiters--),
+    );
+  });
+
   // Publish the reservation before forking: a cached transfer can finish before forkIn returns.
-  const downloadFiber = Effect.fn("SpeechService.downloadFiber")(function* (modelId: string) {
-    const definition = getSpeechModel(modelId);
-    if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+  const downloadFiber = Effect.fn("SpeechService.downloadFiber")(function* (
+    definition: SpeechModel,
+  ) {
+    const modelId = definition.id;
     if (closing || activeOperation || (downloading && downloading.modelId !== modelId))
       return yield* new SpeechBusyError({ operation: "model download" });
     if (downloading) return yield* Deferred.await(downloading.fiber);
@@ -345,7 +367,10 @@ const make = Effect.gen(function* () {
   }, Effect.uninterruptible);
 
   const download = Effect.fn("SpeechService.download")(function* (modelId: string) {
-    const exit = yield* Fiber.await(yield* downloadFiber(modelId));
+    const definition = getSpeechModel(modelId);
+    if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+    yield* preemptBackground;
+    const exit = yield* Fiber.await(yield* downloadFiber(definition));
     if (Exit.isSuccess(exit)) return exit.value;
     return yield* Cause.hasInterruptsOnly(exit.cause)
       ? new SpeechDownloadCancelledError({ modelId })
@@ -412,16 +437,29 @@ const make = Effect.gen(function* () {
 
   // The busy slot is released by a finalizer, so interrupting the fiber frees it at
   // once instead of waiting for native work that may never settle.
-  const exclusive = <A, E, R>(operation: string, effect: Effect.Effect<A, E, R>) =>
+  const exclusive = <A, E, R>(
+    operation: string,
+    effect: Effect.Effect<A, E, R>,
+    priority: "foreground" | "background" = "foreground",
+  ) =>
     Effect.uninterruptibleMask((restore) =>
-      Effect.suspend<A, E | SpeechBusyError, R>(() => {
-        if (closing || operationBusy()) return Effect.fail(new SpeechBusyError({ operation }));
+      Effect.gen(function* () {
+        if (priority === "foreground") yield* restore(preemptBackground);
+        if (closing || operationBusy() || (priority === "background" && foregroundWaiters > 0))
+          return yield* new SpeechBusyError({ operation });
         const gate = Promise.withResolvers<void>();
         activeOperation = gate.promise;
-        return restore(effect).pipe(
+        preempt =
+          priority === "background" ? Deferred.makeUnsafe<never, SpeechBusyError>() : undefined;
+        return yield* restore(
+          preempt ? Effect.raceFirst(effect, Deferred.await(preempt)) : effect,
+        ).pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              if (activeOperation === gate.promise) activeOperation = undefined;
+              if (activeOperation === gate.promise) {
+                activeOperation = undefined;
+                preempt = undefined;
+              }
               scheduleUnload(
                 operation === "model preparation" ? MAX_SPEECH_DURATION_SECONDS * 1000 : 0,
               );
@@ -597,7 +635,7 @@ const make = Effect.gen(function* () {
   });
 
   const transcribe: SpeechService["Service"]["transcribe"] = Effect.fn("SpeechService.transcribe")(
-    function* (pcmBytes, options) {
+    function* (pcmBytes, options, priority) {
       const settings = yield* readSettings("transcription");
       return yield* exclusive(
         "transcription",
@@ -627,7 +665,9 @@ const make = Effect.gen(function* () {
                 ),
               catch: (cause) => speechError("model preparation", cause),
             });
-            const vadPath = yield* silenceModelPath(loaded, options, false);
+            const vadPath = yield* priority === "background"
+              ? store.installedPath(SILERO_VAD)
+              : silenceModelPath(loaded, options, false);
             const dictionary = normalizeSpeechCustomWords(options.speechCustomWords);
             const customWords = dictionary.map(({ term }) => term);
             const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
@@ -700,6 +740,7 @@ const make = Effect.gen(function* () {
             ),
           );
         }),
+        priority,
       );
     },
   );
@@ -708,6 +749,7 @@ const make = Effect.gen(function* () {
   const openStream = Effect.fnUntraced(function* (options: SpeechTranscriptionOptions) {
     const operation = "streaming transcription";
     yield* requireSupported;
+    yield* preemptBackground;
     const released = Promise.withResolvers<void>();
     // @effect-diagnostics-next-line abortControllerInEffect:off - Stream cancellation must abort native work independently of the caller fiber.
     const controller = new AbortController();
