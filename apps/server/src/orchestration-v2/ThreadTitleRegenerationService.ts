@@ -1,13 +1,19 @@
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
+import {
+  isAttachmentOnlyBootstrapPrompt,
+  replaceComposerContextReferences,
+} from "@t3tools/shared/composerContextReferences";
+import { decodeSpeechWav, SPEECH_WAV_HEADER_BYTES } from "@t3tools/shared/speech";
 import {
   CommandId,
+  DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   type ChatAttachment,
   type MessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type RunId,
   type ServerSettingsError,
+  type SpeechCustomWords,
   TextGenerationError,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -21,7 +27,10 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
+import { resolveAttachmentPath } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SpeechService from "../speech/SpeechService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -87,6 +96,82 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const fileSystem = yield* FileSystem.FileSystem;
+  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  const speech = yield* SpeechService.SpeechService;
+
+  const transcribe = Effect.fn("ThreadTitleRegenerationService.transcribe")(
+    function* (attachment: ChatAttachment, speechCustomWords: SpeechCustomWords) {
+      const path = resolveAttachmentPath({ attachmentsDir, attachment });
+      if (path === null) return "";
+      const file = yield* fileSystem.open(path);
+      const size = Number((yield* file.stat).size);
+      // Recorder WAVs use two bytes per sample, the speech service uses four.
+      if (
+        size <= SPEECH_WAV_HEADER_BYTES ||
+        size > SPEECH_WAV_HEADER_BYTES + SpeechService.MAX_SPEECH_BYTES / 2
+      )
+        return "";
+      const bytes = yield* file.readAlloc(size);
+      if (Option.isNone(bytes) || bytes.value.length !== size) return "";
+      const samples = decodeSpeechWav(bytes.value);
+      if (!samples) return "";
+      return (yield* speech.transcribe(new Uint8Array(samples.buffer), {
+        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        speechCustomWords,
+      })).trim();
+    },
+    Effect.scoped,
+    Effect.orElseSucceed(() => ""),
+  );
+
+  const withSpeech = Effect.fn("ThreadTitleRegenerationService.withSpeech")(
+    function* (
+      message: OrchestrationV2ConversationMessage,
+      words: SpeechCustomWords,
+      cache: Map<string, string>,
+    ) {
+      const remaining = new Map<string, string>();
+      for (const attachment of message.attachments) {
+        // Android uses recording.wav and the web composer adds a timestamp.
+        if (
+          attachment.type !== "file" ||
+          attachment.mimeType !== "audio/wav" ||
+          !/^recording(?:-\d+)?\.wav$/.test(attachment.name)
+        )
+          continue;
+        const text = cache.get(attachment.id) ?? (yield* transcribe(attachment, words));
+        cache.set(attachment.id, text);
+        if (text) remaining.set(attachment.id, text);
+      }
+      if (!remaining.size) return message;
+      const attachments = message.attachments.filter((attachment) => !remaining.has(attachment.id));
+      const refs = new Map<string, string>();
+      for (const record of message.context?.records ?? []) {
+        if (
+          record.kind === "file" &&
+          "attachmentId" in record &&
+          remaining.has(record.attachmentId)
+        )
+          refs.set(record.contextId, record.attachmentId);
+      }
+      const typed = isAttachmentOnlyBootstrapPrompt(message.text)
+        ? ""
+        : replaceComposerContextReferences(message.text, (ref) => {
+            const id = refs.get(ref.contextId);
+            if (id === undefined) return ref.source;
+            const text = remaining.get(id);
+            remaining.delete(id);
+            return text ?? "";
+          }).trim();
+      return {
+        ...message,
+        text: [typed, ...remaining.values()].filter(Boolean).join("\n"),
+        attachments,
+      };
+    },
+    Effect.timeout("45 seconds"),
+    (effect, message) => effect.pipe(Effect.orElseSucceed(() => message)),
+  );
 
   const complete = (input: {
     readonly threadId: ThreadId;
@@ -159,6 +244,8 @@ const make = Effect.gen(function* () {
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
   )(function* (input) {
+    // A title provider retry must not run speech recognition again.
+    const transcripts = new Map<string, string>();
     const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,
@@ -176,27 +263,29 @@ const make = Effect.gen(function* () {
         return { status: "failed" as const, message: "This thread's project no longer exists." };
       }
 
-      let context: {
-        readonly message: string;
-        readonly attachments: ReadonlyArray<ChatAttachment>;
-      };
-      if (input.kind.type === "initial") {
-        const messageId = input.kind.messageId;
-        const message = projection.messages.find(
-          (candidate) => candidate.id === messageId && !candidate.streaming,
-        );
-        context =
-          message === undefined
-            ? { message: "", attachments: [] }
-            : {
-                message: isAttachmentOnlyBootstrapPrompt(message.text) ? "" : message.text,
-                attachments: message.attachments,
-              };
-      } else {
-        context = formatThreadTitleContext(
-          projection.messages.filter((message) => !message.streaming),
-        );
+      const settings = resolveProjectSettings(
+        yield* serverSettings.getSettings,
+        projection.thread.projectId,
+      ).settings;
+      const messages = projection.messages.filter(
+        (message) =>
+          !message.streaming &&
+          (input.kind.type === "regenerate" || message.id === input.kind.messageId),
+      );
+      const index = messages.findIndex((message) => message.role === "user");
+      const first = messages[index];
+      if (first?.createdBy === "user" && first.attachments.length > 0) {
+        messages[index] = yield* withSpeech(first, settings.speechProjectCustomWords, transcripts);
       }
+      const initial = messages[0];
+      const context =
+        input.kind.type === "regenerate"
+          ? formatThreadTitleContext(messages)
+          : {
+              message:
+                !initial || isAttachmentOnlyBootstrapPrompt(initial.text) ? "" : initial.text,
+              attachments: initial?.attachments ?? [],
+            };
       // A deleted source should not cost the fork its title.
       const inherited = yield* forkSource(projection.thread).pipe(
         Effect.catchTags({
@@ -216,10 +305,6 @@ const make = Effect.gen(function* () {
           message: "This thread has no messages to title yet.",
         };
       }
-      const settings = resolveProjectSettings(
-        yield* serverSettings.getSettings,
-        projection.thread.projectId,
-      ).settings;
       // Storage cleanup removes worktrees but keeps the path; CLIs cannot spawn in a missing cwd.
       const worktreePath = projection.thread.worktreePath;
       const worktreeExists =

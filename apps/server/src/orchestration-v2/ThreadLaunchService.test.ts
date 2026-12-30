@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
+import * as SpeechService from "../speech/SpeechService.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
@@ -339,6 +340,10 @@ function makeHarness(options: HarnessOptions = {}) {
         layerThreadManagement,
         layerProjectedProjects,
         layerExternalServices,
+        ServerConfig.layerTest("/repo", { prefix: "launch-title-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        Layer.mock(SpeechService.SpeechService)({}),
         NodeServices.layer,
       ),
     ),

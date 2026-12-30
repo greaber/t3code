@@ -4,8 +4,10 @@ import {
   CommandId,
   ChatAttachmentId,
   type ChatAttachment,
+  ComposerContextId,
   EventId,
   MessageId,
+  type OrchestrationMessageContext,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -15,6 +17,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -22,8 +25,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { encodeSpeechWav } from "@t3tools/shared/speech";
 
+import { resolveAttachmentPath } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as SpeechService from "../speech/SpeechService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -55,6 +62,7 @@ const adapter = {
 function makeHarness(
   options: {
     readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
+    readonly transcribe?: SpeechService.SpeechService["Service"]["transcribe"];
   } = {},
 ) {
   const layerDatabase = SqlitePersistence.layerMemory;
@@ -105,10 +113,14 @@ function makeHarness(
         layerThreadManagement,
         layerProjectedProjects,
         Layer.mock(TextGeneration.TextGeneration)({ generateThreadTitle }),
+        Layer.mock(SpeechService.SpeechService)({
+          ...(options.transcribe && { transcribe: options.transcribe }),
+        }),
         layerServerSettings,
-        NodeServices.layer,
       ),
     ),
+    Layer.provideMerge(ServerConfig.layerTest("/repo", { prefix: "title-" })),
+    Layer.provideMerge(NodeServices.layer),
   );
   return {
     layer: Layer.mergeAll(
@@ -152,6 +164,7 @@ function dispatchUserMessage(input: {
   readonly command: string;
   readonly threadId: ThreadId;
   readonly text: string;
+  readonly context?: OrchestrationMessageContext;
   readonly attachments?: ReadonlyArray<ChatAttachment>;
 }) {
   return Effect.gen(function* () {
@@ -162,6 +175,7 @@ function dispatchUserMessage(input: {
       threadId: input.threadId,
       messageId: MessageId.make(`${input.command}:message`),
       text: input.text,
+      ...(input.context && { context: input.context }),
       attachments: input.attachments ?? [],
       modelSelection,
       dispatchMode: { type: "defer_start" },
@@ -532,6 +546,152 @@ describe("ThreadTitleRegenerationService", () => {
             assert.equal(projection.thread.title, "Generated title");
           }).pipe(Effect.provide(harness.layer));
         }
+      }),
+  );
+
+  it.effect("uses speech only for the title of a recorded first message", () =>
+    Effect.gen(function* () {
+      const transcript = "Fix search freezing on long addresses";
+      const harness = makeHarness({
+        transcribe: (pcm) => {
+          assert.deepEqual([...SpeechService.decodeSpeechPcm(pcm)], [-0.5, 0, 1]);
+          return Effect.succeed(transcript);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const wav = new Uint8Array(encodeSpeechWav(new Float32Array([-0.5, 0, 1])));
+        const recording = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("voice"),
+          name: "recording-1700000000000.wav",
+          mimeType: "audio/wav",
+          sizeBytes: wav.length,
+        };
+        const path = resolveAttachmentPath({ attachmentsDir, attachment: recording })!;
+        yield* fs.writeFile(path, wav);
+        const threadId = yield* createThread({ command: "voice:create", thread: "voice:thread" });
+        const text = `[${recording.name}](t3-context://v1/file/file_voice)`;
+        yield* dispatchUserMessage({
+          command: "voice",
+          threadId,
+          text,
+          context: {
+            version: 1,
+            records: [
+              {
+                version: 1,
+                kind: "file",
+                contextId: ComposerContextId.make("file_voice"),
+                label: recording.name,
+                attachmentId: recording.id,
+                name: recording.name,
+                mimeType: recording.mimeType,
+                sizeBytes: recording.sizeBytes,
+              },
+            ],
+          },
+          attachments: [recording],
+        });
+        yield* service.execute({
+          threadId,
+          requestId: yield* armRegeneration({ command: "voice:title", threadId }),
+          kind: { type: "initial", messageId: MessageId.make("voice:message") },
+        });
+        const call = harness.generateThreadTitle.mock.calls[0]?.[0];
+        assert.equal(call?.message, transcript);
+        assert.deepEqual(call?.attachments, []);
+        const original = (yield* threads.getThreadProjection(threadId)).messages[0]!;
+        assert.equal(original.text, text);
+        assert.deepEqual(original.attachments, [recording]);
+        assert.deepEqual(yield* fs.readFile(path), wav);
+        yield* service.execute({
+          threadId,
+          requestId: yield* armRegeneration({ command: "voice:regenerate", threadId }),
+          kind: { type: "regenerate" },
+        });
+        assert.equal(
+          harness.generateThreadTitle.mock.calls[1]?.[0].message,
+          `USER:\n${transcript}`,
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect.each([
+    [
+      "Investigate the audio delay",
+      "after reconnecting",
+      "Investigate the audio delay\nafter reconnecting",
+    ],
+    [ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, "Fix the audio delay", "Fix the audio delay"],
+    ["Investigate the audio delay", null, "Investigate the audio delay"],
+  ] as const)(
+    "titles Android recordings alongside other files with text %s and transcript %s",
+    ([text, transcript, expected]) =>
+      Effect.gen(function* () {
+        const transcribe = vi.fn(() =>
+          transcript === null
+            ? Effect.fail(new SpeechService.SpeechModelNotFoundError({ modelId: "missing" }))
+            : Effect.succeed(transcript),
+        );
+        const harness = makeHarness({ transcribe });
+        const attempted = yield* Deferred.make<void>();
+        harness.generateThreadTitle.mockImplementationOnce(() =>
+          Deferred.succeed(attempted, undefined).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new TextGenerationError({ operation: "generateThreadTitle", detail: "Timed out" }),
+              ),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const wav = new Uint8Array(encodeSpeechWav(new Float32Array([0.25])));
+          const attachments = ["recording.wav", "recording-2.wav", "sample.wav"].map(
+            (name, index) => ({
+              type: "file" as const,
+              id: ChatAttachmentId.make(`clip-${index}`),
+              name,
+              mimeType: "audio/wav",
+              sizeBytes: wav.length,
+            }),
+          );
+          for (const attachment of attachments) {
+            const path = resolveAttachmentPath({ attachmentsDir, attachment })!;
+            yield* fs.writeFile(
+              path,
+              attachment.name === "recording-2.wav" ? wav.subarray(0, -1) : wav,
+            );
+          }
+          const threadId = yield* createThread({ command: "clips:create", thread: "clips:thread" });
+          yield* dispatchUserMessage({ command: "clips", threadId, text, attachments });
+          const fiber = yield* Effect.forkChild(
+            service.execute({
+              threadId,
+              requestId: yield* armRegeneration({ command: "clips:title", threadId }),
+              kind: { type: "initial", messageId: MessageId.make("clips:message") },
+            }),
+          );
+          yield* Deferred.await(attempted);
+          yield* TestClock.adjust("2 seconds");
+          yield* Fiber.join(fiber);
+          assert.equal(transcribe.mock.calls.length, 1);
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 2);
+          for (const [call] of harness.generateThreadTitle.mock.calls) {
+            assert.equal(call.message, expected);
+            assert.deepEqual(
+              call.attachments,
+              transcript === null ? attachments : attachments.slice(1),
+            );
+          }
+        }).pipe(Effect.provide(harness.layer));
       }),
   );
 
