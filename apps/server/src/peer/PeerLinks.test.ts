@@ -1022,6 +1022,23 @@ const serveMockClusterHub = (peerDescriptor: ExecutionEnvironmentDescriptor, sta
     }),
   );
 
+it.effect("command waits stop when a node is gone or does not advertise command access", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* makeA(laptop);
+      const prev = setClusterHubEnv(yield* serveMockClusterHub(box));
+      yield* Effect.addFinalizer(() => Effect.sync(() => void setClusterHubEnv(prev)));
+      yield* TestClock.setTime(1_796_000_000_000);
+      expect(yield* Effect.flip(a.links.whenNodeOnline("gone"))).toMatchObject({
+        reason: "unknown_link",
+      });
+      expect(yield* Effect.flip(a.links.whenNodeOnline("box"))).toMatchObject({
+        reason: "incompatible",
+      });
+    }),
+  ),
+);
+
 it.effect("a t3-link outage leaves manual links usable and other links retryable", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -54,6 +54,13 @@ describe("ClusterPeerLinks", () => {
             status: "online",
             last_seen_unix_ms: 1_796_000_000_000,
           },
+          {
+            node_id: "client-only",
+            label: "Client only",
+            status: "online",
+            exec_enabled: true,
+            last_seen_unix_ms: 1_796_000_000_000,
+          },
         ],
       });
       const fakeClient = HttpClient.make((request) =>

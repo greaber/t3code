@@ -17740,8 +17740,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
-          // Refusals depend on modes the user can change; a recorded rejection would block the retry.
+          // A permanent rejection would also lose a queued notification if a move falls through.
           if (
+            (cause._tag === "OrchestratorThreadMovedError" &&
+              cause.state === "departing" &&
+              command.type === "message.dispatch" &&
+              command.notification?.source.kind === "background_task") ||
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError"
           ) {

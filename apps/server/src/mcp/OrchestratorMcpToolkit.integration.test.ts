@@ -304,6 +304,7 @@ describe("orchestrator MCP toolkit", () => {
         McpHttpServer.toolkitRegistration(EnvironmentToolkit, EnvironmentHandlers.layer).pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
           Layer.provide([
+            Layer.mock(PeerForwarding.PeerForwarding)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadShell: (threadId) =>
                 Effect.succeed({ ...liveThreadShell(threadId), linkOrigin: origins.get(threadId) }),
