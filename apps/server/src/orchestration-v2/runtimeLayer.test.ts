@@ -3184,6 +3184,72 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect("a background notice can retry with the same receipt if a move falls through", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("moving-notice");
+      const projectId = ProjectId.make("moving-project");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("moving-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        projectId,
+        title: "Moving",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.handoff.update",
+        commandId: CommandId.make("moving-start"),
+        threadId,
+        expected: null,
+        handoff: {
+          state: "departing",
+          handoffId: "test-move",
+          environmentId: EnvironmentId.make("box"),
+          label: "Box",
+          projectId,
+        },
+      });
+      const notify = () =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("moving-notify"),
+          threadId,
+          messageId: MessageId.make("moving-notice-message"),
+          text: "Reconnected",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "completed",
+            summary: "Reconnected",
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      assert.include(yield* Effect.flip(notify()), {
+        _tag: "OrchestratorThreadMovedError",
+        state: "departing",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.handoff.update",
+        commandId: CommandId.make("moving-cancel"),
+        threadId,
+        expected: "departing",
+        handoff: null,
+      });
+      yield* notify();
+      yield* notify();
+      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("sends an async answer's files as attachments on the answer message", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

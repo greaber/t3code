@@ -142,7 +142,8 @@ export const make = Effect.gen(function* () {
       const id = yield* random.uuidV4();
       yield* sql`
         INSERT INTO peer_reconnect_waits (id, kind, target, thread_id)
-        VALUES (${id}, ${kind}, ${target}, ${threadId}) ON CONFLICT DO NOTHING
+        VALUES (${id}, ${kind}, ${target}, ${threadId})
+        ON CONFLICT(kind, target, thread_id) WHERE outcome IS NULL DO UPDATE SET id = excluded.id
       `;
       yield* follow(kind, target);
     },

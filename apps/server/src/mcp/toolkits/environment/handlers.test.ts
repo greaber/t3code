@@ -16,6 +16,7 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -185,12 +186,27 @@ it.effect("after restart, a command wakes on the link alone and a session still 
     let status = 503;
     let lastSeen = 0;
     let commands = 0;
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const silent = Promise.withResolvers<void>();
+    let holdReply = false;
     vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
     vi.stubGlobal("fetch", async (input: string | URL | Request) => {
       const path = new URL(input instanceof Request ? input.url : input).pathname;
       if (path === "/_cluster/exec") {
         commands++;
-        if (status === 200)
+        if (status === 0) {
+          silent.resolve();
+          return new Promise<Response>((_, reject) => {
+            if (input instanceof Request)
+              input.signal.addEventListener("abort", () => reject(input.signal.reason));
+          });
+        }
+        if (status === 200) {
+          if (holdReply) {
+            started.resolve();
+            await reply.promise;
+          }
           return Response.json({
             node_id: "mac",
             exit_code: 0,
@@ -198,6 +214,7 @@ it.effect("after restart, a command wakes on the link alone and a session still 
             stdout: "",
             stderr: "",
           });
+        }
         return new Response(refusal, { status });
       }
       if (path === "/_cluster/nodes") {
@@ -264,14 +281,45 @@ it.effect("after restart, a command wakes on the link alone and a session still 
           .pipe(Stream.unwrap, Stream.runCollect);
       status = 502;
       refusal = "Lost connection";
+      yield* sql`CREATE TRIGGER reject_notice BEFORE INSERT ON peer_reconnect_waits
+        BEGIN SELECT RAISE(FAIL, 'refuse test write'); END`;
+      expect((yield* run()).at(-1)?.result).toMatchObject({
+        message: expect.stringMatching(/may have run.*no wake notice/i),
+      });
+      yield* sql`DROP TRIGGER reject_notice`;
       const ambiguous = yield* run();
       expect(ambiguous.at(-1)?.result).toMatchObject({
         message: expect.stringContaining("may have run"),
       });
       expect(yield* sql`SELECT target FROM peer_reconnect_waits`).toEqual([{ target: "mac" }]);
+      // This command started before a newer outage. Its reply must leave that wait alone.
+      status = 200;
+      holdReply = true;
+      const earlier = yield* run().pipe(Effect.forkChild);
+      yield* Effect.promise(() => started.promise);
+      status = 503;
+      refusal = "node 'mac' is currently asleep";
+      expect((yield* run()).at(-1)?.result).toMatchObject({ code: "environment_unreachable" });
+      reply.resolve();
+      expect((yield* Fiber.join(earlier)).at(-1)?.result).toMatchObject({ nodeId: "mac" });
+      expect(yield* sql`SELECT target FROM peer_reconnect_waits`).toEqual([{ target: "mac" }]);
       status = 200;
       expect((yield* run()).at(-1)?.result).toMatchObject({ nodeId: "mac" });
       expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
+      // The short timeout fires while the last pre-sleep heartbeat still looks fresh.
+      status = 0;
+      online = true;
+      const short = yield* toolkit
+        .handle("t3_node_exec", { target: "mac", command: ["true"], timeoutSecs: 1 })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.forkChild);
+      yield* Effect.promise(() => silent.promise);
+      yield* TestClock.adjust("17 seconds");
+      expect((yield* Fiber.join(short)).at(-1)?.result).toMatchObject({
+        code: "environment_unreachable",
+        message: expect.stringContaining("may have run"),
+      });
+      expect(yield* sql`SELECT target FROM peer_reconnect_waits`).toEqual([{ target: "mac" }]);
+      online = false;
       status = 503;
       refusal = "node 'mac' is currently asleep";
       for (const target of [remote.environmentId, "mac"]) {
@@ -298,7 +346,7 @@ it.effect("after restart, a command wakes on the link alone and a session still 
       expect(yield* Queue.size(messages)).toBe(0);
       for (let n = 1; n <= 6; n++) {
         yield* TestClock.adjust("20 seconds");
-        lastSeen = 61_000 + n * 20_000;
+        lastSeen = yield* Clock.currentTimeMillis;
       }
       return yield* Queue.take(messages);
     }).pipe(Effect.provide(server), Effect.scoped);
@@ -320,7 +368,7 @@ it.effect("after restart, a command wakes on the link alone and a session still 
       yield* TestClock.adjust("2 minutes");
       expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
       expect(yield* Queue.size(messages)).toBe(0);
-      expect(commands).toBe(6);
+      expect(commands).toBe(10);
     }).pipe(Effect.provide(server), Effect.scoped);
   }).pipe(Effect.scoped),
 );

@@ -128,10 +128,10 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
 export const ENVIRONMENT_LINKS_GUIDANCE =
   "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. Compare machine load with t3_environment_read. For desktop installs over T3 Link use t3_node_exec even when asleep. A client-only node may be absent here. Use its node ID. For hosted sessions, call t3_environment_link with the environmentId if expired, or a hint from the user's words if missing from links.";
 
-export const waitingForNode = (nodeId: string, refused: boolean) =>
+export const waitingForNode = (nodeId: string, refused: boolean, registered = true) =>
   new OrchestratorMcpFailure({
-    code: "environment_unreachable",
-    message: `T3 Link node ${nodeId} is unreachable. ${refused ? "The hub refused this command before dispatch." : "The command may have run. Verify its outcome before doing anything else there."} This thread gets a message when command access returns. End your turn without retrying or polling.`,
+    code: registered ? "environment_unreachable" : "orchestration_error",
+    message: `T3 Link node ${nodeId} did not return a result. ${refused ? "The hub refused this command before dispatch." : "The command may have run. Verify its outcome before doing anything else there."} ${registered ? "This thread gets a message when command access returns. End your turn without retrying or polling." : "No wake notice was saved. Tell the user."}`,
   });
 
 export const waitingForEnvironment = (error: OrchestratorMcpFailure) =>
@@ -170,8 +170,8 @@ const make = Effect.gen(function* () {
         isNodeExecError(error) && error.status === 503
           ? /^node '([^']+)' is currently asleep$/u.exec(error.detail)?.[1]
           : undefined;
-      const lostReply =
-        (isNodeExecError(error) && error.status === 502) || Cause.isTimeoutError(error);
+      const timedOut = Cause.isTimeoutError(error);
+      const lostReply = !isNodeExecError(error) || error.status === 502;
       if (scope.thread && (refusedNode || lostReply)) {
         // The hub uses the same refusal for an unmatched selector. A catalog outage can recover.
         const catalog = yield* ClusterPeerLinks.listClusterNodes(
@@ -189,26 +189,30 @@ const make = Effect.gen(function* () {
             message: "No T3 Link node matched that target. The command was not sent.",
           });
         }
-        // A 502 can also mean the command failed on a live machine. Only wait for an
-        // independently confirmed disconnect, and never guess which node a tag chose.
+        // A 502 can mean a missing executable on a live machine. A short timeout can
+        // beat the next heartbeat, so let the watcher confirm sustained availability.
         const target = nodes.find(
           (row) => row.node_id === input.target || row.environment_id === input.target,
         );
         const nodeId =
           refusedNode ??
           (target &&
-          !ClusterPeerLinks.hasRecentHeartbeat(target, DateTime.toEpochMillis(yield* DateTime.now))
+          (timedOut ||
+            !ClusterPeerLinks.hasRecentHeartbeat(
+              target,
+              DateTime.toEpochMillis(yield* DateTime.now),
+            ))
             ? target.node_id
             : undefined);
         if (nodeId) {
-          yield* watch("node", nodeId, scope.thread.threadId).pipe(Effect.mapError(unavailable));
-          return yield* waitingForNode(nodeId, refusedNode !== undefined);
+          const registered = yield* Effect.isSuccess(watch("node", nodeId, scope.thread.threadId));
+          return yield* waitingForNode(nodeId, refusedNode !== undefined, registered);
         }
       }
       return yield* new OrchestratorMcpFailure({
         code: "orchestration_error",
         message: lostReply
-          ? `T3 Link lost the command result. Verify what ran before retrying. ${error.message}`
+          ? `T3 Link returned no command result. Unless the error rules out execution, verify what ran before retrying. ${error.message}`
           : error instanceof Error
             ? error.message
             : String(error),
