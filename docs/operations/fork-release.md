@@ -58,7 +58,16 @@ bash scripts/build-fork-desktop.sh
 ```
 
 The DMG lands in `release/`. A local build has no update feed, so the app's own auto-update is
-off; install each new build by hand.
+off; install each new build by hand (Grant's installed app lives at
+`/Users/grant/Applications/T3 Code (Beta).app`).
+
+When building or installing from another host (such as `hetz`), run commands via `t3_node_exec`
+with `target: "macbook"` (or the Mac's environment ID when known to the hub) over
+[T3 Link](./t3-link.md) instead of forwarding tools or sessions to a linked T3 environment: with
+Local environment disabled on the Mac, the Mac can be absent from `t3_environment_links` or fail
+environment-forwarded calls with `environment_unreachable` even while its `t3-link` spoke is
+online and accepting commands (and if the spoke is asleep, `t3_node_exec` registers a wake notice
+per [T3 Link](./t3-link.md)).
 
 ## Moving a host to the fork
 
