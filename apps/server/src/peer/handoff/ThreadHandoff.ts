@@ -202,6 +202,7 @@ const make = Effect.gen(function* () {
     scope: McpInvocationContext.McpThreadInvocationScope,
     environmentId: EnvironmentId,
     projectId: ProjectId,
+    intent: "requested" | "probe",
   ) {
     const here = yield* projects.getById(projectId).pipe(
       Effect.map(Option.getOrUndefined),
@@ -224,7 +225,13 @@ const make = Effect.gen(function* () {
         readonly projects: ReadonlyArray<Project>;
         readonly nextCursor: number | null;
       } = yield* forwarding
-        .call(scope, ProjectToolkit.tools.t3_project_list, environmentId, { limit: 100, cursor })
+        .call(
+          scope,
+          ProjectToolkit.tools.t3_project_list,
+          environmentId,
+          { limit: 100, cursor },
+          intent,
+        )
         .pipe(Effect.mapError(fromRemote));
       for (const row of page.projects) rowsById.set(row.id, row);
       cursor = page.nextCursor;
@@ -252,7 +259,7 @@ const make = Effect.gen(function* () {
     requested: ProjectId | undefined,
   ) {
     if (requested !== undefined) return requested;
-    const match = yield* inspectRemoteProject(scope, environmentId, projectId);
+    const match = yield* inspectRemoteProject(scope, environmentId, projectId, "requested");
     if (match.projectId !== null) return match.projectId;
     return yield* new ThreadHandoffError({ reason: "project_required", message: match.reason });
   });
@@ -549,6 +556,7 @@ const make = Effect.gen(function* () {
               scopeFor(records.thread),
               link.environmentId,
               records.thread.projectId,
+              "probe",
             ).pipe(
               Effect.map((match) => ({ ...destination, ...match })),
               Effect.catch((error) =>

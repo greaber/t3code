@@ -152,12 +152,10 @@ export const make = Effect.gen(function* () {
   );
   // Only a wait predating this command can be satisfied by its reply.
   const pendingCommands = (threadId: ThreadId) =>
-    active.size === 0
-      ? Effect.succeed([])
-      : sql<Pick<Wait, "id" | "target">>`SELECT id, target FROM peer_reconnect_waits
+    sql<Pick<Wait, "id" | "target">>`SELECT id, target FROM peer_reconnect_waits
       WHERE thread_id = ${threadId} AND kind = 'node' AND outcome IS NULL`.pipe(
-          Effect.orElseSucceed(() => []),
-        );
+      Effect.orElseSucceed(() => []),
+    );
   const commandAnswered = Effect.fn("PeerReconnect.commandAnswered")(
     function* (nodeId: string, pending: ReadonlyArray<Pick<Wait, "id" | "target">>) {
       const wait = pending.find((row) => row.target === nodeId);

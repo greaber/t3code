@@ -9299,6 +9299,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     ["completed", "shell", false],
     ["waiting", "shell", false],
     ["cancelled", "shell", false],
+    ["cancelled", "shell", true, "before-first-turn"],
     ["completed", "watchdog-monitor", false],
     ["failed", "awaited-monitor", false],
     ["completed", "awaited-monitor", true],
@@ -9306,16 +9307,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     ["cancelled", "awaited-monitor", true],
   ] as const)(
     "admits a restart continuation of a %s run that lost a %s: %s",
-    ([status, kind, admitted]) =>
+    ([status, kind, admitted, phase]) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
-        const threadId = ThreadId.make(`runtime-layer-restart-${status}-${kind}-source`);
+        const key = `restart-${status}-${kind}${phase === undefined ? "" : `-${phase}`}`;
+        const threadId = ThreadId.make(`runtime-layer-${key}-source`);
         yield* orchestrator.dispatch({
           type: "thread.create",
           createdBy: "user",
           creationSource: "web",
-          commandId: CommandId.make(`restart-${status}-${kind}-create`),
+          commandId: CommandId.make(`${key}-create`),
           threadId,
           projectId: ProjectId.make("restart-project"),
           title: "Restart",
@@ -9329,9 +9331,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           type: "message.dispatch",
           createdBy: "user",
           creationSource: "web",
-          commandId: CommandId.make(`restart-${status}-${kind}-user-message`),
+          commandId: CommandId.make(`${key}-user-message`),
           threadId,
-          messageId: MessageId.make(`restart-${status}-${kind}-user-message`),
+          messageId: MessageId.make(`${key}-user-message`),
           text: "Original work",
           attachments: [],
           modelSelection,
@@ -9340,13 +9342,36 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const original = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
         const now = yield* DateTime.now;
         yield* eventSink.commitCommand({
-          commandId: CommandId.make(`restart-${status}-${kind}-reconcile`),
+          commandId: CommandId.make(`${key}-reconcile`),
           threadId,
           commandType: "provider-runtime.reconcile",
           acceptedAt: now,
           events: [
+            // A cancelled waiting run must have finished a provider turn. Otherwise the restart cut a prompt.
+            ...(status === "cancelled" && phase !== "before-first-turn"
+              ? [
+                  {
+                    id: EventId.make(`${key}-turn`),
+                    type: "provider-turn.updated" as const,
+                    threadId,
+                    runId: original.id,
+                    occurredAt: now,
+                    payload: {
+                      id: ProviderTurnId.make(`${key}-turn`),
+                      providerThreadId: original.providerThreadId!,
+                      nodeId: original.rootNodeId!,
+                      runAttemptId: original.activeAttemptId,
+                      nativeTurnRef: null,
+                      ordinal: 1,
+                      status: "completed" as const,
+                      startedAt: now,
+                      completedAt: now,
+                    },
+                  },
+                ]
+              : []),
             {
-              id: EventId.make(`restart-${status}-${kind}-run`),
+              id: EventId.make(`${key}-run`),
               type: "run.updated",
               threadId,
               runId: original.id,
@@ -9354,7 +9379,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               payload: { ...original, status, completedAt: now },
             },
             {
-              id: EventId.make(`restart-${status}-${kind}-work`),
+              id: EventId.make(`${key}-work`),
               type: "run.background-work-cancelled",
               threadId,
               runId: original.id,
@@ -9379,9 +9404,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           type: "message.dispatch",
           createdBy: "agent",
           creationSource: "server",
-          commandId: CommandId.make(`restart-${status}-${kind}-continuation`),
+          commandId: CommandId.make(`${key}-continuation`),
           threadId,
-          messageId: MessageId.make(`restart-${status}-${kind}-continuation`),
+          messageId: MessageId.make(`${key}-continuation`),
           text: "Note: the T3 server restarted.",
           attachments: [],
           modelSelection,
