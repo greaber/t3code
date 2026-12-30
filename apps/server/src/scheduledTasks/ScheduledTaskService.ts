@@ -82,6 +82,7 @@ import {
 } from "./webhookDedupe.ts";
 import { describeFailedWebhookFilter, findFailedWebhookFilter } from "./webhookFilter.ts";
 import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
+import { formatGatedPrompt, ScheduledTaskGateRunner, type GateRunResult } from "./gateRunner.ts";
 import { withLocalTracing } from "@t3tools/shared/relayTracing";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -259,6 +260,13 @@ interface ScheduledTaskRow {
   readonly run_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
+  readonly gate_command?: string | null;
+  readonly gate_timeout_seconds?: number | null;
+  readonly gate_last_checked_at?: string | null;
+  readonly gate_last_outcome?: string | null;
+  readonly gate_last_exit_code?: number | null;
+  readonly gate_last_duration_ms?: number | null;
+  readonly gate_last_summary?: string | null;
 }
 
 interface WebhookDeliveryRow {
@@ -438,6 +446,25 @@ const decodeRow = Effect.fnUntraced(
     const webhook = schedule.type === "webhook" ? webhookEndpoint(row, origin) : undefined;
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
     const modelSelection = yield* decodeModelSelectionJson(row.model_selection_json);
+    const gate =
+      row.gate_command != null && row.gate_command.trim() !== ""
+        ? {
+            command: row.gate_command,
+            ...(row.gate_timeout_seconds == null
+              ? {}
+              : { timeoutSeconds: row.gate_timeout_seconds }),
+          }
+        : undefined;
+    const lastGateCheck =
+      row.gate_last_checked_at != null && row.gate_last_outcome != null
+        ? {
+            checkedAt: row.gate_last_checked_at,
+            outcome: row.gate_last_outcome,
+            exitCode: row.gate_last_exit_code ?? null,
+            durationMs: row.gate_last_duration_ms ?? 0,
+            summary: row.gate_last_summary ?? null,
+          }
+        : undefined;
     return yield* decodeTask({
       id: row.task_id,
       title: row.title,
@@ -460,6 +487,8 @@ const decodeRow = Effect.fnUntraced(
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
+      ...(gate === undefined ? {} : { gate }),
+      ...(lastGateCheck === undefined ? {} : { lastGateCheck }),
       ...(webhook === undefined ? {} : { webhook }),
     });
   },
@@ -523,7 +552,26 @@ export const layer = Layer.effect(
     const secretRequests = yield* SecretRequests.SecretRequests;
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
+    const gateRunner = yield* ScheduledTaskGateRunner;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+
+    // Fork-owned sidecar table so scheduled task gates never collide with upstream migration IDs.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_gates (
+        task_id TEXT PRIMARY KEY REFERENCES scheduled_tasks(task_id) ON DELETE CASCADE,
+        command TEXT NOT NULL,
+        timeout_seconds INTEGER,
+        last_checked_at TEXT,
+        last_outcome TEXT,
+        last_exit_code INTEGER,
+        last_duration_ms INTEGER,
+        last_summary TEXT
+      )
+    `.pipe(
+      Effect.mapError((cause) =>
+        taskError("Could not initialize scheduled task gates table.", { cause }),
+      ),
+    );
     // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
     // Checked at fire time too: rows saved before this fallback, or whose folder has
     // since stopped being a repository, still carry a worktree strategy. Selected tracked
@@ -578,33 +626,41 @@ export const layer = Layer.effect(
     const selectAllRows = () =>
       sql<ScheduledTaskRow>`
       SELECT
-        task_id,
-        title,
-        prompt,
-        enabled,
-        schedule_json,
-        project_id,
-        thread_id,
-        thread_mode,
-        workspace_strategy_json,
-        model_selection_json,
-        runtime_mode,
-        interaction_mode,
-        created_by,
-        creation_source,
-        created_at,
-        updated_at,
-        next_run_at,
-        last_run_at,
-        last_run_status,
-        last_run_error,
-        run_count,
-        webhook_token,
-        webhook_secret
-      FROM scheduled_tasks
+        t.task_id,
+        t.title,
+        t.prompt,
+        t.enabled,
+        t.schedule_json,
+        t.project_id,
+        t.thread_id,
+        t.thread_mode,
+        t.workspace_strategy_json,
+        t.model_selection_json,
+        t.runtime_mode,
+        t.interaction_mode,
+        t.created_by,
+        t.creation_source,
+        t.created_at,
+        t.updated_at,
+        t.next_run_at,
+        t.last_run_at,
+        t.last_run_status,
+        t.last_run_error,
+        t.run_count,
+        t.webhook_token,
+        t.webhook_secret,
+        g.command AS gate_command,
+        g.timeout_seconds AS gate_timeout_seconds,
+        g.last_checked_at AS gate_last_checked_at,
+        g.last_outcome AS gate_last_outcome,
+        g.last_exit_code AS gate_last_exit_code,
+        g.last_duration_ms AS gate_last_duration_ms,
+        g.last_summary AS gate_last_summary
+      FROM scheduled_tasks t
+      LEFT JOIN scheduled_task_gates g ON g.task_id = t.task_id
       -- Not updated_at: toggles, runs and edits rewrite it, and clients render
       -- this order as-is, so rows would move under the pointer.
-      ORDER BY created_at DESC, task_id ASC
+      ORDER BY t.created_at DESC, t.task_id ASC
     `.pipe(NodeSqliteClient.readOnly);
 
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* () {
@@ -620,31 +676,39 @@ export const layer = Layer.effect(
     const getRows = (id: ScheduledTaskId) =>
       sql<ScheduledTaskRow>`
       SELECT
-        task_id,
-        title,
-        prompt,
-        enabled,
-        schedule_json,
-        project_id,
-        thread_id,
-        thread_mode,
-        workspace_strategy_json,
-        model_selection_json,
-        runtime_mode,
-        interaction_mode,
-        created_by,
-        creation_source,
-        created_at,
-        updated_at,
-        next_run_at,
-        last_run_at,
-        last_run_status,
-        last_run_error,
-        run_count,
-        webhook_token,
-        webhook_secret
-      FROM scheduled_tasks
-      WHERE task_id = ${id}
+        t.task_id,
+        t.title,
+        t.prompt,
+        t.enabled,
+        t.schedule_json,
+        t.project_id,
+        t.thread_id,
+        t.thread_mode,
+        t.workspace_strategy_json,
+        t.model_selection_json,
+        t.runtime_mode,
+        t.interaction_mode,
+        t.created_by,
+        t.creation_source,
+        t.created_at,
+        t.updated_at,
+        t.next_run_at,
+        t.last_run_at,
+        t.last_run_status,
+        t.last_run_error,
+        t.run_count,
+        t.webhook_token,
+        t.webhook_secret,
+        g.command AS gate_command,
+        g.timeout_seconds AS gate_timeout_seconds,
+        g.last_checked_at AS gate_last_checked_at,
+        g.last_outcome AS gate_last_outcome,
+        g.last_exit_code AS gate_last_exit_code,
+        g.last_duration_ms AS gate_last_duration_ms,
+        g.last_summary AS gate_last_summary
+      FROM scheduled_tasks t
+      LEFT JOIN scheduled_task_gates g ON g.task_id = t.task_id
+      WHERE t.task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
 
     const findSnapshot = Effect.fn("ScheduledTaskService.findSnapshot")(function* (
@@ -707,8 +771,19 @@ export const layer = Layer.effect(
         readonly secret: string | null;
         readonly secretChanged: boolean;
       },
-    ) =>
-      sql<{ task_id: string }>`
+      gateChange:
+        | { readonly mode: "keep" }
+        | { readonly mode: "clear" }
+        | { readonly mode: "set"; readonly gate: NonNullable<ScheduledTask["gate"]> },
+    ) => {
+      const scheduleJson = JSON.stringify(task.schedule);
+      const workspaceStrategyJson = JSON.stringify(task.workspaceStrategy);
+      const modelSelectionJson = JSON.stringify(task.modelSelection);
+      const keptScheduleJson = keptSchedule === null ? null : JSON.stringify(keptSchedule);
+      return sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
           task_id,
           title,
@@ -739,12 +814,12 @@ export const layer = Layer.effect(
           ${task.title},
           ${task.prompt},
           ${task.enabled ? 1 : 0},
-          ${JSON.stringify(task.schedule)},
+          ${scheduleJson},
           ${task.projectId},
           ${task.threadId},
           ${scheduledTaskThreadMode(task)},
-          ${JSON.stringify(task.workspaceStrategy)},
-          ${JSON.stringify(task.modelSelection)},
+          ${workspaceStrategyJson},
+          ${modelSelectionJson},
           ${task.runtimeMode},
           ${task.interactionMode},
           ${task.createdBy},
@@ -786,7 +861,7 @@ export const layer = Layer.effect(
             WHEN ${keptSchedule === null ? 0 : 1} = 1
               AND scheduled_tasks.schedule_json IN (
                 excluded.schedule_json,
-                ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
+                ${keptScheduleJson}
               )
               AND scheduled_tasks.enabled = excluded.enabled
             THEN scheduled_tasks.next_run_at
@@ -810,26 +885,49 @@ export const layer = Layer.effect(
             AND scheduled_tasks.runtime_mode = ${expected?.task.runtimeMode ?? null}
           ))
         RETURNING task_id
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not save schedule task.", { taskId: task.id, cause }),
-        ),
-        Effect.flatMap((rows) =>
-          rows.length > 0
-            ? Effect.void
-            : taskError(
-                requireUnbound || expected !== null
-                  ? "Scheduled task was removed, bound to a thread or changed its target. Reload it before editing."
-                  : "Schedule task not found.",
-                { taskId: task.id },
-              ),
-        ),
-      );
+      `;
+            if (rows.length === 0) return false;
+            if (gateChange.mode === "clear") {
+              yield* sql`DELETE FROM scheduled_task_gates WHERE task_id = ${task.id}`;
+            } else if (gateChange.mode === "set") {
+              yield* sql`
+                INSERT INTO scheduled_task_gates (task_id, command, timeout_seconds)
+                VALUES (${task.id}, ${gateChange.gate.command}, ${gateChange.gate.timeoutSeconds ?? null})
+                ON CONFLICT (task_id) DO UPDATE SET
+                  command = excluded.command,
+                  timeout_seconds = excluded.timeout_seconds,
+                  last_checked_at = CASE WHEN scheduled_task_gates.command = excluded.command THEN scheduled_task_gates.last_checked_at ELSE NULL END,
+                  last_outcome = CASE WHEN scheduled_task_gates.command = excluded.command THEN scheduled_task_gates.last_outcome ELSE NULL END,
+                  last_exit_code = CASE WHEN scheduled_task_gates.command = excluded.command THEN scheduled_task_gates.last_exit_code ELSE NULL END,
+                  last_duration_ms = CASE WHEN scheduled_task_gates.command = excluded.command THEN scheduled_task_gates.last_duration_ms ELSE NULL END,
+                  last_summary = CASE WHEN scheduled_task_gates.command = excluded.command THEN scheduled_task_gates.last_summary ELSE NULL END
+              `;
+            }
+            return true;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not save schedule task.", { taskId: task.id, cause }),
+          ),
+          Effect.flatMap((saved) =>
+            saved
+              ? Effect.void
+              : taskError(
+                  requireUnbound || expected !== null
+                    ? "Scheduled task was removed, bound to a thread or changed its target. Reload it before editing."
+                    : "Schedule task not found.",
+                  { taskId: task.id },
+                ),
+          ),
+        );
+    };
 
     const deleteRow = (id: ScheduledTaskId) =>
       sql
         .withTransaction(
           sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
+            Effect.andThen(sql`DELETE FROM scheduled_task_gates WHERE task_id = ${id}`),
             Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
           ),
         )
@@ -1265,8 +1363,106 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
+        let prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
+
+        if (webhook === undefined && active.gate != null) {
+          const activeGate = active.gate;
+          const gateResult: GateRunResult = yield* gateRunner.run({
+            task: active,
+            gate: activeGate,
+          });
+          if (gateResult.outcome === "passed") {
+            const completedAt = yield* localNow;
+            const origin = yield* readWebhookOrigin;
+            const recordPassed = Effect.gen(function* () {
+              const [row] = yield* getRows(task.id);
+              const current = row === undefined ? null : yield* decodeRow(row, origin);
+              const scheduleSource = current ?? task;
+              const next = nextRunAt(
+                scheduleSource,
+                scheduleSource.schedule.type === "once"
+                  ? startedAt
+                  : trigger === "scheduled" && scheduleSource.schedule.type === "fixed_time"
+                    ? DateTime.max(completedAt, DateTime.add(startedAt, { hours: 1 }))
+                    : completedAt,
+              );
+              const completed: ScheduledTask = {
+                ...scheduleSource,
+                updatedAt: iso(completedAt),
+                lastRunAt: startedAtIso,
+                nextRunAt: next,
+                lastRunStatus: "succeeded",
+                lastRunError: null,
+                runCount: scheduleSource.runCount + 1,
+                lastGateCheck: {
+                  checkedAt: startedAtIso,
+                  outcome: "passed",
+                  exitCode: 0,
+                  durationMs: gateResult.durationMs,
+                  summary: gateResult.summary,
+                },
+              };
+              if (current === null) return { recorded: completed, written: false };
+              const written = yield* markCompleted({
+                id: task.id,
+                completedAtIso: completed.updatedAt,
+                nextRunAtIso: completed.nextRunAt,
+                status: "succeeded",
+                error: null,
+                startedAtIso,
+                pendingOutcome: null,
+              });
+              if (written) {
+                yield* sql`
+                  UPDATE scheduled_task_gates
+                  SET last_checked_at = ${startedAtIso},
+                      last_outcome = 'passed',
+                      last_exit_code = 0,
+                      last_duration_ms = ${gateResult.durationMs},
+                      last_summary = ${gateResult.summary}
+                  WHERE task_id = ${task.id} AND command = ${activeGate.command}
+                `;
+                const [updatedRow] = yield* getRows(task.id);
+                return {
+                  recorded:
+                    updatedRow === undefined ? completed : yield* decodeRow(updatedRow, origin),
+                  written: true,
+                };
+              }
+              return { recorded: current, written: false };
+            });
+            const { recorded, written } = yield* sql
+              .withTransaction(recordPassed)
+              .pipe(
+                Effect.mapError((cause) =>
+                  isScheduledTaskError(cause)
+                    ? cause
+                    : taskError("Could not record schedule task run.", { taskId: task.id, cause }),
+                ),
+              );
+            if (written) yield* notifyChanged;
+            return { task: recorded, threadId: null, dispatchFailed: false };
+          }
+          yield* sql`
+            UPDATE scheduled_task_gates
+            SET last_checked_at = ${startedAtIso},
+                last_outcome = ${gateResult.outcome},
+                last_exit_code = ${gateResult.exitCode},
+                last_duration_ms = ${gateResult.durationMs},
+                last_summary = ${gateResult.summary}
+            WHERE task_id = ${task.id}
+              AND command = ${activeGate.command}
+              AND EXISTS (
+                SELECT 1 FROM scheduled_tasks
+                WHERE task_id = ${task.id}
+                  AND last_run_status = 'running'
+                  AND last_run_at = ${startedAtIso}
+              )
+          `.pipe(Effect.asVoid, Effect.ignore);
+          yield* notifyChanged;
+          prompt = formatGatedPrompt(active.prompt, activeGate, gateResult);
+        }
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
@@ -1717,6 +1913,12 @@ export const layer = Layer.effect(
           input.id === undefined ? {} : { taskId: input.id },
         );
       }
+      if (input.schedule.type === "webhook" && input.gate != null) {
+        return yield* taskError(
+          "Webhook tasks cannot use a shell pre-check gate. Use webhook filters instead.",
+          input.id === undefined ? {} : { taskId: input.id },
+        );
+      }
       const now = yield* localNow;
       const uuid =
         input.commandId === undefined
@@ -1770,6 +1972,25 @@ export const layer = Layer.effect(
           ? managedRuntimeModeDenial(managedPolicy.summary, input.runtimeMode)
           : undefined;
       if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: id });
+      const effectiveGate =
+        input.schedule.type === "webhook"
+          ? null
+          : input.gate !== undefined
+            ? input.gate
+            : (existingTask?.gate ?? null);
+      const gateModeDenial =
+        input.enabled && effectiveGate !== null
+          ? managedRuntimeModeDenial(managedPolicy.summary, "full-access")
+          : undefined;
+      if (gateModeDenial !== undefined) return yield* taskError(gateModeDenial, { taskId: id });
+      const gateChange =
+        input.schedule.type === "webhook"
+          ? ({ mode: "clear" } as const)
+          : input.gate === undefined
+            ? ({ mode: "keep" } as const)
+            : input.gate === null
+              ? ({ mode: "clear" } as const)
+              : ({ mode: "set", gate: input.gate } as const);
       // Keep the existing next_run_at when the schedule itself is untouched:
       // editing a title or prompt must not postpone (or resurrect) a due
       // run — only schedule/enabled changes restart the clock.
@@ -1883,6 +2104,7 @@ export const layer = Layer.effect(
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
+        gateChange,
       );
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
@@ -1906,6 +2128,13 @@ export const layer = Layer.effect(
           : undefined;
       if (modeDenial !== undefined) {
         return yield* taskError(modeDenial, { taskId: input.id });
+      }
+      const gateModeDenial =
+        input.enabled && existing.gate != null
+          ? managedRuntimeModeDenial(managedPolicy.summary, "full-access")
+          : undefined;
+      if (gateModeDenial !== undefined) {
+        return yield* taskError(gateModeDenial, { taskId: input.id });
       }
       const now = yield* localNow;
       yield* requireFutureOnce(
@@ -1986,6 +2215,10 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             yield* sql`
             DELETE FROM scheduled_task_webhook_deliveries
+            WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
+          `;
+            yield* sql`
+            DELETE FROM scheduled_task_gates
             WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
           `;
             return yield* sql<{ task_id: ScheduledTaskId }>`

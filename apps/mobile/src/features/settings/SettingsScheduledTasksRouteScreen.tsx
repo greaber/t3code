@@ -16,8 +16,11 @@ import type {
   ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import {
+  DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   resolveEnvironmentMachineKind,
   scheduledTaskThreadMode,
   trimAsciiWhitespace,
@@ -82,6 +85,7 @@ import {
   changeDraftProject,
   editDraft,
   parseIntervalMinutes,
+  parseScheduledTaskGateDraft,
   scheduledTaskDefaultModel,
   scheduleFromDraft,
   unbindDraftFromThread,
@@ -805,6 +809,8 @@ function TaskForm({
     config?.environment.capabilities.oneTimeSchedules === true ||
     draft.task?.schedule.type === "once";
   const offersThreadModes = config?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersGates =
+    config?.environment.capabilities.scheduledTaskGates === true || draft.task?.gate != null;
   const save = async () => {
     const current = readEditor();
     if (!current || current.environmentId !== environmentId) return;
@@ -880,6 +886,17 @@ function TaskForm({
       Dialog.alert(gt("Project unavailable"), gt("Choose a project in this environment."));
       return;
     }
+    const parsedGate = offersGates ? parseScheduledTaskGateDraft(draft) : null;
+    if (offersGates && parsedGate === undefined) {
+      Dialog.alert(
+        gt("Invalid pre-check"),
+        gt("Enter a valid shell pre-check command and a timeout from {min} to {max} seconds.", {
+          min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+          max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+        }),
+      );
+      return;
+    }
     const input: ScheduledTaskUpsertInput = {
       ...(draft.task ? { id: draft.task.id, requireExisting: true } : {}),
       title: draft.title.trim(),
@@ -887,6 +904,7 @@ function TaskForm({
       projectId: draft.projectId,
       modelSelection: withImplicitFastModeSelection(draft.modelSelection, config?.providers ?? []),
       schedule,
+      ...(offersGates ? { gate: parsedGate } : {}),
       enabled: draft.enabled,
       threadId: draft.threadId,
       ...(draft.threadId === null && draft.task?.threadId != null ? { unbindThread: true } : {}),
@@ -1459,6 +1477,37 @@ function TaskForm({
               ) : null}
             </>
           )}
+          {offersGates && draft.schedule.mode !== "webhook" ? (
+            <>
+              <FormField
+                label={gt("Shell pre-check (optional)")}
+                value={draft.gateCommand}
+                placeholder={gt("e.g. ./scripts/check.sh")}
+                disabled={saving}
+                borderTop
+                onChange={(gateCommand) => setDraft((current) => ({ ...current, gateCommand }))}
+              />
+              <Text className="px-4 pb-3 text-sm text-foreground-muted">
+                <T>
+                  Runs before each tick without model tokens. Exit 0 skips the agent turn; non-zero,
+                  error, or timeout wakes the agent with the output.
+                </T>
+              </Text>
+              {draft.gateCommand.trim().length > 0 ? (
+                <FormField
+                  label={gt("Pre-check timeout (seconds, 1–300)")}
+                  value={draft.gateTimeoutSeconds}
+                  placeholder={String(DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)}
+                  keyboardType="number-pad"
+                  disabled={saving}
+                  borderTop
+                  onChange={(gateTimeoutSeconds) =>
+                    setDraft((current) => ({ ...current, gateTimeoutSeconds }))
+                  }
+                />
+              ) : null}
+            </>
+          ) : null}
           <View className="min-h-14 flex-row items-center gap-3 border-t border-border-subtle px-4 py-3">
             <Text textRole="body" className="min-w-0 flex-1 text-foreground">
               {gt("Enabled", { $context: "switch label, whether the task runs" })}
@@ -1722,6 +1771,12 @@ function EnvironmentTasks({
                   <T>
                     Last run failed: <Var>{task.lastRunError}</Var>
                   </T>
+                </Text>
+              ) : task.lastGateCheck?.outcome === "passed" &&
+                task.lastRunAt !== null &&
+                task.lastGateCheck.checkedAt === task.lastRunAt ? (
+                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                  <T>Last pre-check passed (agent skipped)</T>
                 </Text>
               ) : null}
             </Pressable>

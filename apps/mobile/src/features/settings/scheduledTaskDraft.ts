@@ -1,17 +1,23 @@
-import { isWebhookDedupeTemplate, scheduledTaskThreadMode } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  isWebhookDedupeTemplate,
+  scheduledTaskThreadMode,
+} from "@t3tools/contracts";
 import type {
   ModelSelection,
   ServerConfig,
   ProjectId,
   RuntimeMode,
   ScheduledTask,
+  ScheduledTaskGate,
   ScheduledTaskThreadMode,
   ScheduledTaskUpsertSchedule,
   ScheduledTaskWebhookSignature,
   ThreadId,
 } from "@t3tools/contracts";
-
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
@@ -214,7 +220,29 @@ export type ScheduledTaskDraft = {
   readonly enabled: boolean;
   readonly startFromOrigin: boolean;
   readonly runtimeMode: RuntimeMode;
+  readonly gateCommand: string;
+  readonly gateTimeoutSeconds: string;
 };
+
+export function parseScheduledTaskGateDraft(
+  draft: Pick<ScheduledTaskDraft, "schedule" | "gateCommand" | "gateTimeoutSeconds">,
+): ScheduledTaskGate | null | undefined {
+  if (draft.schedule.mode === "webhook") return null;
+  const command = draft.gateCommand.trim();
+  if (command.length === 0) return null;
+  if (command.length > MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS) return undefined;
+  const rawTimeout = draft.gateTimeoutSeconds.trim();
+  if (rawTimeout.length === 0) return { command };
+  const parsed = Number(rawTimeout);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
+    parsed > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS
+  ) {
+    return undefined;
+  }
+  return { command, timeoutSeconds: parsed };
+}
 
 function draftSignature(draft: ScheduledTaskDraft): string {
   return JSON.stringify([
@@ -244,6 +272,8 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.enabled,
     draft.startFromOrigin,
     draft.runtimeMode,
+    draft.gateCommand,
+    draft.gateTimeoutSeconds,
   ]);
 }
 
@@ -306,6 +336,8 @@ export function createDraft(
     enabled: true,
     startFromOrigin: true,
     runtimeMode: "full-access",
+    gateCommand: "",
+    gateTimeoutSeconds: "",
   };
 }
 
@@ -332,5 +364,7 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
         ? (task.workspaceStrategy.startFromOrigin ?? false)
         : true,
     runtimeMode: task.runtimeMode,
+    gateCommand: task.gate?.command ?? "",
+    gateTimeoutSeconds: task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
   };
 }

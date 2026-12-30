@@ -317,8 +317,11 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     boundThreadId: task.threadId,
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     schedule: task.schedule,
+    ...(task.gate == null ? {} : { gate: task.gate }),
     nextRunAt: task.nextRunAt,
+    lastRunAt: task.lastRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.lastGateCheck == null ? {} : { lastGateCheck: task.lastGateCheck }),
     ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
       ? {}
       : { webhookUrl: task.webhook.url }),
@@ -2521,6 +2524,10 @@ const make = Effect.gen(function* () {
   const scheduledTaskRunModes = Effect.fn("OrchestratorMcpService.scheduledTaskRunModes")(
     function* (task: ScheduledTask) {
       const modes = [{ runtimeMode: task.runtimeMode, interactionMode: task.interactionMode }];
+      // A shell gate runs unattended commands on the host, so changing or deleting a gated task requires full-access.
+      if (task.gate != null) {
+        modes.push({ runtimeMode: "full-access", interactionMode: task.interactionMode });
+      }
       if (task.threadId === null) return modes;
       const bound = yield* threadManagement
         .getThreadShell(task.threadId)
@@ -2664,6 +2671,9 @@ const make = Effect.gen(function* () {
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
+      if (input.gate != null) {
+        yield* resolveRuntimeMode(limits.runtimeMode, "full-access");
+      }
       const bindToCurrentThread =
         input.bindToCurrentThread ??
         (parent !== undefined && parent.thread.projectId === projectId);
@@ -2703,6 +2713,7 @@ const make = Effect.gen(function* () {
         prompt: input.prompt,
         enabled: input.enabled ?? true,
         schedule: input.schedule,
+        ...(input.gate === undefined ? {} : { gate: input.gate }),
         projectId,
         threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
         threadMode: input.freshSession
@@ -2787,6 +2798,9 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        if (input.gate != null) {
+          yield* resolveRuntimeMode(limits.runtimeMode, "full-access");
+        }
         if (
           input.bindToCurrentThread === true &&
           (parent === undefined || parent.thread.projectId !== existing.projectId)
@@ -2828,6 +2842,7 @@ const make = Effect.gen(function* () {
           prompt: input.prompt ?? existing.prompt,
           enabled: input.enabled ?? existing.enabled,
           schedule: input.schedule ?? existing.schedule,
+          ...(input.gate === undefined ? {} : { gate: input.gate }),
           projectId: existing.projectId,
           threadId,
           threadMode:
