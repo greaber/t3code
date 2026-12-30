@@ -205,7 +205,12 @@ const make = Effect.gen(function* () {
             ? target.node_id
             : undefined);
         if (nodeId) {
-          const registered = yield* Effect.isSuccess(watch("node", nodeId, scope.thread.threadId));
+          const registered = yield* watch("node", nodeId, scope.thread.threadId).pipe(
+            Effect.tapError((cause) =>
+              Effect.logWarning("Could not save T3 Link wake notice", cause),
+            ),
+            Effect.isSuccess,
+          );
           return yield* waitingForNode(nodeId, refusedNode !== undefined, registered);
         }
       }

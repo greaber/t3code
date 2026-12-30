@@ -64,6 +64,7 @@ const threadFamilyRead = {
 const state = vi.hoisted(() => ({
   connected: true,
   tasksLoaded: true,
+  scheduledTaskGates: false,
   remove: vi.fn(),
   tasks: [] as ScheduledTask[],
   secondary: false,
@@ -89,6 +90,7 @@ function setup() {
   initializeI18n(() => {});
   state.connected = true;
   state.tasksLoaded = true;
+  state.scheduledTaskGates = false;
   state.remove.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
   state.tasks = [task];
   state.secondary = false;
@@ -118,7 +120,15 @@ function environment() {
     entry: { target: { _tag: "PrimaryConnectionTarget" } },
     connection: { phase: state.connected ? "connected" : "disconnected" },
     serverConfig: state.connected
-      ? { environment: { platform: "linux", capabilities: { oneTimeSchedules: true } } }
+      ? {
+          environment: {
+            platform: "linux",
+            capabilities: {
+              oneTimeSchedules: true,
+              ...(state.scheduledTaskGates ? { scheduledTaskGates: true } : {}),
+            },
+          },
+        }
       : null,
   };
 }
@@ -510,5 +520,50 @@ describe("ScheduledTasksSettings", () => {
 
     await expect.element(dialog).toHaveAttribute("data-open");
     await expect.element(name).toHaveValue("My draft");
+  });
+
+  it("shows gate status on gated tasks and submits edited shell pre-check fields", async () => {
+    setupEffortTask();
+    state.scheduledTaskGates = true;
+    state.tasks = [
+      {
+        ...task,
+        lastRunAt: "2026-12-30T06:00:00.000Z",
+        lastRunStatus: "succeeded",
+        runCount: 3,
+        gate: { command: "./check-ci.sh", timeoutSeconds: 45 },
+        lastGateCheck: {
+          checkedAt: "2026-12-30T06:00:00.000Z",
+          outcome: "passed",
+          exitCode: 0,
+          durationMs: 210,
+          summary: "All checks green",
+        },
+      },
+    ];
+    await using screen = await render(<ScheduledTasksSettings />);
+    await expect.element(screen.getByText("Gate passed")).toBeVisible();
+    await expect.element(screen.getByText("All checks green")).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Actions for Review issues" }));
+    await userEvent.click(page.getByRole("menuitem", { name: "Edit", exact: true }));
+    const dialog = page.getByRole("dialog");
+    const gateCommand = dialog.getByLabelText("Shell pre-check", { exact: false });
+    const gateTimeout = dialog.getByLabelText("Pre-check timeout", { exact: false });
+    await expect.element(gateCommand).toHaveValue("./check-ci.sh");
+    await expect.element(gateTimeout).toHaveValue(45);
+
+    await userEvent.fill(gateCommand, "./check-v2.sh");
+    await userEvent.fill(gateTimeout, "90");
+    await userEvent.click(dialog.getByRole("button", { name: "Save task" }));
+
+    await vi.waitFor(() =>
+      expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
+        environmentId,
+        input: expect.objectContaining({
+          gate: { command: "./check-v2.sh", timeoutSeconds: 90 },
+        }),
+      }),
+    );
   });
 });

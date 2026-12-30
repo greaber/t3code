@@ -38,8 +38,11 @@ import {
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import {
+  DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MIN_SCHEDULED_TASK_INTERVAL_MS,
   ProviderInstanceId,
   resolveEnvironmentMachineKind,
@@ -97,7 +100,11 @@ import { settingsScopeEnvironmentLabel, settingsScopeEnvironmentLabels } from ".
 import {
   WEBHOOK_SIGNATURE_DEFAULTS,
   changeDraftProject,
+  gateDraftChanged,
+  gateOutcomeLabel,
+  isLastRunGateSkipped,
   moveDraftToThread,
+  parseGateDraft,
   scheduleDraftErrors,
   scheduledTaskDestinationThreads,
   toDateTimeLocalValue,
@@ -215,6 +222,10 @@ const EMPTY_DRAFT: DraftState = {
   coalesceWindowSeconds: "",
   filters: [],
   savedFilters: [],
+  gateCommand: "",
+  gateTimeoutSeconds: "",
+  savedGateCommand: "",
+  savedGateTimeoutSeconds: "",
 };
 
 function WebhookFiltersField({
@@ -893,14 +904,43 @@ function ScheduledTaskRow({
             )}
           </span>
           {task.lastRunStatus !== "never" ? (
-            <Badge variant={statusVariant(task.lastRunStatus)}>
-              {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
+            isLastRunGateSkipped(task) ? (
+              <Badge variant="success">
+                <T>Gate passed</T>
+              </Badge>
+            ) : (
+              <Badge variant={statusVariant(task.lastRunStatus)}>
+                {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
+              </Badge>
+            )
+          ) : task.gate != null ? (
+            <Badge variant="outline">
+              <T>Pre-check</T>
+            </Badge>
+          ) : null}
+          {task.lastGateCheck != null &&
+          task.lastGateCheck.outcome !== "passed" &&
+          task.lastGateCheck.checkedAt === task.lastRunAt ? (
+            <Badge variant="warning">
+              {gateOutcomeLabel(task.lastGateCheck.outcome, messages)}
             </Badge>
           ) : null}
           {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
           ) : null}
-          {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
+          {task.lastRunError ? (
+            <span className="text-destructive">{task.lastRunError}</span>
+          ) : task.lastGateCheck != null &&
+            task.lastGateCheck.checkedAt === task.lastRunAt &&
+            task.lastGateCheck.summary ? (
+            <span className="max-w-xs truncate text-muted-foreground">
+              {task.lastGateCheck.summary}
+            </span>
+          ) : isLastRunGateSkipped(task) ? (
+            <span className="text-muted-foreground">
+              <T>Skipped agent turn</T>
+            </span>
+          ) : null}
         </div>
       }
       control={
@@ -1516,6 +1556,9 @@ function ScheduledTaskEditorForm({
     task?.schedule.type === "once";
   const offersThreadModes =
     environment?.serverConfig?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersGates =
+    environment?.serverConfig?.environment.capabilities.scheduledTaskGates === true ||
+    task?.gate != null;
   const connected =
     environment?.connection.phase === "connected" && environment.serverConfig !== null;
   const tasksQuery = useEnvironmentQuery(
@@ -1696,6 +1739,22 @@ function ScheduledTaskEditorForm({
       );
       return;
     }
+    const wantsGate = draft.scheduleMode !== "webhook" && draft.gateCommand.trim().length > 0;
+    if (wantsGate && !offersGates) {
+      reportFailure(
+        gt("Pre-check is not available here"),
+        gt(
+          "This environment runs an older T3 Code. Update it to use a shell pre-check, or clear the pre-check command.",
+        ),
+      );
+      return;
+    }
+    const sendGate = offersGates && gateDraftChanged(draft);
+    const parsedGate = sendGate ? parseGateDraft(draft, m) : { gate: null };
+    if ("error" in parsedGate) {
+      reportFailure(parsedGate.error.title, parsedGate.error.description);
+      return;
+    }
     const workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy =
       draft.workspaceMode === "root"
         ? { type: "root" }
@@ -1712,6 +1771,7 @@ function ScheduledTaskEditorForm({
       prompt: draft.prompt.trim(),
       enabled: draft.enabled,
       schedule,
+      ...(sendGate ? { gate: parsedGate.gate } : {}),
       projectId: selectedProjectId as ProjectId,
       threadId: draft.threadId ? (draft.threadId as ThreadId) : null,
       ...(draft.threadId === "" && draft.savedThreadId !== "" ? { unbindThread: true } : {}),
@@ -1971,6 +2031,57 @@ function ScheduledTaskEditorForm({
               }
             />
           </Field>
+
+          {(offersGates || draft.gateCommand.trim().length > 0) &&
+          draft.scheduleMode !== "webhook" ? (
+            <div className="space-y-3">
+              <Field
+                label={gt("Shell pre-check")}
+                hint={gt("optional")}
+                htmlFor="scheduled-task-gate-command"
+              >
+                <Textarea
+                  id="scheduled-task-gate-command"
+                  className="max-h-40 overflow-y-auto"
+                  placeholder={gt("e.g. ./scripts/check.sh")}
+                  value={draft.gateCommand}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, gateCommand: event.target.value }))
+                  }
+                />
+                <p className="text-xs text-muted-foreground">
+                  <T>
+                    Runs directly before each tick without using model tokens. Exit 0 skips the
+                    agent turn; non-zero, error, or timeout wakes the agent with the captured
+                    output.
+                  </T>
+                </p>
+              </Field>
+              {draft.gateCommand.trim().length > 0 ? (
+                <Field
+                  label={gt("Pre-check timeout")}
+                  hint={gt("seconds, 1–300")}
+                  htmlFor="scheduled-task-gate-timeout"
+                >
+                  <Input
+                    id="scheduled-task-gate-timeout"
+                    type="number"
+                    nativeInput
+                    min={MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS}
+                    max={MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS}
+                    placeholder={String(DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)}
+                    value={draft.gateTimeoutSeconds}
+                    onChange={(event) =>
+                      setDraft((current) => ({
+                        ...current,
+                        gateTimeoutSeconds: event.target.value,
+                      }))
+                    }
+                  />
+                </Field>
+              ) : null}
+            </div>
+          ) : null}
 
           <Field label={gt("Model")}>
             <div className="flex flex-wrap items-center gap-1.5">

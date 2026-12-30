@@ -236,6 +236,7 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
     link: Schema.optional(Schema.String),
     lastRunStatus: ScheduledTask.fields.lastRunStatus,
     lastRunError: ScheduledTask.fields.lastRunError,
+    lastGateCheck: ScheduledTask.fields.lastGateCheck,
     runCount: NonNegativeInt,
     nextRunAt: ScheduledTask.fields.nextRunAt,
   }),

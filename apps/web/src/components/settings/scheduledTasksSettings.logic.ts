@@ -3,10 +3,15 @@ import * as Schema from "effect/Schema";
 import { isListedThreadLineage, isWebhookDedupeTemplate } from "@t3tools/contracts";
 import {
   EnvironmentId,
+  MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   type ProjectId,
   ScheduledTaskId,
   type ScheduledTask,
+  type ScheduledTaskGate,
+  type ScheduledTaskGateOutcome,
   type ScheduledTaskSchedule,
   type ScheduledTaskThreadMode,
   type ScheduledTaskUpsertSchedule,
@@ -162,6 +167,105 @@ export interface DraftState {
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
+  readonly gateCommand: string;
+  readonly gateTimeoutSeconds: string;
+  readonly savedGateCommand: string;
+  readonly savedGateTimeoutSeconds: string;
+}
+
+export function gateDraftChanged(
+  draft: Pick<
+    DraftState,
+    | "editingId"
+    | "scheduleMode"
+    | "gateCommand"
+    | "gateTimeoutSeconds"
+    | "savedGateCommand"
+    | "savedGateTimeoutSeconds"
+  >,
+): boolean {
+  if (draft.editingId === null) {
+    return draft.scheduleMode !== "webhook" && draft.gateCommand.trim().length > 0;
+  }
+  if (draft.scheduleMode === "webhook") {
+    return draft.savedGateCommand.trim().length > 0;
+  }
+  const currentCommand = draft.gateCommand.trim();
+  const savedCommand = draft.savedGateCommand.trim();
+  if (currentCommand !== savedCommand) return true;
+  if (currentCommand === "") return false;
+  return draft.gateTimeoutSeconds.trim() !== draft.savedGateTimeoutSeconds.trim();
+}
+
+const GATE_OUTCOME_LABELS: Record<ScheduledTaskGateOutcome, string> = {
+  passed: msg("Gate passed"),
+  failed: msg("Gate failed"),
+  timed_out: msg("Gate timed out"),
+  error: msg("Gate error"),
+};
+
+export function gateOutcomeLabel(
+  outcome: ScheduledTaskGateOutcome,
+  resolve: MessageResolver = m,
+): string {
+  return resolve(GATE_OUTCOME_LABELS[outcome]);
+}
+
+export function isLastRunGateSkipped(
+  task: Pick<ScheduledTask, "lastRunAt" | "lastGateCheck">,
+): boolean {
+  return (
+    task.lastGateCheck != null &&
+    task.lastGateCheck.outcome === "passed" &&
+    task.lastRunAt !== null &&
+    task.lastGateCheck.checkedAt === task.lastRunAt
+  );
+}
+
+export function parseGateDraft(
+  draft: Pick<DraftState, "scheduleMode" | "gateCommand" | "gateTimeoutSeconds">,
+  resolve: MessageResolver = m,
+):
+  | { readonly gate: ScheduledTaskGate | null }
+  | { readonly error: { readonly title: string; readonly description: string } } {
+  if (draft.scheduleMode === "webhook") return { gate: null };
+  const command = draft.gateCommand.trim();
+  if (command.length === 0) return { gate: null };
+  if (command.length > MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS) {
+    return {
+      error: {
+        title: resolve(msg("Invalid pre-check")),
+        description: resolve(
+          msg("Shell pre-check command must be at most {max} characters.", {
+            max: MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS,
+          }),
+        ),
+      },
+    };
+  }
+  const rawTimeout = draft.gateTimeoutSeconds.trim();
+  if (rawTimeout.length === 0) {
+    return { gate: { command } };
+  }
+  const parsed = Number(rawTimeout);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
+    parsed > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS
+  ) {
+    return {
+      error: {
+        title: resolve(msg("Invalid pre-check timeout")),
+        description: resolve(
+          msg("Enter whole seconds from {min} to {max}, or leave it blank.", {
+            min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+            max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+          }),
+        ),
+      },
+    };
+  }
+  return { gate: { command, timeoutSeconds: parsed } };
 }
 
 export const WEBHOOK_SIGNATURE_DEFAULTS = {
@@ -376,6 +480,11 @@ export function taskToDraft(task: ScheduledTask): DraftState {
         : "",
     filters,
     savedFilters: filters,
+    gateCommand: task.gate?.command ?? "",
+    gateTimeoutSeconds: task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
+    savedGateCommand: task.gate?.command ?? "",
+    savedGateTimeoutSeconds:
+      task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
   };
 }
 

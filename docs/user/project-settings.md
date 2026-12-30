@@ -58,6 +58,7 @@ Enable **Settings → Source control & issues → Automatically pull** to fast-f
 Create and manage scheduled tasks in **Settings → Scheduled tasks** (web, desktop, and mobile).
 
 - **Schedules**: Recurring fixed-time schedules use the target environment's time zone. **Once** uses your local time zone (runs on reconnect if offline).
+- **Shell pre-check**: Optionally set a shell command (and 1–300s timeout, default 60s) on non-webhook tasks to run directly on the target environment before waking an agent. Exit `0` skips the agent turn without consuming model tokens; any non-zero exit, error, or timeout wakes the agent with the captured output attached.
 - **Destination**: Choose **New thread each run**, **One thread (continue conversation)**, or **One thread (fresh session each run)**. Deleting a target thread deletes tasks bound to it; archiving a target thread causes runs to fail (settle it instead).
 - **Controls**: Edit, pause, resume, run now (except webhook tasks), or delete from the list.
 

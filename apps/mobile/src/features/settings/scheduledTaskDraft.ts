@@ -1,17 +1,23 @@
-import { isWebhookDedupeTemplate, scheduledTaskThreadMode } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  isWebhookDedupeTemplate,
+  scheduledTaskThreadMode,
+} from "@t3tools/contracts";
 import type {
   ModelSelection,
   ServerConfig,
   ProjectId,
   RuntimeMode,
   ScheduledTask,
+  ScheduledTaskGate,
   ScheduledTaskThreadMode,
   ScheduledTaskUpsertSchedule,
   ScheduledTaskWebhookSignature,
   ThreadId,
 } from "@t3tools/contracts";
-
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
@@ -214,7 +220,55 @@ export type ScheduledTaskDraft = {
   readonly enabled: boolean;
   readonly startFromOrigin: boolean;
   readonly runtimeMode: RuntimeMode;
+  readonly gateCommand: string;
+  readonly gateTimeoutSeconds: string;
+  readonly savedGateCommand: string;
+  readonly savedGateTimeoutSeconds: string;
 };
+
+export function gateDraftChanged(
+  draft: Pick<
+    ScheduledTaskDraft,
+    | "task"
+    | "schedule"
+    | "gateCommand"
+    | "gateTimeoutSeconds"
+    | "savedGateCommand"
+    | "savedGateTimeoutSeconds"
+  >,
+): boolean {
+  if (draft.task === null) {
+    return draft.schedule.mode !== "webhook" && draft.gateCommand.trim().length > 0;
+  }
+  if (draft.schedule.mode === "webhook") {
+    return draft.savedGateCommand.trim().length > 0;
+  }
+  const currentCommand = draft.gateCommand.trim();
+  const savedCommand = draft.savedGateCommand.trim();
+  if (currentCommand !== savedCommand) return true;
+  if (currentCommand === "") return false;
+  return draft.gateTimeoutSeconds.trim() !== draft.savedGateTimeoutSeconds.trim();
+}
+
+export function parseScheduledTaskGateDraft(
+  draft: Pick<ScheduledTaskDraft, "schedule" | "gateCommand" | "gateTimeoutSeconds">,
+): ScheduledTaskGate | null | undefined {
+  if (draft.schedule.mode === "webhook") return null;
+  const command = draft.gateCommand.trim();
+  if (command.length === 0) return null;
+  if (command.length > MAX_SCHEDULED_TASK_GATE_COMMAND_CHARS) return undefined;
+  const rawTimeout = draft.gateTimeoutSeconds.trim();
+  if (rawTimeout.length === 0) return { command };
+  const parsed = Number(rawTimeout);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
+    parsed > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS
+  ) {
+    return undefined;
+  }
+  return { command, timeoutSeconds: parsed };
+}
 
 function draftSignature(draft: ScheduledTaskDraft): string {
   return JSON.stringify([
@@ -244,6 +298,8 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.enabled,
     draft.startFromOrigin,
     draft.runtimeMode,
+    draft.gateCommand.trim(),
+    draft.gateCommand.trim() === "" ? "" : draft.gateTimeoutSeconds.trim(),
   ]);
 }
 
@@ -306,6 +362,10 @@ export function createDraft(
     enabled: true,
     startFromOrigin: true,
     runtimeMode: "full-access",
+    gateCommand: "",
+    gateTimeoutSeconds: "",
+    savedGateCommand: "",
+    savedGateTimeoutSeconds: "",
   };
 }
 
@@ -332,5 +392,10 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
         ? (task.workspaceStrategy.startFromOrigin ?? false)
         : true,
     runtimeMode: task.runtimeMode,
+    gateCommand: task.gate?.command ?? "",
+    gateTimeoutSeconds: task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
+    savedGateCommand: task.gate?.command ?? "",
+    savedGateTimeoutSeconds:
+      task.gate?.timeoutSeconds == null ? "" : String(task.gate.timeoutSeconds),
   };
 }

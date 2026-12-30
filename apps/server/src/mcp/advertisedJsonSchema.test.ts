@@ -86,6 +86,16 @@ it("advertises a plain scheduled model target with its provider options", () => 
   const tool = OrchestratorToolkit.tools.schedule_task;
   expect(advertisedOptions(tool, ["target"])).not.toHaveProperty("allOf");
   expect(advertisedOptions(tool, ["target", "options"])).toMatchObject(optionObjectMap);
+  const gate = advertisedOptions(tool, ["gate"]);
+  expect(gate).toMatchObject({
+    type: "object",
+    properties: {
+      command: { type: "string" },
+      timeoutSeconds: { type: "integer" },
+    },
+    required: ["command"],
+  });
+  expect(gate).not.toHaveProperty("anyOf");
 });
 
 it("advertises target.options and modelSelection.options as an object map, not an array-or-object union", () => {
