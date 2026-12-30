@@ -10,12 +10,33 @@ import {
   chooseSetupSpeechModel,
   recommendSpeechModels,
   decodeSpeechPcmRequest,
+  decodeSpeechWav,
   encodeSpeechPcmRequest,
+  encodeSpeechWav,
   resolveSpeechVocabulary,
   speechModelDownloadPercent,
 } from "./speech.ts";
 
 const isSpeechTranscriptionOptions = Schema.is(SpeechTranscriptionOptions);
+
+describe("recorder WAVs", () => {
+  it("reads just the supplied view, including both PCM extremes", () => {
+    const samples = new Float32Array([-1, -0.5, 0, 1]);
+    const wav = new Uint8Array(encodeSpeechWav(samples));
+    const buffer = new Uint8Array(wav.length + 2);
+    buffer.set(wav, 1);
+    expect(decodeSpeechWav(buffer.subarray(1, -1))).toEqual(samples);
+  });
+
+  it("rejects empty or incomplete data and different sample rates", () => {
+    expect(decodeSpeechWav(new Uint8Array(encodeSpeechWav(new Float32Array())))).toBeUndefined();
+    const wav = new Uint8Array(encodeSpeechWav(new Float32Array([0, 1])));
+    expect(decodeSpeechWav(wav.subarray(0, -1))).toBeUndefined();
+    expect(decodeSpeechWav(wav.subarray(0, -2))).toBeUndefined();
+    new DataView(wav.buffer).setUint32(24, 48_000, true);
+    expect(decodeSpeechWav(wav)).toBeUndefined();
+  });
+});
 
 describe("speechModelDownloadPercent", () => {
   it.each([

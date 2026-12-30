@@ -681,13 +681,22 @@ describe("ThreadTitleRegenerationService", () => {
       Effect.gen(function* () {
         const started = yield* Deferred.make<void>();
         const transcript = "Fix search freezing on long addresses";
-        const transcribe = vi.fn((pcm: Uint8Array) =>
-          SpeechService.decodeSpeechPcm(pcm)[0] === 0
-            ? Effect.succeed(transcript)
-            : Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
-        );
+        const busy = yield* Deferred.make<void>();
+        const transcribe = vi
+          .fn<SpeechService.SpeechService["Service"]["transcribe"]>((pcm) =>
+            SpeechService.decodeSpeechPcm(pcm)[0] === 0
+              ? Effect.succeed(transcript)
+              : Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+          )
+          .mockImplementationOnce(() =>
+            Deferred.succeed(busy, undefined).pipe(
+              Effect.andThen(
+                Effect.fail(new SpeechService.SpeechBusyError({ operation: "transcription" })),
+              ),
+            ),
+          );
         const harness = makeHarness({
-          transcribe,
+          transcribe: (...args) => Effect.suspend(() => transcribe(...args)),
           generateTitle: () =>
             Effect.fail(
               new TextGenerationError({ operation: "generateThreadTitle", detail: "Timed out" }),
@@ -719,9 +728,12 @@ describe("ThreadTitleRegenerationService", () => {
               kind: { type: "initial", messageId: MessageId.make("timeout:message") },
             }),
           );
+          yield* Deferred.await(busy);
+          yield* TestClock.adjust("1 second");
+          assert.equal(transcribe.mock.calls.length, 2);
           yield* Deferred.await(started);
           yield* TestClock.adjust("1 minute");
-          assert.equal(transcribe.mock.calls.length, 2);
+          assert.equal(transcribe.mock.calls.length, 3);
           assert.equal(harness.generateThreadTitle.mock.calls.length, 3);
           yield* Fiber.join(fiber);
           for (const [call] of harness.generateThreadTitle.mock.calls) {

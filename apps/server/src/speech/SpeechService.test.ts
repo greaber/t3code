@@ -714,6 +714,35 @@ it.effect("releases a failed stream start without waiting for its socket scope t
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
+it.effect.each(["stream", "batch"] as const)(
+  "gives %s dictation priority over background transcription",
+  (kind) =>
+    Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      const started = Promise.withResolvers<void>();
+      native.transcribe.mockImplementationOnce(() => {
+        started.resolve();
+        return new Promise(() => {});
+      });
+      const options = DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS;
+      const background = yield* speech
+        .transcribe(pcm(), options, "background")
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Effect.promise(() => started.promise);
+      expect(download).not.toHaveBeenCalled();
+      const competing = yield* speech.transcribe(pcm(), options, "background").pipe(Effect.flip);
+      expect(competing._tag).toBe("SpeechBusyError");
+      const text =
+        kind === "stream"
+          ? yield* (yield* speech.startStream(options)).finish
+          : yield* speech.transcribe(pcm(), options);
+      expect(text).toBe("hello");
+      const interrupted = yield* Fiber.join(background);
+      expect(Result.isFailure(interrupted) && interrupted.failure._tag).toBe("SpeechBusyError");
+      expect(native.dispose).toHaveBeenCalledOnce();
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
 it.effect("closes its scope without waiting for hung native inference", () =>
   Effect.gen(function* () {
     const started = Promise.withResolvers<void>();

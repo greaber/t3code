@@ -112,14 +112,29 @@ const make = Effect.gen(function* () {
         size > SPEECH_WAV_HEADER_BYTES + SpeechService.MAX_SPEECH_BYTES / 2
       )
         return "";
-      const bytes = yield* file.readAlloc(size);
-      if (Option.isNone(bytes) || bytes.value.length !== size) return "";
-      const samples = decodeSpeechWav(bytes.value);
+      const bytes = new Uint8Array(size);
+      for (let offset = 0; offset < size;) {
+        const read = yield* file.read(bytes.subarray(offset));
+        if (read === 0) return "";
+        offset += read;
+      }
+      const samples = decodeSpeechWav(bytes);
       if (!samples) return "";
-      return (yield* speech.transcribe(new Uint8Array(samples.buffer), {
-        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-        speechCustomWords,
-      })).trim();
+      return (yield* speech
+        .transcribe(
+          new Uint8Array(samples.buffer),
+          {
+            ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+            speechCustomWords,
+          },
+          "background",
+        )
+        .pipe(
+          Effect.retry({
+            while: (error) => error._tag === "SpeechBusyError",
+            schedule: Schedule.spaced("1 second"),
+          }),
+        )).trim();
     },
     Effect.scoped,
     Effect.orElseSucceed(() => ""),
