@@ -614,7 +614,7 @@ describe("ThreadTitleRegenerationService", () => {
           kind: { type: "regenerate" },
         });
         assert.equal(
-          harness.generateThreadTitle.mock.calls[1]?.[0].message,
+          harness.generateThreadTitle.mock.calls[1]?.[0]?.message,
           `USER:\n${transcript}`,
         );
       }).pipe(Effect.provide(harness.layer));
@@ -685,9 +685,9 @@ describe("ThreadTitleRegenerationService", () => {
           assert.equal(transcribe.mock.calls.length, 1);
           assert.equal(harness.generateThreadTitle.mock.calls.length, 2);
           for (const [call] of harness.generateThreadTitle.mock.calls) {
-            assert.equal(call.message, expected);
+            assert.equal(call?.message, expected);
             assert.deepEqual(
-              call.attachments,
+              call?.attachments,
               transcript === null ? attachments : attachments.slice(1),
             );
           }
