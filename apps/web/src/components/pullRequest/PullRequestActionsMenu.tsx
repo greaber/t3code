@@ -455,9 +455,6 @@ export function PullRequestActionsMenu({
         >
           <LinkIcon className="size-3.5" />
           <T>Copy link</T>
-          <MenuShortcut>
-            {shortcutLabelForCommand(keybindings, "thread.copyReference")}
-          </MenuShortcut>
         </MenuItem>
         <MenuItem
           onClick={() =>

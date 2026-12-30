@@ -27,10 +27,10 @@ In the model picker, use `Left`/`Shift+Tab` to move to the provider list, `Right
 
 ## Copy pull request and thread references
 
-- `mod+shift+c`: Copies the open PR's URL (or copies a thread chip link when no PR is open).
-- `mod+shift+k`: Copies the open PR's `#number`.
+- `mod+shift+c` copies the current thread, even with a PR open. Paste it into a composer to see the thread title.
+- `mod+shift+k` copies the open PR's `#number`. To copy its URL, choose **Copy link** in the PR panel or **Copy PR link** in the command palette.
 
-Remap under **Copy Link or Thread** and **Copy Number** in **Settings → Keybindings**.
+Remap these shortcuts under **Copy thread** and **Copy Number** in **Settings → Keybindings**.
 
 ## Find
 

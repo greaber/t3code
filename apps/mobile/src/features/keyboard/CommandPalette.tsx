@@ -408,7 +408,7 @@ export function CommandPalette(props: {
         ["files", gt("Go to file"), ["open", "files", "browse", "search"]],
         ["terminal", gt("Open terminal"), ["shell", "console"]],
         ["review", gt("Review changes"), ["diff", "git", "pull request"]],
-        ["copyThreadReference", gt("Copy PR link or thread"), ["reference", "clipboard"]],
+        ["copyThreadReference", gt("Copy thread"), ["reference", "clipboard"]],
       ] as const;
       actions.push(
         ...threadActions.map(([command, title, searchTerms]) => ({
