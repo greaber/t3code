@@ -1,7 +1,5 @@
 import {
-  CommandId,
   type EnvironmentId,
-  MessageId,
   OrchestratorMcpFailure,
   type OrchestratorMcpEnvironmentLinksResult,
   OrchestratorMcpThreadInterruptInput,
@@ -12,19 +10,15 @@ import {
   OrchestratorMcpThreadWaitResult,
   type PeerLinkError,
   RuntimeMode,
-  type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as EffectScope from "effect/Scope";
 import type * as Tool from "effect/ai/Tool";
 import * as HttpClient from "effect/http/HttpClient";
 
@@ -37,10 +31,12 @@ import * as ClusterMirrorFallback from "./ClusterMirrorFallback.ts";
 import * as ClusterPeerLinks from "./ClusterPeerLinks.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
+import * as PeerReconnect from "./PeerReconnect.ts";
 
 // Match local waits: return before MCP client timeouts and T3 Connect's ~100 s idle drop.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 45_000;
+const isNodeExecError = Schema.is(ClusterPeerLinks.ClusterNodeExecError);
 
 type Scope = McpInvocationContext.McpInvocationScope;
 
@@ -65,6 +61,10 @@ export class PeerForwarding extends Context.Service<
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
+    readonly execNode: (
+      scope: Scope,
+      input: ClusterPeerLinks.ClusterNodeExecInput,
+    ) => Effect.Effect<ClusterPeerLinks.ClusterNodeExecResult, OrchestratorMcpFailure>;
     /** Live reads only. A mirror may still show an earlier reply or queue state. */
     readonly readThread: (
       scope: Scope,
@@ -124,83 +124,64 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
 });
 
 export const ENVIRONMENT_LINKS_GUIDANCE =
-  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links.";
+  "localLabel names this machine and may differ from its hostname. For local work, omit environmentId. For another machine, call t3_environment_link with its environmentId if expired, or a hint from the user's words if missing from links. For shell work on a T3 Link node, use t3_node_exec even when asleep. It waits for command access independently of the remote T3 server.";
+
+export const waitingForEnvironment = (error: OrchestratorMcpFailure) =>
+  new OrchestratorMcpFailure({
+    code: error.code,
+    message: `${error.message} This thread gets a message when it answers again. That waits for the remote T3 server. End your turn without retrying or polling.`,
+  });
 
 const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const links = yield* PeerLinks.PeerLinks;
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const random = yield* SecureRandom.SecureRandom;
+  const watch = yield* PeerReconnect.make;
   const maybeHttpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
-  // Reconnect watchers live as long as this service.
-  const watchers = yield* EffectScope.Scope;
-
-  /** Threads to wake once each unreachable environment answers; one watcher per environment. */
-  const waiting = new Map<EnvironmentId, Set<ThreadId>>();
-
-  const wake = Effect.fn("PeerForwarding.wake")(function* (
-    threadId: ThreadId,
-    environmentId: EnvironmentId,
-    outcome: Result.Result<{ readonly label: string }, { readonly message: string }>,
-  ) {
-    const shell = yield* threads.getThreadShell(threadId);
-    if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) return;
-    const id = yield* random.uuidV4();
-    const reached = Result.isSuccess(outcome);
-    yield* threads.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make(`command:peer-reconnect:${id}`),
-      threadId,
-      messageId: MessageId.make(`message:peer-reconnect:${id}`),
-      text: reached
-        ? `${outcome.success.label} (environmentId ${environmentId}) answers again. Carry on with what you were doing there; retry a call that failed with the same clientRequestId.`
-        : `Stopped waiting for environmentId ${environmentId}: ${outcome.failure.message}`,
-      notification: {
-        source: { kind: "background_task" },
-        outcome: reached ? "completed" : "failed",
-        summary: reached
-          ? `${outcome.success.label} is back`
-          : `Stopped waiting for a linked environment`,
-      },
-      attachments: [],
-      dispatchMode: { type: "queue_after_active" },
-      createdBy: "agent",
-      creationSource: "server",
-    });
-  });
-
-  /** Wakes `threadId` when `environmentId` answers again, or when waiting can no longer help. */
-  const wakeOnReconnect = (environmentId: EnvironmentId, threadId: ThreadId) =>
-    Effect.suspend(() => {
-      const already = waiting.get(environmentId);
-      if (already !== undefined) {
-        already.add(threadId);
-        return Effect.void;
+  const execNode: PeerForwarding["Service"]["execNode"] = Effect.fn("PeerForwarding.execNode")(
+    function* (scope, input) {
+      const origin = ClusterPeerLinks.resolveClusterHubUrl();
+      if (origin === null || Option.isNone(maybeHttpClient)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "t3-link cluster hub is not configured (set T3CODE_CLUSTER_HUB_URL).",
+        });
       }
-      const waiters = new Set([threadId]);
-      waiting.set(environmentId, waiters);
-      return links.whenReachable(environmentId).pipe(
-        Effect.result,
-        Effect.flatMap((outcome) => {
-          // Taken in the same step that ends the watch, so no thread is left behind.
-          waiting.delete(environmentId);
-          return Effect.forEach(
-            waiters,
-            (waiter) =>
-              wake(waiter, environmentId, outcome).pipe(Effect.ignoreCause({ log: true })),
-            { discard: true },
-          );
-        }),
-        Effect.ensuring(
-          Effect.sync(() => {
-            if (waiting.get(environmentId) === waiters) waiting.delete(environmentId);
-          }),
-        ),
-        Effect.forkIn(watchers),
-        Effect.asVoid,
+      const result = yield* Effect.result(
+        ClusterPeerLinks.runClusterNodeExec(maybeHttpClient.value, origin, input),
       );
-    });
+      if (result._tag === "Success") return result.success;
+      const error = result.failure;
+      // Only the hub's pre-dispatch refusal proves that no command reached the node.
+      const nodeId =
+        isNodeExecError(error) && error.status === 503
+          ? /^node '([^']+)' is currently asleep$/u.exec(error.detail)?.[1]
+          : undefined;
+      if (nodeId && scope.thread) {
+        // The hub uses the same refusal for an unmatched selector. A catalog outage can recover.
+        const catalog = yield* ClusterPeerLinks.listClusterNodes(
+          maybeHttpClient.value,
+          origin,
+        ).pipe(Effect.option);
+        if (Option.isSome(catalog) && !catalog.value.some((node) => node.node_id === nodeId)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "No T3 Link node matched that target. The command was not sent.",
+          });
+        }
+        yield* watch("node", nodeId, scope.thread.threadId).pipe(Effect.mapError(unavailable));
+        return yield* new OrchestratorMcpFailure({
+          code: "environment_unreachable",
+          message: `T3 Link node ${nodeId} is asleep. The command was not sent or queued. This thread gets a message when the node is online for commands. End your turn without polling.`,
+        });
+      }
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    },
+  );
 
   /**
    * The caller's own limits and thread, which travel with every forwarded call: the peer sees only the
@@ -423,15 +404,9 @@ const make = Effect.gen(function* () {
       Effect.catchIf(
         (error) => error.code === "environment_unreachable" && threadId !== undefined,
         (error) =>
-          wakeOnReconnect(environmentId, threadId!).pipe(
-            Effect.andThen(
-              Effect.fail(
-                new OrchestratorMcpFailure({
-                  code: error.code,
-                  message: `${error.message} It may be asleep or offline. This thread gets a message when it answers again, so end your turn instead of retrying or polling.`,
-                }),
-              ),
-            ),
+          watch("environment", environmentId, threadId!).pipe(
+            Effect.mapError(unavailable),
+            Effect.andThen(Effect.fail(waitingForEnvironment(error))),
           ),
       ),
     );
@@ -460,6 +435,7 @@ const make = Effect.gen(function* () {
 
   return PeerForwarding.of({
     call,
+    execNode,
     readThread,
     interruptThread,
     waitForThread,

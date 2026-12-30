@@ -1,10 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import {
   CALM_HOST_PRESSURE,
   DEFAULT_SERVER_SETTINGS,
   DeviceOperationError,
   EnvironmentId,
+  type OrchestrationV2ServerCommand,
   type Project,
   ProjectId,
   ProviderInstanceId,
@@ -19,6 +20,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
@@ -30,6 +35,8 @@ import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import { descriptorOf, layerLinkingEnvironment } from "../../../peer/PeerLinks.testkit.ts";
 import * as Projects from "../../../project/ProjectService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
@@ -46,6 +53,7 @@ const projectId = ProjectId.make("project:preferences");
 const layerEnvironment = (overrides: {
   readonly configure?: DeviceService.DeviceService["Service"]["configure"];
   readonly getThreadShell: ThreadManagement.ThreadManagementService["Service"]["getThreadShell"];
+  readonly dispatch?: ThreadManagement.ThreadManagementService["Service"]["dispatch"];
   readonly updateSettings?: Settings.ServerSettingsService["Service"]["updateSettings"];
   readonly updateProjectMcpServer?: Settings.ServerSettingsService["Service"]["updateProjectMcpServer"];
   readonly consumeSecret?: SecretRequests.SecretRequests["Service"]["consume"];
@@ -53,6 +61,7 @@ const layerEnvironment = (overrides: {
 }) =>
   Layer.mergeAll(
     ThreadCommandExecutor.layer,
+    Layer.mock(PeerForwarding.PeerForwarding)({}),
     NodeServices.layer,
     Layer.mock(Keybindings.Keybindings)({}),
     Layer.mock(DeviceService.DeviceService)(
@@ -72,6 +81,7 @@ const layerEnvironment = (overrides: {
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: overrides.getThreadShell,
+      ...(overrides.dispatch ? { dispatch: overrides.dispatch } : {}),
     }),
     Layer.mock(Environment.ServerEnvironment)({
       getDescriptor: Effect.succeed({
@@ -162,6 +172,123 @@ it.effect.each(["t3_environment_preferences_update", "t3_settings"] as const)(
         ),
       );
     }),
+);
+
+it.effect("after restart, a command wakes on the link alone and a session still waits for T3", () =>
+  Effect.gen(function* () {
+    const remote = descriptorOf("environment:mac", "Laptop");
+    const messages = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+    let online = false;
+    let hosted = false;
+    let acknowledge = false;
+    let refusal = "Lost response";
+    let commands = 0;
+    vi.stubEnv("T3CODE_CLUSTER_HUB_URL", "http://127.0.0.1:4480");
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const path = new URL(input instanceof Request ? input.url : input).pathname;
+      if (path === "/_cluster/exec") {
+        commands++;
+        return new Response(refusal, { status: 503 });
+      }
+      if (path === "/_cluster/nodes") {
+        return Response.json({
+          nodes: [
+            {
+              node_id: "mac",
+              environment_id: remote.environmentId,
+              label: remote.label,
+              status: online ? "online" : "asleep",
+              exec_enabled: true,
+              last_seen_unix_ms: 1,
+            },
+          ],
+        });
+      }
+      if (path === "/nodes/mac/.well-known/t3/environment" && hosted) return Response.json(remote);
+      return new Response("No local server", { status: 502 });
+    });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }),
+    );
+    const linking = yield* Layer.build(
+      layerLinkingEnvironment(descriptorOf(environmentId, "Here")),
+    );
+    const forwarding = PeerForwarding.layer.pipe(
+      Layer.provideMerge(Layer.succeedContext(linking)),
+      Layer.provideMerge(FetchHttpClient.layer),
+      Layer.provideMerge(
+        layerEnvironment({
+          getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+          dispatch: (command) =>
+            Queue.offer(messages, command).pipe(
+              Effect.andThen(
+                acknowledge
+                  ? Effect.succeed({ sequence: 0, storedEvents: [] } as never)
+                  : Effect.never,
+              ),
+            ),
+        }),
+      ),
+      Layer.fresh,
+    );
+    const server = McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+      Layer.provideMerge(forwarding),
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* EnvironmentToolkit;
+      const sql = yield* SqlClient.SqlClient;
+      for (const target of ["mac", "missing"]) {
+        refusal = target === "mac" ? "Lost response" : "node 'missing' is currently asleep";
+        const failed = yield* toolkit
+          .handle("t3_node_exec", { target, command: ["false"] })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(failed.at(-1)?.result).toMatchObject({ code: "orchestration_error" });
+      }
+      expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
+      refusal = "node 'mac' is currently asleep";
+      for (const target of [remote.environmentId, "mac"]) {
+        const reply = yield* toolkit
+          .handle("t3_node_exec", { target, command: ["false"] })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(reply.at(-1)?.result).toMatchObject({ code: "environment_unreachable" });
+      }
+      const read = yield* toolkit
+        .handle("t3_environment_read", { environmentId: remote.environmentId })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      expect(read.at(-1)?.result).toMatchObject({ code: "environment_unreachable" });
+      expect(yield* sql`SELECT kind, target FROM peer_reconnect_waits ORDER BY kind`).toEqual([
+        { kind: "environment", target: remote.environmentId },
+        { kind: "node", target: "mac" },
+      ]);
+    }).pipe(Effect.provide(server), Effect.scoped);
+    expect(yield* Queue.size(messages)).toBe(0);
+    online = true;
+    // Stop after dispatch but before its acknowledgement. The retry must use the same receipt.
+    const sent = yield* Queue.take(messages).pipe(Effect.provide(server), Effect.scoped);
+    expect(sent).toMatchObject({ threadId, text: expect.stringContaining("t3_node_exec") });
+    acknowledge = true;
+    online = false;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* Queue.take(messages)).toEqual(sent);
+      online = true;
+      yield* TestClock.adjust("10 seconds");
+      expect(yield* Queue.size(messages)).toBe(0);
+      hosted = true;
+      yield* TestClock.adjust("2 minutes");
+      expect(yield* Queue.take(messages)).toMatchObject({
+        threadId,
+        text: expect.stringContaining("answers again"),
+      });
+      yield* TestClock.adjust("2 minutes");
+      expect(yield* sql`SELECT * FROM peer_reconnect_waits`).toEqual([]);
+      expect(yield* Queue.size(messages)).toBe(0);
+      expect(commands).toBe(4);
+    }).pipe(Effect.provide(server), Effect.scoped);
+  }).pipe(Effect.scoped),
 );
 
 it.effect("t3_environment_read tells agents how loaded the machine is", () =>

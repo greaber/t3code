@@ -26,6 +26,7 @@ const ClusterNodeRow = Schema.Struct({
   label: Schema.String,
   environment_id: Schema.NullOr(Schema.String),
   status: Schema.Literals(["online", "asleep"]),
+  exec_enabled: Schema.optionalKey(Schema.Boolean),
   last_seen_unix_ms: Schema.Number,
 });
 
@@ -155,52 +156,12 @@ export const runClusterNodeExec = Effect.fn("ClusterPeerLinks.runClusterNodeExec
   } satisfies ClusterNodeExecResult;
 });
 
-/**
- * Queries the local `t3-link` daemon's `/_cluster/nodes` catalog and projects every other
- * node into a non-expiring `full-access` peer entry routed through `/nodes/<node_id>`.
- */
-export const listClusterPeers = Effect.fn("ClusterPeerLinks.listClusterPeers")(
-  function* (
-    httpClient: HttpClient.HttpClient,
-    selfEnvironmentId: EnvironmentId,
-    hubOrigin: string,
-  ) {
+export const listClusterNodes = Effect.fn("ClusterPeerLinks.listClusterNodes")(
+  function* (httpClient: HttpClient.HttpClient, hubOrigin: string) {
     const response = yield* httpClient
       .get(`${hubOrigin}/_cluster/nodes`)
       .pipe(Effect.flatMap(HttpClientResponse.filterStatus((status) => status === 200)));
-    const text = yield* response.text;
-    const parsed = yield* decodeClusterNodes(text);
-    const now = yield* DateTime.now;
-    const expiresAt = DateTime.add(now, { years: CLUSTER_LINK_TTL_YEARS });
-    const results: Array<DiscoveredClusterPeer> = [];
-    for (const node of parsed.nodes) {
-      if (node.environment_id === null || node.environment_id === selfEnvironmentId) continue;
-      const decodedEnvId = decodeEnvironmentId(node.environment_id);
-      if (decodedEnvId._tag === "None") continue;
-      const url = `${hubOrigin}/nodes/${encodeURIComponent(node.node_id)}`;
-      const lastSeen =
-        node.last_seen_unix_ms > 0 ? DateTime.makeUnsafe(node.last_seen_unix_ms) : now;
-      const link: PeerLink = {
-        environmentId: decodedEnvId.value,
-        label: node.label,
-        urls: [url],
-        access: "full-access",
-        linkedAt: lastSeen,
-        expiresAt,
-        lastReachedAt: node.status === "online" ? now : lastSeen,
-        lastError: node.status === "asleep" ? "Node is asleep" : null,
-      };
-      results.push({
-        nodeId: node.node_id,
-        url,
-        link,
-        summary: {
-          ...link,
-          status: node.status === "online" ? "reachable" : "unreachable",
-        },
-      });
-    }
-    return results;
+    return (yield* decodeClusterNodes(yield* response.text)).nodes;
   },
   Effect.timeout(CLUSTER_QUERY_TIMEOUT),
   Effect.mapError(
@@ -211,3 +172,42 @@ export const listClusterPeers = Effect.fn("ClusterPeerLinks.listClusterPeers")(
       }),
   ),
 );
+
+/** Project the other nodes with a T3 environment into links routed through `/nodes/<node_id>`. */
+export const listClusterPeers = Effect.fn("ClusterPeerLinks.listClusterPeers")(function* (
+  httpClient: HttpClient.HttpClient,
+  selfEnvironmentId: EnvironmentId,
+  hubOrigin: string,
+) {
+  const nodes = yield* listClusterNodes(httpClient, hubOrigin);
+  const now = yield* DateTime.now;
+  const expiresAt = DateTime.add(now, { years: CLUSTER_LINK_TTL_YEARS });
+  const results: Array<DiscoveredClusterPeer> = [];
+  for (const node of nodes) {
+    if (node.environment_id === null || node.environment_id === selfEnvironmentId) continue;
+    const decodedEnvId = decodeEnvironmentId(node.environment_id);
+    if (decodedEnvId._tag === "None") continue;
+    const url = `${hubOrigin}/nodes/${encodeURIComponent(node.node_id)}`;
+    const lastSeen = node.last_seen_unix_ms > 0 ? DateTime.makeUnsafe(node.last_seen_unix_ms) : now;
+    const link: PeerLink = {
+      environmentId: decodedEnvId.value,
+      label: node.label,
+      urls: [url],
+      access: "full-access",
+      linkedAt: lastSeen,
+      expiresAt,
+      lastReachedAt: node.status === "online" ? now : lastSeen,
+      lastError: node.status === "asleep" ? "Node is asleep" : null,
+    };
+    results.push({
+      nodeId: node.node_id,
+      url,
+      link,
+      summary: {
+        ...link,
+        status: node.status === "online" ? "reachable" : "unreachable",
+      },
+    });
+  }
+  return results;
+});

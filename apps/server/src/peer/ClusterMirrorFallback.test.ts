@@ -25,6 +25,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { tryReadFromClusterMirror } from "./ClusterMirrorFallback.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
 const targetEnvId = EnvironmentId.make("08c4b573-ec94-48b7-a573-ed2cfafc2d2c");
@@ -323,6 +324,7 @@ describe("ClusterMirrorFallback", () => {
         Effect.scoped,
         Effect.provide(
           PeerForwarding.layer.pipe(
+            Layer.provide(Sqlite.layerMemory),
             Layer.provide(NodeCrypto.layer),
             Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
             Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.succeed(true) })),

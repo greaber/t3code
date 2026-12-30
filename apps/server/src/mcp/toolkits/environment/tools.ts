@@ -20,6 +20,7 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import * as Keybindings from "../../../keybindings.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
+import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -184,8 +185,9 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
 }).annotate(Tool.Destructive, true);
 const NodeExecTool = Tool.make("t3_node_exec", {
   ...shared,
+  dependencies: [...shared.dependencies, PeerForwarding.PeerForwarding],
   description:
-    "Run on a t3-link node by id, environmentId or tag (tag:gpu). Needs full-access/default, T3CODE_CLUSTER_HUB_URL and target exec_enabled.",
+    "Run via T3 Link by node id, environmentId or tag (tag:gpu). Needs full-access/default, T3CODE_CLUSTER_HUB_URL and target exec_enabled. Asleep nodes trigger a wake notice without replay.",
   parameters: Schema.Struct({
     target: TrimmedNonEmptyString,
     command: Schema.NonEmptyArray(Schema.String),

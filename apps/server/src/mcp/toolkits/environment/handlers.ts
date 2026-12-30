@@ -10,10 +10,8 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as HttpClient from "effect/http/HttpClient";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
-import * as ClusterPeerLinks from "../../../peer/ClusterPeerLinks.ts";
+import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as Project from "../../../project/ProjectService.ts";
@@ -385,31 +383,10 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         : executor.withLock(scope.thread.threadId, update);
     }),
   ),
-  t3_node_exec: McpToolAccess.writesEnvironment(({ target, command, cwd, timeoutSecs }, check) =>
+  t3_node_exec: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
-      yield* check;
-      const hubOrigin = ClusterPeerLinks.resolveClusterHubUrl();
-      if (hubOrigin === null) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: "t3-link cluster hub is not configured (set T3CODE_CLUSTER_HUB_URL).",
-        });
-      }
-      const httpClient = yield* HttpClient.HttpClient;
-      return yield* ClusterPeerLinks.runClusterNodeExec(httpClient, hubOrigin, {
-        target,
-        command,
-        cwd,
-        timeoutSecs,
-      }).pipe(
-        Effect.mapError(
-          (error) =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: error instanceof Error ? error.message : String(error),
-            }),
-        ),
-      );
-    }).pipe(Effect.provide(FetchHttpClient.layer)),
+      const { scope } = yield* check;
+      return yield* (yield* PeerForwarding.PeerForwarding).execNode(scope, input);
+    }),
   ),
 });
