@@ -52,14 +52,15 @@ export class PeerForwarding extends Context.Service<
     /**
      * Runs `tool` in the linked environment `environmentId` with `params`. A
      * `t3_thread_wait` goes in pieces short enough to survive any route. When
-     * the environment does not answer, the calling thread gets a message once
-     * it answers again.
+     * the environment does not answer, notify its caller on reconnect. A
+     * probe only checks which machine owns a thread and must not wake anyone.
      */
     readonly call: <T extends Tool.Any>(
       scope: Scope,
       tool: T,
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
+      intent?: "requested" | "probe",
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
     readonly execNode: (
       scope: Scope,
@@ -373,7 +374,13 @@ const make = Effect.gen(function* () {
       : undefined;
   };
 
-  const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params) => {
+  const call: PeerForwarding["Service"]["call"] = (
+    scope,
+    tool,
+    environmentId,
+    params,
+    intent = "requested",
+  ) => {
     const forwardTool = (
       args: unknown,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> =>
@@ -399,7 +406,7 @@ const make = Effect.gen(function* () {
       : newest === undefined
         ? forwardTool(params)
         : readNewestOrRetry(forwardTool, newest, params);
-    const threadId = scope.thread?.threadId;
+    const threadId = intent === "requested" ? scope.thread?.threadId : undefined;
     return Effect.andThen(requireEnabled, forwarded).pipe(
       Effect.catchIf(
         (error) => error.code === "environment_unreachable" && threadId !== undefined,

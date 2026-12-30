@@ -504,10 +504,16 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
                     reachable,
                     (link) =>
                       forwarding.value
-                        .call(scope, tool, link.environmentId, {
-                          ...params,
-                          environmentId: link.environmentId,
-                        })
+                        .call(
+                          scope,
+                          tool,
+                          link.environmentId,
+                          {
+                            ...params,
+                            environmentId: link.environmentId,
+                          },
+                          "probe",
+                        )
                         .pipe(
                           Effect.map((result) => Option.some({ link, result })),
                           Effect.orElseSucceed(() => Option.none()),
