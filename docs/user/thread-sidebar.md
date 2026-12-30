@@ -88,7 +88,7 @@ The summary reads the latest completed reply. Agents can use the Markdown headin
 ## Find and reference work
 
 - **Command palette** (`Cmd/Ctrl+K`): Searches threads across connected environments by title, branch, PR, project, and message contents (use `"exact phrase"` for exact matches; the palette shows the best few message matches). Sidebar search (web/desktop) and thread list search (mobile; `Cmd+K` on iPad with a keyboard) list every match, with **Search older messages** to load earlier history (up to 2,000 threads with matching messages).
-- **Copy reference**: Copies the linked PR URL if one exists, otherwise a thread link that pastes into any composer as a thread chip. Use **Copy → Thread** (or **Copy thread** on mobile) to force a thread link, or **Thread ID** for scripts and the `t3` CLI.
+- **Copy → Thread** (or **Copy thread** on mobile) copies a link that pastes into a composer as a chip with the thread title. Press `Cmd/Ctrl+Shift+C` to copy the current thread even when it has a linked PR. Use **Thread ID** for scripts and the `t3` CLI.
 
 ## Usage limits, subagents, and thread details
 
