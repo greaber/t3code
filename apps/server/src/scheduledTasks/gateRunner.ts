@@ -257,10 +257,12 @@ export function formatGatedPrompt(
         `${stderrTruncated ? "Stderr (truncated):" : "Stderr:"}\n${fencedBlock(stderrText)}`,
       );
     }
-    if (stdoutText.length === 0 && stderrText.length === 0 && result.errorMessage === null) {
-      sections.push(
-        hasCapturedOutput ? "Output: (omitted due to prompt length limit)" : "Output: (empty)",
-      );
+    if (stdoutText.length === 0 && stderrText.length === 0) {
+      if (hasCapturedOutput) {
+        sections.push("Output: (omitted due to prompt length limit)");
+      } else if (result.errorMessage === null) {
+        sections.push("Output: (empty)");
+      }
     }
     return sections.join("\n\n");
   };

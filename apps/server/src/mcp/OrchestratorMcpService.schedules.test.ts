@@ -131,8 +131,22 @@ it.effect(
         schedule: { type: "fixed_time", timeOfDay: "07:00" },
         gate: { command: "check.sh", timeoutSeconds: 45 },
         bindToCurrentThread: false,
+        clientRequestId: "gated-schedule-retry-key",
       });
       expect(created.gate).toEqual({ command: "check.sh", timeoutSeconds: 45 });
+
+      // Retrying the same gated schedule_task call with the same clientRequestId succeeds idempotently.
+      const replayed = yield* mcp.scheduleTask(client, {
+        projectId,
+        title: "Gated check",
+        prompt: "Fix broken check.",
+        schedule: { type: "fixed_time", timeOfDay: "07:00" },
+        gate: { command: "check.sh", timeoutSeconds: 45 },
+        bindToCurrentThread: false,
+        clientRequestId: "gated-schedule-retry-key",
+      });
+      expect(replayed.scheduledTaskId).toBe(created.scheduledTaskId);
+      expect(replayed.gate).toEqual({ command: "check.sh", timeoutSeconds: 45 });
 
       const listed = yield* mcp.listScheduledTasks(client, {
         projectId,

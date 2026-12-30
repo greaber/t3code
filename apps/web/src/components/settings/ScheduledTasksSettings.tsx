@@ -2032,7 +2032,8 @@ function ScheduledTaskEditorForm({
             />
           </Field>
 
-          {offersGates && draft.scheduleMode !== "webhook" ? (
+          {(offersGates || draft.gateCommand.trim().length > 0) &&
+          draft.scheduleMode !== "webhook" ? (
             <div className="space-y-3">
               <Field
                 label={gt("Shell pre-check")}

@@ -1491,7 +1491,8 @@ function TaskForm({
               ) : null}
             </>
           )}
-          {offersGates && draft.schedule.mode !== "webhook" ? (
+          {(offersGates || draft.gateCommand.trim().length > 0) &&
+          draft.schedule.mode !== "webhook" ? (
             <>
               <FormField
                 label={gt("Shell pre-check (optional)")}

@@ -301,6 +301,21 @@ it("appends neutralized diagnostics after the prompt and stays within PROVIDER_S
   expect(atLimit).toContain("Output: (omitted due to prompt length limit)");
   expect(atLimit).not.toContain("Output: (empty)");
 
+  const timedOutAtLimit = GateRunner.formatGatedPrompt(maxPrompt, gate, {
+    outcome: "timed_out",
+    exitCode: null,
+    durationMs: 30_000,
+    stdout: "partial timeout output",
+    stderr: "",
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    errorMessage: "Pre-check timed out after 30s.",
+    summary: "Timed out after 30s",
+  });
+  expect(timedOutAtLimit.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+  expect(timedOutAtLimit).toContain("[Scheduled task pre-check timed out after 30s]");
+  expect(timedOutAtLimit).toContain("Output: (omitted due to prompt length limit)");
+
   const nearLimit = "P".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 500);
   const trimmed = GateRunner.formatGatedPrompt(nearLimit, gate, {
     outcome: "failed",
