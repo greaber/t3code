@@ -45,15 +45,12 @@ export function threadChipCopyTarget(
   };
 }
 
-export function resolveThreadReferenceCopyTarget(
+export function resolvePullRequestCopyTarget(
   input: {
-    readonly threadRef: ScopedThreadRef;
-    readonly title: string;
     /** Undefined means no PR panel; null means its URL is not available yet. */
     readonly openPanelPullRequestUrl?: string | null | undefined;
     readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink> | undefined;
     readonly linkedPullRequestUrl?: string | null;
-    readonly hostedAppUrl?: string;
   },
   resolve: MFunctionType = mFallback,
 ): ThreadReferenceCopyTarget | null {
@@ -71,5 +68,5 @@ export function resolveThreadReferenceCopyTarget(
         successTitle: resolve(msg("PR link copied")),
         failureTitle: resolve(msg("Failed to copy PR link")),
       }
-    : threadChipCopyTarget(input.threadRef, input.title, input.hostedAppUrl, resolve);
+    : null;
 }
