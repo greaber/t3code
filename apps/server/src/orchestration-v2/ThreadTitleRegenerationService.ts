@@ -32,6 +32,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SpeechService from "../speech/SpeechService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -124,14 +125,13 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => ""),
   );
 
-  const withSpeech = Effect.fn("ThreadTitleRegenerationService.withSpeech")(
+  const transcribeRecordings = Effect.fn("ThreadTitleRegenerationService.transcribeRecordings")(
     function* (
-      message: OrchestrationV2ConversationMessage,
+      attachments: ReadonlyArray<ChatAttachment>,
       words: SpeechCustomWords,
-      cache: Map<string, string>,
+      transcripts: Map<string, string>,
     ) {
-      const remaining = new Map<string, string>();
-      for (const attachment of message.attachments) {
+      for (const attachment of attachments) {
         // Android uses recording.wav and the web composer adds a timestamp.
         if (
           attachment.type !== "file" ||
@@ -139,39 +139,44 @@ const make = Effect.gen(function* () {
           !/^recording(?:-\d+)?\.wav$/.test(attachment.name)
         )
           continue;
-        const text = cache.get(attachment.id) ?? (yield* transcribe(attachment, words));
-        cache.set(attachment.id, text);
-        if (text) remaining.set(attachment.id, text);
+        const text = yield* transcribe(attachment, words);
+        if (text) transcripts.set(attachment.id, text);
       }
-      if (!remaining.size) return message;
-      const attachments = message.attachments.filter((attachment) => !remaining.has(attachment.id));
-      const refs = new Map<string, string>();
-      for (const record of message.context?.records ?? []) {
-        if (
-          record.kind === "file" &&
-          "attachmentId" in record &&
-          remaining.has(record.attachmentId)
-        )
-          refs.set(record.contextId, record.attachmentId);
-      }
-      const typed = isAttachmentOnlyBootstrapPrompt(message.text)
-        ? ""
-        : replaceComposerContextReferences(message.text, (ref) => {
-            const id = refs.get(ref.contextId);
-            if (id === undefined) return ref.source;
-            const text = remaining.get(id);
-            remaining.delete(id);
-            return text ?? "";
-          }).trim();
-      return {
-        ...message,
-        text: [typed, ...remaining.values()].filter(Boolean).join("\n"),
-        attachments,
-      };
     },
-    Effect.timeout("45 seconds"),
-    (effect, message) => effect.pipe(Effect.orElseSucceed(() => message)),
+    Effect.timeoutOption("45 seconds"),
   );
+
+  const withSpeech = (
+    message: OrchestrationV2ConversationMessage,
+    transcripts: ReadonlyMap<string, string>,
+  ) => {
+    const remaining = new Map<string, string>();
+    for (const attachment of message.attachments) {
+      const text = transcripts.get(attachment.id);
+      if (text) remaining.set(attachment.id, text);
+    }
+    if (!remaining.size) return message;
+    const attachments = message.attachments.filter((attachment) => !remaining.has(attachment.id));
+    const refs = new Map<string, string>();
+    for (const record of message.context?.records ?? []) {
+      if (record.kind === "file" && "attachmentId" in record && remaining.has(record.attachmentId))
+        refs.set(record.contextId, record.attachmentId);
+    }
+    const typed = isAttachmentOnlyBootstrapPrompt(message.text)
+      ? ""
+      : replaceComposerContextReferences(message.text, (ref) => {
+          const id = refs.get(ref.contextId);
+          if (id === undefined) return ref.source;
+          const text = remaining.get(id);
+          remaining.delete(id);
+          return text ?? "";
+        }).trim();
+    return {
+      ...message,
+      text: [typed, ...remaining.values()].filter(Boolean).join("\n"),
+      attachments,
+    };
+  };
 
   const complete = (input: {
     readonly threadId: ThreadId;
@@ -244,8 +249,7 @@ const make = Effect.gen(function* () {
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
   )(function* (input) {
-    // A title provider retry must not run speech recognition again.
-    const transcripts = new Map<string, string>();
+    let transcripts: Map<string, string> | undefined;
     const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,
@@ -272,10 +276,21 @@ const make = Effect.gen(function* () {
           !message.streaming &&
           (input.kind.type === "regenerate" || message.id === input.kind.messageId),
       );
-      const index = messages.findIndex((message) => message.role === "user");
+      const index = messages.findIndex(
+        (message) => message.role === "user" && !isNativeMaintenanceCommand(message),
+      );
       const first = messages[index];
       if (first?.createdBy === "user" && first.attachments.length > 0) {
-        messages[index] = yield* withSpeech(first, settings.speechProjectCustomWords, transcripts);
+        // Keep completed clips even if a later one times out. Title retries share the same budget.
+        if (transcripts === undefined) {
+          transcripts = new Map();
+          yield* transcribeRecordings(
+            first.attachments,
+            settings.speechProjectCustomWords,
+            transcripts,
+          );
+        }
+        messages[index] = withSpeech(first, transcripts);
       }
       const initial = messages[0];
       const context =

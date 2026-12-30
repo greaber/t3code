@@ -160,6 +160,22 @@ function createThread(input: {
   });
 }
 
+function writeWav(id: string, name: string, bytes: Uint8Array) {
+  return Effect.gen(function* () {
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const attachment = {
+      type: "file" as const,
+      id: ChatAttachmentId.make(id),
+      name,
+      mimeType: "audio/wav",
+      sizeBytes: bytes.length,
+    };
+    yield* fs.writeFile(resolveAttachmentPath({ attachmentsDir, attachment })!, bytes);
+    return attachment;
+  });
+}
+
 function dispatchUserMessage(input: {
   readonly command: string;
   readonly threadId: ThreadId;
@@ -564,16 +580,10 @@ describe("ThreadTitleRegenerationService", () => {
         const threads = yield* ThreadManagement.ThreadManagementService;
         const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
         const wav = new Uint8Array(encodeSpeechWav(new Float32Array([-0.5, 0, 1])));
-        const recording = {
-          type: "file" as const,
-          id: ChatAttachmentId.make("voice"),
-          name: "recording-1700000000000.wav",
-          mimeType: "audio/wav",
-          sizeBytes: wav.length,
-        };
+        const recording = yield* writeWav("voice", "recording-1700000000000.wav", wav);
         const path = resolveAttachmentPath({ attachmentsDir, attachment: recording })!;
-        yield* fs.writeFile(path, wav);
         const threadId = yield* createThread({ command: "voice:create", thread: "voice:thread" });
+        yield* dispatchUserMessage({ command: "compact", threadId, text: "/compact" });
         const text = `[${recording.name}](t3-context://v1/file/file_voice)`;
         yield* dispatchUserMessage({
           command: "voice",
@@ -604,7 +614,7 @@ describe("ThreadTitleRegenerationService", () => {
         const call = harness.generateThreadTitle.mock.calls[0]?.[0];
         assert.equal(call?.message, transcript);
         assert.deepEqual(call?.attachments, []);
-        const original = (yield* threads.getThreadProjection(threadId)).messages[0]!;
+        const original = (yield* threads.getThreadProjection(threadId)).messages.at(-1)!;
         assert.equal(original.text, text);
         assert.deepEqual(original.attachments, [recording]);
         assert.deepEqual(yield* fs.readFile(path), wav);
@@ -615,7 +625,7 @@ describe("ThreadTitleRegenerationService", () => {
         });
         assert.equal(
           harness.generateThreadTitle.mock.calls[1]?.[0]?.message,
-          `USER:\n${transcript}`,
+          `USER:\n/compact\n\nUSER:\n${transcript}`,
         );
       }).pipe(Effect.provide(harness.layer));
     }),
@@ -639,57 +649,84 @@ describe("ThreadTitleRegenerationService", () => {
             : Effect.succeed(transcript),
         );
         const harness = makeHarness({ transcribe });
-        const attempted = yield* Deferred.make<void>();
-        harness.generateThreadTitle.mockImplementationOnce(() =>
-          Deferred.succeed(attempted, undefined).pipe(
-            Effect.andThen(
-              Effect.fail(
-                new TextGenerationError({ operation: "generateThreadTitle", detail: "Timed out" }),
-              ),
-            ),
-          ),
-        );
         yield* Effect.gen(function* () {
-          const { attachmentsDir } = yield* ServerConfig.ServerConfig;
-          const fs = yield* FileSystem.FileSystem;
           const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
           const wav = new Uint8Array(encodeSpeechWav(new Float32Array([0.25])));
-          const attachments = ["recording.wav", "recording-2.wav", "sample.wav"].map(
-            (name, index) => ({
-              type: "file" as const,
-              id: ChatAttachmentId.make(`clip-${index}`),
-              name,
-              mimeType: "audio/wav",
-              sizeBytes: wav.length,
-            }),
-          );
-          for (const attachment of attachments) {
-            const path = resolveAttachmentPath({ attachmentsDir, attachment })!;
-            yield* fs.writeFile(
-              path,
-              attachment.name === "recording-2.wav" ? wav.subarray(0, -1) : wav,
-            );
-          }
+          const attachments = [
+            yield* writeWav("clip", "recording.wav", wav),
+            yield* writeWav("truncated", "recording-2.wav", wav.subarray(0, -1)),
+            yield* writeWav("other", "sample.wav", wav),
+          ];
           const threadId = yield* createThread({ command: "clips:create", thread: "clips:thread" });
           yield* dispatchUserMessage({ command: "clips", threadId, text, attachments });
+          yield* service.execute({
+            threadId,
+            requestId: yield* armRegeneration({ command: "clips:title", threadId }),
+            kind: { type: "initial", messageId: MessageId.make("clips:message") },
+          });
+          assert.equal(transcribe.mock.calls.length, 1);
+          const call = harness.generateThreadTitle.mock.calls[0]?.[0];
+          assert.equal(call?.message, expected);
+          assert.deepEqual(
+            call?.attachments,
+            transcript === null ? attachments : attachments.slice(1),
+          );
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "keeps completed transcripts and spends the speech timeout only once across title retries",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const transcript = "Fix search freezing on long addresses";
+        const transcribe = vi.fn((pcm: Uint8Array) =>
+          SpeechService.decodeSpeechPcm(pcm)[0] === 0
+            ? Effect.succeed(transcript)
+            : Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+        );
+        const harness = makeHarness({
+          transcribe,
+          generateTitle: () =>
+            Effect.fail(
+              new TextGenerationError({ operation: "generateThreadTitle", detail: "Timed out" }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const attachments = yield* Effect.forEach([0, 1], (sample) =>
+            writeWav(
+              `timeout-${sample}`,
+              `recording-${sample}.wav`,
+              new Uint8Array(encodeSpeechWav(new Float32Array([sample]))),
+            ),
+          );
+          const threadId = yield* createThread({
+            command: "timeout:create",
+            thread: "timeout:thread",
+          });
+          yield* dispatchUserMessage({
+            command: "timeout",
+            threadId,
+            text: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+            attachments,
+          });
           const fiber = yield* Effect.forkChild(
             service.execute({
               threadId,
-              requestId: yield* armRegeneration({ command: "clips:title", threadId }),
-              kind: { type: "initial", messageId: MessageId.make("clips:message") },
+              requestId: yield* armRegeneration({ command: "timeout:title", threadId }),
+              kind: { type: "initial", messageId: MessageId.make("timeout:message") },
             }),
           );
-          yield* Deferred.await(attempted);
-          yield* TestClock.adjust("2 seconds");
+          yield* Deferred.await(started);
+          yield* TestClock.adjust("1 minute");
+          assert.equal(transcribe.mock.calls.length, 2);
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 3);
           yield* Fiber.join(fiber);
-          assert.equal(transcribe.mock.calls.length, 1);
-          assert.equal(harness.generateThreadTitle.mock.calls.length, 2);
           for (const [call] of harness.generateThreadTitle.mock.calls) {
-            assert.equal(call?.message, expected);
-            assert.deepEqual(
-              call?.attachments,
-              transcript === null ? attachments : attachments.slice(1),
-            );
+            assert.equal(call?.message, transcript);
+            assert.deepEqual(call?.attachments, attachments.slice(1));
           }
         }).pipe(Effect.provide(harness.layer));
       }),
