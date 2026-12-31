@@ -1634,19 +1634,12 @@ const make = Effect.gen(function* () {
         ) {
           return true;
         }
+        // A wake brings a settled thread back, so one that starts first leaves it open too:
+        // settling afterwards would file its report away unread. One cancelled before it started
+        // (its result was already read in-turn) did nothing.
         if (
           following.some(
-            (candidate) => candidate.status !== "queued" && !isTerminalRunStatus(candidate.status),
-          )
-        )
-          return false;
-        // A wake cancelled before it started (its result was already read in-turn) did nothing.
-        if (
-          following.some(
-            (candidate) =>
-              candidate.status !== "queued" &&
-              candidate.status !== "completed" &&
-              !cancelledBeforeStart(candidate),
+            (candidate) => candidate.status !== "queued" && !cancelledBeforeStart(candidate),
           )
         )
           return true;

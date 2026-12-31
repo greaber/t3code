@@ -5368,25 +5368,45 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     });
 
   // regression: #29898 settle on merge cancelled a watch wake queued behind the finished run
-  it.effect("automatic settlement refuses a held wake only within the queued-turn grace", () =>
+  it.effect.each([
+    { name: "pr-watch-held-wake", waits: false },
+    { name: "pr-watch-held-wake-awaited", waits: true },
+  ])("automatic settlement of a held wake after the queued-turn grace: $name", ({ name, waits }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
-      const { threadId, activeRun, wakeRun } = yield* queuedWatchWake("pr-watch-held-wake");
+      const { threadId, activeRun, wakeRun } = yield* queuedWatchWake(name);
       const now = yield* DateTime.now;
+      const providerThread = (yield* orchestrator.getThreadProjection(threadId)).providerThreads[0];
+      if (providerThread === undefined) {
+        return yield* Effect.die(new Error("Provider thread missing."));
+      }
       // Startup recovery's command prefix skips the completion reaction, as after a restart.
       yield* eventSink.write({
-        commandId: CommandId.make("command:runtime-reconcile:pr-watch-held-wake"),
+        commandId: CommandId.make(`command:runtime-reconcile:${name}`),
         events: [
           {
-            id: EventId.make("pr-watch-held-wake-completed"),
+            id: EventId.make(`${name}-roster`),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...providerThread,
+              updatedAt: now,
+              pendingBackgroundTasks: waits
+                ? [{ taskId: "background-command", kind: "command", awaited: true }]
+                : [],
+            },
+          },
+          {
+            id: EventId.make(`${name}-completed`),
             type: "run.updated",
             threadId,
             occurredAt: now,
             payload: { ...activeRun, status: "completed", completedAt: now },
           },
           {
-            id: EventId.make("pr-watch-held-wake-hold"),
+            id: EventId.make(`${name}-hold`),
             type: "run.updated",
             threadId,
             occurredAt: now,
@@ -5403,13 +5423,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             snapshotAt: shell?.updatedAt ?? now,
           }),
         );
-      const early = yield* autoSettle("pr-watch-held-wake-early").pipe(Effect.exit);
+      const early = yield* autoSettle(`${name}-early`).pipe(Effect.exit);
       assert.equal(early._tag, "Failure");
 
       yield* TestClock.adjust(Orchestrator.QUEUED_TURN_START_GRACE_MS);
-      yield* autoSettle("pr-watch-held-wake-late");
+      const late = yield* autoSettle(`${name}-late`).pipe(Effect.exit);
+      assert.equal(late._tag, waits ? "Failure" : "Success");
       const after = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNotNull(after.thread.settledAt);
+      assert.equal(after.thread.settledAt === null, waits);
       // Settling only parks the thread, so the held wake stays queued.
       assert.equal(after.runs.find((run) => run.id === wakeRun.id)?.status, "queued");
     }),

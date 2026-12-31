@@ -17199,8 +17199,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         // The completion reaction starts or holds the queue just after a run ends; settling
         // first would cancel an automatic wake it was about to start.
-        const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
-        const endedAt = latestExecutedRun(runs)?.completedAt;
+        const { runs, providerThreads, turnItems } = yield* loadProjectionForCommand(
+          command,
+          ["runs", "providerThreads", "turnItems"],
+          {
+            turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+            turnItemStatuses: ["pending", "running", "waiting"],
+          },
+        );
+        const latestRun = latestExecutedRun(runs);
+        const endedAt = latestRun?.completedAt;
         if (
           endedAt != null &&
           runs.some((run) => run.status === "queued") &&
@@ -17211,6 +17219,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId: command.commandId,
             commandType: command.type,
             cause: `Thread ${command.threadId} has a queued run that may still start.`,
+          });
+        }
+        // The sweep judges by the newest run, so a held message hides what an earlier run awaits.
+        if (
+          backgroundWorkHoldsCompletion(
+            derivePendingBackgroundWork({
+              latestRun,
+              providerThreads,
+              turnItems,
+              activeProviderThreadId: thread.activeProviderThreadId,
+              runs,
+            }),
+          )
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} is waiting for background work.`,
           });
         }
         yield* dispatchThreadMutation(
