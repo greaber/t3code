@@ -511,8 +511,9 @@ describe("sessions that keep their own work", () => {
 
   it.effect("parks and rejoins sessions side by side, so a hung one costs only itself", () =>
     Effect.gen(function* () {
-      const names = ["a", "b", "c", "d"];
-      // Each step waits for the others, which would never come one after the other.
+      const names = ["a", "b", "c", "d", "e", "f", "g"];
+      // All seven must claim their hosts before any replay completes. A host left
+      // parked behind six long scans would expire even with the new server running.
       const parked = yield* Latch.make(false);
       const rejoined = yield* Latch.make(false);
       const page = yield* Latch.make(false);
@@ -539,12 +540,12 @@ describe("sessions that keep their own work", () => {
           ),
         rejoin: ({ threadId }, _activated, reportProgress) =>
           Effect.gen(function* () {
+            yield* ++rejoining === names.length ? rejoined.open : rejoined.await;
             if (threadId === "a") return yield* Effect.never;
-            yield* ++rejoining === names.length - 1 ? rejoined.open : rejoined.await;
-            if (threadId === "b" || threadId === "c") {
-              yield* page.await;
-              yield* reportProgress;
-              if (threadId === "c") return yield* Effect.never;
+            yield* page.await;
+            yield* reportProgress;
+            if (threadId === "c") return yield* Effect.never;
+            if (threadId === "b") {
               yield* received.open;
               yield* finish.await;
             }

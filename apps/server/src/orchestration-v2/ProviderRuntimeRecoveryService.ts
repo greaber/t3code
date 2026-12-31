@@ -229,8 +229,6 @@ const cancelledItem = (
         updatedAt: now,
       };
 
-// Hosts are independent, and one that hangs must not use up what the others need.
-const REJOIN_CONCURRENCY = 6;
 const REJOIN_IDLE_NANOS = Duration.toNanosUnsafe("25 seconds");
 
 // How long a reservation waits for running T3 tool calls. Most are shorter.
@@ -2058,8 +2056,10 @@ export const make = Effect.gen(function* () {
         yield* reconcile("startup", turns);
       }
     });
+    // Each parked host expires independently. Claim every live process now, even
+    // when other processes have long histories. Turns on one host stay serial.
     yield* Effect.forEach([...preserved], ([id, turns]) => activate(id, turns), {
-      concurrency: REJOIN_CONCURRENCY,
+      concurrency: "unbounded",
       discard: true,
     });
   }).pipe(Effect.withSpan("ProviderRuntimeRecoveryService.activateHandoffs"));
