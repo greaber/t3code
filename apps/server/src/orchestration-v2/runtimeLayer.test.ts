@@ -9619,7 +9619,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("keeps a pull request watch its agent started after asking to settle", () =>
+  it.effect("settles, and keeps a pull request watch its agent started after asking to", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -9690,24 +9690,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
       const shell = yield* orchestrator.getThreadShell(threadId);
       assert.isDefined(shell?.pullRequests?.[0]?.watch);
-      assert.isNull(shell?.settledOverride ?? null);
+      assert.equal(shell?.settledOverride, "settled");
     }),
   );
 
-  // Settling detaches the provider session, which ends work running inside it.
   it.effect.each([
-    { name: "a native subagent", work: "subagent" as const, settles: false },
-    {
-      name: "a background command marked awaited",
-      work: "awaited-command" as const,
-      settles: false,
-    },
-    { name: "an unmarked background command", work: "command" as const, settles: true },
-    { name: "a task delegated to another thread", work: "delegated" as const, settles: true },
-  ])("settling a completed turn that left $name running settles: $settles", ({ work, settles }) =>
+    { name: "a native subagent", work: "subagent" as const },
+    { name: "a background command marked awaited", work: "awaited-command" as const },
+    { name: "an unmarked background command", work: "command" as const },
+    { name: "a task delegated to another thread", work: "delegated" as const },
+  ])("settling a completed turn keeps $name running", ({ work }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
       const threadId = ThreadId.make(`runtime-layer-settle-background-${work}`);
 
       yield* orchestrator.dispatch({
@@ -9811,25 +9807,39 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ],
       });
 
-      const settle = orchestrator.dispatch({
+      const waiting = (yield* orchestrator.getThreadShell(threadId))?.pendingBackgroundTasks;
+      assert.lengthOf(waiting ?? [], 1);
+      const settleCommandId = CommandId.make(`${threadId}:settle`);
+      yield* orchestrator.dispatch({
         type: "thread.settle",
-        commandId: CommandId.make(`${threadId}:settle`),
+        commandId: settleCommandId,
         threadId,
       });
-      if (settles) {
-        yield* settle;
-        const projection = yield* orchestrator.getThreadProjection(threadId);
-        assert.equal(projection.thread.settledOverride, "settled");
-        return;
-      }
-      const error = yield* settle.pipe(Effect.flip);
-      assert.equal(error._tag, "OrchestratorDispatchError");
-      assert.equal(
-        error.cause,
-        `Thread ${threadId} is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle.`,
-      );
-      const projection = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNull(projection.thread.settledOverride);
+      const settled = yield* orchestrator.getThreadShell(threadId);
+      assert.equal(settled?.settledOverride, "settled");
+      assert.deepEqual(settled?.pendingBackgroundTasks, waiting);
+      assert.deepEqual(yield* outbox.listByCommandId(settleCommandId), []);
+
+      // How ProviderContinuationService reports finished background work.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make(`${threadId}:wake`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:wake`),
+        text: "The background work finished.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "The background work finished",
+        },
+      });
+      const woken = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(woken.thread.settledOverride);
+      assert.lengthOf(woken.runs, 2);
     }),
   );
 
