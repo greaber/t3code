@@ -1582,8 +1582,9 @@ it.effect.each([
 );
 
 // The agent reads a message steered in after it asked to settle and ends on a question, or it moves
-// the thread back because its result came in while it was still settling.
-it.effect.each(["steer", "promoted_queued_to_steer", "unsettle"] as const)(
+// the thread back because its result came in while it was still settling. A notification that joins
+// the same run afterwards clears the override and keeps the time.
+it.effect.each(["steer", "promoted_queued_to_steer", "unsettle", "unsettle-notified"] as const)(
   "settleAfterRun keeps the thread open after a later %s",
   (later) =>
     Effect.gen(function* () {
@@ -1605,9 +1606,9 @@ it.effect.each(["steer", "promoted_queued_to_steer", "unsettle"] as const)(
                   id: threadId,
                   projectId,
                   deletedAt: null,
-                  ...(later === "unsettle"
+                  ...(later.startsWith("unsettle")
                     ? {
-                        settledOverride: "active",
+                        settledOverride: later === "unsettle" ? "active" : null,
                         unsettledAt: DateTime.makeUnsafe("1970-01-01T00:01:30.000Z"),
                       }
                     : {}),
@@ -1617,19 +1618,18 @@ it.effect.each(["steer", "promoted_queued_to_steer", "unsettle"] as const)(
                   { id: "original", runId, role: "user" },
                   { id: "steered", runId, role: "user" },
                 ],
-                turnItems:
-                  later === "unsettle"
-                    ? []
-                    : [
-                        {
-                          runId,
-                          type: "user_message",
-                          inputIntent: later,
-                          status: "completed",
-                          createdAt: "1970-01-01T00:01:30.000Z",
-                          completedAt: "1970-01-01T00:01:30.000Z",
-                        },
-                      ],
+                turnItems: later.startsWith("unsettle")
+                  ? []
+                  : [
+                      {
+                        runId,
+                        type: "user_message",
+                        inputIntent: later,
+                        status: "completed",
+                        createdAt: "1970-01-01T00:01:30.000Z",
+                        completedAt: "1970-01-01T00:01:30.000Z",
+                      },
+                    ],
               } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
               Effect.sync(() => {

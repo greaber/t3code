@@ -530,7 +530,7 @@ export interface ThreadManagementServiceShape {
     input: ThreadManagementWaitInput,
   ) => Effect.Effect<ThreadManagementWaitResult, ThreadManagementError>;
   /** Settles once the agent's run has completed. A new turn, moving the thread back or an
-   * unsuccessful ending withdraws the request. Automatic messages still in the queue do not. */
+   * unsuccessful ending withdraws the request. Queued notifications and delegated results do not. */
   readonly settleAfterRun: (input: {
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
@@ -1596,13 +1596,8 @@ const make = Effect.gen(function* () {
       const sequence = yield* orchestrator.getThreadEventSequence(input.threadId);
       const records = yield* getProjectThreadRecords(input, ["runs"]);
       // Moving the thread back after the request withdraws it.
-      const { settledOverride, unsettledAt } = records.thread;
-      if (
-        settledOverride === "active" &&
-        unsettledAt != null &&
-        !DateTime.isLessThan(unsettledAt, requestedAt)
-      )
-        return true;
+      const { unsettledAt } = records.thread;
+      if (unsettledAt != null && !DateTime.isLessThan(unsettledAt, requestedAt)) return true;
       const later = records.runs.filter((candidate) => candidate.ordinal > run.ordinal);
       const cancelledMessageIds = later
         .filter((candidate) => candidate.status === "cancelled")
