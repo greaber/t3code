@@ -1595,6 +1595,14 @@ const make = Effect.gen(function* () {
     const trySettle = Effect.gen(function* () {
       const sequence = yield* orchestrator.getThreadEventSequence(input.threadId);
       const records = yield* getProjectThreadRecords(input, ["runs"]);
+      // Moving the thread back after the request withdraws it.
+      const { settledOverride, unsettledAt } = records.thread;
+      if (
+        settledOverride === "active" &&
+        unsettledAt != null &&
+        !DateTime.isLessThan(unsettledAt, requestedAt)
+      )
+        return true;
       const later = records.runs.filter((candidate) => candidate.ordinal > run.ordinal);
       const cancelledMessageIds = later
         .filter((candidate) => candidate.status === "cancelled")
