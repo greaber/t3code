@@ -183,7 +183,13 @@ const seedParentWithTerminalTask = (input: {
   readonly runId: RunId;
   readonly rootNodeId: NodeId;
   readonly taskId: NodeId;
-  readonly deliveryState: "pending" | "delivered" | "claimed" | "acknowledged" | "disposed";
+  readonly deliveryState:
+    | "pending"
+    | "delivered"
+    | "claimed"
+    | "acknowledged"
+    | "disposed"
+    | undefined;
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed" | "rolled_back";
@@ -321,10 +327,14 @@ const seedParentWithTerminalTask = (input: {
             title: null,
             model: null,
             completionWake: input.completionWake ?? "settled_only",
-            completionDelivery: {
-              state: task.deliveryState,
-              observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
-            },
+            ...(task.deliveryState === undefined
+              ? {}
+              : {
+                  completionDelivery: {
+                    state: task.deliveryState,
+                    observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
+                  },
+                }),
             status: "completed" as const,
             result: "child finished",
             startedAt: input.now,
@@ -2291,12 +2301,17 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
   );
 });
 
-it.effect.each(["completed", "rolled_back"] as const)(
-  "offers a pending result on wait timeout unless the parent was rolled back (%s)",
-  (status) =>
+it.effect.each([
+  { status: "completed", deliveryState: undefined },
+  { status: "completed", deliveryState: "pending" },
+  { status: "rolled_back", deliveryState: undefined },
+  { status: "rolled_back", deliveryState: "pending" },
+] as const)(
+  "offers an unclaimed result on wait timeout unless the parent was rolled back ($status, $deliveryState)",
+  ({ status, deliveryState }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const key = `late-wait-${status}`;
+      const key = `late-wait-${status}-${deliveryState ?? "unset"}`;
       const threadId = ThreadId.make(`thread:${key}`);
       const runId = RunId.make(`run:${key}`);
       const taskId = NodeId.make(`node:${key}-task`);
@@ -2307,7 +2322,7 @@ it.effect.each(["completed", "rolled_back"] as const)(
         rootNodeId: NodeId.make(`node:${key}-root`),
         taskId,
         parentRunStatus: status,
-        deliveryState: "pending",
+        deliveryState,
         completionWake: "settled_only",
         now: yield* DateTime.now,
       });
