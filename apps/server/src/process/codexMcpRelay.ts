@@ -5,15 +5,16 @@ import * as NodeOS from "node:os";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeTimersPromises from "node:timers/promises";
 
+import { T3_MCP_TOOL_TIMEOUT_SECONDS } from "./codexHostClient.ts";
+
 const VERSION = "2025-06-18";
 const SESSION = "mcp-session-id";
 const PROTOCOL = "mcp-protocol-version";
 const MAX_HANDSHAKE_BYTES = 64 * 1024;
 const MAX_SESSIONS = 32;
 const MAX_WAITING = 16;
-const RECONNECT_MS = 120_000;
-// Registration can precede /mcp admission by the entire 25-second adoption window.
-const RESTORE_MS = 45_000;
+// Registration waits for earlier turns. The handshake waits for every turn to finish rejoining.
+const TOOL_TIMEOUT_MS = T3_MCP_TOOL_TIMEOUT_SECONDS * 1_000;
 
 interface Credential {
   endpoint: string;
@@ -153,7 +154,7 @@ function accepted(reply: string, id: string | number, headers: NodeHttp.Incoming
 }
 
 async function restore(target: Target, init: Handshake) {
-  const signal = AbortSignal.any([target.lifetime.signal, AbortSignal.timeout(RESTORE_MS)]);
+  const signal = AbortSignal.any([target.lifetime.signal, AbortSignal.timeout(TOOL_TIMEOUT_MS)]);
   const headers = {
     accept: "application/json, text/event-stream",
     "content-type": "application/json",
@@ -250,7 +251,7 @@ export async function createCodexMcpRelay() {
     if (!held && method !== "GET") busy.add(response);
     if (!target && thread.waiting.size >= MAX_WAITING) return response.writeHead(503).end();
     while (!target) {
-      const timeout = reserved ? undefined : AbortSignal.timeout(RECONNECT_MS);
+      const timeout = reserved ? undefined : AbortSignal.timeout(TOOL_TIMEOUT_MS);
       await waitForRegistration(thread, response, timeout);
       if (response.destroyed) return;
       if (timeout?.aborted || !credentials.has(thread.authorizationHeader))

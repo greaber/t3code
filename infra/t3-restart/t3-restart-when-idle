@@ -9,6 +9,7 @@ import argparse
 from collections import Counter
 import contextlib
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
@@ -412,11 +413,23 @@ def restart(identity):
         signal.signal(signal.SIGTERM, previous)
 
 
+def starting_server(command, old_pid):
+    if MARKER.exists():
+        return False
+    launcher = output("systemctl", "--user", "show", "t3code.service", "-p", "MainPID", "--value")
+    children = (PROC / launcher / "task" / launcher / "children").read_text().split()
+    for pid in children:
+        with contextlib.suppress(FileNotFoundError):
+            if pid != old_pid and (PROC / pid / "exe").readlink() == command:
+                return True
+    return False
+
+
 def verify_restart(identity, pause=time.sleep):
     """The new server's pid. None if the same server still runs: the launcher only acts within 15 s of a request."""
     _, old_pid, _, target = identity
     command = RT / "versions" / target / "t3"
-    for attempt in range(90):
+    for attempt in itertools.count():
         with contextlib.suppress(OSError, KeyError, ValueError):
             server = json.loads((DATA / "server-runtime.json").read_text())
             if (server["serverVersion"] == target and server["serviceManaged"] is True
@@ -424,7 +437,13 @@ def verify_restart(identity, pause=time.sleep):
                     and (PROC / str(server["pid"]) / "exe").readlink() == command):
                 tell(f"Running {target}. Finished.")
                 return server["pid"]
-        if attempt >= 30:
+        if attempt >= 90 and attempt % 30 == 0:
+            # The launcher clears the marker before recovery, but the server publishes
+            # its runtime only after every agent rejoins. Keep watching that child.
+            if not starting_server(command, old_pid):
+                break
+            tell(f"{target} is still starting after {attempt // 30} minutes. Waiting for the server.")
+        elif 30 <= attempt < 90:
             with contextlib.suppress(Cancel, *UNREADABLE):
                 if snapshot()[0] == identity:
                     return None

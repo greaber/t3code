@@ -236,6 +236,8 @@ it.each([true, false])(
   "rebinds a parked session once on the new port and sends each pending call once (reserved: %s)",
   async (reserved) => {
     const calls: Array<[string | undefined, string | string[] | undefined, string]> = [];
+    const restoring = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
     using old = await fixture((request, response) => {
       if (request.headers["mcp-session-id"]) response.writeHead(202).end();
       else negotiate(response, "old-session");
@@ -244,6 +246,8 @@ it.each([true, false])(
       const body = await NodeStreamConsumers.text(request);
       calls.push([request.headers.authorization, request.headers["mcp-session-id"], body]);
       if (body === restore) {
+        restoring.resolve();
+        await ready.promise;
         response
           .writeHead(200, { ...session("new-session"), "content-type": "application/json" })
           .end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: VERSION } }));
@@ -261,6 +265,12 @@ it.each([true, false])(
     });
     const headers = await open(client);
     expect((await call(client, initialized, headers)).status).toBe(202);
+    // A long replay can delay both this thread's registration and admission on /mcp.
+    let elapsed = new AbortController();
+    const timeout = AbortSignal.timeout;
+    using _adoption = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms) => (ms <= 30 * 60_000 ? elapsed.signal : timeout(ms)));
     const enqueue = (body: string) => send(client, body, { ...headers, expect: "100-continue" });
     if (reserved) expect(relay.reserveRestart()).toBe(true);
     const held = reserved ? enqueue(mutation) : undefined;
@@ -269,11 +279,8 @@ it.each([true, false])(
     const queued = [enqueue(list), held ?? enqueue(mutation)];
     await Promise.all(queued.map((request) => request.admitted));
     expect(relay.park()).toBe(false);
-    // The committed server can hold /mcp until all other threads finish adoption.
-    const timeout = AbortSignal.timeout;
-    using _adoption = vi
-      .spyOn(AbortSignal, "timeout")
-      .mockImplementation((ms) => (ms <= 25_000 ? AbortSignal.abort() : timeout(ms - 25_000)));
+    elapsed.abort();
+    elapsed = new AbortController();
     expect(
       relay.register({
         threadId: "a",
@@ -281,6 +288,15 @@ it.each([true, false])(
         authorizationHeader: "Bearer fresh",
       }),
     ).toEqual(client);
+    expect(
+      await Promise.race([
+        restoring.promise,
+        ...queued.map((call) => call.result.then((r) => r.statusCode)),
+      ]),
+    ).toBeUndefined();
+    expect(calls).toEqual([["Bearer fresh", undefined, restore]]);
+    elapsed.abort();
+    ready.resolve();
     for (const pending of queued) {
       const reply = await pending.result;
       expect(reply.headers["mcp-session-id"]).toBe(headers["mcp-session-id"]);

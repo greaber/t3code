@@ -17,6 +17,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
@@ -230,7 +231,7 @@ const cancelledItem = (
 
 // Hosts are independent, and one that hangs must not use up what the others need.
 const REJOIN_CONCURRENCY = 6;
-const REJOIN_IDLE_MS = 25_000;
+const REJOIN_IDLE_NANOS = Duration.toNanosUnsafe("25 seconds");
 
 // How long a reservation waits for running T3 tool calls. Most are shorter.
 const TOOL_CALL_WAIT_MS = 1_500;
@@ -2012,17 +2013,27 @@ export const make = Effect.gen(function* () {
         for (const turn of turns) {
           // A single turn can take many pages to rejoin. Only time without progress
           // counts, and a turn waiting for its session's earlier turns hasn't started yet.
-          let deadline = (yield* Clock.currentTimeMillis) + REJOIN_IDLE_MS;
-          const reportProgress = Clock.currentTimeMillis.pipe(
+          const started = yield* Clock.monotonicTimeNanos;
+          let deadline = started + REJOIN_IDLE_NANOS;
+          const reportProgress = Clock.monotonicTimeNanos.pipe(
             Effect.map((now) => {
-              deadline = now + REJOIN_IDLE_MS;
+              deadline = now + REJOIN_IDLE_NANOS;
             }),
           );
           const stalled = Effect.gen(function* () {
+            let nextLog = deadline;
             while (true) {
-              const remaining = deadline - (yield* Clock.currentTimeMillis);
-              if (remaining <= 0) return false;
-              yield* Effect.sleep(remaining);
+              const now = yield* Clock.monotonicTimeNanos;
+              const remaining = deadline - now;
+              if (remaining <= 0n) return false;
+              if (now >= nextLog) {
+                yield* Effect.logInfo("Still rejoining a provider turn during startup", {
+                  threadId: turn.threadId,
+                  seconds: Number((now - started) / 1_000_000_000n),
+                });
+                nextLog = now + REJOIN_IDLE_NANOS;
+              }
+              yield* Effect.sleep(Duration.nanos(remaining));
             }
           });
           const joined = yield* Effect.raceFirst(

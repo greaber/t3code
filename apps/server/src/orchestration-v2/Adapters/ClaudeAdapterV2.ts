@@ -3293,8 +3293,7 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
 const CLAUDE_T3_MCP_SERVER = "t3-code";
 const CLAUDE_REJOIN_TIMEOUT = "10 seconds";
 
-// request_secret can wait an hour; exceed Claude's default 60 s timeout.
-export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
+export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = CodexHost.T3_MCP_TOOL_TIMEOUT_SECONDS * 1_000;
 
 // allowedTools pre-approves calls; tools controls availability. Pre-approve T3 tools for headless modes,
 // limited to annotated read-only tools in read-only sandboxes.

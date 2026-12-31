@@ -3939,6 +3939,7 @@ export const layer: Layer.Layer<
         const { threadId, runId, providerThread, providerTurn } = target;
         const context = yield* rejoinContext(target);
         if (!context) return false;
+        yield* reportProgress;
         const {
           thread,
           run,
@@ -3959,6 +3960,7 @@ export const layer: Layer.Layer<
           adopt: true,
         });
         if (!session.rejoinTurn) return false;
+        yield* reportProgress;
         const controls = makeRunControls({
           threadId,
           runId,

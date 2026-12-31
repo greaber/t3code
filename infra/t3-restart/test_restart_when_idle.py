@@ -534,6 +534,26 @@ class WatcherTest(unittest.TestCase):
         self.marker.unlink()
         self.assertEqual(verify_restart(old, lambda _: None), 77)
 
+    def test_verifies_a_long_replay_while_the_new_server_is_running(self):
+        self.marker.unlink()
+        self.snapshot.side_effect = watcher.Cancel
+        self.output.side_effect = lambda *_: "76"
+        launcher = self.proc / "76/task/76"
+        launcher.mkdir(parents=True)
+        (launcher / "children").write_text("77 ")
+        (self.proc / "77").mkdir()
+        (self.proc / "77/exe").symlink_to(self.command)
+
+        def replay(seconds):
+            self.now += seconds
+            if self.now == 1800:
+                (self.data / "server-runtime.json").write_text(
+                    json.dumps(dict(serverVersion=NEW, pid=77, serviceManaged=True)))
+            self.assertLessEqual(self.now, 1800)
+
+        self.assertEqual(verify_restart(self.identity, replay), 77)
+        self.assertIn("still starting", self.log.getvalue())
+
     def test_preflight_runs_once_for_each_staged_file(self):
         server = self.listen()
         server.answer = refusal("a turn is starting")

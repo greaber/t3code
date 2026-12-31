@@ -91,6 +91,9 @@ is durable and the same native turn confirms it. Account for every outstanding c
 the live stream and the saved history disagree. Overlapping commands can keep this checkpoint
 far behind. Each turn gets its own inactivity timeout when it starts rejoining. Reading history
 pages and applying missed items renew it, so a long scan can finish while a stuck session times out.
+Command admission stays closed for the whole replay. A tool call can wait for its own thread to
+register and then for other threads to finish before `/mcp` answers. Give the relay the agents'
+tool timeout at both steps. Already running hosts keep their original, shorter timeouts.
 
 Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
 child work, managed authentication or a disabled continuation preference can prevent handoff.

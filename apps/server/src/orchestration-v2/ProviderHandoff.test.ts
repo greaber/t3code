@@ -154,8 +154,11 @@ describe("planned provider handoff", () => {
       Effect.succeed(turns.length > 0),
     );
     const rejoin = vi.fn(
-      (_target: ProviderAdapter.RunningProviderTurn, _activated: Effect.Effect<boolean>) =>
-        Effect.succeed(true),
+      (
+        _target: ProviderAdapter.RunningProviderTurn,
+        _activated: Effect.Effect<boolean>,
+        _reportProgress: Effect.Effect<void>,
+      ) => Effect.succeed(true),
     );
     const service = Recovery.layer.pipe(
       Layer.provide(
@@ -251,6 +254,33 @@ describe("planned provider handoff", () => {
       for (const [, activated] of rejoin.mock.calls) assert.isTrue(yield* activated);
     }).pipe(Effect.provide(service));
   });
+
+  it.effect(
+    "gives a queued turn its own time to rejoin after a long replay on the same host",
+    () => {
+      const { service, rejoin } = setup();
+      rejoin
+        .mockImplementationOnce((_target, _activated, progress) =>
+          Effect.gen(function* () {
+            yield* Effect.sleep("20 seconds");
+            yield* progress;
+            yield* Effect.sleep("20 seconds");
+            return true;
+          }),
+        )
+        .mockImplementationOnce(() => Effect.sleep("20 seconds").pipe(Effect.as(true)));
+      return Effect.gen(function* () {
+        const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+        yield* recovery.recover;
+        const activating = yield* Effect.forkChild(recovery.activateHandoffs);
+        yield* TestClock.adjust("40 seconds");
+        assert.equal(rejoin.mock.calls.length, 2);
+        yield* TestClock.adjust("20 seconds");
+        yield* Fiber.join(activating);
+        for (const [, activated] of rejoin.mock.calls) assert.isTrue(yield* activated);
+      }).pipe(Effect.provide(service));
+    },
+  );
 });
 
 describe("sessions that keep their own work", () => {
@@ -511,9 +541,10 @@ describe("sessions that keep their own work", () => {
           Effect.gen(function* () {
             if (threadId === "a") return yield* Effect.never;
             yield* ++rejoining === names.length - 1 ? rejoined.open : rejoined.await;
-            if (threadId === "b") {
+            if (threadId === "b" || threadId === "c") {
               yield* page.await;
               yield* reportProgress;
+              if (threadId === "c") return yield* Effect.never;
               yield* received.open;
               yield* finish.await;
             }
@@ -534,8 +565,10 @@ describe("sessions that keep their own work", () => {
         assert.deepEqual(reconciled, ["a"]);
         yield* TestClock.adjust("15 seconds");
         yield* finish.open;
-        yield* Fiber.join(activating);
         assert.deepEqual(reconciled, ["a"]);
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(activating);
+        assert.deepEqual(reconciled, ["a", "c"]);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -1037,7 +1070,7 @@ describe("a restart the server decides itself", () => {
   );
 
   it.effect(
-    "reserves every process, once per process, and counts only Codex ones for Codex",
+    "reserves each process once even when an active and a snoozed turn share one Codex process",
     () => {
       const test = setup({
         a: thread("a", "claudeAgent"),
