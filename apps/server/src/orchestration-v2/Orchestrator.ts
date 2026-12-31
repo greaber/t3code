@@ -813,6 +813,16 @@ const decodeUserInputAnswers = Schema.decodeUnknownEffect(
   ),
 );
 
+function matchingTranscripts(
+  transcripts: Extract<OrchestrationV2TurnItem, { type: "user_message" }>["recordingTranscripts"],
+  attachments: ReadonlyArray<ChatAttachment>,
+) {
+  const matches = transcripts?.filter(({ attachmentId }) =>
+    attachments.some((file) => file.id === attachmentId && isVoiceRecording(file)),
+  );
+  return matches?.length ? matches : undefined;
+}
+
 function recordingEffects(
   commandId: CommandId,
   item: OrchestrationV2TurnItem,
@@ -7129,6 +7139,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           createdAt: now,
           updatedAt: now,
         };
+        const previous =
+          input.command.type === "queued-message.promote-to-steer" &&
+          input.attachments.some(isVoiceRecording)
+            ? input.projection.turnItems.find(
+                (item) => item.type === "user_message" && item.messageId === input.messageId,
+              )
+            : undefined;
         const turnItem: OrchestrationV2TurnItem = {
           createdBy: input.createdBy,
           creationSource: input.creationSource,
@@ -7160,6 +7177,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : "steer",
           text: input.text,
           attachments: input.attachments,
+          recordingTranscripts: matchingTranscripts(
+            previous?.type === "user_message" ? previous.recordingTranscripts : undefined,
+            input.attachments,
+          ),
           ...(input.context ? { context: input.context } : {}),
           ...(messageInput.modelSwitch === undefined
             ? {}
@@ -13593,10 +13614,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: withoutGuestAttribution({
           ...queuedTurnItem,
-          recordingTranscripts: queuedTurnItem.recordingTranscripts?.filter(({ attachmentId }) =>
-            (command.attachments ?? queuedTurnItem.attachments).some(
-              (file) => file.id === attachmentId && isVoiceRecording(file),
-            ),
+          recordingTranscripts: matchingTranscripts(
+            queuedTurnItem.recordingTranscripts,
+            command.attachments ?? queuedTurnItem.attachments,
           ),
           text: command.text,
           ...editedAttachments,
@@ -17710,10 +17730,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           if (!run || run.status === "rolled_back" || cancelledBeforeStart(run)) break;
         }
-        const recordingTranscripts = command.transcripts.filter(({ attachmentId }) =>
-          item.attachments.some((file) => file.id === attachmentId && isVoiceRecording(file)),
-        );
-        if (!recordingTranscripts.length) break;
+        const recordingTranscripts = matchingTranscripts(command.transcripts, item.attachments);
+        if (!recordingTranscripts) break;
         const now = yield* DateTime.now;
         yield* emit(
           events,

@@ -1233,6 +1233,13 @@ it.effect("force sends multiple queued messages and can force send a requeued me
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const threadId = yield* startFirstTurn;
+      const recording = {
+        type: "file",
+        id: ChatAttachmentId.make("steer-recording"),
+        name: "recording.wav",
+        mimeType: "audio/wav",
+        sizeBytes: 48,
+      } as const;
       const queue = (text: string, commandId: string) =>
         orchestrator.dispatch({
           type: "message.dispatch",
@@ -1240,7 +1247,7 @@ it.effect("force sends multiple queued messages and can force send a requeued me
           threadId,
           messageId: MessageId.make(`message:${text}`),
           text,
-          attachments: [],
+          attachments: text === "one" ? [recording] : [],
           dispatchMode: { type: "queue_after_active" },
           createdBy: "user",
           creationSource: "web",
@@ -1265,6 +1272,26 @@ it.effect("force sends multiple queued messages and can force send a requeued me
       yield* worker.drain();
       assert.deepEqual(steered, ["one", "two"]);
 
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const transcriptionFor = (id: string) =>
+        outbox
+          .listByCommandId(CommandId.make(id))
+          .pipe(
+            Effect.map(
+              (jobs) => jobs.find((job) => job.request.type === "recording.transcribe")?.request,
+            ),
+          );
+      const job = yield* transcriptionFor("promote-one");
+      if (job?.type !== "recording.transcribe") assert.fail("Missing transcription for steer");
+      const transcripts = [{ attachmentId: recording.id, text: "First recording." }];
+      yield* orchestrator.dispatch({
+        type: "recording.transcribed",
+        commandId: CommandId.make("transcribed"),
+        threadId,
+        itemId: job.itemId,
+        transcripts,
+      });
+
       // The completion-race fallback redispatches the same message into the queue.
       yield* queue("one", "requeue-one");
       const requeued = yield* orchestrator.getThreadProjection(threadId);
@@ -1282,6 +1309,12 @@ it.effect("force sends multiple queued messages and can force send a requeued me
       assert.deepEqual(
         final.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
         [MessageId.make("message:remaining")],
+      );
+      assert.isUndefined(yield* transcriptionFor("promote-one-again"));
+      const preserved = final.turnItems.find((item) => item.id === job.itemId);
+      assert.deepEqual(
+        preserved?.type === "user_message" && preserved.recordingTranscripts,
+        transcripts,
       );
       for (const text of ["one", "two"]) {
         const items = final.turnItems.filter(

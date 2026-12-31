@@ -793,7 +793,9 @@ object T3ProtocolParser {
             if (item["type"] != JsonPrimitive("file")) return@mapNotNull null
             val name = (item["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
             val mimeType = (item["mimeType"] as? JsonPrimitive)?.contentOrNull
-            if (!name.endsWith(".wav", ignoreCase = true) && mimeType?.startsWith("audio/") != true) {
+            if (!name.endsWith(".wav", ignoreCase = true) &&
+                mimeType?.startsWith("audio/", ignoreCase = true) != true
+            ) {
                 return@mapNotNull null
             }
             AudioFile((item["id"] as? JsonPrimitive)?.contentOrNull, name.take(255))

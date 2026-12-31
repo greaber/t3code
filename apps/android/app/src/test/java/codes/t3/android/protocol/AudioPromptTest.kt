@@ -254,7 +254,7 @@ class AudioPromptTest {
     fun onlyLabelsTheRecordingThatWasTranscribed() {
         val row = json.parseToJsonElement(
             """{"id":"message","type":"user_message","text":"","attachments":[
-                {"type":"file","name":"recording.wav","id":"first"},
+                {"type":"file","name":"clip.mp3","mimeType":"Audio/mpeg","id":"first"},
                 {"type":"file","name":"recording-2.wav","id":"second"}
             ],"recordingTranscripts":[
                 {"attachmentId":"second","text":"Second clip."},
