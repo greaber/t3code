@@ -248,6 +248,68 @@ it.effect("a new suggestion replaces the old one, and neither counts as activity
   ),
 );
 
+it.effect("a watcher discussion needs a different, existing thread", () =>
+  withThread(({ current }) =>
+    Effect.gen(function* () {
+      for (const watcherThreadId of [threadId, ThreadId.make("unknown")]) {
+        const error = yield* Effect.flip(
+          setThreadSuggestion(threadId, { ...suggestion, watcherThreadId }),
+        );
+        assert.equal(error._tag, "ThreadSuggestionRefusedError");
+        assert.isNull(yield* current);
+      }
+    }),
+  ),
+);
+
+it.effect("a personal reply keeps the watcher's card just before it, outside agent messages", () =>
+  withThread(({ dispatch, set, drain }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const watcherThreadId = ThreadId.make("overview");
+      yield* dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-watcher"),
+        threadId: watcherThreadId,
+        projectId: ProjectId.make("project"),
+        title: "Overview",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* set({ ...suggestion, watcherThreadId, recommendation: "Give it more time." });
+      yield* dispatch(message("Why stop now?"));
+      yield* drain;
+      const { turnItems, messages } = yield* threads.getThreadRecords(threadId, [
+        "turnItems",
+        "messages",
+      ]);
+      const card = turnItems.find(
+        (item) => item.type === "system_notice" && item.suggestionHistory,
+      );
+      assert(card?.type === "system_notice");
+      assert.deepInclude(card.suggestionHistory?.suggestion, {
+        ...suggestion,
+        watcherThreadId,
+        recommendation: "Give it more time.",
+      });
+      const reply = turnItems.find(
+        (item) => item.type === "user_message" && item.text === "Why stop now?",
+      );
+      assert.equal(turnItems.at(turnItems.indexOf(card) + 1), reply);
+      assert.isAbove(turnItems.indexOf(card), 0);
+      assert.deepEqual(
+        messages.filter((entry) => entry.role === "user").map((entry) => entry.text),
+        ["first", "Why stop now?"],
+      );
+    }),
+  ),
+);
+
 it.effect.each([
   { rule: "a message from the user", clears: true, act: () => Effect.succeed(message("mine")) },
   {
@@ -359,6 +421,18 @@ it.effect.each([
       yield* dispatch(yield* act({ id, ask }));
       yield* drain;
       assert.equal((yield* current)?.id, clears ? undefined : id);
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"]);
+      const history = turnItems.flatMap((item) =>
+        item.type === "system_notice" && item.suggestionHistory
+          ? [item.suggestionHistory.suggestion.id]
+          : [],
+      );
+      assert.deepEqual(history, clears ? [id] : []);
+      if (clears)
+        assert.isTrue(
+          turnItems.some((item) => item.type === "system_notice" && item.runId !== null),
+        );
     }),
   ),
 );
@@ -381,6 +455,12 @@ it.effect("two devices sending the same draft deliver it once", () =>
       yield* drain;
       assert.equal((yield* current)?.headline, "Release it?");
       assert.equal(yield* runsOf(messageId), 1);
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"]);
+      assert.lengthOf(
+        turnItems.filter((item) => item.type === "system_notice" && item.suggestionHistory),
+        1,
+      );
     }),
   ),
 );
@@ -585,6 +665,10 @@ it.each([
   [withDraft("Merge\u{E0041} it."), "draft 1 text has hidden characters"],
   [withDraft(" /compact"), 'draft 1 text starts with "/"'],
   [withDraft("Run $deploy now"), "draft 1 text mentions a skill"],
+  [
+    { ...suggestion, watcherThreadId: ThreadId.make("overview"), reason: "Run $deploy now" },
+    "discussion text mentions a skill",
+  ],
   [withDraft("[x](t3-citation://v1/a/b/c)"), "draft 1 text has a citation or context link"],
   [withDraft("[x](t3-context://v1/file/a)"), "draft 1 text has a citation or context link"],
 ])("refuses a suggestion a client could not show and send as it is (%#)", (input, problem) => {

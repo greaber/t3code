@@ -180,6 +180,7 @@ function layerProjectionStore(
       listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),
       listLiveNestedThreads: () => Effect.die("unused listLiveNestedThreads"),
       getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
+      getLastTimelineRunId: () => Effect.die("unused timeline run read"),
       getTurnItem: () => Effect.die("unused turn item read"),
       getMessagesById: () => Effect.die("unused getMessagesById"),
       getThreadRecords: () => Effect.die("unused record read"),

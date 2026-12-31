@@ -27,6 +27,10 @@ On web, desktop and native Android, threads that want something from you gather 
 
 A suggestion is a message that a [script on the server](./outside-agents.md#suggest-a-message) thinks you may want to send, often a decision with a recommendation. Open the thread to read it above the message box. When two messages are long, the one that is not recommended is closed; open it to read and send it. **Send** sends it as written, **Edit** puts it in the message box first, and **Dismiss** removes it. If the agent is waiting for an answer or approval, give that first, then send. You can also ignore it and write something else. The suggestion goes away when you send any message there, or settle, snooze or archive the thread. Opening the thread or answering a question or approval keeps it.
 
+**Send** and anything you type here go to the agent in the current thread. If a watcher provided a discussion thread, choose **Discuss with watcher** to open it. You can add your question to a draft quoting the suggestion. An existing draft stays intact. Nothing is sent until you send it.
+
+Once a suggestion leaves the message box, you can still read it in the conversation. Expand **Suggested messages** to see the original choices. You can still discuss it with the watcher there.
+
 A suggestion you send while offline waits like any other message. If it was replaced or removed by the time you reconnect, it isn't sent, and its text stays in the thread for you to copy.
 
 When a thread no longer needs you, **Next** offers the one at the top of the list. A thread with a suggestion doesn't settle on its own.

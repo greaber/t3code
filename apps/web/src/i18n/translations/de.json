@@ -4676,8 +4676,12 @@
   ],
   "92347683e33e9f02": "An diesen Rechner weiterleiten, für jede App hier",
   "3c7763243445b28d": "Server stoppen",
-  "e99688a85f53148f": "Vorschlag konnte nicht verworfen werden",
+  "290f2b813af63872": "Dein vorhandener Entwurf im Beobachter-Thread wurde beibehalten",
+  "47f32ec249bccadc": "Vorschlag des Beobachters",
   "6426318ee3932426": "Vorschlag",
+  "1ae9d19537f529d7": "Nachricht hier gesendet",
+  "737e0b50d1c7dc82": "Verworfen",
+  "e99688a85f53148f": "Vorschlag konnte nicht verworfen werden",
   "20b3c85c150193ac": "Vorschlag verwerfen",
   "bb081b4501ebd5a7": "Senden",
   "af2e97fa2878112a": "Senden: {label}",
@@ -4685,7 +4689,7 @@
   "f4223dcb2f808e16": "Beantworte zuerst die Frage, dann senden",
   "1bb48d8ad67e218b": "Weiter: {title}",
   "18d144bcd97f0371": "Ausblenden",
-  "f5b66c481aa3e4df": "Bearbeiten",
+  "9ae58f1415dcd447": "Mit dem Beobachter besprechen",
   "c4aded5895f369d4": [
     {
       "t": "strong",
@@ -4699,6 +4703,9 @@
       "v": "v"
     }
   ],
+  "c95b83dde743de3b": "Vorgeschlagene Nachrichten",
+  "f5b66c481aa3e4df": "Bearbeiten",
+  "555112737ae58e06": "Nachrichten hier gehen an den Agenten dieses Threads.",
   "5eb702efd22d31be": "Sonst braucht dich nichts",
   "e6842d45b30cd4df": "Bereit zum Abschließen",
   "a1ab3e16bab3824a": "Ausstehende Arbeiten",

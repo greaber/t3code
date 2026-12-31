@@ -36,6 +36,8 @@ During a run, **Steer** sends instructions to that run. **Queue** saves a follow
 
 Home follows the desktop sidebar’s default order. **Needs you** comes first, with threads that have a suggested message or wait for your answer. Open one to send, edit or dismiss the suggestion above the message box, then choose **Next** for the following thread. **Pinned** keeps your pin order. **Inbox** shows returning threads first. Expand **Working** for ongoing runs, **Snoozed** for reminders and **Settled** for finished conversations. Long-press a parent and choose **Child threads** to find delegated work, including older tasks omitted from the list.
 
+Messages go to the current thread’s agent. For suggestions from a watcher, **Discuss with watcher** opens the watcher’s thread and quotes the suggestion in a new draft if the message box is empty. Sent and dismissed suggestions remain in the conversation with their original choices.
+
 Open **Attention** to find questions and approvals, including those from child agents. With agent notifications enabled, questions and approvals alert you immediately. A thread that finishes working alerts you after five seconds if it stays idle. For a secret request, tap **Enter secret** and review who can use it before choosing **Save securely** or **Decline**. Values go directly to the connected server and stay out of chat and offline drafts. Use the web or desktop app for machine links.
 
 Choose an audio-capable Codex model, then tap **Record audio** in a new or existing thread. Stop and play back the clip or discard it before sending. Sent audio stays attached to the conversation. Unsent audio stays in memory while you visit Files or Diff. Leaving the thread, dismissing the new-thread sheet or closing the app can discard it.

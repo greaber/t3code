@@ -1080,9 +1080,11 @@ object T3ProtocolParser {
                     else -> "Interrupted"
                 },
                 text = obj[if (type == "compaction") "summary" else "message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                detailJson = if (type == "run_interrupt_request" || type == "compaction") {
-                    obj["runId"]?.jsonPrimitive?.contentOrNull
-                } else null,
+                detailJson = when (type) {
+                    "run_interrupt_request", "compaction" -> obj["runId"]?.jsonPrimitive?.contentOrNull
+                    "system_notice" -> (obj["suggestionHistory"] as? JsonObject)?.toString()
+                    else -> null
+                },
                 streaming = false,
                 status = status,
                 createdAt = createdAt,

@@ -18,6 +18,7 @@ import codes.t3.android.R
 import codes.t3.android.data.OutboxEntity
 import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.protocol.ThreadSuggestion.Draft
+import codes.t3.android.protocol.SuggestionHistory
 import codes.t3.android.ui.home.NeedsYou.Need
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -42,7 +43,30 @@ class ThreadSuggestionCardTest {
             onSend = { sent.add(it) },
             onEdit = { edited.add(it) },
             onDismiss = {},
+            onDiscuss = { error("No watcher for this suggestion") },
         )
+    }
+
+    @Test fun watcherDiscussionIsSeparateFromSendingAndStillAvailableAfterDismissal() {
+        val card = ThreadSuggestion("s1", "Check the results?", "Downloads are faster.",
+            listOf(Draft("Review", "Review the timings.")), 1, watcherThreadId = "overview")
+        val discussed = mutableListOf<String?>()
+        var dismissed by mutableStateOf(false)
+        val discuss: (ThreadSuggestion) -> Unit = { discussed.add(it.watcherThreadId) }
+        compose.setContent {
+            if (dismissed) SuggestionHistoryRow(SuggestionHistory(card, "dismissed"), discuss)
+            else ThreadSuggestionCard(card, true, null, false, { sent.add(it) }, { edited.add(it) },
+                { dismissed = true }, discuss)
+        }
+        compose.onNodeWithText("Messages here go to this thread’s agent.").assertIsDisplayed()
+        compose.onNodeWithText("Discuss with watcher").performClick()
+        compose.onNodeWithContentDescription("Dismiss suggestion").performClick()
+        compose.onNodeWithText("Watcher suggestion · Dismissed").assertIsDisplayed()
+        compose.onNodeWithText("Suggested messages").performClick()
+        compose.onNodeWithText("Review the timings.").assertIsDisplayed()
+        compose.onNodeWithText("Discuss with watcher").performClick()
+        assertEquals(listOf("overview", "overview"), discussed)
+        assertEquals(0, sent.size + edited.size)
     }
 
     @Test fun aLongDraftThatIsNotRecommendedIsReadBeforeItCanBeSent() {

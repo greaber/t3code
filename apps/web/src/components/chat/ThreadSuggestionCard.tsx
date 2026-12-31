@@ -4,17 +4,24 @@ import { threadNeed, threadsNeedingUser } from "@t3tools/client-runtime/state/th
 import {
   type MessageId,
   type OrchestrationV2ThreadSuggestion,
+  type OrchestrationV2TurnItem,
   type ScopedThreadRef,
   threadSuggestionMessageId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
+import {
+  formatComposerContextReference,
+  threadContextRecord,
+} from "@t3tools/shared/composerContextReferences";
 import { T, useGT, Var } from "gt-react";
 import { ArrowRightIcon, CheckIcon, ChevronDownIcon, LightbulbIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { composerDraftHasUserContent, useComposerDraftStore } from "../../composerDraftStore";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import {
+  readThreadShell,
   useDelegatedUnderParent,
   useQuietThreadShell,
   useQuietThreadShells,
@@ -39,6 +46,122 @@ interface SuggestionActions {
 }
 
 type SuggestionDraft = OrchestrationV2ThreadSuggestion["drafts"][number];
+
+type SuggestionHistory = NonNullable<
+  Extract<OrchestrationV2TurnItem, { type: "system_notice" }>["suggestionHistory"]
+>;
+
+function DiscussSuggestion({
+  threadRef,
+  suggestion,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly suggestion: OrchestrationV2ThreadSuggestion;
+}) {
+  const navigate = useNavigate();
+  const gt = useGT();
+  const watcher = suggestion.watcherThreadId;
+  if (!watcher || watcher === threadRef.threadId) return null;
+  const discuss = () => {
+    const target = scopeThreadRef(threadRef.environmentId, watcher);
+    const store = useComposerDraftStore.getState();
+    const draft = store.getComposerDraft(target);
+    if (composerDraftHasUserContent(draft) || draft?.freshSessionArm !== undefined) {
+      toastManager.add({
+        type: "info",
+        title: gt("Kept your existing draft in the watcher thread"),
+      });
+    } else {
+      const quote = [suggestion.headline, suggestion.reason, suggestion.recommendation]
+        .filter(Boolean)
+        .join("\n")
+        .replaceAll("\n", "\n> ");
+      const source = threadContextRecord(
+        threadRef,
+        readThreadShell(threadRef)?.title ?? threadRef.threadId,
+      );
+      store.addThreadContexts(target, [source], { appendReference: false });
+      store.setPrompt(
+        target,
+        `About this suggestion for ${formatComposerContextReference(source)}\n\n> ${quote}\n\n`,
+      );
+    }
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(target) });
+  };
+  return (
+    <Button size="xs" variant="outline" onClick={discuss}>
+      <T>Discuss with watcher</T>
+    </Button>
+  );
+}
+
+function SuggestionExplanation({
+  suggestion,
+}: {
+  readonly suggestion: OrchestrationV2ThreadSuggestion;
+}) {
+  return (
+    <>
+      <p dir="auto" className="whitespace-pre-wrap text-muted-foreground wrap-anywhere">
+        {suggestion.reason}
+      </p>
+      {suggestion.recommendation === undefined ? null : (
+        <p dir="auto" className="text-sm whitespace-pre-wrap wrap-anywhere">
+          <T>
+            <strong>Recommended:</strong> <Var>{suggestion.recommendation}</Var>
+          </T>
+        </p>
+      )}
+    </>
+  );
+}
+
+export function SuggestionHistoryRow({
+  threadRef,
+  history,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly history: SuggestionHistory;
+}) {
+  const gt = useGT();
+  const { suggestion, outcome } = history;
+  return (
+    <div className="my-2 flex flex-col gap-1.5 rounded-xl border border-border/70 px-3 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+        <LightbulbIcon aria-hidden className="size-3.5" />
+        <span>{suggestion.watcherThreadId ? gt("Watcher suggestion") : gt("Suggestion")}</span>
+        <span aria-hidden>·</span>
+        <span>
+          {outcome === "message"
+            ? gt("Message sent here")
+            : outcome === "dismissed"
+              ? gt("Dismissed")
+              : gt("Closed")}
+        </span>
+      </div>
+      <p dir="auto" className="text-sm font-medium wrap-anywhere">
+        {suggestion.headline}
+      </p>
+      <SuggestionExplanation suggestion={suggestion} />
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <details className="min-w-0 flex-1">
+          <summary className="cursor-pointer py-1 text-muted-foreground hover:text-foreground">
+            <T>Suggested messages</T>
+          </summary>
+          {suggestion.drafts.map((draft) => (
+            <div key={draft.label} className="mt-2 space-y-1 wrap-anywhere">
+              <strong dir="auto">{draft.label}</strong>
+              <p dir="auto" className="whitespace-pre-wrap">
+                {draft.text}
+              </p>
+            </div>
+          ))}
+        </details>
+        <DiscussSuggestion threadRef={threadRef} suggestion={suggestion} />
+      </div>
+    </div>
+  );
+}
 
 const DRAFT_LINE_LENGTH = 80;
 const TALL_DRAFT_LINES = 8;
@@ -164,9 +287,16 @@ function SuggestionCard({
           <LightbulbIcon />
         </ComposerBanner.Icon>
         <ComposerBanner.Content>
-          <span dir="auto" className="text-sm font-medium wrap-anywhere">
-            {suggestion.headline}
-          </span>
+          <div className="min-w-0">
+            {suggestion.watcherThreadId ? (
+              <span className="block text-xs text-muted-foreground">
+                {gt("Watcher suggestion")}
+              </span>
+            ) : null}
+            <span dir="auto" className="text-sm font-medium wrap-anywhere">
+              {suggestion.headline}
+            </span>
+          </div>
         </ComposerBanner.Content>
         <ComposerBanner.Actions>
           <ComposerBanner.Dismiss
@@ -178,16 +308,7 @@ function SuggestionCard({
       </ComposerBanner.Row>
       <ComposerBanner.Scroll>
         <ComposerBanner.Body className="flex flex-col gap-2 pe-2 pb-1">
-          <p dir="auto" className="whitespace-pre-wrap text-muted-foreground wrap-anywhere">
-            {suggestion.reason}
-          </p>
-          {suggestion.recommendation === undefined ? null : (
-            <p dir="auto" className="text-sm whitespace-pre-wrap wrap-anywhere">
-              <T>
-                <strong>Recommended:</strong> <Var>{suggestion.recommendation}</Var>
-              </T>
-            </p>
-          )}
+          <SuggestionExplanation suggestion={suggestion} />
           {suggestion.drafts.map((draft, index) => {
             const messageId = threadSuggestionMessageId(suggestion.id, index);
             const recommended = draft.label === suggestion.recommendedDraft;
@@ -220,6 +341,14 @@ function SuggestionCard({
           })}
         </ComposerBanner.Body>
       </ComposerBanner.Scroll>
+      {suggestion.watcherThreadId ? (
+        <div className="flex flex-wrap items-center justify-between gap-1 border-t border-border/60 px-2 py-1">
+          <span className="text-muted-foreground">
+            <T>Messages here go to this thread’s agent.</T>
+          </span>
+          <DiscussSuggestion threadRef={threadRef} suggestion={suggestion} />
+        </div>
+      ) : null}
       {waitsFor === null ? null : (
         <p className="px-2 py-1 text-end text-muted-foreground">
           {waitsFor === "approval"

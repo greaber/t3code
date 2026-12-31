@@ -40,6 +40,15 @@
     <string name="suggestion_answer_question">Answer the question first, then send</string>
     <string name="suggestion_answer_approval">Answer the approval first, then send</string>
     <string name="suggestion_edit">Edit</string>
+    <string name="suggestion_from_watcher">Watcher suggestion</string>
+    <string name="suggestion_source">Suggestion</string>
+    <string name="suggestion_recipient">Messages here go to this thread’s agent.</string>
+    <string name="suggestion_discuss">Discuss with watcher</string>
+    <string name="suggestion_kept_draft">Kept your existing draft in the watcher thread</string>
+    <string name="suggestion_sent_here">Message sent here</string>
+    <string name="suggestion_dismissed">Dismissed</string>
+    <string name="suggestion_closed">Closed</string>
+    <string name="suggestion_messages">Suggested messages</string>
     <string name="suggestion_dismiss">Dismiss suggestion</string>
     <string name="suggestion_send_failed">Could not send the suggestion.</string>
     <string name="suggestion_dismiss_failed">Could not dismiss the suggestion.</string>

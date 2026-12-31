@@ -662,6 +662,9 @@ export interface ProjectionStoreV2Shape {
   readonly getNextTurnItemOrdinal: (
     threadId: ThreadId,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
+  readonly getLastTimelineRunId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<RunId | null, ProjectionStoreV2Error>;
   readonly getTurnItem: (input: {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
@@ -7442,6 +7445,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
+    const getLastTimelineRunId: ProjectionStoreV2Shape["getLastTimelineRunId"] = (threadId) =>
+      sql<{ run_id: string }>`SELECT run_id FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId} AND status NOT IN ('queued', 'rolled_back')
+          AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+        ORDER BY ordinal DESC LIMIT 1`.pipe(
+        Effect.map((rows) => (rows[0] ? RunId.make(rows[0].run_id) : null)),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const getTurnItem: ProjectionStoreV2Shape["getTurnItem"] = ({ threadId, itemId }) =>
       sql<{ payload_json: string }>`SELECT payload_json
         FROM orchestration_v2_projection_turn_items
@@ -10960,6 +10972,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
+      getLastTimelineRunId: readOnReader(getLastTimelineRunId),
       getTurnItem: readOnReader(getTurnItem),
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),

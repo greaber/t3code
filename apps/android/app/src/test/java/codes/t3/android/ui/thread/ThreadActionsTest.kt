@@ -2,6 +2,7 @@ package codes.t3.android.ui.thread
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import codes.t3.android.protocol.ThreadSuggestion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +63,21 @@ class ThreadActionsTest {
         actions.retainEnvironments(setOf("personal"))
         assertEquals(TextFieldValue(), actions.value(first))
         assertEquals("different", actions.value(other).text)
+    }
+
+    @Test fun discussingAWatcherSuggestionKeepsBothDraftsAndNeverCopiesAProposedInstruction() {
+        val card = ThreadSuggestion("id", "Pause?", "High usage", listOf(ThreadSuggestion.Draft("Stop", "Stop now")), 1,
+            recommendation = "Review usage.", watcherThreadId = "overview")
+        val target = ThreadKey("work", "overview")
+        actions.edit(first, draft)
+        assertEquals(target, actions.discussSuggestion(first, card, "Kept draft"))
+        assertEquals(draft, actions.value(first))
+        assertTrue(actions.value(target).text.contains("> Review usage."))
+        assertFalse(actions.value(target).text.contains("Stop now"))
+        actions.edit(target, draft)
+        actions.discussSuggestion(first, card, "Kept draft")
+        assertEquals(draft, actions.value(target))
+        assertEquals(listOf("Kept draft"), errors)
     }
 
     @Test fun doubleTapQueuesOnceAndOnlyClearsTheSubmittedTextOnSuccess() = runTest {

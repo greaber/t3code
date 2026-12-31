@@ -1963,6 +1963,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return withId;
       });
 
+  const recordSuggestion = Effect.fn("Orchestrator.recordSuggestion")(function* (
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    command: OrchestrationV2ServerCommand,
+    thread: OrchestrationV2AppThread,
+    outcome: "message" | "dismissed" | "closed",
+  ) {
+    const suggestion = thread.suggestion;
+    if (!suggestion) return;
+    // Positions are allocated within runs. A runless notice would sort before the entire chat.
+    const runId = yield* projectionStore
+      .getLastTimelineRunId(thread.id)
+      .pipe(mapDispatchError(command));
+    const now = yield* DateTime.now;
+    const source = suggestion.watcherThreadId ? "Watcher suggestion" : "Suggestion";
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId: thread.id,
+      ...(runId === null ? {} : { runId }),
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`turn-item:suggestion:${suggestion.id}`),
+        threadId: thread.id,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal({ thread }),
+        type: "system_notice",
+        level: "info",
+        status: "completed",
+        title: source,
+        message: [
+          `${source} · ${suggestion.headline}`,
+          suggestion.reason,
+          suggestion.recommendation,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        suggestionHistory: { suggestion, outcome },
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+  });
+
   // Detaching kills background work running inside the provider process.
   // Probe even with an empty roster: Claude's native subagents never reach
   // pendingBackgroundTasks. Sessions shared across threads probe per thread.
@@ -6060,6 +6112,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: updatedThread,
     });
+    if (thread.suggestion && updatedThread.suggestion?.id !== thread.suggestion.id) {
+      yield* recordSuggestion(
+        events,
+        command,
+        thread,
+        command.type === "thread.suggestion.dismiss" ? "dismissed" : "closed",
+      );
+    }
     // Archiving ends the guest share, so its waiting files go too.
     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
 
@@ -11203,6 +11263,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const { handoff: _previous, ...rest } = thread;
+      if (next === "departed") yield* recordSuggestion(events, command, thread, "closed");
       yield* emit(
         events,
         command,
@@ -17302,6 +17363,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 return yield* refuse("Answer the open question or approval first.");
               }
             }
+            yield* recordSuggestion(events, command, thread, "message");
             thread = { ...thread, suggestion: null };
             // Before the message's own events, so a later one that carries the whole thread agrees.
             yield* emit(

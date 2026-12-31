@@ -4675,8 +4675,12 @@
   ],
   "92347683e33e9f02": "Forward to this machine, for any app here",
   "3c7763243445b28d": "Stop server",
-  "e99688a85f53148f": "Could not dismiss the suggestion",
+  "290f2b813af63872": "Kept your existing draft in the watcher thread",
+  "47f32ec249bccadc": "Watcher suggestion",
   "6426318ee3932426": "Suggestion",
+  "1ae9d19537f529d7": "Message sent here",
+  "737e0b50d1c7dc82": "Dismissed",
+  "e99688a85f53148f": "Could not dismiss the suggestion",
   "20b3c85c150193ac": "Dismiss suggestion",
   "bb081b4501ebd5a7": "Send",
   "af2e97fa2878112a": "Send: {label}",
@@ -4684,7 +4688,7 @@
   "f4223dcb2f808e16": "Answer the question first, then send",
   "1bb48d8ad67e218b": "Next: {title}",
   "18d144bcd97f0371": "Hide",
-  "f5b66c481aa3e4df": "Edit",
+  "9ae58f1415dcd447": "Discuss with watcher",
   "c4aded5895f369d4": [
     {
       "t": "strong",
@@ -4698,6 +4702,9 @@
       "v": "v"
     }
   ],
+  "c95b83dde743de3b": "Suggested messages",
+  "f5b66c481aa3e4df": "Edit",
+  "555112737ae58e06": "Messages here go to this thread’s agent.",
   "5eb702efd22d31be": "Nothing else needs you",
   "e6842d45b30cd4df": "Ready to settle",
   "a1ab3e16bab3824a": "Remaining work",

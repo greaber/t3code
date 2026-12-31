@@ -114,7 +114,12 @@ export const checkThreadSuggestion = (
       return yield* refused("recommendedDraft", "is not the label of one of its drafts");
     }
     const isRecommended = (draft: { readonly label: string }) => draft.label === recommendedDraft;
+    if (input.watcherThreadId !== undefined) {
+      const problem = draftProblem([headline, reason, recommendation].join("\n"));
+      if (problem !== null) return yield* refused("discussion text", problem);
+    }
     return {
+      ...(input.watcherThreadId === undefined ? {} : { watcherThreadId: input.watcherThreadId }),
       headline,
       reason,
       ...(recommendation === undefined ? {} : { recommendation }),
@@ -132,6 +137,14 @@ export const setThreadSuggestion = Effect.fn("ThreadSuggestion.set")(function* (
 ) {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const content = input === null ? null : yield* Effect.fromResult(checkThreadSuggestion(input));
+  if (content?.watcherThreadId !== undefined) {
+    const watcher = yield* threads.getThreadShell(content.watcherThreadId);
+    if (watcher === null || watcher.archivedAt !== null || watcher.id === threadId) {
+      return yield* new ThreadSuggestionRefusedError({
+        reason: "Choose a different, unarchived thread on this server for discussion.",
+      });
+    }
+  }
   const id = yield* SecureRandom.SecureRandom.pipe(Effect.flatMap((random) => random.uuidV4()));
   yield* threads
     .dispatch({
