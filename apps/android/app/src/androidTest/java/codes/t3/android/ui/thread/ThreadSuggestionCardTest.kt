@@ -138,12 +138,11 @@ class ThreadSuggestionCardTest {
         compose.onNodeWithText("Next: Upgrade the driver").performClick()
         assertEquals(1, opened)
         next = null
-        compose.onNodeWithText("Nothing else needs you").assertIsDisplayed()
-        // An answered question offers another thread, but does not announce that there is none.
+        compose.onNodeWithText("Next:", substring = true).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Hide").assertDoesNotExist()
         need = Need.Answer
         compose.waitForIdle()
         need = null
-        compose.onNodeWithText("Nothing else needs you").assertDoesNotExist()
         next = "Upgrade the driver"
         compose.onNodeWithText("Next: Upgrade the driver").assertIsDisplayed()
     }

@@ -300,7 +300,7 @@ internal fun NextNeedsYou(need: NeedsYou.Need?, nextTitle: String?, onOpenNext: 
         ended = if (need == null) last else null
         last = need
     }
-    if (ended == null || nextTitle == null && ended != NeedsYou.Need.Suggestion) return
+    if (ended == null || nextTitle == null) return
     Column(Modifier.fillMaxWidth().background(T3Colors.Surface)) {
         HorizontalDivider(color = T3Colors.Border)
         Row(
@@ -308,16 +308,15 @@ internal fun NextNeedsYou(need: NeedsYou.Need?, nextTitle: String?, onOpenNext: 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                if (nextTitle == null) stringResource(R.string.suggestion_nothing_else)
-                else stringResource(R.string.suggestion_next, nextTitle),
+                stringResource(R.string.suggestion_next, nextTitle),
                 style = MaterialTheme.typography.labelLarge,
-                color = if (nextTitle == null) T3Colors.Muted else T3Colors.Accent,
+                color = T3Colors.Accent,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .weight(1f)
                     .semantics { liveRegion = LiveRegionMode.Polite }
-                    .clickable(enabled = nextTitle != null, onClick = onOpenNext)
+                    .clickable(onClick = onOpenNext)
                     .padding(vertical = 14.dp),
             )
             IconButton(onClick = { ended = null }) {
