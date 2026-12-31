@@ -24,6 +24,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -234,8 +235,10 @@ it.effect("a new suggestion replaces the old one, and neither counts as activity
     Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const before = yield* threads.getThreadShell(threadId);
+      yield* TestClock.adjust("1 second");
       yield* set();
       const first = yield* current;
+      yield* TestClock.adjust("1 second");
       yield* set({ ...suggestion, headline: "Release it?" });
       const second = yield* current;
       assert.equal(second?.headline, "Release it?");
@@ -244,8 +247,71 @@ it.effect("a new suggestion replaces the old one, and neither counts as activity
       assert.deepEqual(after?.updatedAt, before?.updatedAt);
       yield* set(null);
       assert.isNull(yield* current);
+      const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"]);
+      assert.isFalse(
+        turnItems.some((item) => item.type === "system_notice" && item.suggestionHistory),
+      );
     }),
   ),
+);
+
+it.effect.each(["native", "v1_import"])(
+  "dismissing a suggestion neither bumps activity nor adds a card to an existing fork (%s)",
+  (origin) =>
+    withThread(({ current, set, dispatch }) =>
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        if (origin === "v1_import") {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.historyOrigin', 'v1_import')
+            WHERE thread_id = ${threadId}`;
+        }
+        const targetThreadId = ThreadId.make("fork");
+        const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
+        yield* dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("fork-before-card"),
+          sourceThreadId: threadId,
+          targetThreadId,
+          sourcePoint: { type: "run", runId: runs[0]!.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const before = yield* threads.getThreadShell(threadId);
+        const forkBefore = yield* threads.getThreadShell(targetThreadId);
+        const page = threads.getTimelinePage(targetThreadId, { view: "activity", limit: 20 });
+        const beforePage = yield* page;
+        yield* TestClock.adjust("1 second");
+        yield* set();
+        yield* TestClock.adjust("1 second");
+        yield* dispatch({
+          type: "thread.suggestion.dismiss",
+          commandId: CommandId.make("dismiss-after-fork"),
+          threadId,
+          suggestionId: (yield* current)!.id,
+        });
+        const after = yield* threads.getThreadShell(threadId);
+        assert.deepEqual(after?.updatedAt, before?.updatedAt);
+        assert.equal(after?.itemCount, before!.itemCount + 1);
+        assert.equal((yield* page).totalItems, beforePage.totalItems);
+        const fork = yield* threads.getThreadSnapshot(targetThreadId);
+        const window = yield* threads.getThreadSnapshotWindow(targetThreadId, { rowLimit: 20 });
+        assert.deepEqual(
+          window.projection.visibleTurnItems.map((row) => row.item.id),
+          fork.projection.visibleTurnItems.map((row) => row.item.id),
+        );
+        assert.isFalse(
+          fork.projection.visibleTurnItems.some(
+            ({ item }) => item.type === "system_notice" && item.suggestionHistory,
+          ),
+        );
+        assert.equal(
+          (yield* threads.getThreadShell(targetThreadId))?.itemCount,
+          forkBefore?.itemCount,
+        );
+      }),
+    ),
 );
 
 it.effect("a watcher discussion needs a different, existing thread", () =>
@@ -418,7 +484,8 @@ it.effect.each([
     Effect.gen(function* () {
       yield* set();
       const id = (yield* current)!.id;
-      yield* dispatch(yield* act({ id, ask }));
+      const command = yield* act({ id, ask });
+      yield* dispatch(command);
       yield* drain;
       assert.equal((yield* current)?.id, clears ? undefined : id);
       const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -428,11 +495,10 @@ it.effect.each([
           ? [item.suggestionHistory.suggestion.id]
           : [],
       );
-      assert.deepEqual(history, clears ? [id] : []);
-      if (clears)
-        assert.isTrue(
-          turnItems.some((item) => item.type === "system_notice" && item.runId !== null),
-        );
+      const keepsHistory =
+        clears &&
+        (command.type === "message.dispatch" || command.type === "thread.suggestion.dismiss");
+      assert.deepEqual(history, keepsHistory ? [id] : []);
     }),
   ),
 );
@@ -635,6 +701,12 @@ it.effect("a move to another environment clears it once the thread has left", ()
       });
       // The move can still fail and leave the thread here.
       assert.isNotNull(yield* current);
+      const target = ThreadId.make("working-thread");
+      const card = { ...suggestion, watcherThreadId: threadId };
+      assert.equal(
+        (yield* Effect.flip(setThreadSuggestion(target, card)))._tag,
+        "ThreadSuggestionRefusedError",
+      );
       yield* dispatch({
         ...move,
         commandId: CommandId.make("departed"),
@@ -642,6 +714,10 @@ it.effect("a move to another environment clears it once the thread has left", ()
         handoff: { ...destination, state: "departed", threadId: ThreadId.make("on-box") },
       });
       assert.isNull(yield* current);
+      assert.equal(
+        (yield* Effect.flip(setThreadSuggestion(target, card)))._tag,
+        "ThreadSuggestionRefusedError",
+      );
     }),
   ),
 );

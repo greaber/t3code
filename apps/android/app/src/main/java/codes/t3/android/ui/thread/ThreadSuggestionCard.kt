@@ -242,8 +242,7 @@ internal fun SuggestionHistoryRow(history: SuggestionHistory, onDiscuss: (Thread
     val source = if (card.watcherThreadId == null) R.string.suggestion_source else R.string.suggestion_from_watcher
     val status = when (history.outcome) {
         "message" -> R.string.suggestion_sent_here
-        "dismissed" -> R.string.suggestion_dismissed
-        else -> R.string.suggestion_closed
+        else -> R.string.suggestion_dismissed
     }
     var expanded by rememberSaveable(card.id) { mutableStateOf(false) }
     Column(

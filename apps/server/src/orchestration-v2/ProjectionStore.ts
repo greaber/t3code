@@ -662,9 +662,6 @@ export interface ProjectionStoreV2Shape {
   readonly getNextTurnItemOrdinal: (
     threadId: ThreadId,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
-  readonly getLastTimelineRunId: (
-    threadId: ThreadId,
-  ) => Effect.Effect<RunId | null, ProjectionStoreV2Error>;
   readonly getTurnItem: (input: {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
@@ -1778,14 +1775,16 @@ function makeForkMarkerTurnItem(input: {
 
 function isTurnItemAtOrBeforeRun(input: {
   readonly historyOrigin: OrchestrationV2ThreadProjection["thread"]["historyOrigin"];
-  readonly itemRunId: OrchestrationV2TurnItem["runId"];
+  readonly item: Pick<OrchestrationV2TurnItem, "id" | "runId">;
   readonly runOrdinalById: ReadonlyMap<NonNullable<OrchestrationV2TurnItem["runId"]>, number>;
   readonly sourceRunOrdinal: number;
 }): boolean {
-  if (input.itemRunId === null) {
-    return input.historyOrigin === "v1_import";
+  if (input.item.runId === null) {
+    return (
+      input.historyOrigin === "v1_import" && !input.item.id.startsWith("turn-item:suggestion:")
+    );
   }
-  const ordinal = input.runOrdinalById.get(input.itemRunId);
+  const ordinal = input.runOrdinalById.get(input.item.runId);
   return ordinal !== undefined && ordinal <= input.sourceRunOrdinal;
 }
 
@@ -1874,7 +1873,7 @@ function visibleTurnItemsThroughRun(input: {
         isVisible(item) &&
         isTurnItemAtOrBeforeRun({
           historyOrigin: input.sourceProjection.thread.historyOrigin,
-          itemRunId: item.runId,
+          item,
           runOrdinalById,
           sourceRunOrdinal: sourceRun.ordinal,
         }),
@@ -3667,6 +3666,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       ${window.requiredRunId ?? null} IS NULL
                       OR (
                         item.run_id IS NULL
+                        AND item.turn_item_id NOT GLOB 'turn-item:suggestion:*'
                         AND EXISTS (
                           SELECT 1
                           FROM orchestration_v2_projection_threads AS source_thread
@@ -7445,15 +7445,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
-    const getLastTimelineRunId: ProjectionStoreV2Shape["getLastTimelineRunId"] = (threadId) =>
-      sql<{ run_id: string }>`SELECT run_id FROM orchestration_v2_projection_runs
-        WHERE thread_id = ${threadId} AND status NOT IN ('queued', 'rolled_back')
-          AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
-        ORDER BY ordinal DESC LIMIT 1`.pipe(
-        Effect.map((rows) => (rows[0] ? RunId.make(rows[0].run_id) : null)),
-        Effect.mapError(controlReadError(threadId)),
-      );
-
     const getTurnItem: ProjectionStoreV2Shape["getTurnItem"] = ({ threadId, itemId }) =>
       sql<{ payload_json: string }>`SELECT payload_json
         FROM orchestration_v2_projection_turn_items
@@ -7907,7 +7898,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 isInheritedVisible(row.item) &&
                 isTurnItemAtOrBeforeRun({
                   historyOrigin: source.records.thread.historyOrigin,
-                  itemRunId: row.item.runId,
+                  item: row.item,
                   runOrdinalById: ordinals,
                   sourceRunOrdinal: sourceRun.ordinal,
                 }),
@@ -9586,7 +9577,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         WHERE per_run.run_key <> '' AND per_run.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
       `;
 
-    const selectShellItemCounts = (threadIds: ReadonlyArray<ThreadId>) =>
+    const selectShellItemCounts = (
+      threadIds: ReadonlyArray<ThreadId>,
+      forkSourceIds: ReadonlyArray<ThreadId>,
+    ) =>
       sql<ShellItemCountRow>`
         -- Only the thread's hidden runs are visited, so settled history costs nothing here.
         SELECT totals.thread_id,
@@ -9615,7 +9609,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               AND r.status IN ('rolled_back', 'queued', 'cancelled')
           ), 0) AS item_count,
           COALESCE((
-            SELECT runless.item_count
+            -- Imported threads pass on their runless history, except local suggestion cards.
+            SELECT runless.item_count - CASE WHEN totals.thread_id IN (SELECT value FROM json_each(${encodeIdList(forkSourceIds)})) THEN (
+              SELECT COUNT(*) FROM orchestration_v2_projection_turn_items card
+              WHERE card.thread_id = totals.thread_id AND card.type = 'system_notice'
+                AND card.turn_item_id GLOB 'turn-item:suggestion:*'
+            ) ELSE 0 END
             FROM orchestration_v2_projection_turn_item_counts runless
             WHERE runless.thread_id = totals.thread_id AND runless.run_key = ''
           ), 0) AS runless_item_count
@@ -10319,7 +10318,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
-        readForThreadIds(selectShellItemCounts),
+        readForThreadIds((ids) => selectShellItemCounts(ids, forkSourceIds)),
         sql<{ readonly snapshot_sequence: number | null }>`
         SELECT MAX(sequence) AS snapshot_sequence
         FROM orchestration_events
@@ -10868,7 +10867,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunItemCountRow>)
                 : selectShellRunItemCounts(forkSourceIds),
-              selectShellItemCounts(threadIds),
+              selectShellItemCounts(threadIds, forkSourceIds),
               selectShellProviderThreadRows(threadIds),
               selectShellPendingTurnItemRows(
                 threadIds,
@@ -10972,7 +10971,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
-      getLastTimelineRunId: readOnReader(getLastTimelineRunId),
       getTurnItem: readOnReader(getTurnItem),
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),

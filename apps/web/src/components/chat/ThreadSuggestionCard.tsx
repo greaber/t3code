@@ -131,13 +131,7 @@ export function SuggestionHistoryRow({
         <LightbulbIcon aria-hidden className="size-3.5" />
         <span>{suggestion.watcherThreadId ? gt("Watcher suggestion") : gt("Suggestion")}</span>
         <span aria-hidden>·</span>
-        <span>
-          {outcome === "message"
-            ? gt("Message sent here")
-            : outcome === "dismissed"
-              ? gt("Dismissed")
-              : gt("Closed")}
-        </span>
+        <span>{outcome === "message" ? gt("Message sent here") : gt("Dismissed")}</span>
       </div>
       <p dir="auto" className="text-sm font-medium wrap-anywhere">
         {suggestion.headline}

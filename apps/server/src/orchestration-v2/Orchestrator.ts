@@ -1967,14 +1967,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     command: OrchestrationV2ServerCommand,
     thread: OrchestrationV2AppThread,
-    outcome: "message" | "dismissed" | "closed",
+    outcome: "message" | "dismissed",
   ) {
     const suggestion = thread.suggestion;
     if (!suggestion) return;
-    // Positions are allocated within runs. A runless notice would sort before the entire chat.
-    const runId = yield* projectionStore
-      .getLastTimelineRunId(thread.id)
-      .pipe(mapDispatchError(command));
     const now = yield* DateTime.now;
     const source = suggestion.watcherThreadId ? "Watcher suggestion" : "Suggestion";
     yield* emit(
@@ -1983,13 +1979,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )({
       type: "turn-item.updated",
       threadId: thread.id,
-      ...(runId === null ? {} : { runId }),
       providerInstanceId: thread.providerInstanceId,
       occurredAt: now,
       payload: {
         id: TurnItemId.make(`turn-item:suggestion:${suggestion.id}`),
         threadId: thread.id,
-        runId,
+        runId: null,
         nodeId: null,
         providerThreadId: null,
         providerTurnId: null,
@@ -6102,6 +6097,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.provider-switched" as const;
       }
     })();
+    if (
+      command.type === "thread.suggestion.dismiss" &&
+      thread.suggestion?.id === command.suggestionId
+    ) {
+      yield* recordSuggestion(events, command, thread, "dismissed");
+    }
     yield* emit(
       events,
       command,
@@ -6112,14 +6113,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: updatedThread,
     });
-    if (thread.suggestion && updatedThread.suggestion?.id !== thread.suggestion.id) {
-      yield* recordSuggestion(
-        events,
-        command,
-        thread,
-        command.type === "thread.suggestion.dismiss" ? "dismissed" : "closed",
-      );
-    }
     // Archiving ends the guest share, so its waiting files go too.
     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
 
@@ -11263,7 +11256,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const { handoff: _previous, ...rest } = thread;
-      if (next === "departed") yield* recordSuggestion(events, command, thread, "closed");
       yield* emit(
         events,
         command,

@@ -23,7 +23,7 @@ export interface TurnItemPositionStoreV2Shape {
     readonly runId: RunId | null;
     readonly runOrdinal?: number;
     // `run_start` takes the run's unused first slot, ahead of its items, and appends once it is taken.
-    readonly placement?: "append" | "run_start";
+    readonly placement?: "append" | "run_start" | "timeline_end";
     // Keep an existing position even when it lies outside the run's range.
     readonly keepExisting?: boolean;
     readonly moveToEnd?: boolean;
@@ -64,9 +64,16 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
           LIMIT 1
         `;
           const runRows =
-            runId === null || suppliedRunOrdinal !== undefined
-              ? []
-              : yield* sql<{ readonly ordinal: number }>`
+            placement === "timeline_end"
+              ? yield* sql<{ readonly ordinal: number }>`
+                SELECT ordinal FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId} AND status NOT IN ('queued', 'rolled_back')
+                  AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+                ORDER BY ordinal DESC LIMIT 1
+              `
+              : runId === null || suppliedRunOrdinal !== undefined
+                ? []
+                : yield* sql<{ readonly ordinal: number }>`
                 SELECT ordinal
                 FROM orchestration_v2_projection_runs
                 WHERE thread_id = ${threadId} AND run_id = ${runId}
@@ -152,6 +159,9 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
           threadId: item.threadId,
           turnItemId: item.id,
           runId: item.runId,
+          // A suggestion follows the latest visible turn but belongs to no run that a fork can inherit.
+          placement:
+            item.type === "system_notice" && item.suggestionHistory ? "timeline_end" : "append",
           // Queued steers keep their submission order until their run starts (see Orchestrator).
           keepExisting: item.status === "pending",
           moveToEnd,

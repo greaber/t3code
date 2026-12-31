@@ -1,5 +1,6 @@
 import {
   CommandId,
+  isProviderNativeSubagentThread,
   type OrchestrationV2ThreadSuggestion,
   type OrchestrationV2ThreadSuggestionInput,
   ThreadId,
@@ -139,9 +140,16 @@ export const setThreadSuggestion = Effect.fn("ThreadSuggestion.set")(function* (
   const content = input === null ? null : yield* Effect.fromResult(checkThreadSuggestion(input));
   if (content?.watcherThreadId !== undefined) {
     const watcher = yield* threads.getThreadShell(content.watcherThreadId);
-    if (watcher === null || watcher.archivedAt !== null || watcher.id === threadId) {
+    if (
+      watcher === null ||
+      watcher.archivedAt !== null ||
+      watcher.id === threadId ||
+      isProviderNativeSubagentThread(watcher) ||
+      watcher.handoff?.state === "departing" ||
+      watcher.handoff?.state === "departed"
+    ) {
       return yield* new ThreadSuggestionRefusedError({
-        reason: "Choose a different, unarchived thread on this server for discussion.",
+        reason: "Choose a different thread on this server that can receive messages.",
       });
     }
   }

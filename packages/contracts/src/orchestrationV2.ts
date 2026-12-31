@@ -569,7 +569,7 @@ export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSugges
 
 const SuggestionHistory = Schema.Struct({
   suggestion: OrchestrationV2ThreadSuggestion,
-  outcome: Schema.Literals(["message", "dismissed", "closed"]),
+  outcome: Schema.Literals(["message", "dismissed"]),
 });
 
 const SUGGESTION_MESSAGE_ID_PREFIX = "suggestion:";

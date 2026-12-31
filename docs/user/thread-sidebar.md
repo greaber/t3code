@@ -29,7 +29,7 @@ A suggestion is a message that a [script on the server](./outside-agents.md#sugg
 
 **Send** and anything you type here go to the agent in the current thread. If a watcher provided a discussion thread, choose **Discuss with watcher** to open it. You can add your question to a draft quoting the suggestion. An existing draft stays intact. Nothing is sent until you send it.
 
-Once a suggestion leaves the message box, you can still read it in the conversation. Expand **Suggested messages** to see the original choices. You can still discuss it with the watcher there.
+After you send a message or dismiss a suggestion, you can still read the suggestion in the conversation. Expand **Suggested messages** to see the original choices. You can still discuss it with the watcher there.
 
 A suggestion you send while offline waits like any other message. If it was replaced or removed by the time you reconnect, it isn't sent, and its text stays in the thread for you to copy.
 

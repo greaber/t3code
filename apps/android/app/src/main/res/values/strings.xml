@@ -47,7 +47,6 @@
     <string name="suggestion_kept_draft">Kept your existing draft in the watcher thread</string>
     <string name="suggestion_sent_here">Message sent here</string>
     <string name="suggestion_dismissed">Dismissed</string>
-    <string name="suggestion_closed">Closed</string>
     <string name="suggestion_messages">Suggested messages</string>
     <string name="suggestion_dismiss">Dismiss suggestion</string>
     <string name="suggestion_send_failed">Could not send the suggestion.</string>
