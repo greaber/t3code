@@ -422,6 +422,48 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
         payload,
       }) as OrchestrationV2DomainEvent;
 
+    it("keeps a new suggestion saved below the last seen position after a rewind", () => {
+      const projection = windowOf(
+        [run, { ...steerRun, status: "rolled_back" }],
+        [runItem("last-visible", run.id, 1_000_001)],
+      );
+      const notice = {
+        id: TurnItemId.make("saved-card"),
+        threadId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1_000_002,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "system_notice",
+        runId: null,
+        level: "info",
+        message: "Suggestion",
+        suggestionHistory: {
+          outcome: "dismissed",
+          suggestion: {
+            id: "card",
+            headline: "Wait?",
+            reason: "Tests are running.",
+            order: 1,
+            drafts: [{ label: "Wait", text: "Wait." }],
+            createdAt: DateTime.formatIso(now),
+          },
+        },
+      } as const;
+      const result = applyOrchestrationV2ProjectionEvent(projection, itemEvent(notice), {
+        partialTimeline: true,
+        latestLocalTurnOrdinal: 3_000_002,
+      });
+      expect(result?.visibleTurnItems.at(-1)?.item.id).toBe(notice.id);
+    });
+
     it("shows a queued run that starts after a newer steer raised the watermark", () => {
       const steerItems = [
         runItem("item-steer-user", steerRunId, 3_000_001),

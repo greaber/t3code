@@ -578,14 +578,20 @@ class T3SyncManager(private val appContext: Context) {
         callRpc(item.environmentId, tag, payload)
     }
 
-    internal suspend fun childThreads(envId: String, threadId: String): Map<String, String> {
+    private suspend fun threadFamily(envId: String, threadId: String): List<JsonObject> {
         val result = callRpc(envId, T3RpcMethods.GET_THREAD_FAMILY, buildJsonObject {
             put("threadId", threadId)
         }).jsonObject
         check(!result.isFallback())
-        return result.getValue("threads").jsonArray.mapNotNull {
-            T3ProtocolParser.parseThreadShell(it.jsonObject)
-        }.filter { it.archivedAt == null && it.deletedAt == null && it.sidebar.parentThreadId == threadId }
+        return result.getValue("threads").jsonArray.map { it.jsonObject }
+    }
+
+    internal suspend fun canDiscussSuggestion(envId: String, threadId: String): Boolean =
+        threadFamily(envId, threadId).any { T3ProtocolParser.canDiscussSuggestion(it, threadId) }
+
+    internal suspend fun childThreads(envId: String, threadId: String): Map<String, String> {
+        return threadFamily(envId, threadId).mapNotNull { T3ProtocolParser.parseThreadShell(it) }
+            .filter { it.archivedAt == null && it.deletedAt == null && it.sidebar.parentThreadId == threadId }
             .associate { it.threadId to it.title }
     }
 

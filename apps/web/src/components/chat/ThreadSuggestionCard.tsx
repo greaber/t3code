@@ -1,9 +1,12 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { threadKey, parseThreadKey } from "@t3tools/client-runtime/state/entities";
+import { visibilityParentKey } from "@t3tools/client-runtime/state/threads";
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { threadNeed, threadsNeedingUser } from "@t3tools/client-runtime/state/thread-needs-you";
 import {
   type MessageId,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadSuggestion,
   type OrchestrationV2TurnItem,
   type ScopedThreadRef,
@@ -23,10 +26,14 @@ import { composerDraftHasUserContent, useComposerDraftStore } from "../../compos
 import { useNowMinute } from "../../hooks/useNowMinute";
 import {
   readThreadShell,
+  useHiddenThreadKeys,
+  useAnyEnvironmentHiding,
   useDelegatedUnderParent,
   useQuietThreadShell,
   useQuietThreadShells,
 } from "../../state/entities";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { useThreadOutbox } from "../../threadOutboxDelivery";
@@ -61,15 +68,43 @@ function DiscussSuggestion({
 }) {
   const navigate = useNavigate();
   const gt = useGT();
+  const loadFamily = useAtomQueryRunner(orchestrationEnvironment.threadFamily, {
+    reportFailure: false,
+    refresh: true,
+  });
+  const hidden = useHiddenThreadKeys();
+  const hiding = useAnyEnvironmentHiding();
   const watcher = suggestion.watcherThreadId;
   if (!watcher || watcher === threadRef.threadId) return null;
-  const discuss = () => {
+  const discuss = async () => {
     const target = scopeThreadRef(threadRef.environmentId, watcher);
-    const shell = readThreadShell(target);
-    if (!shell || shell.archivedAt !== null || threadHandoffClosesComposer(shell.handoff)) {
+    const unavailable = () => {
       toastManager.add({ type: "error", title: gt("The watcher thread is unavailable.") });
-      return;
+    };
+    if (hidden.has(threadKey(target))) return unavailable();
+    let shell: ReturnType<typeof readThreadShell> | OrchestrationV2ThreadShell =
+      readThreadShell(target);
+    if (!shell) {
+      const family = await loadFamily({
+        environmentId: target.environmentId,
+        input: { threadId: watcher },
+      });
+      if (family._tag !== "Success") return unavailable();
+      const found = family.value.threads.find((entry) => entry.id === watcher);
+      if (!found) return unavailable();
+      if (hiding) {
+        const parent = visibilityParentKey(target.environmentId, found);
+        if (!parent || hidden.has(parent) || !readThreadShell(parseThreadKey(parent)))
+          return unavailable();
+      }
+      shell = found;
     }
+    if (
+      shell.archivedAt !== null ||
+      shell.deletedAt != null ||
+      threadHandoffClosesComposer(shell.handoff)
+    )
+      return unavailable();
     const store = useComposerDraftStore.getState();
     const draft = store.getComposerDraft(target);
     if (
@@ -352,7 +387,7 @@ function SuggestionCard({
           <span className="text-muted-foreground">
             <T>Messages here go to this thread’s agent.</T>
           </span>
-          <DiscussSuggestion threadRef={threadRef} suggestion={suggestion} />
+          {canDismiss ? <DiscussSuggestion threadRef={threadRef} suggestion={suggestion} /> : null}
         </div>
       ) : null}
       {waitsFor === null ? null : (

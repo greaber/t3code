@@ -154,6 +154,8 @@ function shouldDropMissingPartialTurnItem(
     return false;
   }
   if (item.runId === null) {
+    // A card is written once, on reply or dismissal. After a rewind it can land below the watermark.
+    if (item.type === "system_notice" && item.suggestionHistory) return false;
     return isBelowPartialWindow(projection, item, latestLocalTurnOrdinal);
   }
   // A queued run keeps the ordinal it got when queued, so a steer sent later

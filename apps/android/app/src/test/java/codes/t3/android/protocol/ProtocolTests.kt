@@ -43,6 +43,14 @@ class ProtocolTests {
     }
 
     @Test
+    fun watcherDiscussionWaitsUntilTheThreadCanTakeMessages() {
+        for (state in listOf("departing", "departed", "arrived")) {
+            val shell = json.parseToJsonElement("""{"id":"thread","handoff":{"state":"$state"}}""").jsonObject
+            assertEquals(state, state == "arrived", T3ProtocolParser.canDiscussSuggestion(shell, "thread"))
+        }
+    }
+
+    @Test
     fun codexCatalogExposesEffortForAndroidLaunch() {
         val catalog = json.parseToJsonElement(
             """

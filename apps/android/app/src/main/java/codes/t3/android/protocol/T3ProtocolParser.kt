@@ -504,6 +504,14 @@ object T3ProtocolParser {
         )
     }
 
+    internal fun canDiscussSuggestion(obj: JsonObject, threadId: String): Boolean {
+        if (obj["id"]?.jsonPrimitive?.contentOrNull != threadId) return false
+        val state = (obj["handoff"] as? JsonObject)?.get("state")?.jsonPrimitive?.contentOrNull
+        if (state == "departing" || state == "departed") return false
+        val shell = parseThreadShell(obj) ?: return false
+        return shell.archivedAt == null && shell.deletedAt == null
+    }
+
     fun parseThreadShell(obj: JsonObject, forcedArchived: Boolean = false): ParsedThreadShell? {
         val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
         val projectId = obj["projectId"]?.jsonPrimitive?.contentOrNull ?: ""

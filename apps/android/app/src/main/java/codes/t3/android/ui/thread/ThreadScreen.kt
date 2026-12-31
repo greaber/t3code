@@ -204,8 +204,14 @@ internal fun ThreadScreen(
     fun discuss(suggestion: ThreadSuggestion) {
         val watcher = suggestion.watcherThreadId ?: return
         scope.launch {
-            val destination = db.threads().getById(envId, watcher)
-            if (destination == null || destination.archivedAt != null || destination.sidebar.continuedThreadId != null) {
+            val available = try {
+                syncManager.canDiscussSuggestion(envId, watcher)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!available) {
                 Toast.makeText(context, R.string.suggestion_watcher_unavailable, Toast.LENGTH_LONG).show()
                 return@launch
             }
