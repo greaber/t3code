@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 13,
-    "identityHash": "9e63c9975806717b429fbf56e113385b",
+    "identityHash": "5faa1c62f4e5af3d2f5261d9f1a3d249",
     "entities": [
       {
         "tableName": "tailnets",
@@ -582,7 +582,7 @@
       },
       {
         "tableName": "thread_items",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`environmentId` TEXT NOT NULL, `threadId` TEXT NOT NULL, `itemId` TEXT NOT NULL, `ordinal` INTEGER NOT NULL, `type` TEXT NOT NULL, `role` TEXT NOT NULL, `title` TEXT, `text` TEXT NOT NULL, `detailJson` TEXT, `streaming` INTEGER NOT NULL, `status` TEXT, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `recordingTranscript` TEXT, PRIMARY KEY(`environmentId`, `threadId`, `itemId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`environmentId` TEXT NOT NULL, `threadId` TEXT NOT NULL, `itemId` TEXT NOT NULL, `ordinal` INTEGER NOT NULL, `type` TEXT NOT NULL, `role` TEXT NOT NULL, `title` TEXT, `text` TEXT NOT NULL, `detailJson` TEXT, `streaming` INTEGER NOT NULL, `status` TEXT, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `recordingTranscripts` TEXT, PRIMARY KEY(`environmentId`, `threadId`, `itemId`))",
         "fields": [
           {
             "fieldPath": "environmentId",
@@ -663,8 +663,8 @@
             "notNull": true
           },
           {
-            "fieldPath": "recordingTranscript",
-            "columnName": "recordingTranscript",
+            "fieldPath": "recordingTranscripts",
+            "columnName": "recordingTranscripts",
             "affinity": "TEXT",
             "notNull": false
           }
@@ -867,7 +867,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '9e63c9975806717b429fbf56e113385b')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '5faa1c62f4e5af3d2f5261d9f1a3d249')"
     ]
   }
 }

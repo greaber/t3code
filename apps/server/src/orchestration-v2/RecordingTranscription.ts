@@ -129,7 +129,7 @@ const make = Effect.gen(function* () {
       thread.projectId,
     );
     yield* transcribeRecordings(source.attachments, settings.speechProjectCustomWords, transcripts);
-    if (turn && transcripts.size > before) {
+    if (transcripts.size > before) {
       yield* threads.dispatch({
         type: "recording.transcribed",
         commandId: CommandId.make(`${requestId}:recording:${itemId}`),

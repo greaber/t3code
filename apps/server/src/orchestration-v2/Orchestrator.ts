@@ -820,8 +820,11 @@ function recordingEffects(
   if (
     item.type !== "user_message" ||
     item.createdBy !== "user" ||
-    item.recordingTranscripts ||
-    !item.attachments.some(isVoiceRecording)
+    !item.attachments.some(
+      (file) =>
+        isVoiceRecording(file) &&
+        !item.recordingTranscripts?.some(({ attachmentId }) => attachmentId === file.id),
+    )
   )
     return [];
   return [
@@ -3534,6 +3537,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: now,
           }
         : projection.thread;
+      // Recovery can return a starting run to the queue, where its attachments may be edited.
+      const startId = yield* idAllocator.allocate.event({ threadId, commandId });
       yield* writeSystemEvents(
         [
           ...(selectionChanged
@@ -3706,13 +3711,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           })),
           {
-            // A restart can return this run to the queue after its previous start effect was cancelled.
-            id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${yield* idAllocator.allocate.event({ threadId, commandId })}`,
+            id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${startId}`,
             commandId,
             threadId,
             request: { type: "provider-turn.start", runId: queuedRun.id },
           },
-          ...recordingEffects(commandId, userTurnItem),
+          ...recordingEffects(CommandId.make(`${commandId}:${startId}`), userTurnItem),
         ],
       );
     },
@@ -13589,7 +13593,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: withoutGuestAttribution({
           ...queuedTurnItem,
-          ...(command.attachments === undefined ? {} : { recordingTranscripts: undefined }),
+          recordingTranscripts: queuedTurnItem.recordingTranscripts?.filter(({ attachmentId }) =>
+            (command.attachments ?? queuedTurnItem.attachments).some(
+              (file) => file.id === attachmentId && isVoiceRecording(file),
+            ),
+          ),
           text: command.text,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),

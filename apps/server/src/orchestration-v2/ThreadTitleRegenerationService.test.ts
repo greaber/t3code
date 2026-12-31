@@ -782,6 +782,82 @@ describe("ThreadTitleRegenerationService", () => {
       }),
   );
 
+  it.effect("transcribes changed recordings when a recovered queued run starts again", () =>
+    Effect.gen(function* () {
+      const transcribe = vi.fn(() => Effect.succeed("Heard this."));
+      const harness = makeHarness({ transcribe });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const service = yield* RecordingTranscription.RecordingTranscription;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = yield* createThread({
+          command: "restart:create",
+          thread: "restart:thread",
+        });
+        const wav = new Uint8Array(encodeSpeechWav(new Float32Array([0.25])));
+        const retained = yield* writeWav("retained", "recording.wav", wav);
+        const first = yield* writeWav("first", "recording-1.wav", wav);
+        const replacement = yield* writeWav("replacement", "recording-2.wav", wav);
+        yield* dispatchUserMessage({
+          command: "restart",
+          threadId,
+          text: "Listen",
+          attachments: [retained],
+        });
+        const run = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+        const workerId = "test-worker";
+        const drain = Effect.gen(function* () {
+          for (;;) {
+            const effect = Option.getOrUndefined(yield* outbox.claimNext({ workerId }));
+            if (!effect) return;
+            if (effect.request.type === "recording.transcribe") {
+              yield* service.execute(threadId, effect.request.itemId, effect.commandId);
+            }
+            yield* outbox.succeed({ effectId: effect.id, workerId });
+          }
+        });
+        yield* drain;
+        for (const [index, recording] of [first, replacement].entries()) {
+          yield* sink.write({
+            events: [
+              {
+                type: "run.updated",
+                id: EventId.make(`held:${index}`),
+                threadId,
+                runId: run.id,
+                occurredAt: yield* DateTime.now,
+                payload: { ...run, status: "queued", queueHeld: true, queuePosition: 1 },
+              },
+            ],
+          });
+          yield* threads.dispatch({
+            type: "queued-run.edit",
+            commandId: CommandId.make(`edit:${index}`),
+            threadId,
+            runId: run.id,
+            text: "Listen again",
+            attachments: [retained, recording],
+          });
+          yield* threads.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`resume:${index}`),
+            threadId,
+          });
+          yield* drain;
+          const item = (yield* threads.getThreadProjection(threadId)).turnItems.find(
+            (item) => item.type === "user_message",
+          );
+          assert.deepEqual(
+            item?.recordingTranscripts?.map(({ attachmentId }) => attachmentId),
+            [retained.id, recording.id],
+          );
+        }
+        assert.equal(transcribe.mock.calls.length, 3);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect(
     "keeps completed transcripts and spends the speech timeout only once across title retries",
     () =>

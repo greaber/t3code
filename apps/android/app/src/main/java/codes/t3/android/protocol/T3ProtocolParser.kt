@@ -201,6 +201,9 @@ data class ParsedThreadShell(
     val sidebar: SidebarInfo,
 )
 
+@Serializable
+data class RecordingTranscript(val attachmentId: String, val label: String?, val text: String)
+
 data class ParsedTurnItem(
     val itemId: String,
     val ordinal: Int,
@@ -213,7 +216,7 @@ data class ParsedTurnItem(
     val status: String?,
     val createdAt: Long,
     val updatedAt: Long,
-    val recordingTranscript: String? = null,
+    val recordingTranscripts: List<RecordingTranscript>? = null,
 )
 
 data class ParsedRuntimeRequest(
@@ -765,8 +768,12 @@ object T3ProtocolParser {
         put("id", id)
     }.toString()
 
-    private fun userMessageTitle(obj: JsonObject): String? {
-        val audio = audioTitle(obj)
+    private fun userMessageTitle(obj: JsonObject, files: List<AudioFile> = audioFiles(obj)): String? {
+        val audio = when (files.size) {
+            0 -> null
+            1 -> "Audio · ${files.single().name}"
+            else -> "Audio · ${files.size} files"
+        }
         if (obj["createdBy"] != JsonPrimitive("agent") || obj["scheduledTaskId"] != null) return audio
         val linked = obj["linkedSender"] as? JsonObject
         val sender = when {
@@ -777,18 +784,37 @@ object T3ProtocolParser {
         return if (audio == null) sender else "$sender · $audio"
     }
 
-    private fun audioTitle(obj: JsonObject): String? {
-        val files = obj["attachments"] as? JsonArray ?: return null
-        val file = files.firstNotNullOfOrNull { element ->
-            val item = element as? JsonObject ?: return@firstNotNullOfOrNull null
-            if (item["type"]?.jsonPrimitive?.contentOrNull != "file") return@firstNotNullOfOrNull null
-            val name = item["name"]?.jsonPrimitive?.contentOrNull ?: return@firstNotNullOfOrNull null
-            name.takeIf {
-                it.endsWith(".wav", ignoreCase = true) ||
-                    item["mimeType"]?.jsonPrimitive?.contentOrNull?.startsWith("audio/", ignoreCase = true) == true
+    private data class AudioFile(val id: String?, val name: String)
+
+    private fun audioFiles(obj: JsonObject): List<AudioFile> {
+        val files = obj["attachments"] as? JsonArray ?: return emptyList()
+        return files.mapNotNull { element ->
+            val item = element as? JsonObject ?: return@mapNotNull null
+            if (item["type"] != JsonPrimitive("file")) return@mapNotNull null
+            val name = (item["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            val mimeType = (item["mimeType"] as? JsonPrimitive)?.contentOrNull
+            if (!name.endsWith(".wav", ignoreCase = true) && mimeType?.startsWith("audio/") != true) {
+                return@mapNotNull null
             }
-        } ?: return null
-        return "Audio · ${file.take(255)}"
+            AudioFile((item["id"] as? JsonPrimitive)?.contentOrNull, name.take(255))
+        }
+    }
+
+    private fun recordingTranscripts(obj: JsonObject, files: List<AudioFile>): List<RecordingTranscript>? {
+        val clips = obj["recordingTranscripts"] as? JsonArray ?: return null
+        val byId = clips.mapNotNull { clip ->
+            val entry = clip as? JsonObject ?: return@mapNotNull null
+            val id = (entry["attachmentId"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            val text = (entry["text"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            if (text.isBlank()) return@mapNotNull null
+            id to text
+        }.toMap()
+        return files.mapIndexedNotNull { index, file ->
+            val id = file.id ?: return@mapIndexedNotNull null
+            val text = byId[id] ?: return@mapIndexedNotNull null
+            val label = if (files.size > 1) "${index + 1}. ${file.name}" else null
+            RecordingTranscript(id, label, text)
+        }.ifEmpty { null }
     }
 
     // WireProjection compacts successful send_to_user outputs across providers. OpenCode
@@ -834,6 +860,7 @@ object T3ProtocolParser {
                 val msgId = obj["messageId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     .ifEmpty { msgId?.let { messageTextById[it] }.orEmpty() }
+                val audio = audioFiles(obj)
                 ParsedTurnItem(
                     // Match message.updated and the queued send even if the server gives
                     // the turn item a different ID.
@@ -841,12 +868,8 @@ object T3ProtocolParser {
                     ordinal = ordinal,
                     type = type,
                     role = "user",
-                    title = userMessageTitle(obj),
-                    recordingTranscript = (obj["recordingTranscripts"] as? JsonArray)
-                        ?.mapNotNull { clip ->
-                            ((clip as? JsonObject)?.get("text") as? JsonPrimitive)
-                                ?.contentOrNull?.takeIf { it.isNotBlank() }
-                        }?.joinToString("\n\n")?.ifEmpty { null },
+                    title = userMessageTitle(obj, audio),
+                    recordingTranscripts = recordingTranscripts(obj, audio),
                     text = text,
                     detailJson = obj["runId"]?.jsonPrimitive?.contentOrNull,
                     streaming = false,

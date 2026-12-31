@@ -7,6 +7,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import codes.t3.android.protocol.RecordingTranscript
 import codes.t3.android.protocol.UserQuestion
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -153,8 +154,14 @@ data class ThreadItemEntity(
     val status: String?,
     val createdAt: Long,
     val updatedAt: Long,
-    val recordingTranscript: String? = null,
+    @field:TypeConverters(RecordingTranscriptConverter::class)
+    val recordingTranscripts: List<RecordingTranscript>? = null,
 )
+
+class RecordingTranscriptConverter {
+    @TypeConverter fun encode(value: List<RecordingTranscript>): String = Json.encodeToString(value)
+    @TypeConverter fun decode(value: String): List<RecordingTranscript> = Json.decodeFromString(value)
+}
 
 internal val ThreadItemEntity.isQueuedPrompt: Boolean
     get() = type == "user_message" && (status == "queued" || status == "held")

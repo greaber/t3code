@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -1890,7 +1891,15 @@ layer("ProviderEventIngestorV2", (it) => {
         messageId,
         inputIntent: "steer",
         text: "Steer behind a command",
-        attachments: [],
+        attachments: [
+          {
+            type: "file",
+            id: ChatAttachmentId.make("voice"),
+            name: "recording.wav",
+            mimeType: "audio/wav",
+            sizeBytes: 48,
+          },
+        ],
       };
       yield* eventSink.write({ events: [threadEvent] });
       const ingest = (event: ProviderAdapter.ProviderAdapterV2Event) =>
@@ -1946,8 +1955,38 @@ layer("ProviderEventIngestorV2", (it) => {
         itemId: answer.id,
       }))!.ordinal;
       assert.isAbove(answerPosition, firstPosition);
-      yield* steerUpdated("completed");
+      const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const recordingTranscripts = [
+        { attachmentId: ChatAttachmentId.make("voice"), text: "Recorded steer" },
+      ];
+      const saveTranscript = Effect.gen(function* () {
+        const current = yield* projected;
+        if (current?.type !== "user_message") assert.fail("Missing steer");
+        yield* ingest({
+          type: "turn_item.updated",
+          driver: CODEX_DRIVER,
+          turnItem: { ...current, recordingTranscripts },
+        });
+      });
+      if (atPromptStart) {
+        const ack = yield* threadCommands.withLock(
+          steer.threadId,
+          Effect.gen(function* () {
+            const fiber = yield* Effect.forkChild(steerUpdated("completed"), {
+              startImmediately: true,
+            });
+            yield* saveTranscript;
+            assert.equal((yield* projected)?.status, "pending");
+            return fiber;
+          }),
+        );
+        yield* Fiber.join(ack);
+      } else {
+        yield* steerUpdated("completed");
+        yield* threadCommands.withLock(steer.threadId, saveTranscript);
+      }
       const readSteer = yield* projected;
+      assert.deepInclude(readSteer, { recordingTranscripts });
       assert.equal(readSteer?.status, "completed");
       assert.equal(readSteer?.ordinal, atPromptStart ? answerPosition + 1 : firstPosition);
       yield* steerUpdated("completed");

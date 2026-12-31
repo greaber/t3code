@@ -246,7 +246,26 @@ class AudioPromptTest {
         assertEquals("", history.text)
         assertEquals("Audio · recording.wav", live.title)
         assertEquals(live.title, history.title)
-        assertEquals("Read me.", history.recordingTranscript)
-        assertEquals(null, live.recordingTranscript)
+        assertEquals(listOf(RecordingTranscript("file", null, "Read me.")), history.recordingTranscripts)
+        assertEquals(null, live.recordingTranscripts)
+    }
+
+    @Test
+    fun onlyLabelsTheRecordingThatWasTranscribed() {
+        val row = json.parseToJsonElement(
+            """{"id":"message","type":"user_message","text":"","attachments":[
+                {"type":"file","name":"recording.wav","id":"first"},
+                {"type":"file","name":"recording-2.wav","id":"second"}
+            ],"recordingTranscripts":[
+                {"attachmentId":"second","text":"Second clip."},
+                {"attachmentId":"removed","text":"Old clip."}
+            ]}""",
+        ).jsonObject
+        val history = T3ProtocolParser.parseTurnItem(row, 0)!!
+        assertEquals("Audio · 2 files", history.title)
+        assertEquals(
+            listOf(RecordingTranscript("second", "2. recording-2.wav", "Second clip.")),
+            history.recordingTranscripts,
+        )
     }
 }
