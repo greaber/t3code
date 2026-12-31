@@ -10601,7 +10601,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         });
 
         const restartRefused = (phase: "reserve" | "confirm" | "park", reason: string) =>
-          (phase === "park" ? Effect.logWarning : Effect.logDebug)("Codex handoff refused", {
+          (phase === "reserve" ? Effect.logDebug : Effect.logWarning)("Codex handoff refused", {
             phase,
             reason,
           }).pipe(Effect.as(false));
