@@ -1658,10 +1658,7 @@ const parkedTokenCounts = {
   outputTokens: Schema.Number,
   reasoningTokens: Schema.Number,
 };
-// A full history page took about 50 ms on a multi-day turn. Leave most of
-// the shared startup deadline for opening sessions, SQLite and tool reattachment.
 const HISTORY_PAGE_SIZE = 64;
-const MAX_HANDOFF_TAIL_PAGES = 64;
 
 function tracksHistoryItem(
   item:
@@ -1794,7 +1791,6 @@ interface ActiveCodexTurnContext {
   readonly asyncMessageIds: Set<string>;
   readonly openHistoryItems: Set<string>;
   historyAnchor?: string;
-  reportedHistoryLimit?: boolean;
   readonly itemPositions: Map<
     string,
     { readonly ordinal: number; readonly startedAt: DateTime.Utc }
@@ -10386,11 +10382,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         const restartSnapshot = Effect.fn("CodexAdapterV2.restartSnapshot")(function* (
           turns: readonly ProviderAdapter.RunningProviderTurn[],
-          sessionCount?: number,
-          // Commands and tool calls come and go. A reservation holds them still first.
-          ignoresItems = false,
+          phase: "check" | "reserve" | "park",
         ) {
-          const automated = sessionCount !== undefined;
           const active = yield* Ref.get(activeTurns);
           if (
             !host ||
@@ -10437,7 +10430,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (expected.size !== pending.size) return undefined;
           const stopped = yield* Ref.get(userStoppedCommandItemIds);
           const snapshots: Array<(typeof ParkedTurns.Type)[number]> = [];
-          let pages = 0;
           for (const turn of turns) {
             const nativeTurnId = turn.providerTurn.nativeTurnRef?.nativeId;
             const nativeThreadId = turn.providerThread.nativeThreadRef?.nativeId;
@@ -10448,10 +10440,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (
               !ctx ||
               ctx.subagent ||
-              (automated &&
+              (phase !== "park" &&
                 (ctx.runningWebSearchItems.size ||
                   ctx.runningCompactionItemIds.size ||
-                  (!ignoresItems &&
+                  // Commands and tool calls come and go until the reservation holds them.
+                  (phase === "reserve" &&
                     ((commands?.size ?? 0) !== expectedCommands.length ||
                       expectedCommands.some((id) => !commands?.has(id) || stopped.has(id)) ||
                       (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)))) ||
@@ -10489,25 +10482,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ordinal: pos.ordinal,
               startedAt: DateTime.toEpochMillis(pos.startedAt),
             }));
-            if (automated) {
-              const anchor = positions.findLastIndex(({ id }) => id === ctx.historyAnchor);
-              const tail = positions.length - Math.max(0, anchor);
-              pages += Math.max(1, Math.ceil(tail / HISTORY_PAGE_SIZE));
-              if (pages * sessionCount > MAX_HANDOFF_TAIL_PAGES) {
-                if (!ctx.reportedHistoryLimit) {
-                  ctx.reportedHistoryLimit = true;
-                  yield* Effect.logInfo(
-                    "Deferring Codex handoff until less turn history needs replay",
-                    {
-                      pages,
-                      sessionCount,
-                      openItems: ctx.openHistoryItems.size,
-                    },
-                  );
-                }
-                return undefined;
-              }
-            }
             snapshots.push({
               runningCommands: Array.from(commands?.values() ?? [], ({ id, processId }) => ({
                 id,
@@ -10546,7 +10520,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 check: Effect.fn("CodexAdapterV2.checkRestart")(function* (
                   turns: readonly ProviderAdapter.RunningProviderTurn[],
                 ) {
-                  if (yield* restartSnapshot(turns, 1, true)) return undefined;
+                  if (yield* restartSnapshot(turns, "check")) return undefined;
                   const active = [...(yield* Ref.get(activeTurns)).values()];
                   if (active.some((ctx) => ctx.runningWebSearchItems.size > 0))
                     return "a web search is running";
@@ -10573,7 +10547,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 reserve: Effect.fn("CodexAdapterV2.reserveRestart")(function* (
                   turns: readonly ProviderAdapter.RunningProviderTurn[],
                 ) {
-                  if (!(yield* restartSnapshot(turns, 1))) return false;
+                  if (!(yield* restartSnapshot(turns, "reserve"))) return false;
                   yield* intake.close;
                   return yield* Effect.promise(() => host.reserveRestart()).pipe(
                     Effect.catchCause(() => Effect.succeed(false)),
@@ -10581,9 +10555,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
                 confirm: Effect.fn("CodexAdapterV2.confirmRestart")(function* (
                   turns: readonly ProviderAdapter.ReservableProviderTurn[],
-                  sessionCount: number,
                 ) {
-                  const snapshot = yield* restartSnapshot(turns, sessionCount);
+                  const snapshot = yield* restartSnapshot(turns, "reserve");
                   if (!snapshot) return false;
                   for (const [index, saved] of snapshot.entries()) {
                     const next = turns[index];
@@ -10607,7 +10580,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const parkForRestart = Effect.fn("CodexAdapterV2.parkForRestart")(function* (
           turns: readonly ProviderAdapter.RunningProviderTurn[],
         ) {
-          const snapshots = yield* restartSnapshot(turns);
+          const snapshots = yield* restartSnapshot(turns, "park");
           if (!host || !snapshots) return false;
           return yield* Effect.promise(() => host.park(snapshots)).pipe(
             Effect.catchCause(() => Effect.succeed(false)),
@@ -10773,6 +10746,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 if (!finished.has(entry.item.id) && entry.item.type !== "userMessage")
                   missing.push(entry);
               }
+              if (items.data.length > 0) yield* target.reportProgress ?? Effect.void;
               // A running command can reappear on the live stream instead of in history.
               if (
                 context.historyAnchor !== undefined &&
@@ -10791,6 +10765,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* emitCommandOutput(nativeTurnId, id, "", true);
             let delivered = 0;
             for (const { item, startedAtMs, completedAtMs } of missing.reverse()) {
+              yield* target.reportProgress ?? Effect.void;
               // Dispatch through a matching live start in wire order. Otherwise the
               // snapshot can claim its ordinal and hide actual progress after a retry.
               const through = restoring.liveStarts.get(item.id) ?? 0;

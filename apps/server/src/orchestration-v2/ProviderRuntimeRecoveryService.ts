@@ -230,6 +230,7 @@ const cancelledItem = (
 
 // Hosts are independent, and one that hangs must not use up what the others need.
 const REJOIN_CONCURRENCY = 6;
+const REJOIN_IDLE_MS = 25_000;
 
 // How long a reservation waits for running T3 tool calls. Most are shorter.
 const TOOL_CALL_WAIT_MS = 1_500;
@@ -557,7 +558,7 @@ export const make = Effect.gen(function* () {
               if (!next) return false;
               prepared.push(next);
             }
-            return yield* reservation.confirm(prepared, groups.size);
+            return yield* reservation.confirm(prepared);
           }),
           cancel: reservation.cancel,
         });
@@ -750,9 +751,6 @@ export const make = Effect.gen(function* () {
       let last = cannotAnswer("the server is handling a request");
       const runIdsOf = (found: ReadonlyMap<string, readonly HandoffTurn[]>) =>
         [...found.values()].flatMap((turns) => turns.map((turn) => turn.runId)).sort();
-      const codexSessions = [...groups.values()].filter(
-        ([turn]) => turn?.providerThread.driver === "codex",
-      ).length;
       const participants = Effect.gen(function* () {
         last = cannotAnswer("a session refused the reservation");
         const items: RestartParticipant[] = [];
@@ -787,7 +785,7 @@ export const make = Effect.gen(function* () {
                 if (!next) return false;
                 prepared.push(next);
               }
-              return yield* reservation.confirm(prepared, codexSessions);
+              return yield* reservation.confirm(prepared);
             }),
             cancel: reservation.cancel,
           });
@@ -2005,7 +2003,6 @@ export const make = Effect.gen(function* () {
     }
     const rejoin = starter?.rejoin;
     if (!manager || !rejoin) return;
-    const deadline = (yield* Clock.currentTimeMillis) + 25_000;
     const activate = Effect.fnUntraced(function* (
       id: HandoffTurn["sessionId"],
       turns: readonly HandoffTurn[],
@@ -2013,14 +2010,26 @@ export const make = Effect.gen(function* () {
       const activation = yield* Deferred.make<boolean>();
       const ok = yield* Effect.gen(function* () {
         for (const turn of turns) {
-          const remaining = deadline - (yield* Clock.currentTimeMillis);
-          if (
-            remaining <= 0 ||
-            !(yield* rejoin(turn, Deferred.await(activation)).pipe(
-              Effect.timeoutOrElse({ duration: remaining, orElse: () => Effect.succeed(false) }),
-            ))
-          )
-            return false;
+          // A single turn can take many pages to rejoin. Only time without progress
+          // counts, and a turn waiting for its session's earlier turns hasn't started yet.
+          let deadline = (yield* Clock.currentTimeMillis) + REJOIN_IDLE_MS;
+          const reportProgress = Clock.currentTimeMillis.pipe(
+            Effect.map((now) => {
+              deadline = now + REJOIN_IDLE_MS;
+            }),
+          );
+          const stalled = Effect.gen(function* () {
+            while (true) {
+              const remaining = deadline - (yield* Clock.currentTimeMillis);
+              if (remaining <= 0) return false;
+              yield* Effect.sleep(remaining);
+            }
+          });
+          const joined = yield* Effect.raceFirst(
+            rejoin(turn, Deferred.await(activation), reportProgress),
+            stalled,
+          );
+          if (!joined) return false;
         }
         return true;
       }).pipe(

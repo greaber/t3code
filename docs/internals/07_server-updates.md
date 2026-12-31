@@ -86,11 +86,11 @@ original item and process handle. If it finished during the outage, recover its 
 from paged history. A single multi-day turn can exceed a socket frame. Settled transport
 retries must carry their earlier turn IDs and remaining retry budget across updates.
 
-Reading every page of a long turn can exhaust the shared startup deadline and lose the live
-process. A completed tool can bound the scan only when earlier items had finished, its completion
+A completed tool can bound the scan only when earlier items had finished, its completion
 is durable and the same native turn confirms it. Account for every outstanding command even if
-the live stream and the saved history disagree. Defer automatic handoff if too many items would
-need replay.
+the live stream and the saved history disagree. Overlapping commands can keep this checkpoint
+far behind. Each turn gets its own inactivity timeout when it starts rejoining. Reading history
+pages and applying missed items renew it, so a long scan can finish while a stuck session times out.
 
 Never replay a tool call on transport failure. A busy tool relay, a pending provider control, native
 child work, managed authentication or a disabled continuation preference can prevent handoff.

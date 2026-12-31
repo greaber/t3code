@@ -1078,13 +1078,13 @@ describe("a Claude session that changes servers", () => {
         modelSelection,
         isItemCompleted: () => Effect.succeed(true),
       };
-      assert.isTrue(yield* reservation.confirm([prepared], 0));
+      assert.isTrue(yield* reservation.confirm([prepared]));
       // The next server would refuse the session if its permissions changed meanwhile.
       const tightened = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
         ...runtimePolicy,
         runtimeMode: "approval-required",
       });
-      assert.isFalse(yield* reservation.confirm([{ ...prepared, runtimePolicy: tightened }], 0));
+      assert.isFalse(yield* reservation.confirm([{ ...prepared, runtimePolicy: tightened }]));
       assert.isTrue(lab.held);
       yield* reservation.cancel;
       assert.isFalse(lab.held);
@@ -1165,12 +1165,12 @@ describe("a Claude session that changes servers", () => {
       };
       const { confirm, reserve } = first.runtime.restartReservation!;
       assert.isTrue(yield* reserve([target]));
-      assert.isTrue(yield* confirm([prepared], 0));
+      assert.isTrue(yield* confirm([prepared]));
       yield* fileSystem.writeFileString(
         `${home}/settings.json`,
         JSON.stringify({ permissions: { disableBypassPermissionsMode: "disable" } }),
       );
-      assert.isFalse(yield* confirm([prepared], 0));
+      assert.isFalse(yield* confirm([prepared]));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -1192,12 +1192,12 @@ describe("a Claude session that changes servers", () => {
         };
         const { check, confirm, reserve } = first.runtime.restartReservation!;
         assert.isTrue(yield* reserve([target]));
-        assert.isTrue(yield* confirm([prepared], 0));
+        assert.isTrue(yield* confirm([prepared]));
         // The next server would look for a host with the new text, and end this one.
         yield* change === "edited"
           ? fileSystem.writeFileString(file, "Be thorough.")
           : fileSystem.remove(file);
-        assert.isFalse(yield* confirm([prepared], 0));
+        assert.isFalse(yield* confirm([prepared]));
         const reason = "a file its launch arguments name has changed";
         assert.equal(yield* check([target]), reason);
         assert.isFalse(yield* first.park([target]));
@@ -1224,7 +1224,7 @@ describe("a Claude session that changes servers", () => {
         isItemCompleted: () => Effect.succeed(true),
       };
       const answers = Effect.fnUntraced(function* () {
-        const checks = Effect.all([check([target]), reserve([target]), confirm([prepared], 0)]);
+        const checks = Effect.all([check([target]), reserve([target]), confirm([prepared])]);
         const answering = yield* Effect.forkChild(checks);
         yield* TestClock.adjust("5 seconds");
         return yield* Fiber.join(answering);

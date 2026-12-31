@@ -815,6 +815,8 @@ export interface ReservableProviderTurn extends RunningProviderTurn {
 }
 
 export interface RejoiningProviderTurn extends RunningProviderTurn {
+  /** A verified step in recovering this turn. Keeps other sessions' timeouts independent. */
+  readonly reportProgress?: Effect.Effect<void>;
   readonly completedItems: ReadonlySet<string>;
 }
 
@@ -827,10 +829,7 @@ export interface ProviderAdapterV2SessionRuntime {
     /** Holds new T3 tool calls until `cancel`, and gives running ones `waitMs` to finish. */
     readonly holdTools: (waitMs: number) => Effect.Effect<boolean>;
     readonly reserve: (turns: readonly RunningProviderTurn[]) => Effect.Effect<boolean>;
-    readonly confirm: (
-      turns: readonly ReservableProviderTurn[],
-      sessionCount: number,
-    ) => Effect.Effect<boolean>;
+    readonly confirm: (turns: readonly ReservableProviderTurn[]) => Effect.Effect<boolean>;
     readonly cancel: Effect.Effect<void>;
     /** Names of programs running beside a process that several threads share, if known. */
     readonly programs?: Effect.Effect<readonly string[] | undefined>;

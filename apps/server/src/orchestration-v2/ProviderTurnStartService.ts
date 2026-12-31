@@ -392,6 +392,7 @@ export interface ProviderTurnStartServiceV2Shape {
   readonly rejoin?: (
     target: ProviderAdapter.RunningProviderTurn,
     activated: Effect.Effect<boolean>,
+    reportProgress: Effect.Effect<void>,
   ) => Effect.Effect<boolean>;
   readonly start: (input: {
     readonly threadId: ThreadId;
@@ -3930,7 +3931,11 @@ export const layer: Layer.Layer<
         Effect.orElseSucceed(() => undefined),
       );
     const rejoin = Effect.fn("ProviderTurnStartService.rejoin")(
-      function* (target: ProviderAdapter.RunningProviderTurn, activated: Effect.Effect<boolean>) {
+      function* (
+        target: ProviderAdapter.RunningProviderTurn,
+        activated: Effect.Effect<boolean>,
+        reportProgress: Effect.Effect<void>,
+      ) {
         const { threadId, runId, providerThread, providerTurn } = target;
         const context = yield* rejoinContext(target);
         if (!context) return false;
@@ -3985,6 +3990,7 @@ export const layer: Layer.Layer<
           rejoin: {
             ...target,
             activated,
+            reportProgress,
             completedItems: yield* projectionStore.getCompletedNativeItemIds(
               threadId,
               providerTurn.id,

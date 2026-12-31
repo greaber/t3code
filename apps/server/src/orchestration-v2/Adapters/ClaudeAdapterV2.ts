@@ -17370,7 +17370,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   target: ProviderAdapter.RejoiningProviderTurn,
                 ) =>
                   rejoinTurn(turnInput, target).pipe(
-                    // Every session shares one deadline. A hung Claude must not cost the others theirs.
                     Effect.timeout(CLAUDE_REJOIN_TIMEOUT),
                     Effect.mapError(
                       (cause) =>
