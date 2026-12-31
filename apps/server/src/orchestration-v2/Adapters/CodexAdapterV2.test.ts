@@ -2046,7 +2046,6 @@ describe("CodexAdapterV2 session initialize", () => {
     "long history",
     "uncommitted boundary",
     "stale boundary",
-    "shared deadline",
     "overlapping commands",
     "open reasoning",
     "delayed MCP app",
@@ -2096,8 +2095,7 @@ describe("CodexAdapterV2 session initialize", () => {
           },
         ],
       };
-      const shared = scenario === "shared deadline";
-      const stale = scenario === "stale boundary" || shared;
+      const stale = scenario === "stale boundary";
       const uncommitted = scenario === "uncommitted boundary";
       const overlapCommands = scenario === "overlapping commands";
       const reasoning = scenario === "open reasoning";
@@ -2343,12 +2341,11 @@ describe("CodexAdapterV2 session initialize", () => {
       };
       if (boundary && !unfinished)
         assert.isFalse(
-          yield* reservation.confirm(
-            [{ ...prepared, isItemCompleted: () => Effect.succeed(false) }],
-            1,
-          ),
+          yield* reservation.confirm([
+            { ...prepared, isItemCompleted: () => Effect.succeed(false) },
+          ]),
         );
-      assert.isTrue(yield* reservation.confirm([prepared], 1));
+      assert.isTrue(yield* reservation.confirm([prepared]));
       assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
       const completedItems = new Set<string>();
       if (boundary) {
@@ -2356,10 +2353,8 @@ describe("CodexAdapterV2 session initialize", () => {
         assert.equal(snapshot.historyAnchor, unfinished ? undefined : saved.id);
         if (!uncommitted) completedItems.add(saved.id);
       }
+      const count = 30_000;
       if (long || stale) {
-        // Either more than half the shared allowance, or more than 448 full
-        // pages, enough to exceed the startup deadline on the affected server.
-        const count = shared ? 2048 : 30_000;
         const { positions } = parked[0] as {
           positions: { id: string; ordinal: number; startedAt: number }[];
         };
@@ -2424,6 +2419,37 @@ describe("CodexAdapterV2 session initialize", () => {
               },
             },
           });
+      // A stale checkpoint requires scanning all the way back to the saved tool.
+      let replyId = 6;
+      if (stale) {
+        for (let remaining = count + 1; remaining > 0; remaining -= 64) {
+          const cursor = "old-" + remaining;
+          const data = Array.from({ length: Math.min(64, remaining) }, (_, index) => {
+            const position = remaining - index - 1;
+            return {
+              turnId: "retry",
+              item: position === count ? history : { ...done, id: "old-" + position },
+            };
+          });
+          replay.push(
+            { type: "emit_inbound", frame: { id: replyId, result: { data, nextCursor: cursor } } },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: ++replyId,
+                method: "thread/items/list",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: "retry",
+                  cursor,
+                  limit: 64,
+                  sortDirection: "desc",
+                },
+              },
+            },
+          );
+        }
+      }
       const older = scenario === "live retry" || unfinished || uncommitted;
       if (older)
         replay.push(
@@ -2531,7 +2557,7 @@ describe("CodexAdapterV2 session initialize", () => {
             {
               type: "emit_inbound",
               frame: {
-                id: older ? 7 : 6,
+                id: older ? 7 : replyId,
                 result: {
                   nextCursor: long ? "saved-prefix" : null,
                   data: reasoning
@@ -2556,7 +2582,9 @@ describe("CodexAdapterV2 session initialize", () => {
                             ...(patches
                               ? [{ turnId: "retry", item: { ...patch, id: "new-patch" } }]
                               : []),
-                            ...(!liveCompletion ? [{ turnId: "retry", item: history }] : []),
+                            ...(!liveCompletion && !stale
+                              ? [{ turnId: "retry", item: history }]
+                              : []),
                             ...(long || stale ? [{ turnId: "retry", item: done }] : []),
                           ],
                 },
@@ -2569,15 +2597,17 @@ describe("CodexAdapterV2 session initialize", () => {
         parked,
       );
       yield* resumed.ensureThread(threadId);
+      let progress = 0;
       const rejoin = resumed.runtime.rejoinTurn!(
         { ...input, providerTurnOrdinal: providerTurn.ordinal },
-        { ...turn, completedItems },
+        { ...turn, completedItems, reportProgress: Effect.sync(() => void progress++) },
       );
       if (scenario === "missing" || scenario === "conflict") {
         assert.isTrue(yield* Effect.isFailure(rejoin));
         return;
       }
       yield* rejoin;
+      if (stale) assert.isAtLeast(progress, Math.ceil(count / 64));
       if (liveCompletion || uncommitted || capture) {
         const idle = { ...turn, runningCommandIds: [] };
         if (liveCompletion)
@@ -2614,13 +2644,6 @@ describe("CodexAdapterV2 session initialize", () => {
           Stream.runHead,
         );
         assert.isTrue(Option.isSome(observed));
-      }
-      if (shared) {
-        const again = resumed.runtime.restartReservation!;
-        assert.isTrue(yield* again.reserve([turn]));
-        assert.isTrue(yield* again.confirm([prepared], 1));
-        assert.isFalse(yield* again.confirm([prepared], 2));
-        return;
       }
       if (recovered || commentary) {
         const updated = { ...turn, runningCommandIds: [command.id, next.id] };
@@ -2668,11 +2691,10 @@ describe("CodexAdapterV2 session initialize", () => {
         assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
         return;
       }
-      if (stale) {
-        assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([turn]));
-        return;
-      }
-      assert.isTrue(yield* resumed.runtime.restartReservation!.reserve([turn]));
+      const again = resumed.runtime.restartReservation!;
+      if (stale) assert.isUndefined(yield* again.check([turn]));
+      assert.isTrue(yield* again.reserve([turn]));
+      if (stale) assert.isTrue(yield* again.confirm([prepared]));
       assert.isTrue(yield* resumed.runtime.parkForRestart!([turn]));
       if (long) assert.include(parked[0], { historyAnchor: saved.id });
       if (patches)

@@ -412,11 +412,27 @@ def restart(identity):
         signal.signal(signal.SIGTERM, previous)
 
 
+def starting_server(command, old_pid):
+    if MARKER.exists():
+        return None
+    launcher = output("systemctl", "--user", "show", "t3code.service", "-p", "MainPID", "--value")
+    if int(launcher) <= 1:
+        return None
+    children = (PROC / launcher / "task" / launcher / "children").read_text().split()
+    for pid in children:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            if pid != old_pid and (PROC / pid / "exe").readlink() == command:
+                return launcher, pid
+    return None
+
+
 def verify_restart(identity, pause=time.sleep):
     """The new server's pid. None if the same server still runs: the launcher only acts within 15 s of a request."""
     _, old_pid, _, target = identity
     command = RT / "versions" / target / "t3"
-    for attempt in range(90):
+    starting = None
+    # Bound reporting on an unresponsive process. This never stops or restarts it.
+    for elapsed in range(0, LONG_WAIT + 1, 2):
         with contextlib.suppress(OSError, KeyError, ValueError):
             server = json.loads((DATA / "server-runtime.json").read_text())
             if (server["serverVersion"] == target and server["serviceManaged"] is True
@@ -424,7 +440,21 @@ def verify_restart(identity, pause=time.sleep):
                     and (PROC / str(server["pid"]) / "exe").readlink() == command):
                 tell(f"Running {target}. Finished.")
                 return server["pid"]
-        if attempt >= 30:
+        if elapsed == LONG_WAIT:
+            break
+        if elapsed >= 180 and elapsed % 60 == 0:
+            # The launcher clears the marker before recovery, but the server publishes
+            # its runtime only after every agent rejoins. Keep watching that child.
+            try:
+                child = starting_server(command, old_pid)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                tell(f"Could not check the process starting {target}. Will check again.")
+            else:
+                if child is None or (starting is not None and child != starting):
+                    break
+                starting = child
+                tell(f"{target} is still starting after {lasted(elapsed)}. Waiting for the server.")
+        elif 60 <= elapsed < 180:
             with contextlib.suppress(Cancel, *UNREADABLE):
                 if snapshot()[0] == identity:
                     return None

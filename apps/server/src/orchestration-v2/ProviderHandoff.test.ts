@@ -154,8 +154,11 @@ describe("planned provider handoff", () => {
       Effect.succeed(turns.length > 0),
     );
     const rejoin = vi.fn(
-      (_target: ProviderAdapter.RunningProviderTurn, _activated: Effect.Effect<boolean>) =>
-        Effect.succeed(true),
+      (
+        _target: ProviderAdapter.RunningProviderTurn,
+        _activated: Effect.Effect<boolean>,
+        _reportProgress: Effect.Effect<void>,
+      ) => Effect.succeed(true),
     );
     const service = Recovery.layer.pipe(
       Layer.provide(
@@ -251,6 +254,33 @@ describe("planned provider handoff", () => {
       for (const [, activated] of rejoin.mock.calls) assert.isTrue(yield* activated);
     }).pipe(Effect.provide(service));
   });
+
+  it.effect(
+    "gives a queued turn its own time to rejoin after a long replay on the same host",
+    () => {
+      const { service, rejoin } = setup();
+      rejoin
+        .mockImplementationOnce((_target, _activated, progress) =>
+          Effect.gen(function* () {
+            yield* Effect.sleep("20 seconds");
+            yield* progress;
+            yield* Effect.sleep("20 seconds");
+            return true;
+          }),
+        )
+        .mockImplementationOnce(() => Effect.sleep("20 seconds").pipe(Effect.as(true)));
+      return Effect.gen(function* () {
+        const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+        yield* recovery.recover;
+        const activating = yield* Effect.forkChild(recovery.activateHandoffs);
+        yield* TestClock.adjust("40 seconds");
+        assert.equal(rejoin.mock.calls.length, 2);
+        yield* TestClock.adjust("20 seconds");
+        yield* Fiber.join(activating);
+        for (const [, activated] of rejoin.mock.calls) assert.isTrue(yield* activated);
+      }).pipe(Effect.provide(service));
+    },
+  );
 });
 
 describe("sessions that keep their own work", () => {
@@ -335,7 +365,7 @@ describe("sessions that keep their own work", () => {
     readonly parkForRestart: (
       turns: readonly ProviderAdapter.RunningProviderTurn[],
     ) => Effect.Effect<boolean>;
-    readonly rejoin: (turn: ProviderAdapter.RunningProviderTurn) => Effect.Effect<boolean>;
+    readonly rejoin: NonNullable<ProviderTurnStartServiceV2["Service"]["rejoin"]>;
     readonly onReconcile: (threadId: string) => void;
     readonly onStop?: (step: string) => void;
   }) {
@@ -481,10 +511,14 @@ describe("sessions that keep their own work", () => {
 
   it.effect("parks and rejoins sessions side by side, so a hung one costs only itself", () =>
     Effect.gen(function* () {
-      const names = ["a", "b", "c", "d"];
-      // Each step waits for the others, which would never come one after the other.
+      const names = ["a", "b", "c", "d", "e", "f", "g"];
+      // All seven must claim their hosts before any replay completes. A host left
+      // parked behind six long scans would expire even with the new server running.
       const parked = yield* Latch.make(false);
       const rejoined = yield* Latch.make(false);
+      const page = yield* Latch.make(false);
+      const received = yield* Latch.make(false);
+      const finish = yield* Latch.make(false);
       let parking = 0;
       let rejoining = 0;
       const reconciled: string[] = [];
@@ -504,12 +538,19 @@ describe("sessions that keep their own work", () => {
           Effect.suspend(() => (++parking === names.length ? parked.open : parked.await)).pipe(
             Effect.as(true),
           ),
-        rejoin: ({ threadId }) =>
-          threadId === "a"
-            ? Effect.never
-            : Effect.suspend(() =>
-                ++rejoining === names.length - 1 ? rejoined.open : rejoined.await,
-              ).pipe(Effect.as(true)),
+        rejoin: ({ threadId }, _activated, reportProgress) =>
+          Effect.gen(function* () {
+            yield* ++rejoining === names.length ? rejoined.open : rejoined.await;
+            if (threadId === "a") return yield* Effect.never;
+            yield* page.await;
+            yield* reportProgress;
+            if (threadId === "c") return yield* Effect.never;
+            if (threadId === "b") {
+              yield* received.open;
+              yield* finish.await;
+            }
+            return true;
+          }),
         onReconcile: (threadId) => reconciled.push(threadId),
       });
       yield* Effect.gen(function* () {
@@ -518,9 +559,17 @@ describe("sessions that keep their own work", () => {
         const activating = yield* Effect.forkChild(recovery.activateHandoffs);
         yield* rejoined.await;
         assert.deepEqual(reconciled, []);
-        yield* TestClock.adjust("25 seconds");
-        yield* Fiber.join(activating);
+        yield* TestClock.adjust("20 seconds");
+        yield* page.open;
+        yield* received.await;
+        yield* TestClock.adjust("5 seconds");
         assert.deepEqual(reconciled, ["a"]);
+        yield* TestClock.adjust("15 seconds");
+        yield* finish.open;
+        assert.deepEqual(reconciled, ["a"]);
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(activating);
+        assert.deepEqual(reconciled, ["a", "c"]);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -602,8 +651,7 @@ describe("a restart the server decides itself", () => {
         Effect.sync(() => (calls.push(`hold ${id} ${waitMs}`), options.holds?.(id) ?? true)),
       reserve: (turns: readonly ProviderAdapter.RunningProviderTurn[]) =>
         Effect.sync(() => (calls.push(`reserve ${id} ${turns.length}`), true)),
-      confirm: (_turns: readonly unknown[], sessions: number) =>
-        Effect.sync(() => (calls.push(`confirm ${id} ${sessions}`), true)),
+      confirm: () => Effect.sync(() => (calls.push(`confirm ${id}`), true)),
       cancel: Effect.sync(() => void calls.push(`cancel ${id}`)),
       ...(id === "codex-session"
         ? {
@@ -1023,7 +1071,7 @@ describe("a restart the server decides itself", () => {
   );
 
   it.effect(
-    "reserves every process, once per process, and counts only Codex ones for Codex",
+    "reserves each process once even when an active and a snoozed turn share one Codex process",
     () => {
       const test = setup({
         a: thread("a", "claudeAgent"),
@@ -1041,7 +1089,7 @@ describe("a restart the server decides itself", () => {
           "reserve session-a 1",
           "reserve codex-session 2",
           "reserve session-d 1",
-          ...["session-a", "codex-session", "session-d"].map((id) => `confirm ${id} 1`),
+          ...["session-a", "codex-session", "session-d"].map((id) => `confirm ${id}`),
         ]);
         assert.isFalse(yield* test.accepts);
         yield* hold!.cancel;

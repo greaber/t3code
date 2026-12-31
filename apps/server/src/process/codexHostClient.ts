@@ -11,6 +11,9 @@ import * as NodeZlib from "node:zlib";
 
 import type { StdioCommand } from "./claudeBridge.ts";
 
+// request_secret can wait an hour. Use the same budget while a tool is held across a restart.
+export const T3_MCP_TOOL_TIMEOUT_SECONDS = 65 * 60;
+
 interface Launch {
   binaryPath: string;
   args: readonly string[];

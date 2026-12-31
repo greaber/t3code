@@ -6,6 +6,7 @@ import * as NodeStreamConsumers from "node:stream/consumers";
 import { expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
+import { T3_MCP_TOOL_TIMEOUT_SECONDS } from "./codexHostClient.ts";
 import { createCodexMcpRelay } from "./codexMcpRelay.ts";
 
 vi.mock("node:os", { spy: true });
@@ -236,6 +237,8 @@ it.each([true, false])(
   "rebinds a parked session once on the new port and sends each pending call once (reserved: %s)",
   async (reserved) => {
     const calls: Array<[string | undefined, string | string[] | undefined, string]> = [];
+    const restoring = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
     using old = await fixture((request, response) => {
       if (request.headers["mcp-session-id"]) response.writeHead(202).end();
       else negotiate(response, "old-session");
@@ -244,6 +247,8 @@ it.each([true, false])(
       const body = await NodeStreamConsumers.text(request);
       calls.push([request.headers.authorization, request.headers["mcp-session-id"], body]);
       if (body === restore) {
+        restoring.resolve();
+        await ready.promise;
         response
           .writeHead(200, { ...session("new-session"), "content-type": "application/json" })
           .end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: VERSION } }));
@@ -253,7 +258,13 @@ it.each([true, false])(
       else if (request.method === "DELETE") response.writeHead(204).end();
       else response.writeHead(200, session("new-session")).end("fresh result");
     });
+    using listen = vi.spyOn(NodeHttp.Server.prototype, "listen");
     using relay = await setup();
+    // A body larger than the stream buffer stays incomplete while the relay is parked.
+    expect(listen.mock.contexts[0]).toMatchObject({
+      requestTimeout: T3_MCP_TOOL_TIMEOUT_SECONDS * 1_000,
+      headersTimeout: 60_000,
+    });
     const client = relay.register({
       threadId: "a",
       endpoint: old.endpoint,
@@ -261,19 +272,28 @@ it.each([true, false])(
     });
     const headers = await open(client);
     expect((await call(client, initialized, headers)).status).toBe(202);
-    const enqueue = (body: string) => send(client, body, { ...headers, expect: "100-continue" });
-    if (reserved) expect(relay.reserveRestart()).toBe(true);
-    const held = reserved ? enqueue(mutation) : undefined;
-    if (held) await held.admitted;
-    expect(relay.park()).toBe(true);
-    const queued = [enqueue(list), held ?? enqueue(mutation)];
-    await Promise.all(queued.map((request) => request.admitted));
-    expect(relay.park()).toBe(false);
-    // The committed server can hold /mcp until all other threads finish adoption.
+    // A long replay can delay both this thread's registration and admission on /mcp.
+    let elapsed = new AbortController();
     const timeout = AbortSignal.timeout;
     using _adoption = vi
       .spyOn(AbortSignal, "timeout")
-      .mockImplementation((ms) => (ms <= 25_000 ? AbortSignal.abort() : timeout(ms - 25_000)));
+      .mockImplementation((ms) => (ms <= 30 * 60_000 ? elapsed.signal : timeout(ms)));
+    const enqueue = (body: string) => send(client, body, { ...headers, expect: "100-continue" });
+    const largeCall = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "html_preview", arguments: { html: "x".repeat(256 * 1_024) } },
+    });
+    if (reserved) expect(relay.reserveRestart()).toBe(true);
+    const held = reserved ? enqueue(largeCall) : undefined;
+    if (held) await held.admitted;
+    expect(relay.park()).toBe(true);
+    const queued = [enqueue(list), held ?? enqueue(largeCall)];
+    await Promise.all(queued.map((request) => request.admitted));
+    expect(relay.park()).toBe(false);
+    elapsed.abort();
+    elapsed = new AbortController();
     expect(
       relay.register({
         threadId: "a",
@@ -281,6 +301,15 @@ it.each([true, false])(
         authorizationHeader: "Bearer fresh",
       }),
     ).toEqual(client);
+    expect(
+      await Promise.race([
+        restoring.promise,
+        ...queued.map((call) => call.result.then((r) => r.statusCode)),
+      ]),
+    ).toBeUndefined();
+    expect(calls).toEqual([["Bearer fresh", undefined, restore]]);
+    elapsed.abort();
+    ready.resolve();
     for (const pending of queued) {
       const reply = await pending.result;
       expect(reply.headers["mcp-session-id"]).toBe(headers["mcp-session-id"]);
@@ -294,7 +323,7 @@ it.each([true, false])(
     expect(calls.slice(2)).toEqual(
       expect.arrayContaining([
         ["Bearer fresh", "new-session", list],
-        ["Bearer fresh", "new-session", mutation],
+        ["Bearer fresh", "new-session", largeCall],
       ]),
     );
     expect((await call(client, "", headers, "DELETE")).status).toBe(204);

@@ -17,6 +17,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
@@ -228,8 +229,7 @@ const cancelledItem = (
         updatedAt: now,
       };
 
-// Hosts are independent, and one that hangs must not use up what the others need.
-const REJOIN_CONCURRENCY = 6;
+const REJOIN_IDLE_NANOS = Duration.toNanosUnsafe("25 seconds");
 
 // How long a reservation waits for running T3 tool calls. Most are shorter.
 const TOOL_CALL_WAIT_MS = 1_500;
@@ -557,7 +557,7 @@ export const make = Effect.gen(function* () {
               if (!next) return false;
               prepared.push(next);
             }
-            return yield* reservation.confirm(prepared, groups.size);
+            return yield* reservation.confirm(prepared);
           }),
           cancel: reservation.cancel,
         });
@@ -750,9 +750,6 @@ export const make = Effect.gen(function* () {
       let last = cannotAnswer("the server is handling a request");
       const runIdsOf = (found: ReadonlyMap<string, readonly HandoffTurn[]>) =>
         [...found.values()].flatMap((turns) => turns.map((turn) => turn.runId)).sort();
-      const codexSessions = [...groups.values()].filter(
-        ([turn]) => turn?.providerThread.driver === "codex",
-      ).length;
       const participants = Effect.gen(function* () {
         last = cannotAnswer("a session refused the reservation");
         const items: RestartParticipant[] = [];
@@ -787,7 +784,7 @@ export const make = Effect.gen(function* () {
                 if (!next) return false;
                 prepared.push(next);
               }
-              return yield* reservation.confirm(prepared, codexSessions);
+              return yield* reservation.confirm(prepared);
             }),
             cancel: reservation.cancel,
           });
@@ -2005,7 +2002,6 @@ export const make = Effect.gen(function* () {
     }
     const rejoin = starter?.rejoin;
     if (!manager || !rejoin) return;
-    const deadline = (yield* Clock.currentTimeMillis) + 25_000;
     const activate = Effect.fnUntraced(function* (
       id: HandoffTurn["sessionId"],
       turns: readonly HandoffTurn[],
@@ -2013,14 +2009,36 @@ export const make = Effect.gen(function* () {
       const activation = yield* Deferred.make<boolean>();
       const ok = yield* Effect.gen(function* () {
         for (const turn of turns) {
-          const remaining = deadline - (yield* Clock.currentTimeMillis);
-          if (
-            remaining <= 0 ||
-            !(yield* rejoin(turn, Deferred.await(activation)).pipe(
-              Effect.timeoutOrElse({ duration: remaining, orElse: () => Effect.succeed(false) }),
-            ))
-          )
-            return false;
+          // A single turn can take many pages to rejoin. Only time without progress
+          // counts, and a turn waiting for its session's earlier turns hasn't started yet.
+          const started = yield* Clock.monotonicTimeNanos;
+          let deadline = started + REJOIN_IDLE_NANOS;
+          const reportProgress = Clock.monotonicTimeNanos.pipe(
+            Effect.map((now) => {
+              deadline = now + REJOIN_IDLE_NANOS;
+            }),
+          );
+          const stalled = Effect.gen(function* () {
+            let nextLog = deadline;
+            while (true) {
+              const now = yield* Clock.monotonicTimeNanos;
+              const remaining = deadline - now;
+              if (remaining <= 0n) return false;
+              if (now >= nextLog) {
+                yield* Effect.logInfo("Still rejoining a provider turn during startup", {
+                  threadId: turn.threadId,
+                  seconds: Number((now - started) / 1_000_000_000n),
+                });
+                nextLog = now + REJOIN_IDLE_NANOS;
+              }
+              yield* Effect.sleep(Duration.nanos(remaining));
+            }
+          });
+          const joined = yield* Effect.raceFirst(
+            rejoin(turn, Deferred.await(activation), reportProgress),
+            stalled,
+          );
+          if (!joined) return false;
         }
         return true;
       }).pipe(
@@ -2038,8 +2056,10 @@ export const make = Effect.gen(function* () {
         yield* reconcile("startup", turns);
       }
     });
+    // Each parked host expires independently. Claim every live process now, even
+    // when other processes have long histories. Turns on one host stay serial.
     yield* Effect.forEach([...preserved], ([id, turns]) => activate(id, turns), {
-      concurrency: REJOIN_CONCURRENCY,
+      concurrency: "unbounded",
       discard: true,
     });
   }).pipe(Effect.withSpan("ProviderRuntimeRecoveryService.activateHandoffs"));

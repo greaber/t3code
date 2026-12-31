@@ -534,6 +534,72 @@ class WatcherTest(unittest.TestCase):
         self.marker.unlink()
         self.assertEqual(verify_restart(old, lambda _: None), 77)
 
+    def starting_child(self):
+        self.marker.unlink()
+        self.snapshot.side_effect = watcher.Cancel
+        self.output.side_effect = lambda *_: "76"
+        launcher = self.proc / "76/task/76"
+        launcher.mkdir(parents=True)
+        (launcher / "children").write_text("77 ")
+        (self.proc / "77").mkdir()
+        (self.proc / "77/exe").symlink_to(self.command)
+        return launcher / "children"
+
+    def test_verifies_a_long_replay_despite_a_transient_systemd_timeout(self):
+        self.starting_child()
+
+        def launcher(*_):
+            if self.now == 600:
+                raise subprocess.TimeoutExpired("systemctl", 8)
+            return "76"
+
+        self.output.side_effect = launcher
+
+        def replay(seconds):
+            self.now += seconds
+            if self.now == 1800:
+                (self.data / "server-runtime.json").write_text(
+                    json.dumps(dict(serverVersion=NEW, pid=77, serviceManaged=True)))
+            self.assertLessEqual(self.now, 1800)
+
+        self.assertEqual(verify_restart(self.identity, replay), 77)
+        self.assertIn("still starting", self.log.getvalue())
+        self.assertIn("Will check again", self.log.getvalue())
+
+    def test_stops_verifying_a_dead_or_replaced_server(self):
+        children = self.starting_child()
+        (self.proc / "78").mkdir()
+        (self.proc / "78/exe").symlink_to(self.command)
+        for state in ("exited", "replaced", "stopped"):
+            with self.subTest(state=state):
+                self.now = 0
+                children.write_text("77 ")
+                self.output.side_effect = lambda *_: "76"
+
+                def stop(seconds):
+                    self.now += seconds
+                    if self.now == 200:
+                        if state == "stopped":
+                            self.output.side_effect = lambda *_: "0"
+                        else:
+                            children.write_text("78 " if state == "replaced" else "")
+                    self.assertLessEqual(self.now, 240)
+
+                with self.assertRaises(RuntimeError):
+                    verify_restart(self.identity, stop)
+
+    def test_verification_alone_gives_up_on_an_unresponsive_server(self):
+        self.starting_child()
+
+        def stuck(seconds):
+            self.now += seconds
+            self.assertLessEqual(self.now, watcher.LONG_WAIT)
+
+        with patch.object(watcher, "LONG_WAIT", 300), self.assertRaises(RuntimeError):
+            verify_restart(self.identity, stuck)
+        self.assertEqual(self.now, 300)
+        self.assertEqual(self.restarts, [])
+
     def test_preflight_runs_once_for_each_staged_file(self):
         server = self.listen()
         server.answer = refusal("a turn is starting")

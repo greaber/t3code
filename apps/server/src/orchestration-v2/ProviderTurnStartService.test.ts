@@ -3667,10 +3667,12 @@ effectIt.effect("reserves and rejoins a live turn without loading its output or 
       [threadId, providerTurn.id, itemId],
     );
     expect(itemPlan.some(({ detail }) => detail.includes("(turn_item_id=?)"))).toBe(true);
-    expect(yield* service.rejoin!(target, Effect.succeed(true))).toBe(true);
+    const reportProgress = Effect.void;
+    expect(yield* service.rejoin!(target, Effect.succeed(true), reportProgress)).toBe(true);
     const input = harness.startRootRun.mock.calls[0]![0];
     expect(input.message.text).toBe(projection.messages[0]!.text);
     expect(input.rejoin?.completedItems).toEqual(new Set(["finished"]));
+    expect(input.rejoin?.reportProgress).toBe(reportProgress);
 
     yield* projectionStore.apply({
       type: "run-attempt.updated",
@@ -3680,7 +3682,7 @@ effectIt.effect("reserves and rejoins a live turn without loading its output or 
       payload: { ...attempt, status: "superseded", completedAt: updatedAt },
     });
     expect(yield* service.prepareReservation!(target)).toBeUndefined();
-    expect(yield* service.rejoin!(target, Effect.succeed(true))).toBe(false);
+    expect(yield* service.rejoin!(target, Effect.succeed(true), reportProgress)).toBe(false);
     expect(harness.open).toHaveBeenCalledOnce();
   }).pipe(
     Effect.provide(
