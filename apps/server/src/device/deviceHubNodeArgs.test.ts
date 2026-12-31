@@ -24,6 +24,7 @@ import { promisify } from "node:util";
 spawn("/sdk path/emulator", ["-avd", "Pixel"], { detached: true, stdio: "ignore" });
 spawn("/sdk path/emulator", ["-list-avds"]);
 spawn("ffmpeg", ["-encoders"], { detached: true });
+spawn("adb", ["devices"], { stdio: ["ignore", "pipe", "pipe"] });
 console.log((await promisify(execFile)("/sdk path/adb", ["devices", "-l"], { timeout: 5000 })).stdout);
 console.log((await promisify(execFile)("adb", ["-s", "serial", "shell", "getprop"])).stdout);
 `;
@@ -36,7 +37,7 @@ console.log((await promisify(execFile)("adb", ["-s", "serial", "shell", "getprop
       "-e",
       fixture,
     ]);
-    const [emulator, list, ffmpeg, adb, shell] = stdout
+    const [emulator, list, ffmpeg, spawned, adb, shell] = stdout
       .trim()
       .split(/\r?\n/)
       .map((line) => JSON.parse(line));
@@ -45,6 +46,11 @@ console.log((await promisify(execFile)("adb", ["-s", "serial", "shell", "getprop
       "/bin/systemd-run",
       [...prefix, "/sdk path/emulator", "-avd", "Pixel"],
       { detached: true, stdio: "ignore" },
+    ]);
+    expect(spawned).toEqual([
+      "/bin/systemd-run",
+      [...prefix, "adb", "devices"],
+      { stdio: ["ignore", "pipe", "pipe"] },
     ]);
     expect(adb).toEqual([
       "/bin/systemd-run",

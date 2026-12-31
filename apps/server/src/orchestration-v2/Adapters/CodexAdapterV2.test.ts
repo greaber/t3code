@@ -2128,7 +2128,17 @@ describe("CodexAdapterV2 session initialize", () => {
       const done = { ...saved, status: "completed", exitCode: 0 };
       const bridge = { ...command, id: "bridge", processId: "16" };
       const bridgeResult = { ...bridge, status: "completed", exitCode: 0 };
+      const empty = { type: "reasoning", id: "empty", summary: [], content: [] };
+      const follow = { ...command, id: "follow", processId: "19" };
+      const followDone = yield* Deferred.make<void>();
       const bridgeDone = yield* Deferred.make<void>();
+      const delta = (type: "agentMessage" | "plan") => ({
+        type: "emit_inbound" as const,
+        frame: {
+          method: `item/${type}/delta`,
+          params: { threadId: nativeThreadId, turnId: "retry", itemId: type, delta: "partial" },
+        },
+      });
       const disconnect = {
         type: "emit_inbound" as const,
         frame: {
@@ -2251,21 +2261,39 @@ describe("CodexAdapterV2 session initialize", () => {
               : []),
             ...(disconnected
               ? [
+                  start({
+                    type: "agentMessage",
+                    id: "agentMessage",
+                    phase: "commentary",
+                    text: "",
+                  }),
+                  delta("agentMessage"),
+                  delta("plan"),
                   start({ type: "webSearch", id: "search", query: "T3 Code", action: null }),
+                  start(saved),
+                  complete(done),
                   disconnect,
                 ]
               : []),
             ...(capture ? [start(app), complete(appResult)] : []),
             ...(patches ? [start(patch)] : []),
             ...(rolling
-              ? [start(bridge), start(saved), complete(done)]
-              : boundary
+              ? [
+                  start(bridge),
+                  start(empty),
+                  start(saved),
+                  complete(done),
+                  complete(empty),
+                  start(follow),
+                  complete(bridgeResult),
+                ]
+              : boundary && !disconnected
                 ? [start(saved), complete(done)]
                 : []),
             ...(!overlapCommands
               ? [start(scenario === "richer replay" ? { ...command, processId: null } : command)]
               : []),
-            ...(rolling ? [complete(bridgeResult)] : []),
+            ...(rolling ? [complete({ ...follow, status: "completed", exitCode: 0 })] : []),
             ...(capture
               ? [
                   {
@@ -2315,6 +2343,7 @@ describe("CodexAdapterV2 session initialize", () => {
       const retryScheduled = yield* Deferred.make<number>();
       const active = yield* Deferred.make<OrchestrationV2ProviderTurn>();
       const started = yield* Deferred.make<void>();
+      const interrupted = new Set<string>();
       yield* session.events.pipe(
         Stream.runForEach((event) => {
           if (
@@ -2323,6 +2352,8 @@ describe("CodexAdapterV2 session initialize", () => {
           )
             return Deferred.succeed(active, event.providerTurn);
           if (event.type === "turn_item.updated") {
+            if (event.turnItem.status === "interrupted" && event.turnItem.nativeItemRef?.nativeId)
+              interrupted.add(event.turnItem.nativeItemRef.nativeId);
             session.runtime.onTurnItemDelivered?.(event.turnItem);
             if (event.turnItem.type === "error" && event.turnItem.retry?.retryDelayMs != null)
               return Deferred.succeed(retryScheduled, event.turnItem.retry.retryDelayMs);
@@ -2331,6 +2362,10 @@ describe("CodexAdapterV2 session initialize", () => {
               event.turnItem.status === "completed"
             )
               return Deferred.succeed(appDone, undefined);
+            if (event.turnItem.nativeItemRef?.nativeId === follow.id)
+              return event.turnItem.status === "completed"
+                ? Deferred.succeed(followDone, undefined)
+                : Effect.void;
             if (event.turnItem.nativeItemRef?.nativeId === bridge.id)
               return event.turnItem.status === "completed"
                 ? Deferred.succeed(bridgeDone, undefined)
@@ -2355,7 +2390,12 @@ describe("CodexAdapterV2 session initialize", () => {
       yield* Deferred.await(started);
       if (boundary) yield* Deferred.await(savedDone);
       if (capture) yield* Deferred.await(appDone);
-      if (rolling) yield* Deferred.await(bridgeDone);
+      if (disconnected)
+        assert.sameMembers([...interrupted], ["thought", "agentMessage", "plan", "search"]);
+      if (rolling) {
+        yield* Deferred.await(bridgeDone);
+        yield* Deferred.await(followDone);
+      }
       const reservation = session.runtime.restartReservation;
       assert.isDefined(reservation);
       const turn = {
@@ -2403,8 +2443,17 @@ describe("CodexAdapterV2 session initialize", () => {
         };
         if (rolling)
           assert.deepEqual(snapshot.overlappingCheckpoint, { id: saved.id, overlaps: [bridge.id] });
-        assert.equal(snapshot.historyAnchor, unfinished || rolling ? undefined : saved.id);
+        if (disconnected) {
+          assert.equal(snapshot.overlappingCheckpoint?.id, saved.id);
+          assert.sameMembers(snapshot.overlappingCheckpoint!.overlaps, [...interrupted]);
+          for (const id of interrupted) completedItems.add(id);
+        }
+        assert.equal(
+          snapshot.historyAnchor,
+          unfinished || rolling || disconnected ? undefined : saved.id,
+        );
         if (!uncommitted) completedItems.add(saved.id);
+        if (rolling) completedItems.add(follow.id);
         if (rolling && !late) completedItems.add(bridge.id);
       }
       const count = 30_000;

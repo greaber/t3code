@@ -32,9 +32,9 @@ const scoped = (launch, match) => function(command, args, ...rest) {
     return launch.call(this, run, [...scope, command, ...args], ...rest);
   return launch.apply(this, arguments);
 };
-childProcess.spawn = scoped(childProcess.spawn, (name, _, options) =>
-  name === "emulator" && options?.detached);
 const discover = (name, args) => name === "adb" && args[0] === "devices";
+childProcess.spawn = scoped(childProcess.spawn, (name, args, options) =>
+  (name === "emulator" && options?.detached) || discover(name, args));
 const execFile = childProcess.execFile;
 childProcess.execFile = scoped(execFile, discover);
 childProcess.execFile[promisify.custom] = scoped(promisify(execFile), discover);
