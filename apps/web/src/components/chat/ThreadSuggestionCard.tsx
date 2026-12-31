@@ -18,7 +18,7 @@ import {
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import { T, useGT, Var } from "gt-react";
-import { ArrowRightIcon, CheckIcon, ChevronDownIcon, LightbulbIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronDownIcon, LightbulbIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
@@ -411,11 +411,9 @@ function SuggestionCard({
 
 function NextNeedsYou({
   threadRef,
-  saysNothingElse,
   onDismiss,
 }: {
   readonly threadRef: ScopedThreadRef;
-  readonly saysNothingElse: boolean;
   readonly onDismiss: () => void;
 }) {
   const gt = useGT();
@@ -430,35 +428,31 @@ function NextNeedsYou({
   ).find(
     (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) !== currentKey,
   );
-  if (next === undefined && !saysNothingElse) return null;
+  if (next === undefined) return null;
   return (
     <ComposerBanner.Root detached density="comfortable" role="status">
       <ComposerBanner.Row>
-        <ComposerBanner.Icon>{next ? <ArrowRightIcon /> : <CheckIcon />}</ComposerBanner.Icon>
+        <ComposerBanner.Icon>
+          <ArrowRightIcon />
+        </ComposerBanner.Icon>
         <ComposerBanner.Content>
-          {next ? (
-            // The button does not shrink on its own; this track caps it so a long title truncates.
-            <span className="grid min-w-0 grid-cols-[minmax(0,max-content)]">
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() =>
-                  void navigate({
-                    to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams(scopeThreadRef(next.environmentId, next.id)),
-                  })
-                }
-              >
-                <span dir="auto" className="min-w-0 truncate">
-                  {gt("Next: {title}", { title: next.title })}
-                </span>
-              </Button>
-            </span>
-          ) : (
-            <span className="text-muted-foreground">
-              <T>Nothing else needs you</T>
-            </span>
-          )}
+          {/* The button does not shrink on its own; this track caps it so a long title truncates. */}
+          <span className="grid min-w-0 grid-cols-[minmax(0,max-content)]">
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() =>
+                void navigate({
+                  to: "/$environmentId/$threadId",
+                  params: buildThreadRouteParams(scopeThreadRef(next.environmentId, next.id)),
+                })
+              }
+            >
+              <span dir="auto" className="min-w-0 truncate">
+                {gt("Next: {title}", { title: next.title })}
+              </span>
+            </Button>
+          </span>
         </ComposerBanner.Content>
         <ComposerBanner.Actions>
           <ComposerBanner.Dismiss aria-label={gt("Hide")} onClick={onDismiss} />
@@ -487,10 +481,10 @@ export function ThreadSuggestionCard({
   const kind = need?.kind ?? null;
   const [seen, setSeen] = useState<{
     readonly kind: typeof kind;
-    /** The need that ended while the thread was open. */
-    readonly ended: typeof kind;
-  }>({ kind, ended: null });
-  if (seen.kind !== kind) setSeen({ kind, ended: kind === null ? seen.kind : null });
+    /** The thread stopped needing the user while it was open. */
+    readonly ended: boolean;
+  }>({ kind, ended: false });
+  if (seen.kind !== kind) setSeen({ kind, ended: kind === null });
   const content =
     need?.kind === "suggestion" ? (
       <SuggestionCard
@@ -499,12 +493,8 @@ export function ThreadSuggestionCard({
         suggestion={need.suggestion}
         {...actions}
       />
-    ) : offersNext && seen.ended !== null && kind === null ? (
-      <NextNeedsYou
-        threadRef={threadRef}
-        saysNothingElse={seen.ended === "suggestion"}
-        onDismiss={() => setSeen({ kind, ended: null })}
-      />
+    ) : offersNext && seen.ended && kind === null ? (
+      <NextNeedsYou threadRef={threadRef} onDismiss={() => setSeen({ kind, ended: false })} />
     ) : null;
   return content === null ? null : <div className="mb-2 empty:hidden">{content}</div>;
 }

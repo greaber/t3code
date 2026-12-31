@@ -58,6 +58,5 @@
     <string name="suggestion_replace">Replace</string>
     <string name="suggestion_keep_draft">Keep draft</string>
     <string name="suggestion_next">Next: %1$s</string>
-    <string name="suggestion_nothing_else">Nothing else needs you</string>
     <string name="suggestion_hide_next">Hide</string>
 </resources>
