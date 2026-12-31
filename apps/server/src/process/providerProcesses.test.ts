@@ -59,20 +59,24 @@ const ownedProcess = Effect.gen(function* () {
 });
 
 describe.runIf(HostProcess.Platform.defaultValue() === "linux")("ProviderProcesses", () => {
-  it.live("reaps only recorded CLIs of dead servers before startup completes", () =>
+  it.live.each([false, true])("reaps only orphaned local CLIs (host renamed: %s)", (renamed) =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const directory = NodePath.join(config.stateDir, "provider-processes");
       NodeFS.mkdirSync(directory, { recursive: true });
       type Identity = { readonly pid: number; readonly startTime: string };
-      const record = (owner: Identity, processes: ReadonlyArray<Identity>) => {
+      const record = (
+        owner: Identity,
+        processes: ReadonlyArray<Identity>,
+        hostname = NodeOS.hostname(),
+      ) => {
         const instanceId = NodeCrypto.randomUUID();
         NodeFS.writeFileSync(
           NodePath.join(directory, `${instanceId}.json`),
           JSON.stringify({
             version: 1,
             instanceId,
-            hostname: NodeOS.hostname(),
+            hostname,
             stateDir: config.stateDir,
             owner: { pid: owner.pid, startTime: owner.startTime },
             processes: processes.map(({ pid, startTime }) => ({ pid, startTime, pgid: 0 })),
@@ -91,7 +95,10 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("ProviderProcess
       const orphan = yield* ownedProcess;
       const orphanOfReusedOwner = yield* ownedProcess;
       const unrecorded = yield* ownedProcess;
-      record(liveOwner, [liveProvider]);
+      const otherHostProvider = yield* ownedProcess;
+      const previousHostname = `${NodeOS.hostname()}-before-rename`;
+      record(liveOwner, [liveProvider], renamed ? previousHostname : NodeOS.hostname());
+      record(deadOwner, [otherHostProvider], previousHostname);
       record(deadOwner, [reused(reusedProvider)]);
       record(deadOwner, [orphan]);
       record(reused(reusedOwner), [orphanOfReusedOwner]);
@@ -106,6 +113,7 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("ProviderProcess
         orphan: orphan.running(),
         orphanOfReusedOwner: orphanOfReusedOwner.running(),
         liveProvider: liveProvider.running(),
+        otherHostProvider: otherHostProvider.running(),
         reusedProvider: reusedProvider.running(),
         reusedOwner: reusedOwner.running(),
         unrecorded: unrecorded.running(),
@@ -113,6 +121,7 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("ProviderProcess
         orphan: false,
         orphanOfReusedOwner: false,
         liveProvider: true,
+        otherHostProvider: true,
         reusedProvider: true,
         reusedOwner: true,
         unrecorded: true,

@@ -2291,6 +2291,47 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
   );
 });
 
+it.effect.each(["completed", "rolled_back"] as const)(
+  "offers a pending result on wait timeout unless the parent was rolled back (%s)",
+  (status) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const key = `late-wait-${status}`;
+      const threadId = ThreadId.make(`thread:${key}`);
+      const runId = RunId.make(`run:${key}`);
+      const taskId = NodeId.make(`node:${key}-task`);
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make(`project:${key}`),
+        runId,
+        rootNodeId: NodeId.make(`node:${key}-root`),
+        taskId,
+        parentRunStatus: status,
+        deliveryState: "pending",
+        completionWake: "settled_only",
+        now: yield* DateTime.now,
+      });
+      yield* orchestrator.dispatch({
+        type: "delegated_task.wake-policy",
+        commandId: CommandId.make(`command:${key}`),
+        parentThreadId: threadId,
+        taskId,
+        completionWake: "always",
+      });
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(projection.runs[0]?.status, status);
+      assert.deepEqual(
+        projection.runs[0]?.delegatedCompletion?.delivery?.taskIds ?? [],
+        status === "completed" ? [taskId] : [],
+      );
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      assert.deepEqual(
+        [...requests.open!].map((request) => request.delegatedCompletion?.parentRunId),
+        status === "completed" ? [runId] : [],
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, ProviderContinuationRequests.layer))),
+);
+
 it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   "subagent follow-ups",
   (it) => {

@@ -100,11 +100,14 @@ const make = Effect.gen(function* () {
     const recordPath = NodePath.join(directory, file);
     const record = readRecord(recordPath);
     if (record === undefined) continue;
-    if (record.hostname !== hostname || record.stateDir !== stateDir) continue;
+    if (record.stateDir !== stateDir) continue;
     if (matches(record.owner)) {
       if (record.owner.pid !== process.pid) hasOtherLiveOwner = true;
       continue;
     }
+    // A live owner can predate a hostname change. A missing owner on a different
+    // host still says nothing about whether its providers have been orphaned.
+    if (record.hostname !== hostname) continue;
     let survived = false;
     for (const survivor of record.processes) {
       if (survivor.pid === process.pid || !matches(survivor)) continue;
