@@ -5,11 +5,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import codes.t3.android.protocol.UserQuestion
+import codes.t3.android.protocol.ThreadSuggestion
 import codes.t3.android.sync.CommandQueuedOffline
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
@@ -44,6 +46,20 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
 
     fun edit(key: ThreadKey, value: TextFieldValue) {
         if (value.text.isEmpty()) drafts.remove(key) else drafts[key] = value
+    }
+
+    fun discussSuggestion(source: ThreadKey, suggestion: ThreadSuggestion, keptDraft: String): ThreadKey? {
+        val watcher = suggestion.watcherThreadId?.takeUnless { it.isBlank() || it == source.threadId } ?: return null
+        val target = ThreadKey(source.environmentId, watcher)
+        if (value(target).text.isNotEmpty()) {
+            showError(keptDraft)
+        } else {
+            val quote = listOfNotNull(suggestion.headline, suggestion.reason, suggestion.recommendation)
+                .joinToString("\n").prependIndent("> ")
+            val text = "About this suggestion for thread ${source.threadId}\n\n$quote\n\n"
+            edit(target, TextFieldValue(text, TextRange(text.length)))
+        }
+        return target
     }
 
     fun retainEnvironments(ids: Set<String>) {

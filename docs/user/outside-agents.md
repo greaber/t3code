@@ -78,6 +78,7 @@ t3 thread suggest "$id" --clear
 ```
 
 - `recommendation` and `recommendedDraft` are optional. `recommendedDraft` is the label of the draft you recommend: it comes first and gets the main button.
+- A watcher can set `watcherThreadId` to a different, unarchived thread on this server. **Discuss with watcher** opens that thread with the suggestion quoted in a draft. The headline, reason and recommendation then follow the same restrictions on skills and attached context as drafts.
 - Every other field is required. Pass one or two drafts with different labels. Lower `order` numbers come first.
 - Limits: headline 120 characters, reason 500, recommendation 300, label 40, text 4,000. Headlines and labels are one line.
 - A new suggestion replaces the thread's last one.

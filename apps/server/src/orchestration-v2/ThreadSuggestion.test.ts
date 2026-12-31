@@ -24,6 +24,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -234,8 +235,10 @@ it.effect("a new suggestion replaces the old one, and neither counts as activity
     Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const before = yield* threads.getThreadShell(threadId);
+      yield* TestClock.adjust("1 second");
       yield* set();
       const first = yield* current;
+      yield* TestClock.adjust("1 second");
       yield* set({ ...suggestion, headline: "Release it?" });
       const second = yield* current;
       assert.equal(second?.headline, "Release it?");
@@ -244,6 +247,131 @@ it.effect("a new suggestion replaces the old one, and neither counts as activity
       assert.deepEqual(after?.updatedAt, before?.updatedAt);
       yield* set(null);
       assert.isNull(yield* current);
+      const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"]);
+      assert.isFalse(
+        turnItems.some((item) => item.type === "system_notice" && item.suggestionHistory),
+      );
+    }),
+  ),
+);
+
+it.effect.each(["native", "v1_import"])(
+  "dismissing a suggestion neither bumps activity nor adds a card to an existing fork (%s)",
+  (origin) =>
+    withThread(({ current, set, dispatch }) =>
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        if (origin === "v1_import") {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.historyOrigin', 'v1_import')
+            WHERE thread_id = ${threadId}`;
+        }
+        const targetThreadId = ThreadId.make("fork");
+        const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
+        yield* dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("fork-before-card"),
+          sourceThreadId: threadId,
+          targetThreadId,
+          sourcePoint: { type: "run", runId: runs[0]!.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const before = yield* threads.getThreadShell(threadId);
+        const forkBefore = yield* threads.getThreadShell(targetThreadId);
+        const page = threads.getTimelinePage(targetThreadId, { view: "activity", limit: 20 });
+        const beforePage = yield* page;
+        yield* TestClock.adjust("1 second");
+        yield* set();
+        yield* TestClock.adjust("1 second");
+        yield* dispatch({
+          type: "thread.suggestion.dismiss",
+          commandId: CommandId.make("dismiss-after-fork"),
+          threadId,
+          suggestionId: (yield* current)!.id,
+        });
+        const after = yield* threads.getThreadShell(threadId);
+        assert.deepEqual(after?.updatedAt, before?.updatedAt);
+        assert.equal(after?.itemCount, before!.itemCount + 1);
+        assert.equal((yield* page).totalItems, beforePage.totalItems);
+        const fork = yield* threads.getThreadSnapshot(targetThreadId);
+        const window = yield* threads.getThreadSnapshotWindow(targetThreadId, { rowLimit: 20 });
+        assert.deepEqual(
+          window.projection.visibleTurnItems.map((row) => row.item.id),
+          fork.projection.visibleTurnItems.map((row) => row.item.id),
+        );
+        assert.isFalse(
+          fork.projection.visibleTurnItems.some(
+            ({ item }) => item.type === "system_notice" && item.suggestionHistory,
+          ),
+        );
+        assert.equal(
+          (yield* threads.getThreadShell(targetThreadId))?.itemCount,
+          forkBefore?.itemCount,
+        );
+      }),
+    ),
+);
+
+it.effect("a watcher discussion needs a different, existing thread", () =>
+  withThread(({ current }) =>
+    Effect.gen(function* () {
+      for (const watcherThreadId of [threadId, ThreadId.make("unknown")]) {
+        const error = yield* Effect.flip(
+          setThreadSuggestion(threadId, { ...suggestion, watcherThreadId }),
+        );
+        assert.equal(error._tag, "ThreadSuggestionRefusedError");
+        assert.isNull(yield* current);
+      }
+    }),
+  ),
+);
+
+it.effect("a personal reply keeps the watcher's card just before it, outside agent messages", () =>
+  withThread(({ dispatch, set, drain }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const watcherThreadId = ThreadId.make("overview");
+      yield* dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-watcher"),
+        threadId: watcherThreadId,
+        projectId: ProjectId.make("project"),
+        title: "Overview",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* set({ ...suggestion, watcherThreadId, recommendation: "Give it more time." });
+      yield* dispatch(message("Why stop now?"));
+      yield* drain;
+      const { turnItems, messages } = yield* threads.getThreadRecords(threadId, [
+        "turnItems",
+        "messages",
+      ]);
+      const card = turnItems.find(
+        (item) => item.type === "system_notice" && item.suggestionHistory,
+      );
+      assert(card?.type === "system_notice");
+      assert.deepInclude(card.suggestionHistory?.suggestion, {
+        ...suggestion,
+        watcherThreadId,
+        recommendation: "Give it more time.",
+      });
+      const reply = turnItems.find(
+        (item) => item.type === "user_message" && item.text === "Why stop now?",
+      );
+      assert.equal(turnItems.at(turnItems.indexOf(card) + 1), reply);
+      assert.isAbove(turnItems.indexOf(card), 0);
+      assert.deepEqual(
+        messages.filter((entry) => entry.role === "user").map((entry) => entry.text),
+        ["first", "Why stop now?"],
+      );
     }),
   ),
 );
@@ -356,9 +484,21 @@ it.effect.each([
     Effect.gen(function* () {
       yield* set();
       const id = (yield* current)!.id;
-      yield* dispatch(yield* act({ id, ask }));
+      const command = yield* act({ id, ask });
+      yield* dispatch(command);
       yield* drain;
       assert.equal((yield* current)?.id, clears ? undefined : id);
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"]);
+      const history = turnItems.flatMap((item) =>
+        item.type === "system_notice" && item.suggestionHistory
+          ? [item.suggestionHistory.suggestion.id]
+          : [],
+      );
+      const keepsHistory =
+        clears &&
+        (command.type === "message.dispatch" || command.type === "thread.suggestion.dismiss");
+      assert.deepEqual(history, keepsHistory ? [id] : []);
     }),
   ),
 );
@@ -381,6 +521,12 @@ it.effect("two devices sending the same draft deliver it once", () =>
       yield* drain;
       assert.equal((yield* current)?.headline, "Release it?");
       assert.equal(yield* runsOf(messageId), 1);
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"]);
+      assert.lengthOf(
+        turnItems.filter((item) => item.type === "system_notice" && item.suggestionHistory),
+        1,
+      );
     }),
   ),
 );
@@ -555,6 +701,12 @@ it.effect("a move to another environment clears it once the thread has left", ()
       });
       // The move can still fail and leave the thread here.
       assert.isNotNull(yield* current);
+      const target = ThreadId.make("working-thread");
+      const card = { ...suggestion, watcherThreadId: threadId };
+      assert.equal(
+        (yield* Effect.flip(setThreadSuggestion(target, card)))._tag,
+        "ThreadSuggestionRefusedError",
+      );
       yield* dispatch({
         ...move,
         commandId: CommandId.make("departed"),
@@ -562,6 +714,10 @@ it.effect("a move to another environment clears it once the thread has left", ()
         handoff: { ...destination, state: "departed", threadId: ThreadId.make("on-box") },
       });
       assert.isNull(yield* current);
+      assert.equal(
+        (yield* Effect.flip(setThreadSuggestion(target, card)))._tag,
+        "ThreadSuggestionRefusedError",
+      );
     }),
   ),
 );
@@ -585,12 +741,25 @@ it.each([
   [withDraft("Merge\u{E0041} it."), "draft 1 text has hidden characters"],
   [withDraft(" /compact"), 'draft 1 text starts with "/"'],
   [withDraft("Run $deploy now"), "draft 1 text mentions a skill"],
+  [
+    { ...suggestion, watcherThreadId: ThreadId.make("overview"), reason: "Run $deploy now" },
+    "discussion text mentions a skill",
+  ],
   [withDraft("[x](t3-citation://v1/a/b/c)"), "draft 1 text has a citation or context link"],
   [withDraft("[x](t3-context://v1/file/a)"), "draft 1 text has a citation or context link"],
 ])("refuses a suggestion a client could not show and send as it is (%#)", (input, problem) => {
   const checked = checkThreadSuggestion(input);
   assert.isTrue(Result.isFailure(checked));
   assert.include(Result.isFailure(checked) ? checked.failure.message : "", problem);
+});
+
+it("allows a path as a quoted watcher headline", () => {
+  const input = {
+    ...suggestion,
+    watcherThreadId: ThreadId.make("watcher"),
+    headline: "/tmp is full",
+  };
+  assert.equal(Result.getOrThrow(checkThreadSuggestion(input)).headline, input.headline);
 });
 
 it("keeps text as written apart from line endings and outer space", () => {

@@ -13,6 +13,7 @@ internal data class ThreadSuggestion(
     val recommendation: String? = null,
     /** The label of the recommended draft, which the server lists first. */
     val recommendedDraft: String? = null,
+    val watcherThreadId: String? = null,
 ) {
     @Serializable
     data class Draft(val label: String, val text: String)
@@ -24,6 +25,15 @@ internal data class ThreadSuggestion(
         const val MESSAGE_ID_PREFIX = "suggestion:"
 
         fun parse(json: String?): ThreadSuggestion? = json?.let {
+            runCatching { T3AuthClient.DefaultJson.decodeFromString(serializer(), it) }.getOrNull()
+        }
+    }
+}
+
+@Serializable
+internal data class SuggestionHistory(val suggestion: ThreadSuggestion, val outcome: String) {
+    companion object {
+        fun parse(json: String?): SuggestionHistory? = json?.let {
             runCatching { T3AuthClient.DefaultJson.decodeFromString(serializer(), it) }.getOrNull()
         }
     }

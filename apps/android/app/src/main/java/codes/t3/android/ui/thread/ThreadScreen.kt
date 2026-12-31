@@ -122,6 +122,7 @@ import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.protocol.UserQuestion
 import codes.t3.android.protocol.ThreadRuntime
 import codes.t3.android.protocol.ThreadSuggestion
+import codes.t3.android.protocol.SuggestionHistory
 import codes.t3.android.protocol.steerTarget
 import codes.t3.android.protocol.WorkspaceCatalog
 import codes.t3.android.protocol.audioModel
@@ -199,6 +200,25 @@ internal fun ThreadScreen(
     LaunchedEffect(home) { home.sidebar.collect {} }
     val sendFailure = stringResource(R.string.suggestion_send_failed)
     val dismissFailure = stringResource(R.string.suggestion_dismiss_failed)
+    val keptDraft = stringResource(R.string.suggestion_kept_draft)
+    fun discuss(suggestion: ThreadSuggestion) {
+        val watcher = suggestion.watcherThreadId ?: return
+        scope.launch {
+            val available = try {
+                syncManager.canDiscussSuggestion(envId, watcher)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!available) {
+                Toast.makeText(context, R.string.suggestion_watcher_unavailable, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val target = actions.discussSuggestion(key, suggestion, keptDraft) ?: return@launch
+            onOpenThread(target.environmentId, target.threadId)
+        }
+    }
     fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
         syncManager.setSnooze(envId, threadId, until)
     }
@@ -609,6 +629,7 @@ internal fun ThreadScreen(
                     ) {
                         ThreadSuggestionCard(
                             suggestion = suggestion,
+                            onDiscuss = ::discuss,
                             enabled = canSendHere && !actions.isResponding(key, suggestion.id),
                             // A message sent past the thread's own request would leave it unanswered.
                             // A secret or link card is not one: it has its own answer, and the server lets a message by.
@@ -754,7 +775,11 @@ internal fun ThreadScreen(
                 when (entry) {
                     is TimelineDisplayEntry.Single -> {
                         val row = entry.item
-                        TimelineItemRow(row, scroll, syncManager::commandOutput)
+                        val history = if (row.type == "system_notice") remember(row.detailJson) {
+                            SuggestionHistory.parse(row.detailJson)
+                        } else null
+                        if (history != null) SuggestionHistoryRow(history, ::discuss)
+                        else TimelineItemRow(row, scroll, syncManager::commandOutput)
                         val runId = row.detailJson
                         if (row.isQueuedPrompt && !runId.isNullOrBlank()) {
                             val actionKey = "queue:$runId"

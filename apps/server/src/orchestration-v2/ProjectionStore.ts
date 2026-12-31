@@ -1369,6 +1369,7 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
 
 type ShellThreadRow = {
   readonly fork_run_ids_json: string | null;
+  readonly history_origin: string | null;
   readonly thread_id: string;
   readonly payload_json: string;
   readonly forked_from_run_source_thread_id: string | null;
@@ -1775,14 +1776,16 @@ function makeForkMarkerTurnItem(input: {
 
 function isTurnItemAtOrBeforeRun(input: {
   readonly historyOrigin: OrchestrationV2ThreadProjection["thread"]["historyOrigin"];
-  readonly itemRunId: OrchestrationV2TurnItem["runId"];
+  readonly item: Pick<OrchestrationV2TurnItem, "id" | "runId">;
   readonly runOrdinalById: ReadonlyMap<NonNullable<OrchestrationV2TurnItem["runId"]>, number>;
   readonly sourceRunOrdinal: number;
 }): boolean {
-  if (input.itemRunId === null) {
-    return input.historyOrigin === "v1_import";
+  if (input.item.runId === null) {
+    return (
+      input.historyOrigin === "v1_import" && !input.item.id.startsWith("turn-item:suggestion:")
+    );
   }
-  const ordinal = input.runOrdinalById.get(input.itemRunId);
+  const ordinal = input.runOrdinalById.get(input.item.runId);
   return ordinal !== undefined && ordinal <= input.sourceRunOrdinal;
 }
 
@@ -1871,7 +1874,7 @@ function visibleTurnItemsThroughRun(input: {
         isVisible(item) &&
         isTurnItemAtOrBeforeRun({
           historyOrigin: input.sourceProjection.thread.historyOrigin,
-          itemRunId: item.runId,
+          item,
           runOrdinalById,
           sourceRunOrdinal: sourceRun.ordinal,
         }),
@@ -3664,6 +3667,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       ${window.requiredRunId ?? null} IS NULL
                       OR (
                         item.run_id IS NULL
+                        AND item.turn_item_id NOT GLOB 'turn-item:suggestion:*'
                         AND EXISTS (
                           SELECT 1
                           FROM orchestration_v2_projection_threads AS source_thread
@@ -7895,7 +7899,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 isInheritedVisible(row.item) &&
                 isTurnItemAtOrBeforeRun({
                   historyOrigin: source.records.thread.historyOrigin,
-                  itemRunId: row.item.runId,
+                  item: row.item,
                   runOrdinalById: ordinals,
                   sourceRunOrdinal: sourceRun.ordinal,
                 }),
@@ -9281,6 +9285,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               t.thread_id,
               t.payload_json,
               t.fork_run_ids_json,
+              json_extract(t.payload_json, '$.historyOrigin') AS history_origin,
               CASE
                 WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
                   AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
@@ -9574,7 +9579,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         WHERE per_run.run_key <> '' AND per_run.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
       `;
 
-    const selectShellItemCounts = (threadIds: ReadonlyArray<ThreadId>) =>
+    const selectShellItemCounts = (
+      threadIds: ReadonlyArray<ThreadId>,
+      importedSources: ReadonlyArray<ThreadId>,
+    ) =>
       sql<ShellItemCountRow>`
         -- Only the thread's hidden runs are visited, so settled history costs nothing here.
         SELECT totals.thread_id,
@@ -9603,7 +9611,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               AND r.status IN ('rolled_back', 'queued', 'cancelled')
           ), 0) AS item_count,
           COALESCE((
-            SELECT runless.item_count
+            SELECT runless.item_count ${
+              importedSources.length === 0
+                ? sql``
+                : sql`
+              -- Only forks of imported threads inherit runless history. Suggestions stay local.
+              - CASE WHEN totals.thread_id IN (SELECT value FROM json_each(${encodeIdList(importedSources)})) THEN (
+                SELECT COUNT(*) FROM orchestration_v2_projection_turn_items card
+                  INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+                WHERE card.thread_id = totals.thread_id AND card.type = 'system_notice'
+                  AND card.turn_item_id GLOB 'turn-item:suggestion:*'
+              ) ELSE 0 END`
+            }
             FROM orchestration_v2_projection_turn_item_counts runless
             WHERE runless.thread_id = totals.thread_id AND runless.run_key = ''
           ), 0) AS runless_item_count
@@ -10293,6 +10312,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const threadRows = [...rowsByThreadId.values()];
       const threadIds = [...rowsByThreadId.keys()];
       const forkSourceIds = shellForkSourceIds(threadRows);
+      const importedSources = forkSourceIds.filter(
+        (id) => rowsByThreadId.get(id)?.history_origin === "v1_import",
+      );
       const readForThreadIds = <A>(
         read: (ids: ReadonlyArray<ThreadId>) => Effect.Effect<ReadonlyArray<A>, unknown>,
         ids: ReadonlyArray<ThreadId> = threadIds,
@@ -10307,7 +10329,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
-        readForThreadIds(selectShellItemCounts),
+        readForThreadIds((ids) => selectShellItemCounts(ids, importedSources)),
         sql<{ readonly snapshot_sequence: number | null }>`
         SELECT MAX(sequence) AS snapshot_sequence
         FROM orchestration_events
@@ -10856,7 +10878,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunItemCountRow>)
                 : selectShellRunItemCounts(forkSourceIds),
-              selectShellItemCounts(threadIds),
+              selectShellItemCounts(
+                threadIds,
+                forkSourceIds.filter(
+                  (id) => rowsByThreadId.get(id)?.history_origin === "v1_import",
+                ),
+              ),
               selectShellProviderThreadRows(threadIds),
               selectShellPendingTurnItemRows(
                 threadIds,

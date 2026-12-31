@@ -539,6 +539,8 @@ const LenientThreadOpens = Schema.NullOr(OrchestrationV2ThreadOpens).pipe(
 );
 
 const ThreadSuggestionContent = {
+  /** The conversation on this server where the user can discuss the recommendation. */
+  watcherThreadId: Schema.optional(ThreadId),
   headline: Schema.String,
   reason: Schema.String,
   recommendation: Schema.optional(Schema.String),
@@ -564,6 +566,11 @@ export const OrchestrationV2ThreadSuggestion = Schema.Struct({
   createdAt: IsoDateTime,
 });
 export type OrchestrationV2ThreadSuggestion = typeof OrchestrationV2ThreadSuggestion.Type;
+
+const SuggestionHistory = Schema.Struct({
+  suggestion: OrchestrationV2ThreadSuggestion,
+  outcome: Schema.Literals(["message", "dismissed"]),
+});
 
 const SUGGESTION_MESSAGE_ID_PREFIX = "suggestion:";
 
@@ -2272,6 +2279,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    suggestionHistory: Schema.optional(SuggestionHistory),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),
@@ -3187,6 +3195,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    suggestionHistory: Schema.optional(SuggestionHistory),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),

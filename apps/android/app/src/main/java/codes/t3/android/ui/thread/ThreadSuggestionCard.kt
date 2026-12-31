@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import codes.t3.android.R
 import codes.t3.android.protocol.ThreadSuggestion
+import codes.t3.android.protocol.SuggestionHistory
 import codes.t3.android.ui.home.NeedsYou
 import codes.t3.android.ui.home.Sidebar
 import codes.t3.android.ui.theme.T3Colors
@@ -84,6 +85,7 @@ internal fun ThreadSuggestionCard(
     onSend: (draft: Int) -> Unit,
     onEdit: (text: String) -> Unit,
     onDismiss: () -> Unit,
+    onDiscuss: (ThreadSuggestion) -> Unit,
 ) {
     val recommended = stringResource(R.string.suggestion_recommended)
     var replacing by remember(suggestion.id) { mutableStateOf<String?>(null) }
@@ -96,12 +98,12 @@ internal fun ThreadSuggestionCard(
             Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                suggestion.headline,
-                style = MaterialTheme.typography.titleSmall,
-                color = T3Colors.Foreground,
-                modifier = Modifier.weight(1f).padding(vertical = 8.dp),
-            )
+            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                if (suggestion.watcherThreadId != null) {
+                    Text(stringResource(R.string.suggestion_from_watcher), style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
+                }
+                Text(suggestion.headline, style = MaterialTheme.typography.titleSmall, color = T3Colors.Foreground)
+            }
             IconButton(onClick = onDismiss, enabled = enabled) {
                 Icon(
                     Icons.Outlined.Close,
@@ -197,6 +199,17 @@ internal fun ThreadSuggestionCard(
                 }
             }
         }
+        if (suggestion.watcherThreadId != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(stringResource(R.string.suggestion_recipient), modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+                TextButton(onClick = { onDiscuss(suggestion) }) { Text(stringResource(R.string.suggestion_discuss)) }
+            }
+        }
         if (waitsFor != null) Text(
             stringResource(waitsFor),
             style = MaterialTheme.typography.bodySmall,
@@ -220,6 +233,43 @@ internal fun ThreadSuggestionCard(
             },
             containerColor = T3Colors.SurfaceElevated,
         )
+    }
+}
+
+@Composable
+internal fun SuggestionHistoryRow(history: SuggestionHistory, onDiscuss: (ThreadSuggestion) -> Unit) {
+    val card = history.suggestion
+    val source = if (card.watcherThreadId == null) R.string.suggestion_source else R.string.suggestion_from_watcher
+    val status = when (history.outcome) {
+        "message" -> R.string.suggestion_sent_here
+        else -> R.string.suggestion_dismissed
+    }
+    var expanded by rememberSaveable(card.id) { mutableStateOf(false) }
+    Column(
+        Modifier.fillMaxWidth().border(1.dp, T3Colors.Border, RoundedCornerShape(10.dp)).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("${stringResource(source)} · ${stringResource(status)}", style = MaterialTheme.typography.labelSmall, color = T3Colors.Muted)
+        Text(card.headline, style = MaterialTheme.typography.titleSmall, color = T3Colors.Foreground)
+        Text(card.reason, style = MaterialTheme.typography.bodySmall, color = T3Colors.Muted)
+        card.recommendation?.let {
+            Text("${stringResource(R.string.suggestion_recommended)} $it", style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { expanded = !expanded }, modifier = Modifier.weight(1f)) {
+                Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
+                Text(stringResource(R.string.suggestion_messages))
+            }
+            if (card.watcherThreadId != null) {
+                TextButton(onClick = { onDiscuss(card) }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.suggestion_discuss))
+                }
+            }
+        }
+        if (expanded) card.drafts.forEach {
+            Text(it.label, style = MaterialTheme.typography.labelMedium, color = T3Colors.Foreground)
+            Text(it.text, style = MaterialTheme.typography.bodyMedium, color = T3Colors.Foreground)
+        }
     }
 }
 

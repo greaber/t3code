@@ -1,5 +1,7 @@
 package codes.t3.android.protocol
 
+import codes.t3.android.sync.toEntity
+
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -37,6 +39,14 @@ class ProtocolTests {
                 json.parseToJsonElement("""{"id":"thread","lineage":$lineage}""").jsonObject,
             )!!
             assertEquals(lineage, hidden, shell.isSubagent)
+        }
+    }
+
+    @Test
+    fun watcherDiscussionWaitsUntilTheThreadCanTakeMessages() {
+        for (state in listOf("departing", "departed", "failed")) {
+            val shell = json.parseToJsonElement("""{"id":"thread","handoff":{"state":"$state"}}""").jsonObject
+            assertEquals(state, state == "failed", T3ProtocolParser.canDiscussSuggestion(shell, "thread"))
         }
     }
 
@@ -410,6 +420,18 @@ class ProtocolTests {
         ).jsonObject, 1)!!
         assertEquals("Review finished", notice.title)
         assertEquals("Two findings.", notice.text)
+    }
+
+    @Test fun watcherSuggestionHistorySurvivesTimelineStorage() {
+        val row = T3ProtocolParser.parseTurnItem(json.parseToJsonElement(
+            """{"type":"system_notice","id":"n","message":"Suggestion","suggestionHistory":{"outcome":"message",
+               "suggestion":{"id":"s","watcherThreadId":"overview","headline":"Pause?","reason":"Costs",
+               "drafts":[{"label":"Stop","text":"Stop now"}],"order":1}}}""",
+        ).jsonObject, 1)!!.toEntity("env", "t")
+        val history = requireNotNull(SuggestionHistory.parse(row.detailJson))
+        assertEquals("overview", history.suggestion.watcherThreadId)
+        assertEquals("Stop now", history.suggestion.drafts.single().text)
+        assertEquals("message", history.outcome)
     }
 
     @Test

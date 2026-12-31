@@ -4674,8 +4674,13 @@
   ],
   "92347683e33e9f02": "Rediriger vers cette machine, pour toute app ici",
   "3c7763243445b28d": "Arrêter le serveur",
-  "e99688a85f53148f": "Impossible d'ignorer la suggestion",
+  "4b55841f3904b9c3": "Le fil de l’observateur est indisponible.",
+  "290f2b813af63872": "Votre brouillon a été conservé dans le fil de l’observateur",
+  "47f32ec249bccadc": "Suggestion de l’observateur",
   "6426318ee3932426": "Suggestion",
+  "1ae9d19537f529d7": "Message envoyé ici",
+  "737e0b50d1c7dc82": "Ignorée",
+  "e99688a85f53148f": "Impossible d'ignorer la suggestion",
   "20b3c85c150193ac": "Ignorer la suggestion",
   "bb081b4501ebd5a7": "Envoyer",
   "af2e97fa2878112a": "Envoyer : {label}",
@@ -4683,7 +4688,7 @@
   "f4223dcb2f808e16": "Répondez d'abord à la question, puis envoyez",
   "1bb48d8ad67e218b": "Suivant : {title}",
   "18d144bcd97f0371": "Masquer",
-  "f5b66c481aa3e4df": "Modifier",
+  "9ae58f1415dcd447": "En discuter avec l’observateur",
   "c4aded5895f369d4": [
     {
       "t": "strong",
@@ -4697,6 +4702,9 @@
       "v": "v"
     }
   ],
+  "c95b83dde743de3b": "Messages suggérés",
+  "f5b66c481aa3e4df": "Modifier",
+  "555112737ae58e06": "Les messages envoyés ici vont à l’agent de ce fil.",
   "5eb702efd22d31be": "Rien d'autre à traiter",
   "e6842d45b30cd4df": "Prêt à clôturer",
   "a1ab3e16bab3824a": "Travail restant",

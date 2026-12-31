@@ -4674,8 +4674,13 @@
   ],
   "92347683e33e9f02": "Vidarebefordra till den här datorn, för alla appar här",
   "3c7763243445b28d": "Stoppa server",
-  "e99688a85f53148f": "Det gick inte att avfärda förslaget",
+  "4b55841f3904b9c3": "Bevakarens tråd är inte tillgänglig.",
+  "290f2b813af63872": "Ditt befintliga utkast i bevakarens tråd har behållits",
+  "47f32ec249bccadc": "Förslag från bevakaren",
   "6426318ee3932426": "Förslag",
+  "1ae9d19537f529d7": "Meddelande skickat här",
+  "737e0b50d1c7dc82": "Avfärdat",
+  "e99688a85f53148f": "Det gick inte att avfärda förslaget",
   "20b3c85c150193ac": "Avfärda förslaget",
   "bb081b4501ebd5a7": "Skicka",
   "af2e97fa2878112a": "Skicka: {label}",
@@ -4683,7 +4688,7 @@
   "f4223dcb2f808e16": "Svara på frågan först och skicka sedan",
   "1bb48d8ad67e218b": "Nästa: {title}",
   "18d144bcd97f0371": "Dölj",
-  "f5b66c481aa3e4df": "Redigera",
+  "9ae58f1415dcd447": "Diskutera med bevakaren",
   "c4aded5895f369d4": [
     {
       "t": "strong",
@@ -4697,6 +4702,9 @@
       "v": "v"
     }
   ],
+  "c95b83dde743de3b": "Föreslagna meddelanden",
+  "f5b66c481aa3e4df": "Redigera",
+  "555112737ae58e06": "Meddelanden här går till agenten i den här tråden.",
   "5eb702efd22d31be": "Inget annat behöver dig",
   "e6842d45b30cd4df": "Redo att avsluta",
   "a1ab3e16bab3824a": "Återstående arbete",

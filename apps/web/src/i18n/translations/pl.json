@@ -4675,8 +4675,13 @@
   ],
   "92347683e33e9f02": "Przekieruj na ten komputer, dla dowolnej aplikacji tutaj",
   "3c7763243445b28d": "Zatrzymaj serwer",
-  "e99688a85f53148f": "Nie udało się odrzucić sugestii",
+  "4b55841f3904b9c3": "Wątek obserwatora jest niedostępny.",
+  "290f2b813af63872": "Zachowano istniejący szkic w wątku obserwatora",
+  "47f32ec249bccadc": "Sugestia obserwatora",
   "6426318ee3932426": "Sugestia",
+  "1ae9d19537f529d7": "Wiadomość wysłana tutaj",
+  "737e0b50d1c7dc82": "Odrzucono",
+  "e99688a85f53148f": "Nie udało się odrzucić sugestii",
   "20b3c85c150193ac": "Odrzuć sugestię",
   "bb081b4501ebd5a7": "Wyślij",
   "af2e97fa2878112a": "Wyślij: {label}",
@@ -4684,7 +4689,7 @@
   "f4223dcb2f808e16": "Najpierw odpowiedz na pytanie, potem wyślij",
   "1bb48d8ad67e218b": "Następny: {title}",
   "18d144bcd97f0371": "Ukryj",
-  "f5b66c481aa3e4df": "Edytuj",
+  "9ae58f1415dcd447": "Omów z obserwatorem",
   "c4aded5895f369d4": [
     {
       "t": "strong",
@@ -4698,6 +4703,9 @@
       "v": "v"
     }
   ],
+  "c95b83dde743de3b": "Sugerowane wiadomości",
+  "f5b66c481aa3e4df": "Edytuj",
+  "555112737ae58e06": "Wiadomości wysłane tutaj trafiają do agenta tego wątku.",
   "5eb702efd22d31be": "Nic więcej nie wymaga twojej uwagi",
   "e6842d45b30cd4df": "Można zakończyć",
   "a1ab3e16bab3824a": "Pozostałe zadania",

@@ -4673,8 +4673,13 @@
   ],
   "92347683e33e9f02": "Encaminhar para esta máquina, para qualquer app aqui",
   "3c7763243445b28d": "Parar servidor",
-  "e99688a85f53148f": "Não foi possível dispensar a sugestão",
+  "4b55841f3904b9c3": "A conversa do observador não está disponível.",
+  "290f2b813af63872": "Seu rascunho na conversa do observador foi mantido",
+  "47f32ec249bccadc": "Sugestão do observador",
   "6426318ee3932426": "Sugestão",
+  "1ae9d19537f529d7": "Mensagem enviada aqui",
+  "737e0b50d1c7dc82": "Dispensada",
+  "e99688a85f53148f": "Não foi possível dispensar a sugestão",
   "20b3c85c150193ac": "Dispensar sugestão",
   "bb081b4501ebd5a7": "Enviar",
   "af2e97fa2878112a": "Enviar: {label}",
@@ -4682,7 +4687,7 @@
   "f4223dcb2f808e16": "Responda à pergunta primeiro e depois envie",
   "1bb48d8ad67e218b": "Próxima: {title}",
   "18d144bcd97f0371": "Ocultar",
-  "f5b66c481aa3e4df": "Editar",
+  "9ae58f1415dcd447": "Conversar com o observador",
   "c4aded5895f369d4": [
     {
       "t": "strong",
@@ -4696,6 +4701,9 @@
       "v": "v"
     }
   ],
+  "c95b83dde743de3b": "Mensagens sugeridas",
+  "f5b66c481aa3e4df": "Editar",
+  "555112737ae58e06": "As mensagens enviadas aqui vão para o agente desta conversa.",
   "5eb702efd22d31be": "Nada mais precisa de você",
   "e6842d45b30cd4df": "Pronto para concluir",
   "a1ab3e16bab3824a": "Trabalho restante",

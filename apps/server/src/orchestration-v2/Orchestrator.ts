@@ -1963,6 +1963,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return withId;
       });
 
+  const recordSuggestion = Effect.fn("Orchestrator.recordSuggestion")(function* (
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    command: OrchestrationV2ServerCommand,
+    thread: OrchestrationV2AppThread,
+    outcome: "message" | "dismissed",
+  ) {
+    const suggestion = thread.suggestion;
+    if (!suggestion) return;
+    const now = yield* DateTime.now;
+    const source = suggestion.watcherThreadId ? "Watcher suggestion" : "Suggestion";
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId: thread.id,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`turn-item:suggestion:${suggestion.id}`),
+        threadId: thread.id,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal({ thread }),
+        type: "system_notice",
+        level: "info",
+        status: "completed",
+        title: source,
+        message: [
+          `${source} · ${suggestion.headline}`,
+          suggestion.reason,
+          suggestion.recommendation,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        suggestionHistory: { suggestion, outcome },
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+  });
+
   // Detaching kills background work running inside the provider process.
   // Probe even with an empty roster: Claude's native subagents never reach
   // pendingBackgroundTasks. Sessions shared across threads probe per thread.
@@ -6050,6 +6097,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.provider-switched" as const;
       }
     })();
+    if (
+      command.type === "thread.suggestion.dismiss" &&
+      thread.suggestion?.id === command.suggestionId
+    ) {
+      yield* recordSuggestion(events, command, thread, "dismissed");
+    }
     yield* emit(
       events,
       command,
@@ -17302,6 +17355,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 return yield* refuse("Answer the open question or approval first.");
               }
             }
+            yield* recordSuggestion(events, command, thread, "message");
             thread = { ...thread, suggestion: null };
             // Before the message's own events, so a later one that carries the whole thread agrees.
             yield* emit(
