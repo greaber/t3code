@@ -1689,14 +1689,24 @@ const OverlappingCheckpoint = Schema.Struct({
 
 class TurnHistory {
   readonly open = new Set<string>();
-  readonly streaming = new Set<string>();
+  readonly streaming = new Map<string, "empty" | "result">();
   anchor?: string;
   checkpoint: typeof OverlappingCheckpoint.Type | undefined;
   private pending: { id: string; waiting: Set<string>; results: string[] } | undefined;
 
   start(id: string, type?: string) {
     this.open.add(id);
-    if (type === "agentMessage" || type === "reasoning" || type === "plan") this.streaming.add(id);
+    if (
+      (type === "agentMessage" || type === "reasoning" || type === "plan") &&
+      !this.streaming.has(id)
+    )
+      this.streaming.set(id, "empty");
+  }
+
+  append(id: string, delta: string) {
+    if (!delta) return;
+    this.open.add(id);
+    this.streaming.set(id, "result");
   }
 
   finish(id: string, outcome: "checkpoint" | "result" | "empty" = "result") {
@@ -1765,7 +1775,9 @@ const ParkedTurns = Schema.Array(
     ),
     historyAnchor: Schema.optional(Schema.String),
     overlappingCheckpoint: Schema.optional(OverlappingCheckpoint),
-    streamingItems: Schema.optional(Schema.Array(Schema.String)),
+    streamingItems: Schema.optional(
+      Schema.Array(Schema.Tuple([Schema.String, Schema.Literals(["empty", "result"])])),
+    ),
     openHistoryItems: Schema.optional(Schema.Array(Schema.String)),
     positions: Schema.Array(
       Schema.Struct({
@@ -5482,7 +5494,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const context = yield* awaitActiveTurn(payload.turnId);
           if (context === undefined || payload.delta.length === 0) return;
           yield* completeProviderRetry(context, yield* DateTime.now);
-          if (host) context.history.start(payload.itemId, "reasoning");
+          if (host) context.history.append(payload.itemId, payload.delta);
           const itemId = reasoningPartKey(payload.turnId, payload.itemId, stream, index);
           // Reserve positions before delayed flushes so later tools stay after them.
           yield* resolveItemOrdinal(context, itemId);
@@ -6637,7 +6649,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
             if (context !== undefined) {
-              if (host) context.history.start(payload.itemId, "agentMessage");
+              if (host) context.history.append(payload.itemId, payload.delta);
               yield* completeProviderRetry(context, yield* DateTime.now);
             }
             yield* agentMessageDeltas.append({
@@ -6666,7 +6678,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             yield* completeProviderRetry(context, yield* DateTime.now);
-            if (host) context.history.start(payload.itemId, "plan");
+            if (host) context.history.append(payload.itemId, payload.delta);
             yield* planDeltas.append({
               turnId: payload.turnId,
               itemId: payload.itemId,
@@ -7061,8 +7073,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* planDeltas.interruptTurn(payload.turnId);
               for (const [key, part] of reasoningParts)
                 if (part.turnId === payload.turnId) reasoningParts.delete(key);
-              for (const id of context.history.streaming)
-                if (!streamingFinalAnswers?.has(id)) context.history.finish(id);
+              for (const [id, outcome] of context.history.streaming)
+                if (!streamingFinalAnswers?.has(id)) context.history.finish(id, outcome);
               yield* finishOpenSearches(context, "interrupted", updatedAt);
             }
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
@@ -10738,8 +10750,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             // Resume need not reissue every open item (for example a pending patch).
             for (const id of snapshot.openHistoryItems ?? context.fileChangeKindsByItem.keys())
               if (!finished.has(id)) context.history.start(id);
-            for (const id of snapshot.streamingItems ?? [])
-              if (context.history.open.has(id)) context.history.streaming.add(id);
+            for (const [id, outcome] of snapshot.streamingItems ?? [])
+              if (context.history.open.has(id)) context.history.streaming.set(id, outcome);
             for (const pos of snapshot.positions) {
               context.itemPositions.set(pos.id, {
                 ordinal: pos.ordinal,

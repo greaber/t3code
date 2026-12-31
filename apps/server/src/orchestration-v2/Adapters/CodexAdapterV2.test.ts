@@ -2268,6 +2268,7 @@ describe("CodexAdapterV2 session initialize", () => {
                     text: "",
                   }),
                   delta("agentMessage"),
+                  start(empty),
                   delta("plan"),
                   start({ type: "webSearch", id: "search", query: "T3 Code", action: null }),
                   start(saved),
