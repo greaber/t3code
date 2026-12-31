@@ -30,4 +30,5 @@ for asset in SHA256SUMS "t3-$version-linux-x64.tar.gz" "t3-$version-linux-arm64.
     exit 1
   fi
 done
+export T3CODE_FORK_MAC_SIGNING=true
 exec vp run dist:desktop:dmg:arm64

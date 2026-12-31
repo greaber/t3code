@@ -40,6 +40,7 @@ import {
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
 } from "./lib/cli-external-packages.ts";
+import { ForkMacSigningError, forkMacSigning, verifyForkMac } from "./sign-fork-macos.ts";
 import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
@@ -2889,6 +2890,22 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   if (platform === "mac") {
     const path = yield* Path.Path;
     const repoRoot = yield* RepoRoot;
+    const local = yield* forkMacSigning;
+    if (local && (arch !== "arm64" || (yield* HostProcess.Platform) !== "darwin")) {
+      return yield* new ForkMacSigningError({
+        message: "Local Mac signing requires an arm64 app built on macOS.",
+      });
+    }
+    if (
+      local &&
+      (signed ||
+        macPasskeySigning ||
+        (yield* Config.Boolean("T3CODE_DESKTOP_UNTRUSTED_BUNDLE").pipe(Config.withDefault(false))))
+    ) {
+      return yield* new ForkMacSigningError({
+        message: "Local Mac signing is incompatible with Apple signing and untrusted bundles.",
+      });
+    }
     buildConfig.mac = {
       target: target === "dmg" ? [target, "zip"] : [target],
       icon: "icon.icns",
@@ -2937,6 +2954,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         },
       ],
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
+      // "-" lets electron-builder invoke the custom signer without an Apple identity.
+      ...(local
+        ? {
+            identity: "-",
+            sign: path.join(repoRoot, "scripts/sign-fork-macos.ts"),
+            hardenedRuntime: false,
+            notarize: false,
+          }
+        : {}),
       ...(macPasskeySigning
         ? {
             entitlements: macPasskeySigning.entitlementsPath,
@@ -3624,25 +3650,28 @@ export const validateMacPackagedPayload = Effect.fn("desktopArtifact.validateMac
   function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const asarPaths: string[] = [];
+    const appPaths: string[] = [];
     for (const entry of yield* fs.readDirectory(input.stageDistDir)) {
       if (!entry.startsWith("mac")) continue;
       const outputDir = path.join(input.stageDistDir, entry);
       const apps = yield* fs.readDirectory(outputDir).pipe(Effect.orElseSucceed(() => []));
       for (const app of apps) {
         if (app.endsWith(".app")) {
-          asarPaths.push(path.join(outputDir, app, "Contents/Resources/app.asar"));
+          appPaths.push(path.join(outputDir, app));
         }
       }
     }
-    if (asarPaths.length === 0) {
+    if (appPaths.length === 0) {
       return yield* new MacPackagedAppMissingError({ stageDistDir: input.stageDistDir });
     }
-    for (const asarPath of asarPaths) {
+    const local = yield* forkMacSigning;
+    for (const app of appPaths) {
+      if (local) yield* verifyForkMac(app);
+      const asarPath = path.join(app, "Contents/Resources/app.asar");
       yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
     }
     yield* Effect.log(
-      `[desktop-artifact] Validated macOS payload (${String(asarPaths.length)} app bundle(s)).`,
+      `[desktop-artifact] Validated macOS payload (${String(appPaths.length)} app bundle(s)).`,
     );
   },
 );
