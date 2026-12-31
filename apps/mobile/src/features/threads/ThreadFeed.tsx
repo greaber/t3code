@@ -2703,7 +2703,7 @@ function renderFeedEntry(
                 {expanded ? (
                   <Text
                     selectable
-                    className="rounded-2xl p-3 text-base text-foreground"
+                    className="rounded-2xl p-3 text-base text-user-bubble-foreground"
                     style={{ backgroundColor: userBubbleColor }}
                   >
                     {text}

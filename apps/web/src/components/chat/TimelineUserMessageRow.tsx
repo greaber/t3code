@@ -1117,7 +1117,14 @@ function UserTimelineRow({
                       />
                       {transcript ? (
                         <details className="mt-1 max-w-full text-sm">
-                          <summary className="ms-auto w-fit cursor-pointer rounded-sm px-1.5 py-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2">
+                          <summary
+                            className={cn(
+                              "ms-auto w-fit cursor-pointer rounded-sm px-1.5 py-1 text-xs hover:underline focus-visible:outline-2",
+                              audioOnly
+                                ? "text-muted-foreground hover:text-foreground"
+                                : "text-message-foreground",
+                            )}
+                          >
                             <T>Transcript</T>
                           </summary>
                           <p

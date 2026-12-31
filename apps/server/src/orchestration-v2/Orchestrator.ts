@@ -17704,6 +17704,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projectionStore.getTurnItem({ threadId, itemId }),
         );
         if (item?.type !== "user_message" || item.createdBy !== "user") break;
+        if (item.runId !== null) {
+          const run = yield* mapDispatchError(command)(
+            projectionStore.getRun(threadId, item.runId),
+          );
+          if (!run || run.status === "rolled_back" || cancelledBeforeStart(run)) break;
+        }
         const recordingTranscripts = command.transcripts.filter(({ attachmentId }) =>
           item.attachments.some((file) => file.id === attachmentId && isVoiceRecording(file)),
         );
