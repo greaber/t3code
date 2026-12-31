@@ -298,12 +298,7 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
   const ctx = use(TimelineRowCtx);
   const item = props.workEntry.projectedItem?.item;
   if (item?.type === "system_notice" && item.suggestionHistory) {
-    return (
-      <SuggestionHistoryRow
-        threadRef={scopeThreadRef(ctx.activeThreadEnvironmentId, item.threadId)}
-        history={item.suggestionHistory}
-      />
-    );
+    return <SuggestionHistoryRow threadRef={ctx.threadRef} history={item.suggestionHistory} />;
   }
   const childThreadId =
     item?.type === "notification" ? notificationChildThreadId(item.source) : undefined;

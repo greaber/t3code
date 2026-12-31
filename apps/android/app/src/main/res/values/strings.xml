@@ -45,6 +45,7 @@
     <string name="suggestion_recipient">Messages here go to this thread’s agent.</string>
     <string name="suggestion_discuss">Discuss with watcher</string>
     <string name="suggestion_kept_draft">Kept your existing draft in the watcher thread</string>
+    <string name="suggestion_watcher_unavailable">The watcher thread is unavailable.</string>
     <string name="suggestion_sent_here">Message sent here</string>
     <string name="suggestion_dismissed">Dismissed</string>
     <string name="suggestion_messages">Suggested messages</string>

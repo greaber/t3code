@@ -68,8 +68,8 @@ function checkText(
 }
 
 /** The composer would run these or attach something to them, so the card would not show what goes. */
-function draftProblem(text: string): string | null {
-  if (text.startsWith("/")) return 'starts with "/", which runs a command';
+function draftProblem(text: string, quoted = false): string | null {
+  if (!quoted && text.startsWith("/")) return 'starts with "/", which runs a command';
   if (text.search(SKILL_MENTION_PATTERN) !== -1) return "mentions a skill";
   return /t3-(?:citation|context):/i.test(text) ? "has a citation or context link" : null;
 }
@@ -116,7 +116,7 @@ export const checkThreadSuggestion = (
     }
     const isRecommended = (draft: { readonly label: string }) => draft.label === recommendedDraft;
     if (input.watcherThreadId !== undefined) {
-      const problem = draftProblem([headline, reason, recommendation].join("\n"));
+      const problem = draftProblem([headline, reason, recommendation].join("\n"), true);
       if (problem !== null) return yield* refused("discussion text", problem);
     }
     return {

@@ -202,8 +202,16 @@ internal fun ThreadScreen(
     val dismissFailure = stringResource(R.string.suggestion_dismiss_failed)
     val keptDraft = stringResource(R.string.suggestion_kept_draft)
     fun discuss(suggestion: ThreadSuggestion) {
-        val target = actions.discussSuggestion(key, suggestion, keptDraft) ?: return
-        onOpenThread(target.environmentId, target.threadId)
+        val watcher = suggestion.watcherThreadId ?: return
+        scope.launch {
+            val destination = db.threads().getById(envId, watcher)
+            if (destination == null || destination.archivedAt != null || destination.sidebar.continuedThreadId != null) {
+                Toast.makeText(context, R.string.suggestion_watcher_unavailable, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val target = actions.discussSuggestion(key, suggestion, keptDraft) ?: return@launch
+            onOpenThread(target.environmentId, target.threadId)
+        }
     }
     fun setSnooze(until: Long?) = actions.perform("Could not confirm the snooze change.") {
         syncManager.setSnooze(envId, threadId, until)

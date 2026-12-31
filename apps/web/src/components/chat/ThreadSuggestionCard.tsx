@@ -1,4 +1,5 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { threadNeed, threadsNeedingUser } from "@t3tools/client-runtime/state/thread-needs-you";
 import {
@@ -64,9 +65,18 @@ function DiscussSuggestion({
   if (!watcher || watcher === threadRef.threadId) return null;
   const discuss = () => {
     const target = scopeThreadRef(threadRef.environmentId, watcher);
+    const shell = readThreadShell(target);
+    if (!shell || shell.archivedAt !== null || threadHandoffClosesComposer(shell.handoff)) {
+      toastManager.add({ type: "error", title: gt("The watcher thread is unavailable.") });
+      return;
+    }
     const store = useComposerDraftStore.getState();
     const draft = store.getComposerDraft(target);
-    if (composerDraftHasUserContent(draft) || draft?.freshSessionArm !== undefined) {
+    if (
+      draft?.prompt ||
+      composerDraftHasUserContent(draft) ||
+      draft?.freshSessionArm !== undefined
+    ) {
       toastManager.add({
         type: "info",
         title: gt("Kept your existing draft in the watcher thread"),
@@ -120,7 +130,7 @@ export function SuggestionHistoryRow({
   threadRef,
   history,
 }: {
-  readonly threadRef: ScopedThreadRef;
+  readonly threadRef: ScopedThreadRef | null;
   readonly history: SuggestionHistory;
 }) {
   const gt = useGT();
@@ -151,7 +161,9 @@ export function SuggestionHistoryRow({
             </div>
           ))}
         </details>
-        <DiscussSuggestion threadRef={threadRef} suggestion={suggestion} />
+        {threadRef && suggestion.watcherThreadId ? (
+          <DiscussSuggestion threadRef={threadRef} suggestion={suggestion} />
+        ) : null}
       </div>
     </div>
   );

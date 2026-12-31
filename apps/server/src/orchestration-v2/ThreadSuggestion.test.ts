@@ -753,6 +753,15 @@ it.each([
   assert.include(Result.isFailure(checked) ? checked.failure.message : "", problem);
 });
 
+it("allows a path as a quoted watcher headline", () => {
+  const input = {
+    ...suggestion,
+    watcherThreadId: ThreadId.make("watcher"),
+    headline: "/tmp is full",
+  };
+  assert.equal(Result.getOrThrow(checkThreadSuggestion(input)).headline, input.headline);
+});
+
 it("keeps text as written apart from line endings and outer space", () => {
   const checked = checkThreadSuggestion(withDraft("  It costs $100k.\r\n\r\nGo ahead 👩‍💻 @me/x\n"));
   assert.deepEqual(

@@ -547,6 +547,56 @@ it.effect("gives the guest a command's detail and output, but no file diffs", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("keeps live and saved suggestions out of guest snapshots, events and detail", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const set = (id: string) =>
+      orchestrator.dispatch({
+        type: "thread.suggestion.set",
+        commandId: CommandId.make(`set:${id}`),
+        threadId,
+        suggestion: {
+          id,
+          order: 0,
+          headline: "Private advice",
+          reason: "Private reasoning",
+          drafts: [{ label: "Wait", text: "Private draft" }],
+          watcherThreadId: ThreadId.make("private-overview"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      });
+    const dismiss = (id: string) =>
+      orchestrator.dispatch({
+        type: "thread.suggestion.dismiss",
+        commandId: CommandId.make(`dismiss:${id}`),
+        threadId,
+        suggestionId: id,
+      });
+    yield* set("first");
+    yield* dismiss("first");
+    const saved = TurnItemId.make("turn-item:suggestion:first");
+    assert.isNotNull(yield* orchestrator.getTurnItem({ threadId, itemId: saved }));
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.item(session, saved))));
+    yield* set("second");
+    const stream = yield* guestShares.stream(session);
+    yield* dismiss("second");
+    yield* set("third");
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-suggestion"),
+      threadId,
+    });
+    const events = Array.from(yield* Stream.runCollect(stream));
+    assert.equal(events.at(-1)?.type, "ended");
+    assert.isTrue(events.some((e) => e.type === "thread" && e.item.kind === "event"));
+    assert.notMatch(
+      JSON.stringify(events),
+      /Private advice|Private reasoning|Private draft|private-overview/,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("gives the guest a failed edit without the text it tried to write", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
