@@ -119,6 +119,10 @@ Leave activation to the watcher.
 
 ### Installing the watcher
 
+Before deploying a server that starts Android devices in separate systemd scopes, update the
+watcher. Older watchers count the device hub's Node process as a job that blocks activation
+because the launcher now loads a module before the hub script.
+
 Installing it needs no server restart and changes nothing by itself.
 
 1. Keep the old watcher and install the new one:

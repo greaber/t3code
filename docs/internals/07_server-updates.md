@@ -86,10 +86,14 @@ original item and process handle. If it finished during the outage, recover its 
 from paged history. A single multi-day turn can exceed a socket frame. Settled transport
 retries must carry their earlier turn IDs and remaining retry budget across updates.
 
-A completed tool can bound the scan only when earlier items had finished, its completion
-is durable and the same native turn confirms it. Account for every outstanding command even if
-the live stream and the saved history disagree. Overlapping commands can keep this checkpoint
-far behind. Each turn gets its own inactivity timeout when it starts rejoining. Reading history
+A completed tool can bound the scan only when its completion is durable and the same native
+turn confirms it. Waiting for all items to close at once can leave replay days behind. A
+checkpoint can also advance once the items open at that completion are durably finished.
+An older item can finish later and appear on an earlier page, so check the saved results
+before skipping those pages. Account for every outstanding command even if the live stream
+and the saved history disagree.
+
+Each turn gets its own inactivity timeout when it starts rejoining. Reading history
 pages and applying missed items renew it, so a long scan can finish while a stuck session times out.
 Command admission stays closed for the whole replay. A tool call can wait for its own thread to
 register and then for other threads to finish before `/mcp` answers. Give the relay the agents'

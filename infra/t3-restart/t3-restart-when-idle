@@ -177,6 +177,17 @@ def snapshot():
     return (info["InvocationID"], str(pid), current, version), group
 
 
+def device_tool(exe, args):
+    tools = BASE / "tools"
+    # deviceHubNodeArgs preloads the Linux launcher before the hub script.
+    if (exe.name in ("node", "nodejs") and len(args) > 3 and args[1] == "--import"
+            and args[2].startswith("data:text/javascript,")):
+        entry = Path(args[3])
+        return (entry.is_relative_to(tools / "expo-device-hub") and ".." not in entry.parts
+                and entry.match("node_modules/expo-device-hub/dist/server/cli.mjs"))
+    return any(Path(arg).is_relative_to(tools / tool) for arg in args[:2] for tool in ("agent-device", "expo-device-hub"))
+
+
 def jobs_now(group, current):
     """What the server itself runs, and what of that it answers for."""
     runtime = RT / "versions" / current
@@ -197,7 +208,7 @@ def jobs_now(group, current):
             continue
         if terminal:
             answered["terminal"] += 1
-        elif any(Path(arg).is_relative_to(BASE / "tools" / tool) for arg in args[:2] for tool in ("agent-device", "expo-device-hub")):
+        elif device_tool(exe, args):
             answered["device tool"] += 1
         elif not (exe == runtime / "t3" or exe.is_relative_to(runtime / "resource-monitor")
                   # The shell that ends a Claude whose server is gone.

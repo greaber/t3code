@@ -1667,6 +1667,7 @@ function tracksHistoryItem(
 ) {
   return (
     item.type !== "userMessage" &&
+    item.type !== "sleep" &&
     item.type !== "subAgentActivity" &&
     (item.type !== "collabAgentToolCall" || item.tool === "spawnAgent")
   );
@@ -1679,6 +1680,57 @@ function isHistoryAnchor(item: CodexSchema.V2ItemCompletedNotification["item"]) 
       item.type === "dynamicToolCall") &&
     item.status === "completed"
   );
+}
+
+const OverlappingCheckpoint = Schema.Struct({
+  id: Schema.String,
+  overlaps: Schema.Array(Schema.String),
+});
+
+class TurnHistory {
+  readonly open = new Set<string>();
+  readonly streaming = new Map<string, "empty" | "result">();
+  anchor?: string;
+  checkpoint: typeof OverlappingCheckpoint.Type | undefined;
+  private pending: { id: string; waiting: Set<string>; results: string[] } | undefined;
+
+  start(id: string, type?: string) {
+    this.open.add(id);
+    if (
+      (type === "agentMessage" || type === "reasoning" || type === "plan") &&
+      !this.streaming.has(id)
+    )
+      this.streaming.set(id, "empty");
+  }
+
+  append(id: string, delta: string) {
+    if (!delta) return;
+    this.open.add(id);
+    this.streaming.set(id, "result");
+  }
+
+  finish(id: string, outcome: "checkpoint" | "result" | "empty" = "result") {
+    this.streaming.delete(id);
+    if (!this.open.delete(id)) return;
+    const batch = this.pending;
+    if (batch?.waiting.delete(id)) {
+      if (outcome !== "empty") batch.results.push(id);
+      if (!batch.waiting.size) {
+        this.checkpoint = { id: batch.id, overlaps: batch.results };
+        this.pending = undefined;
+      }
+      // An older item finishing late cannot replace the checkpoint it just proved.
+      return;
+    }
+    if (outcome !== "checkpoint") return;
+    if (!this.open.size) {
+      this.anchor = id;
+      this.checkpoint = undefined;
+    } else {
+      // Wait only for this batch. New starts must not hold an old checkpoint back.
+      this.pending ??= { id, waiting: new Set(this.open), results: [] };
+    }
+  }
 }
 
 const ParkedTurns = Schema.Array(
@@ -1722,6 +1774,10 @@ const ParkedTurns = Schema.Array(
       }),
     ),
     historyAnchor: Schema.optional(Schema.String),
+    overlappingCheckpoint: Schema.optional(OverlappingCheckpoint),
+    streamingItems: Schema.optional(
+      Schema.Array(Schema.Tuple([Schema.String, Schema.Literals(["empty", "result"])])),
+    ),
     openHistoryItems: Schema.optional(Schema.Array(Schema.String)),
     positions: Schema.Array(
       Schema.Struct({
@@ -1789,8 +1845,7 @@ interface ActiveCodexTurnContext {
   readonly fileChangeKindsByItem: Map<string, CodexFileChangeKinds>;
   readonly messagePhases: Map<string, "commentary" | "partial_answer" | "final_answer">;
   readonly asyncMessageIds: Set<string>;
-  readonly openHistoryItems: Set<string>;
-  historyAnchor?: string;
+  readonly history: TurnHistory;
   readonly itemPositions: Map<
     string,
     { readonly ordinal: number; readonly startedAt: DateTime.Utc }
@@ -3810,7 +3865,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             rootNodeId: input.turnInput.rootNodeId,
             subagent: null,
             startedAt: input.startedAt,
-            openHistoryItems: new Set(),
+            history: new TurnHistory(),
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -4597,7 +4652,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               rootNodeId: providerNodeId,
               subagent,
               startedAt: turn.startedAt,
-              openHistoryItems: new Set(),
+              history: new TurnHistory(),
               itemPositions: new Map(),
               fileChangeKindsByItem: new Map(),
               messagePhases: new Map(),
@@ -5394,9 +5449,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 { id: update.itemId, text: update.text },
                 update.completed,
               );
-              const interrupted = (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(
-                update.turnId,
-              );
+              const interrupted =
+                update.interrupted ||
+                (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(update.turnId);
               const { messageId: _messageId, ...item } = artifacts.turnItem;
               const nativeItemRef = codexNativeItemRef(part.nativeItemId);
               yield* emitProviderEvent({
@@ -5439,7 +5494,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const context = yield* awaitActiveTurn(payload.turnId);
           if (context === undefined || payload.delta.length === 0) return;
           yield* completeProviderRetry(context, yield* DateTime.now);
-          if (host) context.openHistoryItems.add(payload.itemId);
+          if (host) context.history.append(payload.itemId, payload.delta);
           const itemId = reasoningPartKey(payload.turnId, payload.itemId, stream, index);
           // Reserve positions before delayed flushes so later tools stay after them.
           yield* resolveItemOrdinal(context, itemId);
@@ -5454,17 +5509,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reasoningPartKey(turnId, item.id, stream, index);
             }
           }
+          let emitted = false;
           for (const [key, part] of reasoningParts) {
             if (part.turnId !== turnId || part.nativeItemId !== item.id) continue;
             const finalText = item[part.stream]?.[part.index];
-            yield* reasoningDeltas.complete({
+            const text = yield* reasoningDeltas.complete({
               turnId,
               itemId: key,
               ...(finalText ? { finalText } : {}),
               emitEmpty: false,
             });
+            emitted ||= text.length > 0;
             reasoningParts.delete(key);
           }
+          return emitted;
         });
 
         const agentMessageDeltas = yield* makeProviderTextDeltaCoalescer({
@@ -5503,8 +5561,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 text: update.text,
                 ...(update.discarded ? { discarded: true } : {}),
                 interrupted:
-                  update.completed &&
-                  (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(update.turnId),
+                  update.interrupted ||
+                  (update.completed &&
+                    (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(update.turnId)),
               };
               const artifacts = yield* buildAgentMessageArtifacts(
                 context,
@@ -5805,6 +5864,33 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           },
         );
 
+        const finishOpenSearches = Effect.fn("CodexAdapterV2.finishOpenSearches")(function* (
+          context: ActiveCodexTurnContext,
+          status: "cancelled" | "failed" | "interrupted",
+          updatedAt: DateTime.Utc,
+        ) {
+          for (const item of context.runningWebSearchItems.values()) {
+            context.history.finish(item.id);
+            const artifacts = yield* buildWebSearchArtifacts({
+              context,
+              item,
+              status,
+              updatedAt,
+            });
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver: CODEX_PROVIDER,
+              node: artifacts.node,
+            });
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CODEX_PROVIDER,
+              turnItem: artifacts.turnItem,
+            });
+          }
+          context.runningWebSearchItems.clear();
+        });
+
         const buildDynamicToolArtifacts = Effect.fn("CodexAdapterV2.buildDynamicToolArtifacts")(
           function* (context: ActiveCodexTurnContext, item: CodexDynamicToolItem) {
             const updatedAt = yield* DateTime.now;
@@ -6016,7 +6102,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }
                 return;
               }
-              context.openHistoryItems.delete(item.id);
+              context.history.finish(item.id);
               if ((yield* Ref.get(settledTurns)).has(nativeTurnId)) {
                 yield* releaseSettledTurnIfIdle(nativeTurnId);
               }
@@ -6030,7 +6116,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             for (const { item, fiber } of captures.values()) {
               const artifacts = yield* buildDynamicToolArtifacts(context, item);
               if (yield* takePendingMcpAppCapture(nativeTurnId, item.id, artifacts)) {
-                context.openHistoryItems.delete(item.id);
+                context.history.finish(item.id);
                 yield* Fiber.interrupt(fiber);
               }
             }
@@ -6120,9 +6206,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             Effect.fnUntraced(function* (update) {
               const resolved = yield* resolveItemEventContext(update.turnId);
               if (resolved === undefined) return;
-              const interrupted = (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(
-                update.turnId,
-              );
+              const interrupted =
+                update.interrupted ||
+                (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(update.turnId);
               const artifacts = yield* buildProposedPlanArtifacts({
                 context: resolved.context,
                 nativeItemId: update.itemId,
@@ -6563,7 +6649,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
             if (context !== undefined) {
-              if (host) context.openHistoryItems.add(payload.itemId);
+              if (host) context.history.append(payload.itemId, payload.delta);
               yield* completeProviderRetry(context, yield* DateTime.now);
             }
             yield* agentMessageDeltas.append({
@@ -6592,7 +6678,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             yield* completeProviderRetry(context, yield* DateTime.now);
-            if (host) context.openHistoryItems.add(payload.itemId);
+            if (host) context.history.append(payload.itemId, payload.delta);
             yield* planDeltas.append({
               turnId: payload.turnId,
               itemId: payload.itemId,
@@ -6978,6 +7064,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
             }
             const updatedAt = yield* DateTime.now;
+            // A replacement response never completes the dropped stream's partial
+            // text or searches. Local commands and MCP calls can still finish.
+            if (notificationCode === "responseStreamDisconnected") {
+              // Final answers are retained until a replacement succeeds or the turn ends.
+              yield* agentMessageDeltas.interruptTurn(payload.turnId, streamingFinalAnswers);
+              yield* reasoningDeltas.interruptTurn(payload.turnId);
+              yield* planDeltas.interruptTurn(payload.turnId);
+              for (const [key, part] of reasoningParts)
+                if (part.turnId === payload.turnId) reasoningParts.delete(key);
+              for (const [id, outcome] of context.history.streaming)
+                if (!streamingFinalAnswers?.has(id)) context.history.finish(id, outcome);
+              yield* finishOpenSearches(context, "interrupted", updatedAt);
+            }
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
             const progress = parseCodexRetryProgress(payload.error.message);
             const retry: OrchestrationV2ProviderRetry = {
@@ -7183,7 +7282,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (host && tracksHistoryItem(payload.item))
-              context.openHistoryItems.add(payload.item.id);
+              context.history.start(payload.item.id, payload.item.type);
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
                 context,
@@ -7393,20 +7492,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const { context, settled } = resolved;
 
-            // Completed items are ingested in order, but starts can overlap. An
-            // earlier item may still need its result even after this one finishes.
             const appResourceUri =
               payload.item.type === "mcpToolCall"
                 ? codexMcpAppResourceUri(payload.item)
                 : undefined;
-            if (appResourceUri !== undefined && host) context.openHistoryItems.add(payload.item.id);
-            else if (
-              context.openHistoryItems.delete(payload.item.id) &&
-              !restoring &&
-              context.openHistoryItems.size === 0 &&
-              isHistoryAnchor(payload.item)
-            )
-              context.historyAnchor = payload.item.id;
+            if (appResourceUri !== undefined && host) context.history.start(payload.item.id);
+            else if (payload.item.type !== "reasoning")
+              context.history.finish(
+                payload.item.id,
+                // App captures finish out of band and can still fail after a later tool.
+                !restoring &&
+                  isHistoryAnchor(payload.item) &&
+                  !(yield* Ref.get(pendingMcpAppCaptures)).has(payload.turnId)
+                  ? "checkpoint"
+                  : "result",
+              );
             const activeCyberRecovery =
               !settled &&
               context.cyberPolicyRecovery !== undefined &&
@@ -7449,7 +7549,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (payload.item.type === "reasoning") {
-              yield* completeReasoning(payload.turnId, payload.item);
+              const emitted = yield* completeReasoning(payload.turnId, payload.item);
+              context.history.finish(payload.item.id, emitted ? "result" : "empty");
               return;
             }
 
@@ -9034,25 +9135,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ? input.status
                   : "cancelled";
               // A completed turn does not establish whether an unfinished search succeeded.
-              for (const item of input.context.runningWebSearchItems.values()) {
-                const artifacts = yield* buildWebSearchArtifacts({
-                  context: input.context,
-                  item,
-                  status: unfinishedToolStatus,
-                  updatedAt: input.completedAt,
-                });
-                yield* emitProviderEvent({
-                  type: "node.updated",
-                  driver: CODEX_PROVIDER,
-                  node: artifacts.node,
-                });
-                yield* emitProviderEvent({
-                  type: "turn_item.updated",
-                  driver: CODEX_PROVIDER,
-                  turnItem: artifacts.turnItem,
-                });
-              }
-              input.context.runningWebSearchItems.clear();
+              yield* finishOpenSearches(input.context, unfinishedToolStatus, input.completedAt);
               yield* terminalizeRunningDynamicTools(
                 input.context,
                 input.nativeTurnId,
@@ -9608,7 +9691,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             rootNodeId: turnInput.rootNodeId,
             subagent: null,
             startedAt: now,
-            openHistoryItems: new Set(),
+            history: new TurnHistory(),
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -10383,34 +10466,30 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           phase: "check" | "reserve" | "park",
         ) {
           const active = yield* Ref.get(activeTurns);
-          if (
-            !host ||
-            active.size !== turns.length ||
-            turns.length === 0 ||
-            (yield* Ref.get(interruptingNativeTurns)).size ||
-            retryContinuations.size ||
-            restartLoads.size ||
-            orphanTurns.size ||
-            goalHolds.size ||
-            goalActivations.size ||
-            [...continuedRuns.values()].some((chain) => {
-              const latest = chain.at(-1);
-              return (
-                !latest || active.get(latest.nativeTurnId) !== latest || !latest.turnRetryAttempt
-              );
-            }) ||
-            [...goalsByNativeThread.values()].some((goal) => goal?.status === "active") ||
-            hasImageWork() ||
-            (yield* Ref.get(pendingRootTurns)).size ||
-            (yield* Ref.get(deferredRootTerminals)).size ||
-            (yield* Ref.get(pendingMcpAppCaptures)).size ||
-            undeliveredResults.size ||
-            [...(yield* Ref.get(subagentThreads)).values()].some(
-              ({ task }) => task.status === "running",
-            ) ||
-            (yield* Ref.get(settledTurns)).size
-          )
-            return undefined;
+          if (!host) return "it is not hosted";
+          if ((yield* Ref.get(interruptingNativeTurns)).size) return "a turn is being interrupted";
+          if (retryContinuations.size) return "a retry is starting";
+          if (restartLoads.size) return "a thread is being restored";
+          if (orphanTurns.size) return "a native turn has no owner";
+          if (goalHolds.size) return "a goal is on hold";
+          if (goalActivations.size) return "a goal is starting";
+          for (const chain of continuedRuns.values()) {
+            const latest = chain.at(-1);
+            if (!latest || active.get(latest.nativeTurnId) !== latest || !latest.turnRetryAttempt)
+              return "a continuation has no matching live retry";
+          }
+          for (const goal of goalsByNativeThread.values())
+            if (goal?.status === "active") return "a goal is active";
+          if (hasImageWork()) return "an image is being processed";
+          if ((yield* Ref.get(pendingRootTurns)).size) return "a turn is starting";
+          if ((yield* Ref.get(deferredRootTerminals)).size) return "a turn is waiting to finish";
+          if ((yield* Ref.get(pendingMcpAppCaptures)).size) return "an MCP app is being saved";
+          if (undeliveredResults.size) return "a tool result is waiting for delivery";
+          for (const { task } of (yield* Ref.get(subagentThreads)).values())
+            if (task.status === "running") return "a native subagent is running";
+          if ((yield* Ref.get(settledTurns)).size) return "a command outlives its turn";
+          if (active.size !== turns.length) return "the live and recorded turn counts differ";
+          if (!turns.length) return "there is no active turn to hand over";
           const pending = yield* Ref.get(pendingRuntimeRequests);
           const expected = new Set<string>();
           for (const turn of turns) {
@@ -10421,38 +10500,45 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (callback.type === "approval" ? callback.requestKind : callback.type) !==
                   request.kind
               )
-                return undefined;
+                return "a recorded request has no matching callback";
               expected.add(request.id);
             }
           }
-          if (expected.size !== pending.size) return undefined;
+          if (expected.size !== pending.size) return "a live callback has no recorded request";
           const stopped = yield* Ref.get(userStoppedCommandItemIds);
           const snapshots: Array<(typeof ParkedTurns.Type)[number]> = [];
           for (const turn of turns) {
             const nativeTurnId = turn.providerTurn.nativeTurnRef?.nativeId;
             const nativeThreadId = turn.providerThread.nativeThreadRef?.nativeId;
-            if (!nativeTurnId || !nativeThreadId) return undefined;
+            if (!nativeTurnId || !nativeThreadId) return "a native turn or thread ID is missing";
             const ctx = active.get(nativeTurnId);
             const commands = (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId);
             const expectedCommands = turn.runningCommandIds ?? [];
+            if (!ctx) return "a recorded turn is missing from the live session";
+            if (ctx.subagent) return "a subagent owns the turn";
+            if (phase !== "park") {
+              if (ctx.runningWebSearchItems.size) return "a web search is running";
+              if (ctx.runningCompactionItemIds.size) return "its history is being compacted";
+              // Commands and tool calls come and go until the reservation holds them.
+              if (phase === "reserve") {
+                if (
+                  (commands?.size ?? 0) !== expectedCommands.length ||
+                  expectedCommands.some((id) => !commands?.has(id) || stopped.has(id))
+                )
+                  return "running commands changed during reservation";
+                if ((yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)
+                  return "a T3 tool call is running";
+              }
+            }
+            if (ctx.turnRetryPending) return "a turn is waiting to retry";
+            if (ctx.promptPending) return "a prompt is being submitted";
+            if (ctx.unrecordedUserPrompt) return "a user prompt has not been recorded";
+            if (ctx.pendingRepromptText !== undefined) return "a replacement prompt is pending";
+            if (ctx.cyberPolicyTotalRetryAttempt) return "the turn used a policy retry";
+            if (ctx.retriedFinalAnswers?.size) return "a final answer was retried";
+            if ((yield* Ref.get(providerRetries)).has(ctx.providerTurnId))
+              return "the provider is retrying";
             if (
-              !ctx ||
-              ctx.subagent ||
-              (phase !== "park" &&
-                (ctx.runningWebSearchItems.size ||
-                  ctx.runningCompactionItemIds.size ||
-                  // Commands and tool calls come and go until the reservation holds them.
-                  (phase === "reserve" &&
-                    ((commands?.size ?? 0) !== expectedCommands.length ||
-                      expectedCommands.some((id) => !commands?.has(id) || stopped.has(id)) ||
-                      (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId)?.size)))) ||
-              ctx.turnRetryPending ||
-              ctx.promptPending ||
-              ctx.unrecordedUserPrompt ||
-              ctx.pendingRepromptText !== undefined ||
-              ctx.cyberPolicyTotalRetryAttempt ||
-              ctx.retriedFinalAnswers?.size ||
-              (yield* Ref.get(providerRetries)).has(ctx.providerTurnId) ||
               ctx.input.runId !== turn.runId ||
               ctx.input.threadId !== turn.threadId ||
               ctx.input.attemptId !== turn.providerTurn.runAttemptId ||
@@ -10460,7 +10546,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ctx.providerThread.id !== turn.providerThread.id ||
               ctx.providerThread.nativeThreadRef?.nativeId !== nativeThreadId
             )
-              return undefined;
+              return "the live and recorded turn identities differ";
             const usage = usageStateForThread(nativeThreadId);
             // Only completed transport retries may move. Do not treat a goal rollover
             // or a retry still starting its replacement as a settled predecessor.
@@ -10474,7 +10560,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               priorNativeTurnIds.length !== (ctx.turnRetryAttempt ?? 0) ||
               chain.slice(0, -1).some((ancestor) => !ancestor.turnRetryPending)
             )
-              return undefined;
+              return "the retry history is incomplete";
             const positions = Array.from(ctx.itemPositions, ([id, pos]) => ({
               id,
               ordinal: pos.ordinal,
@@ -10502,13 +10588,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               attemptId: ctx.input.attemptId,
               policy: ctx.input.runtimePolicy,
               selection: ctx.input.modelSelection,
-              historyAnchor: ctx.historyAnchor,
-              openHistoryItems: [...ctx.openHistoryItems],
+              historyAnchor: ctx.history.anchor,
+              overlappingCheckpoint: ctx.history.checkpoint,
+              openHistoryItems: [...ctx.history.open],
+              streamingItems: [...ctx.history.streaming],
               positions,
             });
           }
-          return CodexHost.canParkCodexSnapshot(snapshots) ? snapshots : undefined;
+          return CodexHost.canParkCodexSnapshot(snapshots)
+            ? snapshots
+            : "the turn snapshot cannot fit in a handoff";
         });
+
+        const restartRefused = (phase: "reserve" | "confirm" | "park", reason: string) =>
+          (phase === "reserve" ? Effect.logDebug : Effect.logWarning)("Codex handoff refused", {
+            phase,
+            reason,
+          }).pipe(Effect.as(false));
 
         const intake = client.intake;
         const restartReservation =
@@ -10518,14 +10614,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 check: Effect.fn("CodexAdapterV2.checkRestart")(function* (
                   turns: readonly ProviderAdapter.RunningProviderTurn[],
                 ) {
-                  if (yield* restartSnapshot(turns, "check")) return undefined;
-                  const active = [...(yield* Ref.get(activeTurns)).values()];
-                  if (active.some((ctx) => ctx.runningWebSearchItems.size > 0))
-                    return "a web search is running";
-                  if (active.some((ctx) => ctx.runningCompactionItemIds.size > 0))
-                    return "its history is being compacted";
-                  if ((yield* Ref.get(settledTurns)).size > 0) return "a command outlives its turn";
-                  return "it is between steps";
+                  const result = yield* restartSnapshot(turns, "check");
+                  return typeof result === "string" ? result : undefined;
                 }),
                 holdTools: Effect.fn("CodexAdapterV2.holdTools")(function* (waitMs: number) {
                   const held = Effect.promise(() => host.reserveRestart(waitMs));
@@ -10545,29 +10635,38 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 reserve: Effect.fn("CodexAdapterV2.reserveRestart")(function* (
                   turns: readonly ProviderAdapter.RunningProviderTurn[],
                 ) {
-                  if (!(yield* restartSnapshot(turns, "reserve"))) return false;
+                  const snapshot = yield* restartSnapshot(turns, "reserve");
+                  if (typeof snapshot === "string")
+                    return yield* restartRefused("reserve", snapshot);
                   yield* intake.close;
-                  return yield* Effect.promise(() => host.reserveRestart()).pipe(
-                    Effect.catchCause(() => Effect.succeed(false)),
+                  return (
+                    (yield* Effect.promise(() => host.reserveRestart()).pipe(
+                      Effect.catchCause(() => Effect.succeed(false)),
+                    )) || (yield* restartRefused("reserve", "the host declined the reservation"))
                   );
                 }),
                 confirm: Effect.fn("CodexAdapterV2.confirmRestart")(function* (
                   turns: readonly ProviderAdapter.ReservableProviderTurn[],
                 ) {
                   const snapshot = yield* restartSnapshot(turns, "reserve");
-                  if (!snapshot) return false;
+                  if (typeof snapshot === "string")
+                    return yield* restartRefused("confirm", snapshot);
                   for (const [index, saved] of snapshot.entries()) {
                     const next = turns[index];
-                    if (
-                      !next ||
-                      !matchesParkedValue(parkedValue(saved.policy), next.runtimePolicy) ||
-                      !matchesParkedValue(parkedValue(saved.selection), next.modelSelection) ||
-                      (saved.historyAnchor !== undefined &&
-                        !(yield* next.isItemCompleted(saved.historyAnchor)))
-                    )
-                      return false;
+                    const anchor = saved.overlappingCheckpoint?.id ?? saved.historyAnchor;
+                    if (!next)
+                      return yield* restartRefused("confirm", "a recorded turn disappeared");
+                    if (!matchesParkedValue(parkedValue(saved.policy), next.runtimePolicy))
+                      return yield* restartRefused("confirm", "the runtime policy changed");
+                    if (!matchesParkedValue(parkedValue(saved.selection), next.modelSelection))
+                      return yield* restartRefused("confirm", "the selected model changed");
+                    if (anchor !== undefined && !(yield* next.isItemCompleted(anchor)))
+                      return yield* restartRefused("confirm", "the checkpoint is not saved yet");
                   }
-                  return yield* Effect.promise(() => host.reserveRestart());
+                  return (
+                    (yield* Effect.promise(() => host.reserveRestart())) ||
+                    (yield* restartRefused("confirm", "the host declined the reservation"))
+                  );
                 }),
                 cancel: Effect.promise(() => host.cancelRestart()).pipe(
                   Effect.ensuring(intake.open),
@@ -10579,9 +10678,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           turns: readonly ProviderAdapter.RunningProviderTurn[],
         ) {
           const snapshots = yield* restartSnapshot(turns, "park");
-          if (!host || !snapshots) return false;
-          return yield* Effect.promise(() => host.park(snapshots)).pipe(
-            Effect.catchCause(() => Effect.succeed(false)),
+          if (typeof snapshots === "string") return yield* restartRefused("park", snapshots);
+          if (!host) return false;
+          return (
+            (yield* Effect.promise(() => host.park(snapshots)).pipe(
+              Effect.catchCause(() => Effect.succeed(false)),
+            )) || (yield* restartRefused("park", "the host could not park its turns"))
           );
         });
 
@@ -10647,7 +10749,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const finished = new Set(target.completedItems);
             // Resume need not reissue every open item (for example a pending patch).
             for (const id of snapshot.openHistoryItems ?? context.fileChangeKindsByItem.keys())
-              if (!finished.has(id)) context.openHistoryItems.add(id);
+              if (!finished.has(id)) context.history.start(id);
+            for (const [id, outcome] of snapshot.streamingItems ?? [])
+              if (context.history.open.has(id)) context.history.streaming.set(id, outcome);
             for (const pos of snapshot.positions) {
               context.itemPositions.set(pos.id, {
                 ordinal: pos.ordinal,
@@ -10707,14 +10811,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (thread.id !== nativeThreadId || current?.id !== nativeTurnId)
               return yield* toProtocolError("The live Codex turn is unavailable");
             yield* progress;
-            // Resume reissues open work. Completions during the gap exist only in paged
-            // history, which can exceed a socket frame. Bound the backward scan only by
-            // a previously persisted completion, never by a live callback.
-            const anchor = snapshot.historyAnchor;
+            // History can exceed a socket frame. Bound the backward scan only by
+            // durable results. An older item may have finished after the checkpoint
+            // and still be queued for persistence on the outgoing server.
+            const checkpoint = snapshot.overlappingCheckpoint;
+            const anchor =
+              checkpoint &&
+              target.completedItems.has(checkpoint.id) &&
+              checkpoint.overlaps.every((id) => target.completedItems.has(id))
+                ? checkpoint.id
+                : snapshot.historyAnchor;
             const pagedCommands = new Set<string>();
             const missing: CodexSchema.V2ThreadItemsListResponse__ThreadItemEntry[] = [];
             const visited = new Set<string>();
             let cursor: string | null = null;
+            let pages = 0;
             do {
               const items: CodexSchema.V2ThreadItemsListResponse = yield* client
                 .request("thread/items/list", {
@@ -10725,6 +10836,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   sortDirection: "desc",
                 })
                 .pipe(withAppServerDeadline("thread/items/list"));
+              pages++;
               for (const entry of items.data) {
                 if (entry.turnId !== nativeTurnId)
                   return yield* toProtocolError("Unexpected turn in Codex history");
@@ -10736,7 +10848,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   context.itemPositions.has(anchor) &&
                   target.completedItems.has(anchor)
                 )
-                  context.historyAnchor = anchor;
+                  context.history.anchor = anchor;
                 if (entry.item.type === "commandExecution" && restoring.unseeded.has(entry.item.id))
                   yield* emitCommandOutput(
                     nativeTurnId,
@@ -10750,7 +10862,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (items.data.length > 0) yield* progress;
               // A running command can reappear on the live stream instead of in history.
               if (
-                context.historyAnchor !== undefined &&
+                context.history.anchor !== undefined &&
                 [...unseen].every((id) => pagedCommands.has(id))
               )
                 break;
@@ -10792,7 +10904,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 continue;
               }
               if ("status" in item && item.status === "inProgress") {
-                if (tracksHistoryItem(item)) context.openHistoryItems.add(item.id);
+                if (tracksHistoryItem(item)) context.history.start(item.id, item.type);
                 if (
                   item.type === "commandExecution" ||
                   item.type === "mcpToolCall" ||
@@ -10839,6 +10951,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 restoringItems.delete(nativeTurnId);
               }),
             );
+            yield* Effect.logInfo("Replayed Codex history during handoff", {
+              pages,
+              checkpointFound: context.history.anchor !== undefined,
+              skippedUncommittedCheckpoint: checkpoint !== undefined && anchor !== checkpoint.id,
+              missingItems: missing.length,
+              savedPositions: snapshot.positions.length,
+            });
             if (restoring.terminal) {
               yield* onTurnCompleted(restoring.terminal);
             } else if (current.status !== "inProgress") {

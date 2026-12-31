@@ -640,10 +640,16 @@ class WatcherTest(unittest.TestCase):
         self.process(2, f"{runtime}/resource-monitor/linux-x64/t3-resource-monitor (deleted)")
         self.process(3, "/usr/bin/dash", "-c", "script", "t3-claude", "/repo", argv0="/bin/sh")
         self.process(4, "/usr/bin/node", str(self.base / "tools/agent-device/1/daemon.js"))
+        hub = str(self.base / "tools/expo-device-hub/1/node_modules/expo-device-hub/dist/server/cli.mjs")
+        self.process(17, "/usr/bin/node", hub, "--port", "1234")
+        preload = ("--import", "data:text/javascript,import%20childProcess")
+        self.process(14, "/usr/bin/node", *preload, hub, "--port", "1234")
         self.process(5, "/usr/bin/bash", terminal=34816)
         with (self.group / "cgroup.procs").open("a") as members:
             members.write("99\n")  # It just ended.
-        self.assertEqual(watcher.jobs_now(self.group, OLD), ({}, {"terminal": 1, "device tool": 1}))
+        self.assertEqual(watcher.jobs_now(self.group, OLD), ({}, {"terminal": 1, "device tool": 3}))
+        self.process(15, "/usr/bin/node", *preload, "/repo/bench.mjs", hub)
+        self.process(16, "/usr/bin/node", "bench.mjs", "--entry", hub)
         self.process(6, "/usr/bin/git", "clone", "url")
         self.process(7, "/usr/bin/git", "fetch")
         nested = self.group / "nested"
@@ -656,7 +662,7 @@ class WatcherTest(unittest.TestCase):
         self.process(11, "/work/bench", "--compare", "t3-claude")
         self.process(12, "/usr/bin/dash", "bench.sh", "all", "t3-claude", argv0="/bin/sh")
         jobs, _ = watcher.jobs_now(self.group, OLD)
-        self.assertEqual(watcher.counted(jobs), "bench, dash, 2 git, 2 node")
+        self.assertEqual(watcher.counted(jobs), "bench, dash, 2 git, 4 node")
         # Another user's program can't be looked at.
         self.process(9, "/usr/bin/sudo", name="sudo")
         for name, hidden in (("readlink", "exe"), ("read_text", "comm")):
