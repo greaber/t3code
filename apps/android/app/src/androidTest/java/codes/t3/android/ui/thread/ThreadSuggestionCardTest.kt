@@ -143,6 +143,7 @@ class ThreadSuggestionCardTest {
         need = Need.Answer
         compose.waitForIdle()
         need = null
+        compose.onNodeWithContentDescription("Hide").assertDoesNotExist()
         next = "Upgrade the driver"
         compose.onNodeWithText("Next: Upgrade the driver").assertIsDisplayed()
     }
