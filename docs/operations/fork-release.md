@@ -68,6 +68,8 @@ contains the password-protected `identity.p12`, its public certificate and `requ
 and the pinned arm64 `rcodesign` 0.29.0 executable. If signing fails, restore the original
 identity on this Mac. Generating a replacement would change the identity again.
 
+For isolated Mac app checks, run `node scripts/smoke-desktop-app.ts --executable "<path to the test app’s executable>"` so the test uses a disposable profile and a mock Keychain.
+
 The DMG lands in `release/`. A local build has no update feed, so the app's own auto-update is
 off; install each new build by hand (Grant's installed app lives at
 `/Users/grant/Applications/T3 Code (Beta).app`).
