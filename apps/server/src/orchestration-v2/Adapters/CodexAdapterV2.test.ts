@@ -12348,7 +12348,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   });
 
   // A completed turn asks Codex which retained commands still have a live terminal.
-  const backgroundTerminalLive = (id: number) => [
+  const backgroundTerminalList = (id: number, live = true) => [
     {
       type: "expect_outbound" as const,
       label: "list-live-background-terminals",
@@ -12361,7 +12361,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     {
       type: "emit_inbound" as const,
       label: "list-live-background-terminals",
-      frame: { id, result: { data: [{ processId: "4242" }], nextCursor: null } },
+      frame: { id, result: { data: live ? [{ processId: "4242" }] : [], nextCursor: null } },
     },
   ];
 
@@ -12736,9 +12736,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect.each([false, true])(
-    "keeps commands interrupted after native thread closure (persistent tool: %s)",
-    (retainContext) =>
+  it.effect.each([
+    { retainContext: false, live: true },
+    { retainContext: true, live: true },
+    { retainContext: false, live: false },
+    { retainContext: true, live: false },
+  ])(
+    "ignores late results after native thread closure (persistent tool: $retainContext, live command: $live)",
+    ({ retainContext, live }) =>
       Effect.gen(function* () {
         const notification = (method: string, params: unknown) => ({
           type: "emit_inbound" as const,
@@ -12779,7 +12784,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ...backgroundExecTranscript.entries.slice(0, -2),
             ...(retainContext ? [monitor("inProgress")] : []),
             backgroundExecTranscript.entries.at(-2)!,
-            ...backgroundTerminalLive(4),
+            ...backgroundTerminalList(4, live),
             ...unsubscribe(5),
             ...unsubscribe(6, [notification("thread/closed", { threadId: "unrelated-thread" })]),
             ...unsubscribe(7, [closed]),
@@ -12794,15 +12799,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ]),
           ],
         });
-        const interrupted = yield* Deferred.make<void>();
+        const finalStatus = live ? "interrupted" : "cancelled";
+        const settled = yield* Deferred.make<void>();
         const monitorCompleted = yield* Deferred.make<void>();
         const harness = yield* makeCodexReplayHarness(transcript, (event) => {
           if (event.type !== "turn_item.updated") return Effect.void;
           if (
             event.turnItem.nativeItemRef?.nativeId === BG_COMMAND_ITEM &&
-            event.turnItem.status === "interrupted"
+            event.turnItem.status === finalStatus
           ) {
-            return Deferred.succeed(interrupted, undefined);
+            return Deferred.succeed(settled, undefined);
           }
           return event.turnItem.nativeItemRef?.nativeId === "persistent-monitor" &&
             event.turnItem.status === "completed"
@@ -12821,12 +12827,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         yield* harness.firstTerminal;
         const unload = harness.runtime.unloadThread!({ providerThread: harness.providerThread });
         yield* unload;
-        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        assert.equal(yield* harness.hasPendingBackgroundWork, live || retainContext);
         yield* unload;
-        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        assert.equal(yield* harness.hasPendingBackgroundWork, live || retainContext);
         yield* unload;
         assert.equal(yield* harness.hasPendingBackgroundWork, retainContext);
-        yield* Deferred.await(interrupted);
+        yield* Deferred.await(settled);
         yield* unload;
         if (retainContext) yield* Deferred.await(monitorCompleted);
         assert.deepEqual(
@@ -12847,8 +12853,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             continuations: harness.continuationRequests.length,
           },
           {
-            items: ["running", "interrupted"],
-            nodes: ["running", "interrupted"],
+            items: ["running", finalStatus],
+            nodes: ["running", finalStatus],
             roots: ["completed"],
             continuations: 0,
           },
@@ -12895,7 +12901,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           scenario: "codex-unload-handoff",
           entries: [
             ...backgroundExecTranscript.entries.slice(0, -1),
-            ...backgroundTerminalLive(4),
+            ...backgroundTerminalList(4),
             ...unsubscribe(5, subscribed ? "unsubscribed" : "notSubscribed"),
             ...unsubscribe(6, "notSubscribed"),
             ...(subscribed
@@ -12968,7 +12974,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       scenario: `codex-bg-stop-${terminated}`,
       entries: [
         ...backgroundExecTranscript.entries.slice(0, -1),
-        ...backgroundTerminalLive(4),
+        ...backgroundTerminalList(4),
         {
           type: "expect_outbound",
           label: "terminate-background-command",
@@ -16754,6 +16760,89 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       yield* Fiber.join(stopping);
       assert.lengthOf(interrupts, 1);
       assert.equal(harness.subagentUpdates().at(-1)?.subagent.status, "interrupted");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("settles both nodes before an interrupted late child closes its subscription", () =>
+    Effect.gen(function* () {
+      const { spawned, rootFinished } = lateChildPrefix();
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: RESUME_SCENARIO,
+          entries: [
+            ...spawned,
+            ...rootFinished,
+            {
+              type: "emit_inbound",
+              label: "child-interrupted",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: RESUME_NATIVE_THREAD,
+                  turnId: RESUME_NATIVE_TURN,
+                  item: {
+                    type: "subAgentActivity",
+                    id: "worker-interrupted",
+                    kind: "interrupted",
+                    agentThreadId: RESUME_CHILD_THREAD,
+                    agentPath: "/root/resume_agent",
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "child-ended",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: RESUME_CHILD_THREAD,
+                  turn: makeCodexReplayTurn({ id: RESUME_CHILD_TURN_1, status: "interrupted" }),
+                },
+              },
+            },
+          ],
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-codex-late-interrupted-child"),
+          text: RESUME_PROMPT,
+        }),
+      );
+      const ended = () =>
+        harness.events.find(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "interrupted",
+        );
+      yield* harness.until(() => ended() !== undefined);
+      const terminal = ended();
+      assert(terminal?.type === "provider_turn.updated");
+      const beforeEnd = harness.events.slice(0, harness.events.indexOf(terminal));
+      const task = beforeEnd.find(
+        (event) => event.type === "subagent.updated" && event.subagent.status === "interrupted",
+      );
+      assert(task?.type === "subagent.updated");
+      assert.sameMembers(
+        beforeEnd.flatMap((event) =>
+          event.type === "node.updated" && event.node.status === "interrupted"
+            ? [event.node.id]
+            : [],
+        ),
+        [task.subagent.id, terminal.providerTurn.nodeId],
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

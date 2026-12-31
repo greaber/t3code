@@ -11722,16 +11722,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completionWake: command.completionWake,
       updatedAt: now,
     };
-    // Finalization already offered for ended parent runs; another offer would duplicate the wake.
     const parentRun =
       task.runId === null
         ? undefined
         : parentProjection.runs.find((candidate) => candidate.id === task.runId);
+    // A child can finish before the parent ends but the wait can time out after it.
+    // Only an unclaimed result still needs a wake in that case.
     const completionPlan =
       command.completionWake === "always" &&
       isTerminalDelegatedTaskStatus(task.status) &&
+      (task.completionDelivery === undefined || task.completionDelivery.state === "pending") &&
       parentRun !== undefined &&
-      hasLiveRun({ runs: [parentRun] })
+      parentRun.status !== "rolled_back"
         ? yield* planDelegatedCompletionDelivery({
             parentProjection,
             parentRun,

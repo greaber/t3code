@@ -183,7 +183,13 @@ const seedParentWithTerminalTask = (input: {
   readonly runId: RunId;
   readonly rootNodeId: NodeId;
   readonly taskId: NodeId;
-  readonly deliveryState: "pending" | "delivered" | "claimed" | "acknowledged" | "disposed";
+  readonly deliveryState:
+    | "pending"
+    | "delivered"
+    | "claimed"
+    | "acknowledged"
+    | "disposed"
+    | undefined;
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed" | "rolled_back";
@@ -321,10 +327,14 @@ const seedParentWithTerminalTask = (input: {
             title: null,
             model: null,
             completionWake: input.completionWake ?? "settled_only",
-            completionDelivery: {
-              state: task.deliveryState,
-              observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
-            },
+            ...(task.deliveryState === undefined
+              ? {}
+              : {
+                  completionDelivery: {
+                    state: task.deliveryState,
+                    observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
+                  },
+                }),
             status: "completed" as const,
             result: "child finished",
             startedAt: input.now,
@@ -2290,6 +2300,52 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
     }),
   );
 });
+
+it.effect.each([
+  { status: "completed", deliveryState: undefined },
+  { status: "completed", deliveryState: "pending" },
+  { status: "rolled_back", deliveryState: undefined },
+  { status: "rolled_back", deliveryState: "pending" },
+] as const)(
+  "offers an unclaimed result on wait timeout unless the parent was rolled back ($status, $deliveryState)",
+  ({ status, deliveryState }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const key = `late-wait-${status}-${deliveryState ?? "unset"}`;
+      const threadId = ThreadId.make(`thread:${key}`);
+      const runId = RunId.make(`run:${key}`);
+      const taskId = NodeId.make(`node:${key}-task`);
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make(`project:${key}`),
+        runId,
+        rootNodeId: NodeId.make(`node:${key}-root`),
+        taskId,
+        parentRunStatus: status,
+        deliveryState,
+        completionWake: "settled_only",
+        now: yield* DateTime.now,
+      });
+      yield* orchestrator.dispatch({
+        type: "delegated_task.wake-policy",
+        commandId: CommandId.make(`command:${key}`),
+        parentThreadId: threadId,
+        taskId,
+        completionWake: "always",
+      });
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(projection.runs[0]?.status, status);
+      assert.deepEqual(
+        projection.runs[0]?.delegatedCompletion?.delivery?.taskIds ?? [],
+        status === "completed" ? [taskId] : [],
+      );
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      assert.deepEqual(
+        [...requests.open!].map((request) => request.delegatedCompletion?.parentRunId),
+        status === "completed" ? [runId] : [],
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, ProviderContinuationRequests.layer))),
+);
 
 it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   "subagent follow-ups",
