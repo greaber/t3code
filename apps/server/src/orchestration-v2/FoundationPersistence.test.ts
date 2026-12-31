@@ -2771,6 +2771,43 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
+  it.effect("runs the provider during transcription and waits to regenerate the title", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const commandId = CommandId.make("command:foundation-recording");
+      const threadId = ThreadId.make("thread:foundation-recording");
+      const workerId = "recording-worker";
+      yield* outbox.enqueue([
+        {
+          id: "a-recording",
+          threadId,
+          commandId,
+          request: { type: "recording.transcribe", itemId: TurnItemId.make("item:voice") },
+        },
+        {
+          id: "b-title",
+          threadId,
+          commandId,
+          request: { type: "thread-title.generate", kind: { type: "regenerate" } },
+        },
+        {
+          id: "c-provider",
+          threadId,
+          commandId,
+          request: { type: "provider-turn.start", runId: RunId.make("run:voice") },
+        },
+      ]);
+      const claim = () => outbox.claimNext({ workerId }).pipe(Effect.map(Option.getOrUndefined));
+      assert.equal((yield* claim())?.id, "a-recording");
+      assert.equal((yield* claim())?.id, "c-provider");
+      assert.isUndefined(yield* claim());
+      yield* outbox.succeed({ effectId: "a-recording", workerId });
+      assert.equal((yield* claim())?.id, "b-title");
+      yield* outbox.succeed({ effectId: "b-title", workerId });
+      yield* outbox.succeed({ effectId: "c-provider", workerId });
+    }),
+  );
+
   it.effect("runs title generation beside critical work while serializing each lane", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;

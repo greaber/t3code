@@ -12,7 +12,7 @@ Finishing uploads the recording to the thread’s environment. Sending shares it
 
 In the Android app installed from this fork’s releases, use the microphone in a new or existing thread with an audio-capable model. Allow microphone access when prompted, stop recording and send the clip with or without text.
 
-When your first message includes a recording, T3 Code uses the [local transcription model](#set-up-a-local-transcription-model) on the thread’s environment to help name the thread. The transcript goes to the usual [title model](./text-generation.md), including any fallback, just like typed text. It stays out of the conversation. Your chat model gets the original recording without waiting for transcription.
+Select **Transcript** under a sent recording to read what the [local transcription model](#set-up-a-local-transcription-model) on the thread’s environment heard. The transcript appears when it’s ready and stays with the recording. Your chat model gets the original audio without waiting for transcription. If your first message includes a recording, T3 Code also sends its transcript to the usual [title model](./text-generation.md), including any fallback, to help name the thread.
 
 T3 Code recognizes recordings by their WAV format and filename (`recording.wav` or `recording-<timestamp>.wav`). This includes files you attach with the same format and name. If local transcription is unavailable, T3 Code uses the text and attachment details it has. You can regenerate the title after setting up a local model.
 

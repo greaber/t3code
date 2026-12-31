@@ -16,6 +16,22 @@ class RefreshSidebar : AutoMigrationSpec {
     }
 }
 
+class RefreshRecordingThreads : AutoMigrationSpec {
+    override fun onPostMigrate(db: SupportSQLiteDatabase) {
+        // An older client can sync past the transcript event without caching its text.
+        db.execSQL(
+            """
+            UPDATE threads SET lastSyncedSequence = NULL
+            WHERE EXISTS (
+                SELECT 1 FROM thread_items i
+                WHERE i.environmentId = threads.environmentId AND i.threadId = threads.threadId
+                  AND i.type = 'user_message' AND i.title LIKE '%Audio · %'
+            )
+            """.trimIndent(),
+        )
+    }
+}
+
 @Database(
     entities = [
         TailnetEntity::class,
@@ -26,11 +42,12 @@ class RefreshSidebar : AutoMigrationSpec {
         PendingRequestEntity::class,
         OutboxEntity::class,
     ],
-    version = 12,
+    version = 13,
     autoMigrations = [
         AutoMigration(from = 9, to = 10, spec = RefreshSidebar::class),
         AutoMigration(from = 10, to = 11, spec = RefreshSidebar::class),
         AutoMigration(from = 11, to = 12),
+        AutoMigration(from = 12, to = 13, spec = RefreshRecordingThreads::class),
     ],
     exportSchema = true,
 )

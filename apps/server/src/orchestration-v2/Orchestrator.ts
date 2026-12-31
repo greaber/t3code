@@ -104,6 +104,7 @@ import {
   scheduledRunTaskId,
   turnItemsSinceContextBoundary,
 } from "./contextBoundary.ts";
+import { isVoiceRecording } from "./voiceRecording.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
@@ -788,6 +789,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.completion-delivery.dispose":
     case "thread.created.record":
       return command.parentThreadId;
+    case "recording.transcribed":
     case "secret_request.record":
     case "link_request.record":
     case "feedback_request.record":
@@ -810,6 +812,60 @@ const decodeUserInputAnswers = Schema.decodeUnknownEffect(
     ]),
   ),
 );
+
+function matchingTranscripts(
+  transcripts: Extract<OrchestrationV2TurnItem, { type: "user_message" }>["recordingTranscripts"],
+  attachments: ReadonlyArray<ChatAttachment>,
+) {
+  const matches = transcripts?.filter(({ attachmentId }) =>
+    attachments.some((file) => file.id === attachmentId && isVoiceRecording(file)),
+  );
+  return matches?.length ? matches : undefined;
+}
+
+function recordingEffects(
+  commandId: CommandId,
+  item: OrchestrationV2TurnItem,
+): PendingOrchestrationEffectV2[] {
+  if (
+    item.type !== "user_message" ||
+    item.createdBy !== "user" ||
+    !item.attachments.some(
+      (file) =>
+        isVoiceRecording(file) &&
+        !item.recordingTranscripts?.some(({ attachmentId }) => attachmentId === file.id),
+    )
+  )
+    return [];
+  return [
+    {
+      id: `effect:${commandId}:recording.transcribe:${item.id}`,
+      threadId: item.threadId,
+      commandId,
+      request: { type: "recording.transcribe", itemId: item.id },
+    },
+  ];
+}
+
+function queueRecording(
+  effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  commandId: CommandId,
+  item: OrchestrationV2TurnItem,
+) {
+  const pending = recordingEffects(commandId, item);
+  if (!pending.length || item.type !== "user_message") return Effect.void;
+  return Ref.update(effects, (existing) =>
+    // The title job already transcribes this recording, even after a manual rename.
+    existing.some(
+      ({ request }) =>
+        request.type === "thread-title.generate" &&
+        request.kind.type === "initial" &&
+        request.kind.messageId === item.messageId,
+    )
+      ? existing
+      : [...existing, ...pending],
+  );
+}
 
 function pendingThreadTitleGenerationEffect(
   commandId: CommandId,
@@ -3491,6 +3547,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: now,
           }
         : projection.thread;
+      // Recovery can return a starting run to the queue, where its attachments may be edited.
+      const startId = yield* idAllocator.allocate.event({ threadId, commandId });
       yield* writeSystemEvents(
         [
           ...(selectionChanged
@@ -3663,12 +3721,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           })),
           {
-            // A restart can return this run to the queue after its previous start effect was cancelled.
-            id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${yield* idAllocator.allocate.event({ threadId, commandId })}`,
+            id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${startId}`,
             commandId,
             threadId,
             request: { type: "provider-turn.start", runId: queuedRun.id },
           },
+          ...recordingEffects(CommandId.make(`${commandId}:${startId}`), userTurnItem),
         ],
       );
     },
@@ -7081,6 +7139,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           createdAt: now,
           updatedAt: now,
         };
+        const previous =
+          input.command.type === "queued-message.promote-to-steer" &&
+          input.attachments.some(isVoiceRecording)
+            ? input.projection.turnItems.find(
+                (item) => item.type === "user_message" && item.messageId === input.messageId,
+              )
+            : undefined;
         const turnItem: OrchestrationV2TurnItem = {
           createdBy: input.createdBy,
           creationSource: input.creationSource,
@@ -7112,6 +7177,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : "steer",
           text: input.text,
           attachments: input.attachments,
+          recordingTranscripts: matchingTranscripts(
+            previous?.type === "user_message" ? previous.recordingTranscripts : undefined,
+            input.attachments,
+          ),
           ...(input.context ? { context: input.context } : {}),
           ...(messageInput.modelSwitch === undefined
             ? {}
@@ -7139,6 +7208,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* notificationTasks(input.command.threadId, message, input.projection.subagents),
           ),
         });
+        yield* queueRecording(input.effects, input.command.commandId, turnItem);
       },
     );
 
@@ -9474,6 +9544,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* notificationTasks(command.threadId, message, projection.subagents),
         ),
       });
+      yield* queueRecording(effects, command.commandId, turnItem);
       if (preparationTurnItem !== null) {
         yield* emitEvent({
           type: "turn-item.updated",
@@ -10529,6 +10600,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* notificationTasks(command.threadId, message, projection.subagents),
       ),
     });
+    yield* queueRecording(effects, command.commandId, turnItem);
     const forkResolution = nativeForkResolution ?? portableForkResolution;
     if (pendingForkTransfer !== undefined && forkResolution !== null) {
       yield* emitEvent({
@@ -13542,6 +13614,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: withoutGuestAttribution({
           ...queuedTurnItem,
+          recordingTranscripts: matchingTranscripts(
+            queuedTurnItem.recordingTranscripts,
+            command.attachments ?? queuedTurnItem.attachments,
+          ),
           text: command.text,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),
@@ -17634,6 +17710,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
+      case "recording.transcribed": {
+        const { threadId, itemId } = command;
+        const thread = yield* mapDispatchError(command)(projectionStore.getThread(threadId));
+        if (
+          thread.deletedAt !== null ||
+          thread.handoff?.state === "departed" ||
+          thread.handoff?.state === "departing"
+        )
+          break;
+        // A steer can be requeued or edited while speech recognition runs.
+        const item = yield* mapDispatchError(command)(
+          projectionStore.getTurnItem({ threadId, itemId }),
+        );
+        if (item?.type !== "user_message" || item.createdBy !== "user") break;
+        if (item.runId !== null) {
+          const run = yield* mapDispatchError(command)(
+            projectionStore.getRun(threadId, item.runId),
+          );
+          if (!run || run.status === "rolled_back" || cancelledBeforeStart(run)) break;
+        }
+        const recordingTranscripts = matchingTranscripts(command.transcripts, item.attachments);
+        if (!recordingTranscripts) break;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "turn-item.updated",
+          threadId,
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          occurredAt: now,
+          payload: { ...item, recordingTranscripts, updatedAt: now },
+        });
+        break;
+      }
       case "secret_request.record":
         yield* dispatchSecretRequestRecord(command, events);
         break;
@@ -17776,6 +17888,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // A pending restart may already have a stop marker from another command.
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
+          command.type === "recording.transcribed" ||
           command.type === "thread.background-work.settle" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||

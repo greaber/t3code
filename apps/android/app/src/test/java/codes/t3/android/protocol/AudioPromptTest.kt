@@ -238,7 +238,7 @@ class AudioPromptTest {
         val row = json.parseToJsonElement(
             """{"id":"message","role":"user","type":"user_message","text":"","attachments":[
                 {"type":"file","mimeType":"audio/wav","name":"recording.wav","sizeBytes":48,"id":"file"}
-            ]}""",
+            ],"recordingTranscripts":[{"attachmentId":"file","text":"Read me."}]}""",
         ).jsonObject
         val live = T3ProtocolParser.parseMessageAsTurnItem(row, 0)!!
         val history = T3ProtocolParser.parseTurnItem(row, 0)!!
@@ -246,5 +246,26 @@ class AudioPromptTest {
         assertEquals("", history.text)
         assertEquals("Audio · recording.wav", live.title)
         assertEquals(live.title, history.title)
+        assertEquals(listOf(RecordingTranscript("file", null, "Read me.")), history.recordingTranscripts)
+        assertEquals(null, live.recordingTranscripts)
+    }
+
+    @Test
+    fun onlyLabelsTheRecordingThatWasTranscribed() {
+        val row = json.parseToJsonElement(
+            """{"id":"message","type":"user_message","text":"","attachments":[
+                {"type":"file","name":"clip.mp3","mimeType":"Audio/mpeg","id":"first"},
+                {"type":"file","name":"recording-2.wav","id":"second"}
+            ],"recordingTranscripts":[
+                {"attachmentId":"second","text":"Second clip."},
+                {"attachmentId":"removed","text":"Old clip."}
+            ]}""",
+        ).jsonObject
+        val history = T3ProtocolParser.parseTurnItem(row, 0)!!
+        assertEquals("Audio · 2 files", history.title)
+        assertEquals(
+            listOf(RecordingTranscript("second", "2. recording-2.wav", "Second clip.")),
+            history.recordingTranscripts,
+        )
     }
 }

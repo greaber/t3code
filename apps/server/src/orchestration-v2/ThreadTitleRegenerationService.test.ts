@@ -40,6 +40,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as RecordingTranscription from "./RecordingTranscription.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { placeholderThreadTitle } from "./placeholderThreadTitle.ts";
@@ -565,7 +566,7 @@ describe("ThreadTitleRegenerationService", () => {
       }),
   );
 
-  it.effect("uses speech only for the title of a recorded first message", () =>
+  it.effect("titles a queued recording without changing its prompt or attachment", () =>
     Effect.gen(function* () {
       const transcript = "Fix search freezing on long addresses";
       const harness = makeHarness({
@@ -672,8 +673,258 @@ describe("ThreadTitleRegenerationService", () => {
             call?.attachments,
             transcript === null ? attachments : attachments.slice(1),
           );
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const { turnItems, messages } = yield* threads.getThreadProjection(threadId);
+          const item = turnItems.find((item) => item.type === "user_message");
+          assert.deepEqual(
+            item?.recordingTranscripts,
+            transcript === null
+              ? undefined
+              : [{ attachmentId: attachments[0]!.id, text: transcript }],
+          );
+          assert.equal(item?.text, text);
+          assert.deepEqual(item?.attachments, attachments);
+          assert.isFalse("recordingTranscripts" in messages[0]!);
+          if (transcript) {
+            yield* service.execute({
+              threadId,
+              requestId: yield* armRegeneration({ command: "clips:again", threadId }),
+              kind: { type: "regenerate" },
+            });
+            assert.equal(transcribe.mock.calls.length, 1);
+            assert.include(harness.generateThreadTitle.mock.calls[1]?.[0]?.message, transcript);
+          }
         }).pipe(Effect.provide(harness.layer));
       }),
+  );
+
+  it.effect.each(["rolled_back", "cancelled"] as const)(
+    "ignores late transcript writes for a %s prompt",
+    (status) =>
+      Effect.gen(function* () {
+        const harness = makeHarness();
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const sink = yield* EventSink.EventSinkV2;
+          const threadId = yield* createThread({
+            command: "discard:create",
+            thread: "discard:thread",
+          });
+          const recording = yield* writeWav(
+            "discard",
+            "recording.wav",
+            new Uint8Array(encodeSpeechWav(new Float32Array([0.25]))),
+          );
+          yield* dispatchUserMessage({
+            command: "discard",
+            threadId,
+            text: "Discard me",
+            attachments: [recording],
+          });
+          const { runs, turnItems } = yield* threads.getThreadProjection(threadId);
+          const run = runs[0]!;
+          const item = turnItems.find((item) => item.type === "user_message")!;
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                type: "run.updated",
+                id: EventId.make("discard:run"),
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: {
+                  ...run,
+                  status,
+                  startedAt: status === "cancelled" ? null : now,
+                  completedAt: now,
+                },
+              },
+            ],
+          });
+          const result = yield* threads.dispatch({
+            type: "recording.transcribed",
+            commandId: CommandId.make("discard:late"),
+            threadId,
+            itemId: item.id,
+            transcripts: [{ attachmentId: recording.id, text: "Do not resurrect" }],
+          });
+          assert.deepEqual(result.storedEvents, []);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("saves a recording even when its generated title was cancelled by a rename", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({ transcribe: () => Effect.succeed("Read the test log.") });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const recording = yield* writeWav(
+          "rename",
+          "recording.wav",
+          new Uint8Array(encodeSpeechWav(new Float32Array([0.25]))),
+        );
+        const threadId = yield* createThread({ command: "rename:create", thread: "rename:thread" });
+        const requestId = CommandId.make("rename");
+        const messageId = MessageId.make("rename:message");
+        yield* threads.dispatch({
+          type: "message.dispatch",
+          commandId: requestId,
+          messageId,
+          threadId,
+          titleSeed: "Seed title",
+          text: "",
+          attachments: [recording],
+          modelSelection,
+          dispatchMode: { type: "defer_start" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        assert.deepEqual(
+          (yield* outbox.listByCommandId(requestId)).map((job) => job.request.type),
+          ["thread-title.generate"],
+        );
+        yield* threads.dispatch({
+          type: "thread.metadata.update",
+          threadId,
+          commandId: CommandId.make("rename:manual"),
+          title: "My title",
+        });
+        yield* service.execute({
+          threadId,
+          requestId,
+          kind: { type: "initial", messageId },
+        });
+        const { thread, turnItems } = yield* threads.getThreadProjection(threadId);
+        assert.equal(thread.title, "My title");
+        assert.equal(harness.generateThreadTitle.mock.calls.length, 0);
+        const item = turnItems.find((item) => item.type === "user_message");
+        assert.deepEqual(item?.recordingTranscripts, [
+          { attachmentId: recording.id, text: "Read the test log." },
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect(
+    "transcribes an already titled thread independently and reuses the saved text on replay",
+    () =>
+      Effect.gen(function* () {
+        const transcribe = vi.fn(() => Effect.succeed("Check files."));
+        const harness = makeHarness({ transcribe });
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const service = yield* RecordingTranscription.RecordingTranscription;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const threadId = yield* createThread({ command: "later:create", thread: "later:thread" });
+          const recording = yield* writeWav(
+            "later",
+            "recording-12.wav",
+            new Uint8Array(encodeSpeechWav(new Float32Array([0.25]))),
+          );
+          yield* dispatchUserMessage({
+            command: "later",
+            threadId,
+            text: "Listen",
+            attachments: [recording],
+          });
+          const requestId = CommandId.make("later");
+          const effect = (yield* outbox.listByCommandId(requestId)).find(
+            ({ request }) => request.type === "recording.transcribe",
+          );
+          if (effect?.request.type !== "recording.transcribe")
+            assert.fail("Missing transcription job");
+          yield* service.execute(threadId, effect.request.itemId, requestId);
+          yield* service.execute(threadId, effect.request.itemId, requestId);
+          const { item } = yield* threads.getTurnItem({ threadId, itemId: effect.request.itemId });
+          assert.equal(transcribe.mock.calls.length, 1);
+          assert.equal(item?.type, "user_message");
+          if (item?.type === "user_message") {
+            assert.equal(item.text, "Listen");
+            assert.deepEqual(item.recordingTranscripts, [
+              { attachmentId: recording.id, text: "Check files." },
+            ]);
+          }
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("transcribes changed recordings when a recovered queued run starts again", () =>
+    Effect.gen(function* () {
+      const transcribe = vi.fn(() => Effect.succeed("Heard this."));
+      const harness = makeHarness({ transcribe });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const service = yield* RecordingTranscription.RecordingTranscription;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = yield* createThread({
+          command: "restart:create",
+          thread: "restart:thread",
+        });
+        const wav = new Uint8Array(encodeSpeechWav(new Float32Array([0.25])));
+        const retained = yield* writeWav("retained", "recording.wav", wav);
+        const first = yield* writeWav("first", "recording-1.wav", wav);
+        const replacement = yield* writeWav("replacement", "recording-2.wav", wav);
+        yield* dispatchUserMessage({
+          command: "restart",
+          threadId,
+          text: "Listen",
+          attachments: [retained],
+        });
+        const run = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+        const workerId = "test-worker";
+        const drain = Effect.gen(function* () {
+          for (;;) {
+            const effect = Option.getOrUndefined(yield* outbox.claimNext({ workerId }));
+            if (!effect) return;
+            if (effect.request.type === "recording.transcribe") {
+              yield* service.execute(threadId, effect.request.itemId, effect.commandId);
+            }
+            yield* outbox.succeed({ effectId: effect.id, workerId });
+          }
+        });
+        yield* drain;
+        for (const [index, recording] of [first, replacement].entries()) {
+          yield* sink.write({
+            events: [
+              {
+                type: "run.updated",
+                id: EventId.make(`held:${index}`),
+                threadId,
+                runId: run.id,
+                occurredAt: yield* DateTime.now,
+                payload: { ...run, status: "queued", queueHeld: true, queuePosition: 1 },
+              },
+            ],
+          });
+          yield* threads.dispatch({
+            type: "queued-run.edit",
+            commandId: CommandId.make(`edit:${index}`),
+            threadId,
+            runId: run.id,
+            text: "Listen again",
+            attachments: [retained, recording],
+          });
+          yield* threads.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`resume:${index}`),
+            threadId,
+          });
+          yield* drain;
+          const item = (yield* threads.getThreadProjection(threadId)).turnItems.find(
+            (item) => item.type === "user_message",
+          );
+          assert.deepEqual(
+            item?.recordingTranscripts?.map(({ attachmentId }) => attachmentId),
+            [retained.id, recording.id],
+          );
+        }
+        assert.equal(transcribe.mock.calls.length, 3);
+      }).pipe(Effect.provide(harness.layer));
+    }),
   );
 
   it.effect(

@@ -964,7 +964,9 @@ export const layer: Layer.Layer<
               (effect) =>
                 input.event.type === "app_thread.created"
                   ? threadCommands.withLock(input.event.appThread.id, effect)
-                  : input.event.type === "thread_model_selection.updated"
+                  : // A steer acknowledgement and a recording transcript both replace the user item.
+                    input.event.type === "thread_model_selection.updated" ||
+                      input.event.type === "steer.updated"
                     ? threadCommands.withLock(input.event.threadId, effect)
                     : effect,
             ),

@@ -2771,9 +2771,9 @@ describe("MessagesTimeline attachments", () => {
     },
   );
 
-  it.each(["pause", "error"])("unpins audio after %s", async (event) => {
+  function observeVisibleAudio() {
     const NativeObserver = IntersectionObserver;
-    using _observer = stubGlobal(
+    return stubGlobal(
       "IntersectionObserver",
       class extends NativeObserver {
         constructor(
@@ -2787,6 +2787,54 @@ describe("MessagesTimeline attachments", () => {
         }
       },
     );
+  }
+
+  it("expands the transcript under the matching recording and keeps the original player", async () => {
+    using _observer = observeVisibleAudio();
+    stubbedAsset.url =
+      "data:audio/wav;base64,UklGRiUAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQEAAACA";
+    onTestFinished(() => {
+      stubbedAsset.url = "";
+    });
+    const attachments = ["first", "second"].map((id) => ({
+      type: "file" as const,
+      id,
+      name: id + ".wav",
+      mimeType: "audio/wav",
+      sizeBytes: 45,
+      previewUrl: stubbedAsset.url,
+    }));
+    const entry = message("Listen", { attachments });
+    if (entry.kind !== "message") throw new Error("Expected a message");
+    const transcript = "Fix <strong>this</strong>.";
+    await using screen = await renderTimeline(
+      [
+        {
+          ...entry,
+          projectedItem: v2Item("user_message", {
+            attachments,
+            recordingTranscripts: [{ attachmentId: "second", text: transcript }],
+          }),
+        },
+      ],
+      baseProps(),
+    );
+    const details = screen.container.querySelector("details")!;
+    expect(details.open).toBe(false);
+    expect(details.parentElement?.textContent).toContain("second.wav");
+    expect(details.parentElement?.textContent).not.toContain("first.wav");
+    const recording = details.parentElement?.querySelector("audio");
+    expect(recording).toBeTruthy();
+    await screen.getByText("Transcript", { exact: true }).click();
+    expect(details.open).toBe(true);
+    await expect.element(screen.getByText(transcript)).toBeVisible();
+    await screen.getByText("Transcript", { exact: true }).click();
+    expect(details.open).toBe(false);
+    expect(details.parentElement?.querySelector("audio")).toBe(recording);
+  });
+
+  it.each(["pause", "error"])("unpins audio after %s", async (event) => {
+    using _observer = observeVisibleAudio();
     const src =
       "data:audio/wav;base64,UklGRiUAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQEAAACA";
     stubbedAsset.url = src;

@@ -56,7 +56,11 @@ export const planDeletionCascade = Effect.fn("ThreadDeletion.planDeletionCascade
     effects: plans.flatMap((entry) => entry.effects),
     // A continuation would hold off the purge, and a late title would bring text back.
     cancelUnsettledEffects: {
-      effectTypes: ["provider-runtime.continue", "thread-title.generate"] as const,
+      effectTypes: [
+        "provider-runtime.continue",
+        "thread-title.generate",
+        "recording.transcribe",
+      ] as const,
       reason: "Thread deleted.",
     },
   };
