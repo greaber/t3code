@@ -6,6 +6,7 @@ import * as NodeStreamConsumers from "node:stream/consumers";
 import { expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
+import { T3_MCP_TOOL_TIMEOUT_SECONDS } from "./codexHostClient.ts";
 import { createCodexMcpRelay } from "./codexMcpRelay.ts";
 
 vi.mock("node:os", { spy: true });
@@ -257,7 +258,13 @@ it.each([true, false])(
       else if (request.method === "DELETE") response.writeHead(204).end();
       else response.writeHead(200, session("new-session")).end("fresh result");
     });
+    using listen = vi.spyOn(NodeHttp.Server.prototype, "listen");
     using relay = await setup();
+    // A body larger than the stream buffer stays incomplete while the relay is parked.
+    expect(listen.mock.contexts[0]).toMatchObject({
+      requestTimeout: T3_MCP_TOOL_TIMEOUT_SECONDS * 1_000,
+      headersTimeout: 60_000,
+    });
     const client = relay.register({
       threadId: "a",
       endpoint: old.endpoint,
@@ -272,11 +279,17 @@ it.each([true, false])(
       .spyOn(AbortSignal, "timeout")
       .mockImplementation((ms) => (ms <= 30 * 60_000 ? elapsed.signal : timeout(ms)));
     const enqueue = (body: string) => send(client, body, { ...headers, expect: "100-continue" });
+    const largeCall = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "html_preview", arguments: { html: "x".repeat(256 * 1_024) } },
+    });
     if (reserved) expect(relay.reserveRestart()).toBe(true);
-    const held = reserved ? enqueue(mutation) : undefined;
+    const held = reserved ? enqueue(largeCall) : undefined;
     if (held) await held.admitted;
     expect(relay.park()).toBe(true);
-    const queued = [enqueue(list), held ?? enqueue(mutation)];
+    const queued = [enqueue(list), held ?? enqueue(largeCall)];
     await Promise.all(queued.map((request) => request.admitted));
     expect(relay.park()).toBe(false);
     elapsed.abort();
@@ -310,7 +323,7 @@ it.each([true, false])(
     expect(calls.slice(2)).toEqual(
       expect.arrayContaining([
         ["Bearer fresh", "new-session", list],
-        ["Bearer fresh", "new-session", mutation],
+        ["Bearer fresh", "new-session", largeCall],
       ]),
     );
     expect((await call(client, "", headers, "DELETE")).status).toBe(204);

@@ -329,7 +329,8 @@ export async function createCodexMcpRelay() {
     await NodeStreamPromises.pipeline(upstream, response);
   }
 
-  const server = NodeHttp.createServer((request, response) => {
+  // Backpressure can leave a large tool request unread until registration and restore finish.
+  const server = NodeHttp.createServer({ requestTimeout: TOOL_TIMEOUT_MS }, (request, response) => {
     const disconnect = () => response.destroy();
     request.once("error", disconnect);
     response.on("error", disconnect);
