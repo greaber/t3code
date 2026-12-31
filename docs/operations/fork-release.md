@@ -57,6 +57,17 @@ After the release publishes, build the app on the Mac from the same commit. This
 bash scripts/build-fork-desktop.sh
 ```
 
+The wrapper signs the outer app with the same private identity on every build so macOS can
+recognize it across updates. It verifies the signature and designated requirement before
+exporting artifacts. This identity is for local installs only. It has no system trust or
+notarization. The first switch from ad hoc signing can prompt for microphone permission once.
+
+Keep the Mac's private `~/.local/share/t3-fork-signing/` directory (mode 700) together with its
+login Keychain item (service `nz.fri.t3code.mac-build`, account `greaber/t3code`). The directory
+contains the password-protected `identity.p12`, its public certificate and `requirement.txt`,
+and the pinned arm64 `rcodesign` 0.29.0 executable. If signing fails, restore the original
+identity on this Mac. Generating a replacement would change the identity again.
+
 The DMG lands in `release/`. A local build has no update feed, so the app's own auto-update is
 off; install each new build by hand (Grant's installed app lives at
 `/Users/grant/Applications/T3 Code (Beta).app`).
