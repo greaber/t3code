@@ -1369,6 +1369,7 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
 
 type ShellThreadRow = {
   readonly fork_run_ids_json: string | null;
+  readonly history_origin: string | null;
   readonly thread_id: string;
   readonly payload_json: string;
   readonly forked_from_run_source_thread_id: string | null;
@@ -9284,6 +9285,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               t.thread_id,
               t.payload_json,
               t.fork_run_ids_json,
+              json_extract(t.payload_json, '$.historyOrigin') AS history_origin,
               CASE
                 WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
                   AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
@@ -9579,7 +9581,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const selectShellItemCounts = (
       threadIds: ReadonlyArray<ThreadId>,
-      forkSourceIds: ReadonlyArray<ThreadId>,
+      importedSources: ReadonlyArray<ThreadId>,
     ) =>
       sql<ShellItemCountRow>`
         -- Only the thread's hidden runs are visited, so settled history costs nothing here.
@@ -9609,12 +9611,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               AND r.status IN ('rolled_back', 'queued', 'cancelled')
           ), 0) AS item_count,
           COALESCE((
-            -- Imported threads pass on their runless history, except local suggestion cards.
-            SELECT runless.item_count - CASE WHEN totals.thread_id IN (SELECT value FROM json_each(${encodeIdList(forkSourceIds)})) THEN (
-              SELECT COUNT(*) FROM orchestration_v2_projection_turn_items card
-              WHERE card.thread_id = totals.thread_id AND card.type = 'system_notice'
-                AND card.turn_item_id GLOB 'turn-item:suggestion:*'
-            ) ELSE 0 END
+            SELECT runless.item_count ${
+              importedSources.length === 0
+                ? sql``
+                : sql`
+              -- Only forks of imported threads inherit runless history. Suggestions stay local.
+              - CASE WHEN totals.thread_id IN (SELECT value FROM json_each(${encodeIdList(importedSources)})) THEN (
+                SELECT COUNT(*) FROM orchestration_v2_projection_turn_items card
+                  INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+                WHERE card.thread_id = totals.thread_id AND card.type = 'system_notice'
+                  AND card.turn_item_id GLOB 'turn-item:suggestion:*'
+              ) ELSE 0 END`
+            }
             FROM orchestration_v2_projection_turn_item_counts runless
             WHERE runless.thread_id = totals.thread_id AND runless.run_key = ''
           ), 0) AS runless_item_count
@@ -10304,6 +10312,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const threadRows = [...rowsByThreadId.values()];
       const threadIds = [...rowsByThreadId.keys()];
       const forkSourceIds = shellForkSourceIds(threadRows);
+      const importedSources = forkSourceIds.filter(
+        (id) => rowsByThreadId.get(id)?.history_origin === "v1_import",
+      );
       const readForThreadIds = <A>(
         read: (ids: ReadonlyArray<ThreadId>) => Effect.Effect<ReadonlyArray<A>, unknown>,
         ids: ReadonlyArray<ThreadId> = threadIds,
@@ -10318,7 +10329,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
-        readForThreadIds((ids) => selectShellItemCounts(ids, forkSourceIds)),
+        readForThreadIds((ids) => selectShellItemCounts(ids, importedSources)),
         sql<{ readonly snapshot_sequence: number | null }>`
         SELECT MAX(sequence) AS snapshot_sequence
         FROM orchestration_events
@@ -10867,7 +10878,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunItemCountRow>)
                 : selectShellRunItemCounts(forkSourceIds),
-              selectShellItemCounts(threadIds, forkSourceIds),
+              selectShellItemCounts(
+                threadIds,
+                forkSourceIds.filter(
+                  (id) => rowsByThreadId.get(id)?.history_origin === "v1_import",
+                ),
+              ),
               selectShellProviderThreadRows(threadIds),
               selectShellPendingTurnItemRows(
                 threadIds,
