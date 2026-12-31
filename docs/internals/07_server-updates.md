@@ -53,8 +53,8 @@ backend.
 - Persist restart-continuation intent in the durable outbox and wait for activation before running
   it so slow providers never delay readiness or the launcher's commit boundary.
 - Cap consecutive crash recoveries per unfinished turn so a crashing turn cannot loop forever.
-- Never auto-continue a turn that is archived, settled, snoozed, user-stopped, or waiting on a
-  blocking user action (approval, question, or secret).
+- Never auto-continue a turn that is archived, snoozed, user-stopped, or waiting on a blocking user
+  action (approval, question, or secret). A settled thread continues like any other.
 
 ### Live Codex turns on Linux
 

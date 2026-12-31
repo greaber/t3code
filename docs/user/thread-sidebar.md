@@ -69,7 +69,7 @@ Enable **Settings → Labs → Boring sidebar (group by project)** on web/deskto
 - **Per-thread override**: Open a thread's menu → **Auto-settle behavior → Never** to exempt a single thread.
 - **Drag-to-settle** (web/desktop): Press and drag down/up from a thread's **Settle**, **Move to Inbox**, or **Wake** button to act on a contiguous range (`Esc` cancels).
 - **Offline settle/snooze**: Queues locally (**Pending** / **Waiting to sync**) and syncs on reconnect; remote changes take precedence if the thread changed in the meantime.
-- **Worktree cleanup and stop actions on settle**: Enable **Run in the thread's worktree when the thread settles** (`"runOnSettle": true` in `t3.json`, e.g. `cargo clean`) or **Stop this action when the thread settles** (`"stopOnSettle": true`) on a project action. Settle actions run only while the thread is settled and idle—if the agent is already starting a turn when the thread settles, they are skipped for that settlement.
+- **Worktree cleanup and stop actions on settle**: Enable **Run in the thread's worktree when the thread settles** (`"runOnSettle": true` in `t3.json`, e.g. `cargo clean`) or **Stop this action when the thread settles** (`"stopOnSettle": true`) on a project action. Settle actions run only while the thread is settled and idle—if the agent is already starting a turn or still waiting on background work when the thread settles, they are skipped for that settlement.
 
 ### Snooze options
 

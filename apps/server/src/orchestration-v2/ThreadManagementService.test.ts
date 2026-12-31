@@ -1424,9 +1424,13 @@ it.effect.each([
   { status: "completed" as const, followUp: "none", settles: true },
   { status: "failed" as const, followUp: "none", settles: false },
   { status: "interrupted" as const, followUp: "none", settles: false },
-  { status: "completed" as const, followUp: "notification", settles: true },
-  { status: "completed" as const, followUp: "replayed-notification", settles: true },
-  { status: "completed" as const, followUp: "delegated", settles: true },
+  // No follow-up: the first try is refused, for example while a question is open, and retried.
+  { status: "completed" as const, followUp: "refusal", settles: true },
+  { status: "completed" as const, followUp: "replayed-refusal", settles: true },
+  // A wake brings a settled thread back, so one that starts first leaves it open.
+  { status: "completed" as const, followUp: "running-notification", settles: false },
+  { status: "completed" as const, followUp: "notification", settles: false },
+  { status: "completed" as const, followUp: "delegated", settles: false },
   { status: "completed" as const, followUp: "failed-notification", settles: false },
   { status: "completed" as const, followUp: "held-notification", settles: true },
   { status: "completed" as const, followUp: "user", settles: false },
@@ -1457,15 +1461,16 @@ it.effect.each([
       startedAt: followUp === "stopped-delegated" ? "2026-01-01T00:00:00.000Z" : null,
     };
     const dispatched: Array<string> = [];
-    // The notification starts after the completed run was observed, before settlement commits.
+    // The follow-up starts after the completed run was observed, before settlement commits.
     let raced = false;
+    const refusedOnly = followUp.endsWith("refusal");
     const layerTest = ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
       Layer.provide(
         Layer.mock(Orchestrator.OrchestratorV2)({
           getThreadEventSequence: () =>
             Effect.sync(() => {
-              if (followUp === "replayed-notification" && sequenceReads++ === 2) sequence = 1;
+              if (followUp === "replayed-refusal" && sequenceReads++ === 2) sequence = 1;
               return sequence;
             }),
           restartContinuationPending: () => Effect.succeed(false),
@@ -1479,7 +1484,7 @@ it.effect.each([
               () =>
                 ({
                   thread: { id: threadId, projectId, deletedAt: null },
-                  runs: raced ? [...runs, nextRun] : runs,
+                  runs: raced && !refusedOnly ? [...runs, nextRun] : runs,
                   turnItems: [],
                   messages: [
                     { id: MessageId.make("original"), runId, role: "user" as const },
@@ -1522,7 +1527,7 @@ it.effect.each([
                   cause: "Thread is still running",
                 });
               }
-              if (followUp === "replayed-notification" && command.commandId === rejectedCommandId) {
+              if (followUp === "replayed-refusal" && command.commandId === rejectedCommandId) {
                 yield* Deferred.succeed(replayRejected, undefined);
                 return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
                   commandId: command.commandId,
@@ -1550,23 +1555,25 @@ it.effect.each([
       nextRun.status =
         followUp === "failed-notification"
           ? "failed"
-          : followUp === "held-notification"
-            ? "queued"
-            : followUp === "promoted-to-steer" || followUp.endsWith("ed-delegated")
-              ? "cancelled"
-              : "completed";
+          : followUp === "running-notification"
+            ? "running"
+            : followUp === "held-notification"
+              ? "queued"
+              : followUp === "promoted-to-steer" || followUp.endsWith("ed-delegated")
+                ? "cancelled"
+                : "completed";
       yield* Queue.offer(events, {
         sequence: 1,
-        event: { type: "run.updated", threadId, payload: nextRun },
+        event: { type: "run.updated", threadId, payload: refusedOnly ? runs[0] : nextRun },
       } as unknown as OrchestrationV2StoredEvent);
     }
-    if (followUp === "replayed-notification") {
+    if (followUp === "replayed-refusal") {
       yield* Deferred.await(replayRejected);
       expect(dispatched).toEqual([]);
       sequence = 2;
       yield* Queue.offer(events, {
         sequence,
-        event: { type: "run.updated", threadId, payload: nextRun },
+        event: { type: "run.updated", threadId, payload: refusedOnly ? runs[0] : nextRun },
       } as unknown as OrchestrationV2StoredEvent);
     }
     yield* Fiber.join(fiber);
@@ -1574,10 +1581,12 @@ it.effect.each([
   }),
 );
 
-// The agent reads a message steered in after it asked to settle and ends on a question.
-it.effect.each(["steer", "promoted_queued_to_steer"] as const)(
-  "settleAfterRun keeps the thread open after a %s read once the settle was requested",
-  (inputIntent) =>
+// The agent reads a message steered in after it asked to settle and ends on a question, or it moves
+// the thread back because its result came in while it was still settling. A notification that joins
+// the same run afterwards clears the override and keeps the time.
+it.effect.each(["steer", "promoted_queued_to_steer", "unsettle", "unsettle-notified"] as const)(
+  "settleAfterRun keeps the thread open after a later %s",
+  (later) =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("project:thread-management:settle-after-steer");
       const threadId = ThreadId.make("thread:thread-management:settle-after-steer");
@@ -1593,22 +1602,34 @@ it.effect.each(["steer", "promoted_queued_to_steer"] as const)(
             streamStoredEventsFrom: () => Stream.empty,
             getThreadRecords: () =>
               Effect.succeed({
-                thread: { id: threadId, projectId, deletedAt: null },
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  ...(later.startsWith("unsettle")
+                    ? {
+                        settledOverride: later === "unsettle" ? "active" : null,
+                        unsettledAt: DateTime.makeUnsafe("1970-01-01T00:01:30.000Z"),
+                      }
+                    : {}),
+                },
                 runs: [{ id: runId, ordinal: 1, status: "completed", userMessageId: "original" }],
                 messages: [
                   { id: "original", runId, role: "user" },
                   { id: "steered", runId, role: "user" },
                 ],
-                turnItems: [
-                  {
-                    runId,
-                    type: "user_message",
-                    inputIntent,
-                    status: "completed",
-                    createdAt: "1970-01-01T00:01:30.000Z",
-                    completedAt: "1970-01-01T00:01:30.000Z",
-                  },
-                ],
+                turnItems: later.startsWith("unsettle")
+                  ? []
+                  : [
+                      {
+                        runId,
+                        type: "user_message",
+                        inputIntent: later,
+                        status: "completed",
+                        createdAt: "1970-01-01T00:01:30.000Z",
+                        completedAt: "1970-01-01T00:01:30.000Z",
+                      },
+                    ],
               } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
               Effect.sync(() => {

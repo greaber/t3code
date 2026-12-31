@@ -5368,25 +5368,45 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     });
 
   // regression: #29898 settle on merge cancelled a watch wake queued behind the finished run
-  it.effect("automatic settlement refuses a held wake only within the queued-turn grace", () =>
+  it.effect.each([
+    { name: "pr-watch-held-wake", waits: false },
+    { name: "pr-watch-held-wake-awaited", waits: true },
+  ])("automatic settlement of a held wake after the queued-turn grace: $name", ({ name, waits }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
-      const { threadId, activeRun, wakeRun } = yield* queuedWatchWake("pr-watch-held-wake");
+      const { threadId, activeRun, wakeRun } = yield* queuedWatchWake(name);
       const now = yield* DateTime.now;
+      const providerThread = (yield* orchestrator.getThreadProjection(threadId)).providerThreads[0];
+      if (providerThread === undefined) {
+        return yield* Effect.die(new Error("Provider thread missing."));
+      }
       // Startup recovery's command prefix skips the completion reaction, as after a restart.
       yield* eventSink.write({
-        commandId: CommandId.make("command:runtime-reconcile:pr-watch-held-wake"),
+        commandId: CommandId.make(`command:runtime-reconcile:${name}`),
         events: [
           {
-            id: EventId.make("pr-watch-held-wake-completed"),
+            id: EventId.make(`${name}-roster`),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...providerThread,
+              updatedAt: now,
+              pendingBackgroundTasks: waits
+                ? [{ taskId: "background-command", kind: "command", awaited: true }]
+                : [],
+            },
+          },
+          {
+            id: EventId.make(`${name}-completed`),
             type: "run.updated",
             threadId,
             occurredAt: now,
             payload: { ...activeRun, status: "completed", completedAt: now },
           },
           {
-            id: EventId.make("pr-watch-held-wake-hold"),
+            id: EventId.make(`${name}-hold`),
             type: "run.updated",
             threadId,
             occurredAt: now,
@@ -5403,13 +5423,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             snapshotAt: shell?.updatedAt ?? now,
           }),
         );
-      const early = yield* autoSettle("pr-watch-held-wake-early").pipe(Effect.exit);
+      const early = yield* autoSettle(`${name}-early`).pipe(Effect.exit);
       assert.equal(early._tag, "Failure");
 
       yield* TestClock.adjust(Orchestrator.QUEUED_TURN_START_GRACE_MS);
-      yield* autoSettle("pr-watch-held-wake-late");
+      const late = yield* autoSettle(`${name}-late`).pipe(Effect.exit);
+      assert.equal(late._tag, waits ? "Failure" : "Success");
       const after = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNotNull(after.thread.settledAt);
+      assert.equal(after.thread.settledAt === null, waits);
       // Settling only parks the thread, so the held wake stays queued.
       assert.equal(after.runs.find((run) => run.id === wakeRun.id)?.status, "queued");
     }),
@@ -9619,7 +9640,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("keeps a pull request watch its agent started after asking to settle", () =>
+  it.effect("settles, and keeps a pull request watch its agent started after asking to", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -9690,24 +9711,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
       const shell = yield* orchestrator.getThreadShell(threadId);
       assert.isDefined(shell?.pullRequests?.[0]?.watch);
-      assert.isNull(shell?.settledOverride ?? null);
+      assert.equal(shell?.settledOverride, "settled");
     }),
   );
 
-  // Settling detaches the provider session, which ends work running inside it.
   it.effect.each([
-    { name: "a native subagent", work: "subagent" as const, settles: false },
-    {
-      name: "a background command marked awaited",
-      work: "awaited-command" as const,
-      settles: false,
-    },
-    { name: "an unmarked background command", work: "command" as const, settles: true },
-    { name: "a task delegated to another thread", work: "delegated" as const, settles: true },
-  ])("settling a completed turn that left $name running settles: $settles", ({ work, settles }) =>
+    { name: "a native subagent", work: "subagent" as const },
+    { name: "a background command marked awaited", work: "awaited-command" as const },
+    { name: "an unmarked background command", work: "command" as const },
+    { name: "a task delegated to another thread", work: "delegated" as const },
+  ])("settling a completed turn keeps $name running", ({ work }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
       const threadId = ThreadId.make(`runtime-layer-settle-background-${work}`);
 
       yield* orchestrator.dispatch({
@@ -9811,25 +9828,39 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ],
       });
 
-      const settle = orchestrator.dispatch({
+      const waiting = (yield* orchestrator.getThreadShell(threadId))?.pendingBackgroundTasks;
+      assert.lengthOf(waiting ?? [], 1);
+      const settleCommandId = CommandId.make(`${threadId}:settle`);
+      yield* orchestrator.dispatch({
         type: "thread.settle",
-        commandId: CommandId.make(`${threadId}:settle`),
+        commandId: settleCommandId,
         threadId,
       });
-      if (settles) {
-        yield* settle;
-        const projection = yield* orchestrator.getThreadProjection(threadId);
-        assert.equal(projection.thread.settledOverride, "settled");
-        return;
-      }
-      const error = yield* settle.pipe(Effect.flip);
-      assert.equal(error._tag, "OrchestratorDispatchError");
-      assert.equal(
-        error.cause,
-        `Thread ${threadId} is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle.`,
-      );
-      const projection = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNull(projection.thread.settledOverride);
+      const settled = yield* orchestrator.getThreadShell(threadId);
+      assert.equal(settled?.settledOverride, "settled");
+      assert.deepEqual(settled?.pendingBackgroundTasks, waiting);
+      assert.deepEqual(yield* outbox.listByCommandId(settleCommandId), []);
+
+      // How ProviderContinuationService reports finished background work.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make(`${threadId}:wake`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:wake`),
+        text: "The background work finished.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "The background work finished",
+        },
+      });
+      const woken = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(woken.thread.settledOverride);
+      assert.lengthOf(woken.runs, 2);
     }),
   );
 
