@@ -40,7 +40,7 @@ console.log((await promisify(execFile)("adb", ["-s", "serial", "shell", "getprop
       .trim()
       .split(/\r?\n/)
       .map((line) => JSON.parse(line));
-    const prefix = ["--user", "--scope", "--quiet", "--"];
+    const prefix = ["--user", "--scope", "--quiet", "--collect", "--"];
     expect(emulator).toEqual([
       "/bin/systemd-run",
       [...prefix, "/sdk path/emulator", "-avd", "Pixel"],

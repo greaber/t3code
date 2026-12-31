@@ -2048,6 +2048,8 @@ describe("CodexAdapterV2 session initialize", () => {
     "stale boundary",
     "overlapping commands",
     "rolling overlap",
+    "uncommitted overlap",
+    "disconnected stream",
     "open reasoning",
     "delayed MCP app",
     "open patches",
@@ -2082,8 +2084,14 @@ describe("CodexAdapterV2 session initialize", () => {
         commandActions: [],
       };
       const liveCompletion = scenario === "live completion";
-      const rolling = scenario === "rolling overlap";
-      const long = scenario === "long history" || liveCompletion || rolling;
+      const late = scenario === "uncommitted overlap";
+      const rolling = scenario === "rolling overlap" || late;
+      const disconnected = scenario === "disconnected stream";
+      const long =
+        scenario === "long history" ||
+        liveCompletion ||
+        scenario === "rolling overlap" ||
+        disconnected;
       const patches = scenario === "open patches";
       const patch = {
         type: "fileChange",
@@ -2103,7 +2111,7 @@ describe("CodexAdapterV2 session initialize", () => {
       const reasoning = scenario === "open reasoning";
       const capture = scenario === "delayed MCP app";
       const unfinished = overlapCommands || reasoning || capture;
-      const boundary = long || stale || uncommitted || unfinished;
+      const boundary = long || stale || uncommitted || unfinished || late;
       const app = {
         id: "app",
         type: "mcpToolCall",
@@ -2119,7 +2127,23 @@ describe("CodexAdapterV2 session initialize", () => {
       const saved = { ...command, id: "saved", processId: "15" };
       const done = { ...saved, status: "completed", exitCode: 0 };
       const bridge = { ...command, id: "bridge", processId: "16" };
+      const bridgeResult = { ...bridge, status: "completed", exitCode: 0 };
       const bridgeDone = yield* Deferred.make<void>();
+      const disconnect = {
+        type: "emit_inbound" as const,
+        frame: {
+          method: "error",
+          params: {
+            threadId: nativeThreadId,
+            turnId: "retry",
+            willRetry: true,
+            error: {
+              message: "Reconnecting... 2/5",
+              codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 529 } },
+            },
+          },
+        },
+      };
       const start = (item: object) => ({
         type: "emit_inbound" as const,
         frame: {
@@ -2208,7 +2232,7 @@ describe("CodexAdapterV2 session initialize", () => {
               },
             },
             ...(overlapCommands ? [start(command)] : []),
-            ...(reasoning
+            ...(reasoning || disconnected
               ? [
                   {
                     type: "emit_inbound" as const,
@@ -2225,17 +2249,23 @@ describe("CodexAdapterV2 session initialize", () => {
                   },
                 ]
               : []),
+            ...(disconnected
+              ? [
+                  start({ type: "webSearch", id: "search", query: "T3 Code", action: null }),
+                  disconnect,
+                ]
+              : []),
             ...(capture ? [start(app), complete(appResult)] : []),
             ...(patches ? [start(patch)] : []),
             ...(rolling
-              ? [start(saved), start(bridge), complete(done)]
+              ? [start(bridge), start(saved), complete(done)]
               : boundary
                 ? [start(saved), complete(done)]
                 : []),
             ...(!overlapCommands
               ? [start(scenario === "richer replay" ? { ...command, processId: null } : command)]
               : []),
-            ...(rolling ? [complete({ ...bridge, status: "completed", exitCode: 0 })] : []),
+            ...(rolling ? [complete(bridgeResult)] : []),
             ...(capture
               ? [
                   {
@@ -2340,14 +2370,12 @@ describe("CodexAdapterV2 session initialize", () => {
       // A question tolerates commands that come and go. A reservation holds them still first.
       assert.isUndefined(yield* reservation.check([{ ...turn, runningCommandIds: ["other"] }]));
       assert.isTrue(yield* reservation.holdTools(1_500));
+      assert.equal(yield* reservation.check([]), "the live and recorded turn counts differ");
       if (scenario === "normal") {
-        assert.equal(yield* reservation.check([]), "the live and recorded turn counts differ");
         assert.equal(
           yield* reservation.check([{ ...turn, runId: RunId.make("other") }]),
           "the live and recorded turn identities differ",
         );
-      }
-      if (scenario === "normal") {
         yield* watcher!.onStop(command.id);
         assert.isFalse(yield* reservation.reserve([turn]));
         yield* watcher!.onStopAbandoned(command.id);
@@ -2369,10 +2397,15 @@ describe("CodexAdapterV2 session initialize", () => {
       assert.isTrue(yield* session.runtime.parkForRestart!([turn]));
       const completedItems = new Set<string>();
       if (boundary) {
-        const snapshot = parked[0] as { historyAnchor?: string };
-        assert.equal(snapshot.historyAnchor, unfinished ? undefined : saved.id);
+        const snapshot = parked[0] as {
+          historyAnchor?: string;
+          overlappingCheckpoint?: { id: string; overlaps: string[] };
+        };
+        if (rolling)
+          assert.deepEqual(snapshot.overlappingCheckpoint, { id: saved.id, overlaps: [bridge.id] });
+        assert.equal(snapshot.historyAnchor, unfinished || rolling ? undefined : saved.id);
         if (!uncommitted) completedItems.add(saved.id);
-        if (rolling) completedItems.add(bridge.id);
+        if (rolling && !late) completedItems.add(bridge.id);
       }
       const count = 30_000;
       if (long || stale) {
@@ -2471,7 +2504,7 @@ describe("CodexAdapterV2 session initialize", () => {
           );
         }
       }
-      const older = scenario === "live retry" || unfinished || uncommitted;
+      const older = scenario === "live retry" || unfinished || uncommitted || late;
       if (older)
         replay.push(
           {
@@ -2481,7 +2514,7 @@ describe("CodexAdapterV2 session initialize", () => {
               result: {
                 nextCursor: "older",
                 data: [
-                  ...(uncommitted || capture || reasoning
+                  ...(uncommitted || capture || reasoning || late
                     ? [{ turnId: "retry", item: history }]
                     : []),
                   { turnId: "retry", item: boundary ? done : command },
@@ -2515,22 +2548,7 @@ describe("CodexAdapterV2 session initialize", () => {
         phase: "commentary",
         text: "starting the benchmark",
       };
-      if (recovered || scenario === "live retry")
-        replay.push({
-          type: "emit_inbound",
-          frame: {
-            method: "error",
-            params: {
-              threadId: nativeThreadId,
-              turnId: "retry",
-              willRetry: true,
-              error: {
-                message: "Reconnecting... 2/5",
-                codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 529 } },
-              },
-            },
-          },
-        });
+      if (recovered || scenario === "live retry") replay.push(disconnect);
       if (commentary && !completionOnly)
         replay.push({
           type: "emit_inbound",
@@ -2604,7 +2622,7 @@ describe("CodexAdapterV2 session initialize", () => {
                               ? [{ turnId: "retry", item: { ...patch, id: "new-patch" } }]
                               : []),
                             ...(!liveCompletion && !stale
-                              ? [{ turnId: "retry", item: history }]
+                              ? [{ turnId: "retry", item: late ? bridgeResult : history }]
                               : []),
                             ...(long || stale ? [{ turnId: "retry", item: done }] : []),
                           ],
@@ -2629,11 +2647,17 @@ describe("CodexAdapterV2 session initialize", () => {
       }
       yield* rejoin;
       if (stale) assert.isAtLeast(progress, Math.ceil(count / 64));
-      if (liveCompletion || uncommitted || capture) {
+      if (liveCompletion || uncommitted || capture || late) {
         const idle = { ...turn, runningCommandIds: [] };
         if (liveCompletion)
           assert.isFalse(yield* resumed.runtime.restartReservation!.reserve([idle]));
-        const expected = liveCompletion ? command.id : uncommitted ? saved.id : app.id;
+        const expected = late
+          ? bridge.id
+          : liveCompletion
+            ? command.id
+            : uncommitted
+              ? saved.id
+              : app.id;
         const delivered = yield* resumed.events.pipe(
           Stream.filter(
             (event) =>
@@ -2727,7 +2751,10 @@ describe("CodexAdapterV2 session initialize", () => {
       assert.deepEqual((parked[0] as { runningCommands: unknown }).runningCommands, [
         { id: command.id, processId: "17" },
       ]);
-      assert.include(parked[0], { turnRetryAttempt: 1, recoveredProviderRetries: 1 });
+      assert.include(parked[0], {
+        turnRetryAttempt: 1,
+        recoveredProviderRetries: disconnected ? 2 : 1,
+      });
       assert.deepEqual(
         parked.map((entry) => (entry as { priorNativeTurnIds: string[] }).priorNativeTurnIds),
         [["first"]],

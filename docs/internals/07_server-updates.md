@@ -87,9 +87,11 @@ from paged history. A single multi-day turn can exceed a socket frame. Settled t
 retries must carry their earlier turn IDs and remaining retry budget across updates.
 
 A completed tool can bound the scan only when its completion is durable and the same native
-turn confirms it. Use a completion from before the oldest open item started. Waiting for all
-items to close at once can leave replay days behind on a continuously busy turn. Account for
-every outstanding command even if the live stream and the saved history disagree.
+turn confirms it. Waiting for all items to close at once can leave replay days behind. A
+checkpoint can also advance once the items open at that completion are durably finished.
+An older item can finish later and appear on an earlier page, so check the saved results
+before skipping those pages. Account for every outstanding command even if the live stream
+and the saved history disagree.
 
 Each turn gets its own inactivity timeout when it starts rejoining. Reading history
 pages and applying missed items renew it, so a long scan can finish while a stuck session times out.

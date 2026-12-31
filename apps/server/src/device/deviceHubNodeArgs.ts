@@ -18,7 +18,7 @@ syncBuiltinESMExports();
 // A detached emulator and the adb server started by discovery outlive the hub,
 // but systemd still ends everything in t3code.service on restart. Only move those
 // launches. The hub, streams and commands on a device stay with the server.
-export const deviceScopeArgs = ["--user", "--scope", "--quiet", "--"] as const;
+export const deviceScopeArgs = ["--user", "--scope", "--quiet", "--collect", "--"] as const;
 
 const linuxDevicePreload = (systemdRun: string) => `
 import childProcess from "node:child_process";
