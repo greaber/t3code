@@ -558,7 +558,12 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
   it.effect("signs fork Mac releases locally without changing other desktop builds", () =>
     Effect.gen(function* () {
-      const macConfig = (env: Record<string, string>, signed = false) =>
+      const macConfig = (
+        env: Record<string, string>,
+        signed = false,
+        arch: "arm64" | "x64" = "arm64",
+        host: NodeJS.Platform = "darwin",
+      ) =>
         createBuildConfig(
           "mac",
           "dmg",
@@ -567,7 +572,10 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           false,
           undefined,
           undefined,
+          false,
+          arch,
         ).pipe(
+          Effect.provideService(HostProcess.Platform, host),
           Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
           Effect.map(
             (config) => config.mac as { sign?: string; identity?: string; notarize?: boolean },
@@ -581,6 +589,8 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.notProperty(yield* macConfig({}), "sign");
       assert.match((yield* macConfig({}, true)).sign ?? "", /sign-macos\.ts$/);
       assert.isTrue(yield* Effect.isFailure(macConfig(local, true)));
+      assert.isTrue(yield* Effect.isFailure(macConfig(local, false, "x64")));
+      assert.isTrue(yield* Effect.isFailure(macConfig(local, false, "arm64", "linux")));
       assert.isTrue(
         yield* Effect.isFailure(macConfig({ ...local, T3CODE_DESKTOP_UNTRUSTED_BUNDLE: "true" })),
       );

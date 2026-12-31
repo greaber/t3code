@@ -2891,6 +2891,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     const path = yield* Path.Path;
     const repoRoot = yield* RepoRoot;
     const local = yield* forkMacSigning;
+    if (local && (arch !== "arm64" || (yield* HostProcess.Platform) !== "darwin")) {
+      return yield* new ForkMacSigningError({
+        message: "Local Mac signing requires an arm64 app built on macOS.",
+      });
+    }
     if (
       local &&
       (signed ||

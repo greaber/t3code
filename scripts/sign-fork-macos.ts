@@ -54,7 +54,7 @@ const signForkMac = Effect.fn("signForkMac")(function* (app: string) {
       "/dev/stdin",
       app,
     ],
-    { env: { PATH: "/usr/bin:/bin" } },
+    { env: { PATH: "/usr/bin:/bin" }, stderr: "inherit" },
   );
   if ((yield* spawner.exitCode(password.pipe(ChildProcess.pipeTo(sign)))) !== 0) {
     return yield* new ForkMacSigningError({
