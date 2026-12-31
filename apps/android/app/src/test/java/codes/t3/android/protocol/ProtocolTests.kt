@@ -44,9 +44,9 @@ class ProtocolTests {
 
     @Test
     fun watcherDiscussionWaitsUntilTheThreadCanTakeMessages() {
-        for (state in listOf("departing", "departed", "arrived")) {
+        for (state in listOf("departing", "departed", "failed")) {
             val shell = json.parseToJsonElement("""{"id":"thread","handoff":{"state":"$state"}}""").jsonObject
-            assertEquals(state, state == "arrived", T3ProtocolParser.canDiscussSuggestion(shell, "thread"))
+            assertEquals(state, state == "failed", T3ProtocolParser.canDiscussSuggestion(shell, "thread"))
         }
     }
 

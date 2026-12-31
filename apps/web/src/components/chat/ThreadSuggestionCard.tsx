@@ -12,7 +12,7 @@ import {
   type ScopedThreadRef,
   threadSuggestionMessageId,
 } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   formatComposerContextReference,
   threadContextRecord,
@@ -24,6 +24,7 @@ import { useState } from "react";
 import { cn } from "~/lib/utils";
 import { composerDraftHasUserContent, useComposerDraftStore } from "../../composerDraftStore";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   readThreadShell,
   useHiddenThreadKeys,
@@ -67,6 +68,8 @@ function DiscussSuggestion({
   readonly suggestion: OrchestrationV2ThreadSuggestion;
 }) {
   const navigate = useNavigate();
+  const router = useRouter();
+  const [lookingUp, setLookingUp] = useState(false);
   const gt = useGT();
   const loadFamily = useAtomQueryRunner(orchestrationEnvironment.threadFamily, {
     reportFailure: false,
@@ -74,6 +77,13 @@ function DiscussSuggestion({
   });
   const hidden = useHiddenThreadKeys();
   const hiding = useAnyEnvironmentHiding();
+  const canOpenUnlisted = useStableCallback((found: OrchestrationV2ThreadShell) => {
+    if (!hiding) return true;
+    const parent = visibilityParentKey(threadRef.environmentId, found);
+    return (
+      parent !== null && !hidden.has(parent) && readThreadShell(parseThreadKey(parent)) !== null
+    );
+  });
   const watcher = suggestion.watcherThreadId;
   if (!watcher || watcher === threadRef.threadId) return null;
   const discuss = async () => {
@@ -85,18 +95,16 @@ function DiscussSuggestion({
     let shell: ReturnType<typeof readThreadShell> | OrchestrationV2ThreadShell =
       readThreadShell(target);
     if (!shell) {
+      const sourcePath = (router.state.resolvedLocation ?? router.state.location).pathname;
+      setLookingUp(true);
       const family = await loadFamily({
         environmentId: target.environmentId,
         input: { threadId: watcher },
-      });
+      }).finally(() => setLookingUp(false));
+      if (router.latestLocation.pathname !== sourcePath) return;
       if (family._tag !== "Success") return unavailable();
       const found = family.value.threads.find((entry) => entry.id === watcher);
-      if (!found) return unavailable();
-      if (hiding) {
-        const parent = visibilityParentKey(target.environmentId, found);
-        if (!parent || hidden.has(parent) || !readThreadShell(parseThreadKey(parent)))
-          return unavailable();
-      }
+      if (!found || !canOpenUnlisted(found)) return unavailable();
       shell = found;
     }
     if (
@@ -134,7 +142,7 @@ function DiscussSuggestion({
     void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(target) });
   };
   return (
-    <Button size="xs" variant="outline" onClick={discuss}>
+    <Button size="xs" variant="outline" disabled={lookingUp} onClick={discuss}>
       <T>Discuss with watcher</T>
     </Button>
   );
