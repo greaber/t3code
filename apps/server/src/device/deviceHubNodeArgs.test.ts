@@ -8,6 +8,55 @@ import { deviceHubNodeArgs } from "./deviceHubNodeArgs.ts";
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 
 describe("deviceHubNodeArgs", () => {
+  it("keeps the hub and foreground work in T3 while detached Android devices survive", async () => {
+    const capture = `
+import childProcess from "node:child_process";
+import { promisify } from "node:util";
+import { syncBuiltinESMExports } from "node:module";
+childProcess.spawn = (...args) => console.log(JSON.stringify(args));
+childProcess.execFile = function() { throw Error("expected promisified execFile") };
+childProcess.execFile[promisify.custom] = async (...args) => ({ stdout: JSON.stringify(args) });
+syncBuiltinESMExports();
+`;
+    const fixture = `
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+spawn("/sdk path/emulator", ["-avd", "Pixel"], { detached: true, stdio: "ignore" });
+spawn("/sdk path/emulator", ["-list-avds"]);
+spawn("ffmpeg", ["-encoders"], { detached: true });
+console.log((await promisify(execFile)("/sdk path/adb", ["devices", "-l"], { timeout: 5000 })).stdout);
+console.log((await promisify(execFile)("adb", ["-s", "serial", "shell", "getprop"])).stdout);
+`;
+    const args = deviceHubNodeArgs("entry.mjs", "linux", "/bin/systemd-run");
+    const { stdout } = await exec(process.execPath, [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(capture)}`,
+      ...args.slice(0, -1),
+      "--input-type=module",
+      "-e",
+      fixture,
+    ]);
+    const [emulator, list, ffmpeg, adb, shell] = stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    const prefix = ["--user", "--scope", "--quiet", "--"];
+    expect(emulator).toEqual([
+      "/bin/systemd-run",
+      [...prefix, "/sdk path/emulator", "-avd", "Pixel"],
+      { detached: true, stdio: "ignore" },
+    ]);
+    expect(adb).toEqual([
+      "/bin/systemd-run",
+      [...prefix, "/sdk path/adb", "devices", "-l"],
+      { timeout: 5000 },
+    ]);
+    expect(list).toEqual(["/sdk path/emulator", ["-list-avds"]]);
+    expect(ffmpeg).toEqual(["ffmpeg", ["-encoders"], { detached: true }]);
+    expect(shell).toEqual(["adb", ["-s", "serial", "shell", "getprop"]]);
+    expect(deviceHubNodeArgs("entry.mjs", "linux")).toEqual(["entry.mjs"]);
+  });
+
   it("hides emulator consoles without changing other hub children or arguments", async () => {
     const capture = `
 import childProcess from "node:child_process";

@@ -2047,6 +2047,7 @@ describe("CodexAdapterV2 session initialize", () => {
     "uncommitted boundary",
     "stale boundary",
     "overlapping commands",
+    "rolling overlap",
     "open reasoning",
     "delayed MCP app",
     "open patches",
@@ -2081,7 +2082,8 @@ describe("CodexAdapterV2 session initialize", () => {
         commandActions: [],
       };
       const liveCompletion = scenario === "live completion";
-      const long = scenario === "long history" || liveCompletion;
+      const rolling = scenario === "rolling overlap";
+      const long = scenario === "long history" || liveCompletion || rolling;
       const patches = scenario === "open patches";
       const patch = {
         type: "fileChange",
@@ -2116,6 +2118,8 @@ describe("CodexAdapterV2 session initialize", () => {
       const appDone = yield* Deferred.make<void>();
       const saved = { ...command, id: "saved", processId: "15" };
       const done = { ...saved, status: "completed", exitCode: 0 };
+      const bridge = { ...command, id: "bridge", processId: "16" };
+      const bridgeDone = yield* Deferred.make<void>();
       const start = (item: object) => ({
         type: "emit_inbound" as const,
         frame: {
@@ -2223,10 +2227,15 @@ describe("CodexAdapterV2 session initialize", () => {
               : []),
             ...(capture ? [start(app), complete(appResult)] : []),
             ...(patches ? [start(patch)] : []),
-            ...(boundary ? [start(saved), complete(done)] : []),
+            ...(rolling
+              ? [start(saved), start(bridge), complete(done)]
+              : boundary
+                ? [start(saved), complete(done)]
+                : []),
             ...(!overlapCommands
               ? [start(scenario === "richer replay" ? { ...command, processId: null } : command)]
               : []),
+            ...(rolling ? [complete({ ...bridge, status: "completed", exitCode: 0 })] : []),
             ...(capture
               ? [
                   {
@@ -2292,6 +2301,10 @@ describe("CodexAdapterV2 session initialize", () => {
               event.turnItem.status === "completed"
             )
               return Deferred.succeed(appDone, undefined);
+            if (event.turnItem.nativeItemRef?.nativeId === bridge.id)
+              return event.turnItem.status === "completed"
+                ? Deferred.succeed(bridgeDone, undefined)
+                : Effect.void;
             if (event.turnItem.nativeItemRef?.nativeId === saved.id)
               return event.turnItem.status === "completed"
                 ? Deferred.succeed(savedDone, undefined)
@@ -2312,6 +2325,7 @@ describe("CodexAdapterV2 session initialize", () => {
       yield* Deferred.await(started);
       if (boundary) yield* Deferred.await(savedDone);
       if (capture) yield* Deferred.await(appDone);
+      if (rolling) yield* Deferred.await(bridgeDone);
       const reservation = session.runtime.restartReservation;
       assert.isDefined(reservation);
       const turn = {
@@ -2326,7 +2340,13 @@ describe("CodexAdapterV2 session initialize", () => {
       // A question tolerates commands that come and go. A reservation holds them still first.
       assert.isUndefined(yield* reservation.check([{ ...turn, runningCommandIds: ["other"] }]));
       assert.isTrue(yield* reservation.holdTools(1_500));
-      assert.equal(yield* reservation.check([]), "it is between steps");
+      if (scenario === "normal") {
+        assert.equal(yield* reservation.check([]), "the live and recorded turn counts differ");
+        assert.equal(
+          yield* reservation.check([{ ...turn, runId: RunId.make("other") }]),
+          "the live and recorded turn identities differ",
+        );
+      }
       if (scenario === "normal") {
         yield* watcher!.onStop(command.id);
         assert.isFalse(yield* reservation.reserve([turn]));
@@ -2352,6 +2372,7 @@ describe("CodexAdapterV2 session initialize", () => {
         const snapshot = parked[0] as { historyAnchor?: string };
         assert.equal(snapshot.historyAnchor, unfinished ? undefined : saved.id);
         if (!uncommitted) completedItems.add(saved.id);
+        if (rolling) completedItems.add(bridge.id);
       }
       const count = 30_000;
       if (long || stale) {

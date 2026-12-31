@@ -15,7 +15,7 @@ import {
   type NodeRuntimeUnavailableError,
 } from "@t3tools/shared/nodeRuntime";
 import * as NetService from "@t3tools/shared/Net";
-import { isCommandAvailable } from "@t3tools/shared/shell";
+import { isCommandAvailable, resolveCommandPath } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -35,12 +35,13 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { releaseAgentDeviceSession } from "./AgentDeviceTarget.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import { makeDeviceHubOperations } from "./DeviceHubOperations.ts";
-import { deviceHubNodeArgs } from "./deviceHubNodeArgs.ts";
+import { deviceHubNodeArgs, deviceScopeArgs } from "./deviceHubNodeArgs.ts";
 import {
   agentDeviceStateDir,
   type DeviceToolPaths,
@@ -260,6 +261,12 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const environment = yield* HostProcess.Environment;
   const workingDirectory = yield* HostProcess.WorkingDirectory;
   const hostPlatform = yield* HostProcess.Platform;
+  const systemdRun =
+    hostPlatform === "linux" &&
+    environment[SERVICE_UNIT_ENV] === "t3code.service" &&
+    environment.XDG_RUNTIME_DIR
+      ? yield* resolveCommandPath("systemd-run", { env: environment })
+      : null;
   // Resolved per use: the desktop shell snapshot can select another SDK after the host exists.
   const currentSdk = androidSdk.pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
@@ -480,7 +487,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
           ChildProcess.make(
             executable,
             [
-              ...deviceHubNodeArgs(hubTool.entryPath, hostPlatform),
+              ...deviceHubNodeArgs(hubTool.entryPath, hostPlatform, systemdRun),
               "--port",
               String(port),
               "--host",
@@ -933,19 +940,21 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     };
   };
 
-  const run: DeviceHost.DeviceHostReady["run"] = (command, args, options) =>
-    currentSdk.pipe(
+  const run: DeviceHost.DeviceHostReady["run"] = (command, args, options) => {
+    const discovery = systemdRun && command === "adb" && args[0] === "devices";
+    return currentSdk.pipe(
       Effect.flatMap((sdk) =>
         runner.run({
-          command:
-            command === "emulator" && sdk.root
+          command: discovery
+            ? systemdRun
+            : command === "emulator" && sdk.root
               ? path.join(
                   sdk.root,
                   "emulator",
                   hostPlatform === "win32" ? "emulator.exe" : "emulator",
                 )
               : command,
-          args,
+          args: discovery ? [...deviceScopeArgs, command, ...args] : args,
           cwd: workingDirectory,
           env: deviceHostEnvironment(environment, sdk.root, hostPlatform, path),
           timeout: Duration.millis(options?.timeoutMs ?? 20_000),
@@ -963,6 +972,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       })),
       Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
     );
+  };
 
   const toReady = (running: RunningHost): DeviceHost.DeviceHostReady => ({
     hub: {
