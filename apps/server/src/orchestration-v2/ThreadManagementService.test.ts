@@ -1424,9 +1424,9 @@ it.effect.each([
   { status: "completed" as const, followUp: "none", settles: true },
   { status: "failed" as const, followUp: "none", settles: false },
   { status: "interrupted" as const, followUp: "none", settles: false },
-  // Its checkpoint still holds the run when the settle is first tried.
-  { status: "completed" as const, followUp: "checkpoint", settles: true },
-  { status: "completed" as const, followUp: "replayed-checkpoint", settles: true },
+  // No follow-up: the first try is refused, for example while a question is open, and retried.
+  { status: "completed" as const, followUp: "refusal", settles: true },
+  { status: "completed" as const, followUp: "replayed-refusal", settles: true },
   // A wake brings a settled thread back, so one that starts first leaves it open.
   { status: "completed" as const, followUp: "running-notification", settles: false },
   { status: "completed" as const, followUp: "notification", settles: false },
@@ -1463,14 +1463,14 @@ it.effect.each([
     const dispatched: Array<string> = [];
     // The follow-up starts after the completed run was observed, before settlement commits.
     let raced = false;
-    const checkpoint = followUp.endsWith("checkpoint");
+    const refusedOnly = followUp.endsWith("refusal");
     const layerTest = ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
       Layer.provide(
         Layer.mock(Orchestrator.OrchestratorV2)({
           getThreadEventSequence: () =>
             Effect.sync(() => {
-              if (followUp === "replayed-checkpoint" && sequenceReads++ === 2) sequence = 1;
+              if (followUp === "replayed-refusal" && sequenceReads++ === 2) sequence = 1;
               return sequence;
             }),
           restartContinuationPending: () => Effect.succeed(false),
@@ -1484,7 +1484,7 @@ it.effect.each([
               () =>
                 ({
                   thread: { id: threadId, projectId, deletedAt: null },
-                  runs: raced && !checkpoint ? [...runs, nextRun] : runs,
+                  runs: raced && !refusedOnly ? [...runs, nextRun] : runs,
                   turnItems: [],
                   messages: [
                     { id: MessageId.make("original"), runId, role: "user" as const },
@@ -1527,7 +1527,7 @@ it.effect.each([
                   cause: "Thread is still running",
                 });
               }
-              if (followUp === "replayed-checkpoint" && command.commandId === rejectedCommandId) {
+              if (followUp === "replayed-refusal" && command.commandId === rejectedCommandId) {
                 yield* Deferred.succeed(replayRejected, undefined);
                 return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
                   commandId: command.commandId,
@@ -1564,16 +1564,16 @@ it.effect.each([
                 : "completed";
       yield* Queue.offer(events, {
         sequence: 1,
-        event: { type: "run.updated", threadId, payload: nextRun },
+        event: { type: "run.updated", threadId, payload: refusedOnly ? runs[0] : nextRun },
       } as unknown as OrchestrationV2StoredEvent);
     }
-    if (followUp === "replayed-checkpoint") {
+    if (followUp === "replayed-refusal") {
       yield* Deferred.await(replayRejected);
       expect(dispatched).toEqual([]);
       sequence = 2;
       yield* Queue.offer(events, {
         sequence,
-        event: { type: "run.updated", threadId, payload: nextRun },
+        event: { type: "run.updated", threadId, payload: refusedOnly ? runs[0] : nextRun },
       } as unknown as OrchestrationV2StoredEvent);
     }
     yield* Fiber.join(fiber);

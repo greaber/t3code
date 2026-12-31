@@ -529,8 +529,8 @@ export interface ThreadManagementServiceShape {
   readonly waitForThread: (
     input: ThreadManagementWaitInput,
   ) => Effect.Effect<ThreadManagementWaitResult, ThreadManagementError>;
-  /** Waits for the agent's run and automatic follow-ups before settling.
-   * A new user turn or an unsuccessful ending leaves the thread active. */
+  /** Settles once the agent's run has completed. A new turn, moving the thread back or an
+   * unsuccessful ending withdraws the request. Automatic messages still in the queue do not. */
   readonly settleAfterRun: (input: {
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
