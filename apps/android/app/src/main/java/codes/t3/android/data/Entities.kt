@@ -153,6 +153,7 @@ data class ThreadItemEntity(
     val status: String?,
     val createdAt: Long,
     val updatedAt: Long,
+    val recordingTranscript: String? = null,
 )
 
 internal val ThreadItemEntity.isQueuedPrompt: Boolean

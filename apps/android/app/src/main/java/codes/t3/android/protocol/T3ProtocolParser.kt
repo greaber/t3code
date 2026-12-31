@@ -213,6 +213,7 @@ data class ParsedTurnItem(
     val status: String?,
     val createdAt: Long,
     val updatedAt: Long,
+    val recordingTranscript: String? = null,
 )
 
 data class ParsedRuntimeRequest(
@@ -841,6 +842,11 @@ object T3ProtocolParser {
                     type = type,
                     role = "user",
                     title = userMessageTitle(obj),
+                    recordingTranscript = (obj["recordingTranscripts"] as? JsonArray)
+                        ?.mapNotNull { clip ->
+                            ((clip as? JsonObject)?.get("text") as? JsonPrimitive)
+                                ?.contentOrNull?.takeIf { it.isNotBlank() }
+                        }?.joinToString("\n\n")?.ifEmpty { null },
                     text = text,
                     detailJson = obj["runId"]?.jsonPrimitive?.contentOrNull,
                     streaming = false,

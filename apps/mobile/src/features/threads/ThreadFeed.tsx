@@ -2467,6 +2467,8 @@ function renderFeedEntry(
             context: message.context,
           })
         : null;
+      const item = message.projectedItem?.item;
+      const transcripts = item?.type === "user_message" ? item.recordingTranscripts : undefined;
       const hasBubble =
         fileCards === null &&
         (foldRowId !== null ||
@@ -2665,6 +2667,51 @@ function renderFeedEntry(
               ) : null}
             </View>
           ) : null}
+          {transcripts?.map(({ attachmentId, text }) => {
+            const file = attachments.find((attachment) => attachment.id === attachmentId);
+            if (!file) return null;
+            const key = `transcript:${message.id}:${attachmentId}`;
+            const expanded = props.expandedWorkRows[key] ?? false;
+            const label =
+              attachments.length === 1
+                ? m(msg("Transcript"))
+                : m(msg("Transcript for {name}", { name: file.name }));
+            return (
+              <View
+                key={key}
+                className="items-end"
+                style={{ maxWidth: props.duoColumns ? "85%" : props.userBubbleMaxWidth }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={label}
+                  accessibilityState={{ expanded }}
+                  className="flex-row items-center gap-1 px-2"
+                  style={{ minHeight: 48 }}
+                  onPress={() => props.onToggleUserMessage(key, entry.id)}
+                >
+                  <ThreadDisclosureChevron
+                    expanded={expanded}
+                    collapsedDirection="right"
+                    size={12}
+                    tintColor={iconSubtleColor}
+                  />
+                  <Text className="shrink font-t3-medium text-sm text-foreground-secondary">
+                    {label}
+                  </Text>
+                </Pressable>
+                {expanded ? (
+                  <Text
+                    selectable
+                    className="rounded-2xl p-3 text-base text-foreground"
+                    style={{ backgroundColor: userBubbleColor }}
+                  >
+                    {text}
+                  </Text>
+                ) : null}
+              </View>
+            );
+          })}
           {bubbleBodyVisible ? (
             <View className="mt-1 flex-row items-center justify-end gap-1 pr-0.5">
               {foldRowId !== null && senderRef ? (

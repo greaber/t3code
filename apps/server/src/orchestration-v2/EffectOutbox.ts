@@ -16,6 +16,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -152,6 +153,10 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("thread-content.purge"),
   }),
   Schema.Struct({
+    type: Schema.Literal("recording.transcribe"),
+    itemId: TurnItemId,
+  }),
+  Schema.Struct({
     type: Schema.Literal("thread-title.generate"),
     kind: Schema.Union([
       Schema.Struct({ type: Schema.Literal("initial"), messageId: MessageId }),
@@ -187,6 +192,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "preview.cleanup",
   "attachment.cleanup",
   "thread-content.purge",
+  "recording.transcribe",
   "thread-title.generate",
   "delegated-tasks.stop",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
@@ -386,6 +392,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     // Retry backoff must block later effects so turns cannot race a pending rollback;
     // background cleanup that already failed once waits without blocking.
     const backgroundEffectTypes = sql.in(BACKGROUND_EFFECT_TYPES);
+    // Keep transcription ordered with title generation while leaving the provider lane free.
+    const titleLane = sql.in(["thread-title.generate", "recording.transcribe"]);
     const claimableCandidatePredicate = (
       availableBefore?: string,
       excludeRestartContinuations = false,
@@ -417,28 +425,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 }
               )
             )
-            AND (
-              (
-                candidate.effect_type = 'thread-title.generate'
-                AND active.effect_type = 'thread-title.generate'
-              )
-              OR
-              (
-                candidate.effect_type != 'thread-title.generate'
-                AND active.effect_type != 'thread-title.generate'
-              )
-            )
+            AND (candidate.effect_type IN ${titleLane}) = (active.effect_type IN ${titleLane})
         )
         AND ${
           maxRunningTitleGenerations === undefined
             ? sql`1 = 1`
             : sql`(
-                candidate.effect_type != 'thread-title.generate'
+                candidate.effect_type NOT IN ${titleLane}
                 OR (
                   SELECT COUNT(*)
                   FROM orchestration_v2_effect_outbox AS running_title
                   WHERE running_title.status = 'running'
-                    AND running_title.effect_type = 'thread-title.generate'
+                    AND running_title.effect_type IN ${titleLane}
                 ) < ${maxRunningTitleGenerations}
               )`
         }

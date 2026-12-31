@@ -104,6 +104,7 @@ import {
   scheduledRunTaskId,
   turnItemsSinceContextBoundary,
 } from "./contextBoundary.ts";
+import { isVoiceRecording } from "./voiceRecording.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
@@ -788,6 +789,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.completion-delivery.dispose":
     case "thread.created.record":
       return command.parentThreadId;
+    case "recording.transcribed":
     case "secret_request.record":
     case "link_request.record":
     case "feedback_request.record":
@@ -810,6 +812,47 @@ const decodeUserInputAnswers = Schema.decodeUnknownEffect(
     ]),
   ),
 );
+
+function recordingEffects(
+  commandId: CommandId,
+  item: OrchestrationV2TurnItem,
+): PendingOrchestrationEffectV2[] {
+  if (
+    item.type !== "user_message" ||
+    item.createdBy !== "user" ||
+    item.recordingTranscripts ||
+    !item.attachments.some(isVoiceRecording)
+  )
+    return [];
+  return [
+    {
+      id: `effect:${commandId}:recording.transcribe:${item.id}`,
+      threadId: item.threadId,
+      commandId,
+      request: { type: "recording.transcribe", itemId: item.id },
+    },
+  ];
+}
+
+function queueRecording(
+  effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  commandId: CommandId,
+  item: OrchestrationV2TurnItem,
+) {
+  const pending = recordingEffects(commandId, item);
+  if (!pending.length || item.type !== "user_message") return Effect.void;
+  return Ref.update(effects, (existing) =>
+    // The title job already transcribes this recording, even after a manual rename.
+    existing.some(
+      ({ request }) =>
+        request.type === "thread-title.generate" &&
+        request.kind.type === "initial" &&
+        request.kind.messageId === item.messageId,
+    )
+      ? existing
+      : [...existing, ...pending],
+  );
+}
 
 function pendingThreadTitleGenerationEffect(
   commandId: CommandId,
@@ -3669,6 +3712,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId,
             request: { type: "provider-turn.start", runId: queuedRun.id },
           },
+          ...recordingEffects(commandId, userTurnItem),
         ],
       );
     },
@@ -7139,6 +7183,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* notificationTasks(input.command.threadId, message, input.projection.subagents),
           ),
         });
+        yield* queueRecording(input.effects, input.command.commandId, turnItem);
       },
     );
 
@@ -9474,6 +9519,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* notificationTasks(command.threadId, message, projection.subagents),
         ),
       });
+      yield* queueRecording(effects, command.commandId, turnItem);
       if (preparationTurnItem !== null) {
         yield* emitEvent({
           type: "turn-item.updated",
@@ -10529,6 +10575,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* notificationTasks(command.threadId, message, projection.subagents),
       ),
     });
+    yield* queueRecording(effects, command.commandId, turnItem);
     const forkResolution = nativeForkResolution ?? portableForkResolution;
     if (pendingForkTransfer !== undefined && forkResolution !== null) {
       yield* emitEvent({
@@ -13542,6 +13589,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: withoutGuestAttribution({
           ...queuedTurnItem,
+          ...(command.attachments === undefined ? {} : { recordingTranscripts: undefined }),
           text: command.text,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),
@@ -17634,6 +17682,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
+      case "recording.transcribed": {
+        const { threadId, itemId } = command;
+        const thread = yield* mapDispatchError(command)(projectionStore.getThread(threadId));
+        if (
+          thread.deletedAt !== null ||
+          thread.handoff?.state === "departed" ||
+          thread.handoff?.state === "departing"
+        )
+          break;
+        // A steer can be requeued or edited while speech recognition runs.
+        const item = yield* mapDispatchError(command)(
+          projectionStore.getTurnItem({ threadId, itemId }),
+        );
+        if (item?.type !== "user_message" || item.createdBy !== "user") break;
+        const recordingTranscripts = command.transcripts.filter(({ attachmentId }) =>
+          item.attachments.some((file) => file.id === attachmentId && isVoiceRecording(file)),
+        );
+        if (!recordingTranscripts.length) break;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "turn-item.updated",
+          threadId,
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          occurredAt: now,
+          payload: { ...item, recordingTranscripts, updatedAt: now },
+        });
+        break;
+      }
       case "secret_request.record":
         yield* dispatchSecretRequestRecord(command, events);
         break;
@@ -17776,6 +17856,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // A pending restart may already have a stop marker from another command.
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
+          command.type === "recording.transcribed" ||
           command.type === "thread.background-work.settle" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||

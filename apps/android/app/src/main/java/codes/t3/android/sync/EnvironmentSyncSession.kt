@@ -77,6 +77,7 @@ internal fun ParsedTurnItem.toEntity(envId: String, threadId: String) = ThreadIt
     title = title,
     text = text,
     detailJson = detailJson,
+    recordingTranscript = recordingTranscript,
     streaming = streaming,
     status = status,
     createdAt = createdAt,

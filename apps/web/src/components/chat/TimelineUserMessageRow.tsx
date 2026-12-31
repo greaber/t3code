@@ -592,6 +592,8 @@ function UserTimelineRow({
   const userImages = (messageWithPreviews.attachments ?? []).filter(isImageAttachment);
   const userFiles = (row.message.attachments ?? []).filter(isFileAttachment);
   const userVideos = userFiles.filter(isVideoAttachment);
+  const item = row.projectedItem?.item;
+  const transcripts = item?.type === "user_message" ? item.recordingTranscripts : undefined;
   const userAudio = userFiles.filter(
     (file) => file.downloadable !== false && filePreviewKind(file) === "audio",
   );
@@ -1096,22 +1098,42 @@ function UserTimelineRow({
             {!mediaAboveText && mediaBlock}
             {userAudio.length > 0 ? (
               <div className={cn("flex max-w-full flex-col gap-1", !audioOnly && "mb-2")}>
-                {userAudio.map((file) => (
-                  <InlineAudioPreview
-                    key={file.id}
-                    name={file.name}
-                    variant={audioOnly ? "bubble" : "chip"}
-                    environmentId={ctx.activeThreadEnvironmentId}
-                    resource={{
-                      _tag: "attachment",
-                      attachmentId: file.id,
-                      fileName: file.name,
-                      mimeType: file.mimeType,
-                      disposition: "inline",
-                    }}
-                    onOpen={() => ctx.onFileOpen(file)}
-                  />
-                ))}
+                {userAudio.map((file) => {
+                  const transcript = transcripts?.find((clip) => clip.attachmentId === file.id);
+                  return (
+                    <div key={file.id} className="flex min-w-0 flex-col items-end">
+                      <InlineAudioPreview
+                        name={file.name}
+                        variant={audioOnly ? "bubble" : "chip"}
+                        environmentId={ctx.activeThreadEnvironmentId}
+                        resource={{
+                          _tag: "attachment",
+                          attachmentId: file.id,
+                          fileName: file.name,
+                          mimeType: file.mimeType,
+                          disposition: "inline",
+                        }}
+                        onOpen={() => ctx.onFileOpen(file)}
+                      />
+                      {transcript ? (
+                        <details className="mt-1 max-w-full text-sm">
+                          <summary className="ms-auto w-fit cursor-pointer rounded-sm px-1.5 py-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2">
+                            <T>Transcript</T>
+                          </summary>
+                          <p
+                            dir="auto"
+                            className={cn(
+                              "mt-1 select-text whitespace-pre-wrap wrap-anywhere",
+                              audioOnly && "rounded-2xl bg-message p-3",
+                            )}
+                          >
+                            {transcript.text}
+                          </p>
+                        </details>
+                      ) : null}
+                    </div>
+                  );
+                })}
               </div>
             ) : null}
             {fileCardsOnly ? (

@@ -1204,6 +1204,18 @@ private fun TimelineItemRow(
                             )
                         }
                     }
+                    item.recordingTranscript?.let { transcript ->
+                        var expanded by remember(item.itemId) { mutableStateOf(false) }
+                        TextButton(onClick = { expanded = !expanded }) {
+                            val label = if (expanded) R.string.thread_hide_transcript else R.string.thread_show_transcript
+                            Text(stringResource(label))
+                        }
+                        if (expanded) {
+                            SelectionContainer {
+                                Text(transcript, style = MaterialTheme.typography.bodyLarge, color = T3Colors.Foreground)
+                            }
+                        }
+                    }
                 }
                 if (item.text.isNotBlank()) {
                     IconButton(

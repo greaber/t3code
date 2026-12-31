@@ -238,7 +238,7 @@ class AudioPromptTest {
         val row = json.parseToJsonElement(
             """{"id":"message","role":"user","type":"user_message","text":"","attachments":[
                 {"type":"file","mimeType":"audio/wav","name":"recording.wav","sizeBytes":48,"id":"file"}
-            ]}""",
+            ],"recordingTranscripts":[{"attachmentId":"file","text":"Read me."}]}""",
         ).jsonObject
         val live = T3ProtocolParser.parseMessageAsTurnItem(row, 0)!!
         val history = T3ProtocolParser.parseTurnItem(row, 0)!!
@@ -246,5 +246,7 @@ class AudioPromptTest {
         assertEquals("", history.text)
         assertEquals("Audio · recording.wav", live.title)
         assertEquals(live.title, history.title)
+        assertEquals("Read me.", history.recordingTranscript)
+        assertEquals(null, live.recordingTranscript)
     }
 }
