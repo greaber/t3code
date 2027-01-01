@@ -23,7 +23,7 @@ class ThreadStopsTest {
     private fun done(at: Long) = running.copy(status = "completed", sidebar = SidebarInfo(sidebarStatus = "completed", completedAt = at))
 
     private fun see(now: Long, vararg threads: ThreadListRow, connected: Set<String> = routes.activeIds): Long? =
-        alerts.observe(order.arrange(threads.toList(), routes, connected, now), now) { delivered.add(it.threadId) }
+        alerts.observe(order.arrange(threads.toList(), routes, connected, now), now) { delivered.add(it.thread.threadId) }
 
     @Test fun upgradedCacheWithoutShellMetadataDoesNotReplayOldFinishes() {
         see(0, done(1).copy(sidebar = SidebarInfo()))
@@ -140,17 +140,36 @@ class ThreadStopsTest {
         fun run(vararg steps: Pair<Long, ThreadListRow>): List<String> {
             val (order, alerts) = SidebarOrder() to ThreadStops()
             val seen = mutableListOf<String>()
-            for ((now, t) in steps) alerts.observe(order.arrange(listOf(t), routes, routes.activeIds, now), now) { seen.add(it.threadId) }
+            for ((now, t) in steps) alerts.observe(order.arrange(listOf(t), routes, routes.activeIds, now), now) { seen.add(it.thread.threadId) }
             return seen
         }
         val woken = done(1_000).says(wait)
         assertEquals(emptyList<String>(), run(0L to running, 1_000L to woken, 20_000L to woken))
         assertEquals("pinned", emptyList<String>(), run(0L to running, 1_000L to woken.copy(pinnedAt = 1), 20_000L to woken.copy(pinnedAt = 1)))
+        val read = woken.copy(lastVisitedAt = 2_000)
         assertEquals("overdue", listOf("root"), run(0L to running, 1_000L to woken, 53_000L to woken, 58_000L to woken))
+        assertEquals("overdue after it was read", listOf("root"), run(0L to running, 1_000L to read, 53_000L to read, 58_000L to read))
+        assertEquals("overdue after a restart", listOf("root"), run(9_000L to woken, 53_000L to woken, 58_000L to woken))
+        assertEquals("overdue before a restart", emptyList<String>(), run(53_000L to woken, 58_000L to woken))
+        val busy = woken.copy(sidebar = woken.sidebar.copy(sidebarStatus = "idle"))
+        assertEquals("overdue while subagents work", listOf("root"), run(0L to running, 1_000L to busy, 53_000L to busy, 58_000L to busy))
+        val suggested = woken.copy(sidebar = woken.sidebar.copy(suggestionJson =
+            """{"id":"s","headline":"Merge it?","reason":"Checks passed.","drafts":[{"label":"Merge","text":"Merge it."}],"order":1}"""))
+        assertEquals("a suggestion", listOf("root"), run(0L to running, 1_000L to suggested, 9_000L to suggested))
         val answered = woken.copy(lastVisitedAt = 500, sidebar = woken.sidebar.copy(answeredAt = 1_000))
         assertEquals("an answer", listOf("root"), run(0L to running, 1_000L to answered, 9_000L to answered))
         val offer = woken.says(wait.copy(followUps = listOf("clearer errors")))
         assertEquals("a follow-up", listOf("root"), run(0L to running, 1_000L to offer, 9_000L to offer))
+    }
+
+    @Test fun aQuestionAlertsWhileBackgroundWorkGoesOn() {
+        val idle = done(1_000).let { it.copy(sidebar = it.sidebar.copy(sidebarStatus = "idle")) }
+        val asks = InboxStatus(asks = listOf("Which order?"), askedAt = 900)
+        see(0, running, running.copy(threadId = "quiet"))
+        for (now in listOf(1_000L, 9_000L)) see(now, idle.says(asks).copy(status = "running"), idle.copy(threadId = "quiet"))
+        assertTrue("its run goes on", delivered.isEmpty())
+        for (now in listOf(10_000L, 19_000L)) see(now, idle.says(asks), idle.copy(threadId = "quiet"))
+        assertEquals(listOf("root"), delivered)
     }
 
     @Test fun onlyANewAskAlertsDuringASnooze() {
@@ -168,6 +187,10 @@ class ThreadStopsTest {
         val asks = InboxStatus(asks = listOf("Which order?", "And when?"), followUps = listOf("clearer errors"), askedAt = 1)
         assertEquals("Which order?\nAnd when?\nFollow-up: clearer errors", reason(done(1).says(asks)))
         assertEquals("Overdue: the import fix", reason(done(1).says(wait)))
+        val later = InboxStatus.Wait("a review", 90_000)
+        assertEquals("Overdue: the import fix\nFollow-up: clearer errors\nWaiting for: a review",
+            reason(done(1).says(InboxStatus(waitingFor = listOf(later) + wait.waitingFor, followUps = listOf("clearer errors")))))
+        assertEquals("only an answer", "Ready for review\nWaiting for: a review", reason(done(1).says(InboxStatus(waitingFor = listOf(later)))))
         assertEquals("Ready to settle", reason(done(1).says(InboxStatus())))
         assertEquals("its agent said nothing", "Ready for review · Settle or follow up", reason(done(1)))
         assertEquals("Ready for review", reason(done(1).says(asks).copy(settledOverride = "settled", settledAt = 1)))
