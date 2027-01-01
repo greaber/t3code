@@ -646,7 +646,7 @@ describe("ProcessRunner.layer", () => {
             const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
             const handle = yield* spawner.spawn(ChildProcess.make("git", [], { detached: false }));
             if (scenario === "during termination") return;
-            if (scenario === "unreferenced") yield* handle.unref;
+            if (scenario === "unreferenced") yield* Effect.asVoid(handle.unref);
             loseLauncher();
             yield* Effect.flip(handle.exitCode);
             expect(stdout.destroyed).toBe(false);
