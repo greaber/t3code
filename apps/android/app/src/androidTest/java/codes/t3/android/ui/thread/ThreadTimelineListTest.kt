@@ -59,9 +59,16 @@ class ThreadTimelineListTest {
             moveTo(centerLeft)
             cancel()
         }
+        reply.performTouchInput {
+            down(centerRight)
+            moveTo(center)
+            moveTo(centerLeft.copy(y = center.y + width))
+            up()
+        }
         compose.runOnIdle { assertEquals(0, settled) }
         reply.performTouchInput { swipeLeft() }
+        reply.performTouchInput { swipe(centerRight, topLeft) }
         reply.performTouchInput { swipeUp() }
-        compose.runOnIdle { assertEquals(1, settled) }
+        compose.runOnIdle { assertEquals(2, settled) }
     }
 }

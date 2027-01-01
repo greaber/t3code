@@ -6,6 +6,7 @@ import codes.t3.android.data.ThreadListRow
 import codes.t3.android.protocol.SNOOZE_INDEFINITELY
 import codes.t3.android.protocol.T3ProtocolParser
 import codes.t3.android.sync.MirrorRoutes
+import codes.t3.android.ui.newthread.projectPreview
 import codes.t3.android.ui.newthread.projectsForNewThread
 import codes.t3.android.ui.thread.SettleUndo
 import kotlinx.serialization.json.Json
@@ -42,6 +43,12 @@ class SidebarTest {
             listOf("pinned", "T3", "A", "B", "C"),
             projects.projectsForNewThread("phone", sidebar.projectActivity("phone")).map { it.projectId },
         )
+    }
+
+    @Test fun theCollapsedPickerMakesRoomForAnOlderSelection() {
+        val projects = (1..6).map { ProjectEntity("phone", "p$it", "Project $it", "/$it", null, null, null, null, 0) }
+        assertEquals(projects.take(5), projects.projectPreview(projects.first()))
+        assertEquals(projects.take(4) + projects.last(), projects.projectPreview(projects.last()))
     }
 
     @Test fun undoOnlyRestoresAnEffectiveSnooze() {

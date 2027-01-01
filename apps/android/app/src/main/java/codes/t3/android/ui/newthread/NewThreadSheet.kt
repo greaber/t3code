@@ -92,6 +92,11 @@ internal fun List<ProjectEntity>.projectsForNewThread(envId: String, activity: M
     filter { it.environmentId == envId && it.archivedAt == null }
         .sortedWith(compareByDescending<ProjectEntity> { it.pinnedAt }.thenByDescending { activity[it.projectId] })
 
+internal fun List<ProjectEntity>.projectPreview(selected: ProjectEntity?): List<ProjectEntity> {
+    val first = take(PROJECT_PREVIEW_COUNT)
+    return if (selected == null || selected in first) first else first.dropLast(1) + selected
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun NewThreadSheet(
@@ -352,8 +357,8 @@ fun NewThreadSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    for ((index, project) in envProjects.withIndex()) {
-                        if (!showAllProjects && index >= PROJECT_PREVIEW_COUNT && project != selectedProject) continue
+                    val visible = if (showAllProjects) envProjects else envProjects.projectPreview(selectedProject)
+                    for (project in visible) {
                         FilterChip(
                             selected = project.projectId == selectedProjectId,
                             enabled = canChangeDestination,
