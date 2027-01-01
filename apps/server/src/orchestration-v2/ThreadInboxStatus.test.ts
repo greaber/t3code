@@ -28,11 +28,10 @@ type Message = Extract<OrchestrationV2Command, { readonly type: "message.dispatc
 
 const withThread = <E, R>(
   test: (ctx: {
-    readonly set: (input: Partial<ThreadInboxStatusInput>, id?: ThreadId) => Effect.Effect<
-      void,
-      unknown,
-      ThreadManagementService.ThreadManagementService
-    >;
+    readonly set: (
+      input: Partial<ThreadInboxStatusInput>,
+      id?: ThreadId,
+    ) => Effect.Effect<void, unknown, ThreadManagementService.ThreadManagementService>;
     readonly send: (id: string, fields?: Partial<Message>) => Effect.Effect<void>;
     readonly shell: Effect.Effect<
       NonNullable<

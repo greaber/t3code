@@ -557,15 +557,14 @@ export function sidebarCardHeightRem(input: {
   bottomFolds: boolean;
   titleLine: Exclude<SidebarRowLine, "hidden">;
   reservesWrappedTitle: boolean;
-  /** Lines of text between the title and the bottom line. */
-  textLines?: number;
+  hasNeed?: boolean;
 }): number {
   return (
     (16 +
       20 +
       (input.middleFolds ? 0 : 24) +
       (input.bottomFolds ? 0 : input.titleLine === "bottom" ? 22 : 18) +
-      (input.textLines ?? 0) * 18 +
+      (input.hasNeed ? 18 : 0) +
       (input.reservesWrappedTitle ? 20 : 0)) /
     16
   );
@@ -1779,19 +1778,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
   // Summed in px at the 16px default, then set in rem so the card grows with the interface font
   // size like its contents do.
-  const cardHeight = `${sidebarCardHeightRem({
+  const cardHeightRem = sidebarCardHeightRem({
     middleFolds,
     bottomFolds,
     titleLine,
     reservesWrappedTitle: titleWraps && !titleGrows,
-    textLines:
-      (props.need === undefined ? 0 : 1) +
-      facts.reduce(
-        (lines, fact) =>
-          lines + Math.ceil(inboxFactText(fact, messages).length / FACT_CHARACTERS_PER_LINE),
-        0,
-      ),
-  })}rem`;
+    hasNeed: props.need !== undefined,
+  });
+  // How the facts wrap is only a guess, so it reserves space but never sets the card's height.
+  const factsHeightRem = facts.reduce(
+    (height, fact) =>
+      height + Math.ceil(inboxFactText(fact, messages).length / FACT_CHARACTERS_PER_LINE) + 0.125,
+    0,
+  );
   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
 
   if (variant !== "card") {
@@ -2050,7 +2049,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         "list-none py-0.5 [content-visibility:auto]",
         sortable?.isDragging && "relative z-20",
       )}
-      style={{ ...sortableRootProps.style, containIntrinsicSize: `auto ${cardHeight}` }}
+      style={{
+        ...sortableRootProps.style,
+        containIntrinsicSize: `auto ${cardHeightRem + factsHeightRem}rem`,
+      }}
     >
       <ThreadHoverCardTrigger
         card={detailsTooltip}
@@ -2086,7 +2088,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               ? "min-h-(--sidebar-card-height)"
               : "h-(--sidebar-card-height)",
           )}
-          style={{ "--sidebar-card-height": cardHeight } as CSSProperties}
+          style={{ "--sidebar-card-height": `${cardHeightRem}rem` } as CSSProperties}
         >
           <div
             className={cn(

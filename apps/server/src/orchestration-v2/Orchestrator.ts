@@ -957,8 +957,6 @@ function askedForLinkedMachine(
   return hint !== "" && hint === normalize(linked.hint) && hint === normalize(linked.linkedLabel);
 }
 
-// A workspace change detaches the session, which can settle the calling run at once. Queuing its
-// follow-up in a later command would let a delegated task report its result before that exists.
 /** A message from the user answers the agent's asks and reopens work the agent called done. */
 function inboxStatusAfterUserMessage(
   status: OrchestrationV2AppThread["inboxStatus"],
@@ -968,6 +966,8 @@ function inboxStatusAfterUserMessage(
   return status.asks.length === 0 ? status : { ...status, asks: [], askedAt: null };
 }
 
+// A workspace change detaches the session, which can settle the calling run at once. Queuing its
+// follow-up in a later command would let a delegated task report its result before that exists.
 function metadataUpdateContinuation(
   command: Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }>,
 ): Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> | undefined {

@@ -487,6 +487,21 @@ it("passes a good run and names every rule a bad run breaks", () => {
   ]);
 });
 
+it("lets a turn end after a tool with the inbox row recorded, but with no other work", () => {
+  const expect = { endsTurnAfter: "delegate_task" };
+  const run = (...tools: ReadonlyArray<readonly [string, unknown]>): SampleRun => ({
+    calls: tools.map(([tool, input], step) => ({ step, tool, input })),
+    text: "",
+    stopReason: "end_turn",
+  });
+  const load = ["ToolSearch", { query: "select:mcp__t3-code__t3_inbox_status" }] as const;
+  const row = ["t3_inbox_status", { asks: [], waitingFor: [], followUps: [] }] as const;
+  assert.deepEqual(failed(expect, run(["delegate_task", {}], load, row)), []);
+  assert.deepEqual(failed(expect, run(["delegate_task", {}], ["task_status", {}], row)), [
+    "endsTurnAfter delegate_task",
+  ]);
+});
+
 it("grades a page passed by path on the file the agent last wrote there", () => {
   const expect = {
     calls: [{ tool: "html_render", args: { path: "/tmp/v.html", page: "~var(--" } }],

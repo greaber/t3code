@@ -17,12 +17,10 @@ const MAX_LINES = 5;
 
 /** What an agent passes. `hours` rather than a time: models often get the current time wrong. */
 export const ThreadInboxStatusInput = Schema.Struct({
-  asks: Schema.Array(Line)
-    .check(Schema.isMaxLength(MAX_LINES))
-    .annotate({
-      description:
-        "What you need from the user: a question, a decision, or something only they can do. One each, clear without opening the thread. Their next message clears these.",
-    }),
+  asks: Schema.Array(Line).check(Schema.isMaxLength(MAX_LINES)).annotate({
+    description:
+      "What you need from the user: a question, a decision, or something only they can do. One each, clear without opening the thread. Leave out what an open question prompt, secret card or approval already asks. Their next message clears these.",
+  }),
   waitingFor: Schema.Array(
     Schema.Struct({
       what: Line.annotate({
@@ -38,12 +36,10 @@ export const ThreadInboxStatusInput = Schema.Struct({
       description:
         "What has to happen before you carry on by yourself. Leave out subagents, background tasks and watched pull requests: the row already shows those.",
     }),
-  followUps: Schema.Array(Line)
-    .check(Schema.isMaxLength(MAX_LINES))
-    .annotate({
-      description:
-        "Optional next steps you recommend, one each. Not work that was asked for, and not ideas you merely considered.",
-    }),
+  followUps: Schema.Array(Line).check(Schema.isMaxLength(MAX_LINES)).annotate({
+    description:
+      "Optional next steps you recommend, one each. Not work that was asked for, and not ideas you merely considered.",
+  }),
 });
 export type ThreadInboxStatusInput = typeof ThreadInboxStatusInput.Type;
 

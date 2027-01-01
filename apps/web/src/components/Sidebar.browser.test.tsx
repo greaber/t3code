@@ -621,12 +621,12 @@ describe("sidebar inbox status", () => {
       expect(line.getBoundingClientRect().height).toBeGreaterThan(20);
       expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth);
       const card = line.closest("[data-testid=sidebar-row-card]")!;
-      expect(line.getBoundingClientRect().bottom).toBeLessThan(
-        card.getBoundingClientRect().bottom,
-      );
+      expect(line.getBoundingClientRect().bottom).toBeLessThan(card.getBoundingClientRect().bottom);
     }
     const weight = (title: string) =>
-      Number(getComputedStyle(screen.getByText(title, { exact: true }).first().element()).fontWeight);
+      Number(
+        getComputedStyle(screen.getByText(title, { exact: true }).first().element()).fontWeight,
+      );
     // Bold means something to read or do; the other two have neither.
     expect(weight("Thread 0")).toBeGreaterThan(weight("Thread 2"));
     expect(weight("Thread 1")).toBeGreaterThan(weight("Thread 3"));

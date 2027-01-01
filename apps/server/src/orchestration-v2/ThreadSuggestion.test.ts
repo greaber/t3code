@@ -643,10 +643,9 @@ it.effect("the thread list carries what a pending question asks", () =>
       const shell = yield* threads.getThreadShell(threadId);
       assert.deepEqual(shell?.pendingRuntimeRequest?.questions, ["Which color?"]);
       const projection = yield* threads.getThreadProjection(threadId);
-      assert.deepEqual(
-        threadShellFromProjection(projection).pendingRuntimeRequest?.questions,
-        ["Which color?"],
-      );
+      assert.deepEqual(threadShellFromProjection(projection).pendingRuntimeRequest?.questions, [
+        "Which color?",
+      ]);
       yield* ask("command");
       const approval = yield* threads.getThreadShell(threadId);
       assert.equal(approval?.pendingRuntimeRequest?.kind, "command");

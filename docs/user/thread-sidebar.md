@@ -23,7 +23,7 @@ Threads don't require a project. Pick **No project** (or press `mod+alt+n` on we
 
 ## Needs you
 
-On web, desktop and native Android, threads that want something from you gather in **Needs you** at the top of the list: threads with a suggested message first, then threads waiting for an answer or approval, longest wait first. They go back to their usual section once you deal with them. Settled, snoozed and archived threads stay out.
+On web, desktop and native Android, threads that want something from you gather in **Needs you** at the top of the list: threads with a suggested message first, then threads that ask you something or wait for an approval, longest wait first. They go back to their usual section once you deal with them. Settled, snoozed and archived threads stay out.
 
 A suggestion is a message that a [script on the server](./outside-agents.md#suggest-a-message) thinks you may want to send, often a decision with a recommendation. Open the thread to read it above the message box. When two messages are long, the one that is not recommended is closed; open it to read and send it. **Send** sends it as written, **Edit** puts it in the message box first, and **Dismiss** removes it. If the agent is waiting for an answer or approval, give that first, then send. You can also ignore it and write something else. The suggestion goes away when you send any message there, or settle, snooze or archive the thread. Opening the thread or answering a question or approval keeps it.
 
@@ -33,7 +33,20 @@ After you send a message or dismiss a suggestion, you can still read the suggest
 
 A suggestion you send while offline waits like any other message. If it was replaced or removed by the time you reconnect, it isn't sent, and its text stays in the thread for you to copy.
 
-When a thread no longer needs you, **Next** offers the one at the top of the list. A thread with a suggestion doesn't settle on its own.
+When a thread no longer needs you, **Next** offers the one at the top of the list. A thread with a suggestion or an unanswered question doesn't settle on its own.
+
+## What a thread's card tells you
+
+On web, desktop and native Android, a card says what its thread wants from you and waits for, so you can often skip opening it:
+
+- **A question**, or something only you can do. Sending any message in the thread clears it. If you answered only part of it, the agent asks for the rest again.
+- **Waiting for** what has to happen before the agent carries on by itself. If that takes longer than the agent expected, the card says **Overdue** and the thread returns to **Inbox**.
+- **Follow-up**: an optional next step the agent recommends.
+- **Ready to settle**: everything you asked for is done, and the agent has nothing to add.
+
+Agents record these themselves, so a card can be wrong or say nothing. Threads from before this feature fill in on their next turn. T3 Code adds the subagents, pull requests and background tasks it can see.
+
+A bold title and **New** mean something happened that you haven't read. Each card also shows when something last happened in the thread and, on web, desktop and native Android, when you last opened it. Hide or move **Last opened** in **Settings → Appearance** with the other card items.
 
 ## Sidebar layout and organization
 
@@ -45,7 +58,7 @@ When a thread no longer needs you, **Next** offers the one at the top of the lis
 
 ### Working section (beta)
 
-Enabled by default (**Settings → General → Working section**, per device). Unpinned threads that are actively running—or waiting on subagents, watched PRs, or monitors—collapse into a **Working** section below **Inbox**, and return to the top of **Inbox** when they finish, fail, or need input.
+Enabled by default (**Settings → General → Working section**, per device). Unpinned threads that are actively running, or waiting for something other than you, collapse into a **Working** section below **Inbox**, and return to the top of **Inbox** when they finish, fail, or need input. A waiting thread with follow-ups for you stays in **Inbox**.
 
 The most recently returned threads appear first in **Inbox**. Turn off the Working section to reorder them manually.
 

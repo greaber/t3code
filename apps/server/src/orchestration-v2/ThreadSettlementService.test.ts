@@ -206,7 +206,7 @@ describe("isAutoSettlementCandidate", () => {
       followUps: "followUps" in lists ? lists.followUps : [],
       waitingFor: ("waitingFor" in lists ? lists.waitingFor : []).map(({ what, minutes }) => ({
         what,
-        until: new Date(NOW_MS + minutes * 60_000).toISOString(),
+        until: DateTime.formatIso(at(minutes * 60_000)),
       })),
       askedAt: null,
     };

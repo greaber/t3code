@@ -85,7 +85,10 @@ export function SidebarThreadFacts(props: { facts: ReadonlyArray<ThreadInboxFact
         const { icon: Icon, className } = FACT_LOOKS[fact.kind];
         const text = inboxFactText(fact, messages);
         return (
-          <li key={`${fact.kind}:${text}`} className={cn("flex min-w-0 gap-1.5 text-xs", className)}>
+          <li
+            key={`${fact.kind}:${text}`}
+            className={cn("flex min-w-0 gap-1.5 text-xs", className)}
+          >
             <Icon aria-hidden className="mt-px size-3.5 shrink-0" />
             <span className="min-w-0 wrap-anywhere">{text}</span>
           </li>
