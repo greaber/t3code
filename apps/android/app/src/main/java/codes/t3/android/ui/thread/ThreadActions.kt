@@ -92,15 +92,18 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
     fun isChangingSettlement(key: ThreadKey) = key in changingSettlement
     fun isSettling(key: ThreadKey) = changingSettlement[key] == true
 
+    // Only the last action can be undone, whichever server answers first: one snackbar shows at a time.
+    private var lastUndoable = 0
+
     /** The line the user last took off a thread's card, while it can be brought back. */
     var dismissed by mutableStateOf<DismissedLine?>(null)
         private set
 
     fun dismissLine(line: DismissedLine, onDismissed: () -> Boolean = { true }, dismiss: suspend () -> Unit) {
+        val action = ++lastUndoable
         perform("Could not dismiss the line.") {
             dismiss()
-            if (onDismissed()) {
-                // Only the last action can be undone, or its snackbar would wait behind the other one.
+            if (onDismissed() && action == lastUndoable) {
                 settleUndo = null
                 dismissed = line
             }
@@ -127,10 +130,11 @@ internal class ThreadActions(private val showError: (String) -> Unit) : ViewMode
         if (isChangingSettlement(key)) return
         dismissUndo(key)
         changingSettlement[key] = undo != null
+        val action = if (undo == null) null else ++lastUndoable
         perform("Could not confirm the settled state change.") {
             try {
                 change()
-                if (undo != null && onSettled()) {
+                if (undo != null && onSettled() && action == lastUndoable) {
                     dismissed = null
                     settleUndo = undo
                 }

@@ -11,10 +11,6 @@ const LIST = { ask: "asks", "follow-up": "followUps" } as const;
 const saysNothing = ({ asks, waitingFor, followUps }: Lists) =>
   asks.length + waitingFor.length + followUps.length === 0;
 
-/** What the user took off the card since the agent last set it. */
-const untold = (thread: OrchestrationV2AppThread) =>
-  (thread.dismissedInboxLines ?? []).filter(({ told }) => !told);
-
 const isLine = (line: OrchestrationV2InboxLine) => (other: OrchestrationV2InboxLine) =>
   other.kind === line.kind && other.text === line.text;
 
@@ -31,7 +27,7 @@ export function dismissInboxLine(
   if (!status?.[list].includes(line.text)) return thread;
   const left = { ...status, [list]: status[list].filter((text) => text !== line.text) };
   const dismissedInboxLines = [
-    ...untold(thread),
+    ...(thread.dismissedInboxLines ?? []),
     {
       ...line,
       index: status[list].indexOf(line.text),
@@ -49,12 +45,12 @@ export function dismissInboxLine(
   };
 }
 
-/** Undoes a dismissal, unless the agent has set its status since. */
+/** Undoes a dismissal, even if the agent has just been told of it: the user has the last word. */
 export function restoreInboxLine(
   thread: OrchestrationV2AppThread,
   line: OrchestrationV2InboxLine,
 ): OrchestrationV2AppThread {
-  const dismissed = untold(thread).find(isLine(line));
+  const dismissed = thread.dismissedInboxLines?.findLast(isLine(line));
   if (dismissed === undefined) return thread;
   const status = thread.inboxStatus ?? { asks: [], waitingFor: [], followUps: [], askedAt: null };
   const list = LIST[line.kind];
@@ -65,7 +61,7 @@ export function restoreInboxLine(
       [list]: status[list].toSpliced(dismissed.index, 0, line.text),
       askedAt: status.askedAt ?? dismissed.askedAt,
     },
-    dismissedInboxLines: thread.dismissedInboxLines?.filter((other) => other !== dismissed),
+    dismissedInboxLines: thread.dismissedInboxLines?.filter((other) => !isLine(line)(other)),
   };
 }
 
@@ -77,7 +73,7 @@ export function setInboxLines(
   thread: OrchestrationV2AppThread,
   status: Lists,
 ): { readonly status: Lists | null } & Pick<OrchestrationV2AppThread, "dismissedInboxLines"> {
-  const dismissed = untold(thread);
+  const dismissed = (thread.dismissedInboxLines ?? []).filter(({ told }) => !told);
   // An ask the user dismissed doesn't come back as a follow-up either.
   const keep = (lines: ReadonlyArray<string>) =>
     lines.filter((line) => !dismissed.some(({ text }) => text === line));

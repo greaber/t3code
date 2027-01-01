@@ -9,7 +9,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
@@ -296,6 +295,13 @@ it.effect("tells the agent once what the user dismissed, and leaves it out until
           threadId,
           line: line(...target),
         });
+      const restore = (id: string, followUp: string) =>
+        threads.dispatch({
+          type: "thread.inbox-line.restore",
+          commandId: CommandId.make(id),
+          threadId,
+          line: line("follow-up", followUp),
+        });
       assert.deepEqual(yield* set({ asks: ["Which order?"], followUps: ["Tidy up"] }), []);
       yield* dismiss("one", "ask", "Which order?");
       yield* dismiss("two", "follow-up", "Tidy up");
@@ -310,14 +316,25 @@ it.effect("tells the agent once what the user dismissed, and leaves it out until
       yield* dismiss("four", "follow-up", "Tidy up");
       yield* set({ asks: ["Which order?"] });
       assert.isUndefined((yield* shell).inboxStatus);
-      const lateUndo = threads.dispatch({
-        type: "thread.inbox-line.restore",
-        commandId: CommandId.make("late-undo"),
-        threadId,
-        line: line("follow-up", "Tidy up"),
-      });
-      assert.isTrue(Exit.isFailure(yield* Effect.exit(lateUndo)));
+      // An undo that comes after the agent was told still brings the line back.
+      yield* restore("late-undo", "Tidy up");
+      assert.deepEqual((yield* shell).inboxStatus?.followUps, ["Tidy up"]);
+      // The agent repeats a dismissed ask, and the user dismisses the follow-up beside it.
+      yield* set({ asks: ["Which order?"] });
+      yield* dismiss("again", "ask", "Which order?");
+      yield* set({ asks: ["Which order?"], followUps: ["Tidy up"] });
+      yield* dismiss("last", "follow-up", "Tidy up");
       assert.isUndefined((yield* shell).inboxStatus);
+      // A line that was dismissed twice comes back for good.
+      yield* set({ followUps: ["Tidy up"] });
+      yield* set({ followUps: ["Tidy up"] });
+      yield* dismiss("once", "follow-up", "Tidy up");
+      yield* set({});
+      yield* restore("first-undo", "Tidy up");
+      yield* dismiss("twice", "follow-up", "Tidy up");
+      yield* restore("second-undo", "Tidy up");
+      assert.deepEqual(yield* set({ followUps: ["Tidy up"] }), []);
+      assert.deepEqual((yield* shell).inboxStatus?.followUps, ["Tidy up"]);
       // Calling a dismissed ask optional doesn't bring it back either.
       yield* set({ asks: ["Install the update"] });
       yield* dismiss("five", "ask", "Install the update");

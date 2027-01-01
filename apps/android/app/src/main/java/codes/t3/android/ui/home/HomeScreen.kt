@@ -192,7 +192,7 @@ internal fun HomeScreen(
                 context.getString(R.string.thread_undo),
                 duration = SnackbarDuration.Short,
             )
-            if (result == SnackbarResult.ActionPerformed) {
+            if (result == SnackbarResult.ActionPerformed && actions.dismissed === dismissed) {
                 actions.perform("Could not bring the line back.") {
                     syncManager.setLineDismissed(dismissed.key.environmentId, dismissed.key.threadId, dismissed.line, false)
                 }

@@ -137,9 +137,17 @@ class ThreadActionsTest {
         actions.changeSettlement(first, settled) {}
         runCurrent()
         assertEquals(settled to null, actions.settleUndo to actions.dismissed)
-        actions.dismissLine(line, onDismissed = { false }) {}
+        // The slower server confirms the earlier action last.
+        val slow = CompletableDeferred<Unit>()
+        actions.dismissLine(DismissedLine(first, line.line)) { slow.await() }
+        actions.dismissLine(line) {}
         runCurrent()
-        assertEquals(settled to null, actions.settleUndo to actions.dismissed)
+        slow.complete(Unit)
+        runCurrent()
+        assertEquals(null to line, actions.settleUndo to actions.dismissed)
+        actions.dismissLine(DismissedLine(first, line.line), onDismissed = { false }) {}
+        runCurrent()
+        assertEquals(null to line, actions.settleUndo to actions.dismissed)
     }
 
     @Test fun discussingAWatcherSuggestionKeepsBothDraftsAndNeverCopiesAProposedInstruction() {

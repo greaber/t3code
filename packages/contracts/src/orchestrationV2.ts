@@ -660,7 +660,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   suggestion: Schema.optional(Schema.NullOr(OrchestrationV2ThreadSuggestion)),
   inboxStatus: Schema.optional(Schema.NullOr(OrchestrationV2InboxStatus)),
-  /** Lines the user took off the card since the agent last set it, oldest first. */
+  /** Lines the user took off the card, oldest first. The agent's next call reports them, the one after that drops them. */
   dismissedInboxLines: Schema.optional(
     Schema.Array(
       OrchestrationV2InboxLine.mapFields((line) => ({
@@ -668,7 +668,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
         /** Its place among the card's asks or follow-ups. */
         index: NonNegativeInt,
         askedAt: Schema.NullOr(IsoDateTime),
-        /** The agent's last call left this out and said so, which ends the undo. */
+        /** The agent's last call left this out and said so. */
         told: Schema.Boolean,
       })),
     ),
@@ -3751,7 +3751,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     line: OrchestrationV2InboxLine,
   }),
-  /** Undoes a dismissal until the agent sets its status again. */
+  /** Undoes a dismissal. */
   Schema.Struct({
     type: Schema.Literal("thread.inbox-line.restore"),
     commandId: CommandId,
